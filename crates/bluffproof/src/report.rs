@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ const STAGE_NAMES: [&str; 5] = [
     "Axiom Audit",
     "Oracle Parity",
 ];
+const PROOF_ONLY_SUCCESS: &str = "Lean proofs passed. Oracle parity skipped.";
 const GENERAL_DOMAIN: &str = "General";
 
 const BAR_CELLS: usize = 12;
@@ -189,16 +191,19 @@ impl FromStr for OutputFormat {
 
 pub(crate) fn validate_comment_marker(marker: &str) -> Result<String, String> {
     let trimmed = marker.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['\r', '\n'])
-        || !trimmed.starts_with("<!--")
-        || !trimmed.ends_with("-->")
-    {
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
         return Err(String::from(
             "invalid --comment-marker: expected a single-line non-empty HTML comment",
         ));
     }
-    let inner = &trimmed[4..trimmed.len() - 3];
+    let Some(inner) = trimmed
+        .strip_prefix("<!--")
+        .and_then(|rest| rest.strip_suffix("-->"))
+    else {
+        return Err(String::from(
+            "invalid --comment-marker: expected a single-line non-empty HTML comment",
+        ));
+    };
     if inner.trim().is_empty() || inner.contains("-->") {
         return Err(String::from(
             "invalid --comment-marker: expected a non-empty single HTML comment body",
@@ -262,6 +267,63 @@ pub(crate) struct VerifyReport {
     pub(crate) commit_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) run_url: Option<String>,
+    #[serde(skip)]
+    pub(crate) proof_only: bool,
+    #[serde(skip)]
+    pub(crate) preflight_failure: Option<&'static str>,
+}
+
+fn failed_stage(report: &VerifyReport, stages: [Stage; 5]) -> Option<&'static str> {
+    if let Some(preflight) = report.preflight_failure {
+        return Some(preflight);
+    }
+    if report
+        .failure_excerpt
+        .as_deref()
+        .is_some_and(|text| text.starts_with("Spec discovery failed:"))
+    {
+        return Some("Spec Discovery");
+    }
+    stage_names(stages, Stage::broke).into_iter().next()
+}
+
+pub(crate) fn render_github_output(
+    report: &VerifyReport,
+    code: i32,
+    path: Option<&Path>,
+) -> String {
+    let path = path.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let mut out = String::new();
+    for (name, value) in [
+        (
+            "status",
+            if code == 0 { "passed" } else { "failed" }.to_owned(),
+        ),
+        ("exit-code", code.to_string()),
+        (
+            "failed-stage",
+            failed_stage(report, pipeline(report))
+                .unwrap_or_default()
+                .into(),
+        ),
+        ("specs", report.specs_passed.to_string()),
+        ("theorems", report.theorems_verified.to_string()),
+        ("axiom-free", axiom_free_count(&report.specs).to_string()),
+        ("oracle-suites", report.suites.len().to_string()),
+        ("failed-suites", failed_suites(report).len().to_string()),
+        ("report-path", path),
+    ] {
+        if value.contains(['\r', '\n']) {
+            let mut delimiter = String::from("BLUFFPROOF_OUTPUT");
+            while value.split(['\r', '\n']).any(|line| line == delimiter) {
+                delimiter.push('_');
+            }
+            let _ = writeln!(out, "{name}<<{delimiter}\n{value}\n{delimiter}");
+        } else {
+            let _ = writeln!(out, "{name}={value}");
+        }
+    }
+    out
 }
 
 #[must_use]
@@ -277,18 +339,141 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         report.examples_verified,
         report.toolchain
     );
+
+    let stages = pipeline(report);
+    if let Some(stage) = failed_stage(report, stages) {
+        let _ = writeln!(out, "Failed stage: {stage}");
+    }
+    let stage_label = |stage: Stage| match stage {
+        Stage::Passed => "passed",
+        Stage::Failed | Stage::Halted => "failed",
+        Stage::NotRun => "skipped",
+    };
+    let proofs = match &stages[..4] {
+        _ if report.preflight_failure.is_some() => Stage::NotRun,
+        proof_stages if proof_stages.iter().any(|stage| stage.broke()) => Stage::Failed,
+        proof_stages if proof_stages.iter().all(|stage| *stage == Stage::Passed) => Stage::Passed,
+        _ => Stage::NotRun,
+    };
+    let corpus = Stage::from_gate(report.lake_build);
+    let _ = writeln!(
+        out,
+        "  Proofs: {} | Corpus: {} | Parity: {}",
+        stage_label(proofs),
+        stage_label(corpus),
+        stage_label(stages[4])
+    );
     for suite in &report.suites {
         let icon = if suite.passed { "ok" } else { "FAIL" };
+        let duration = format_duration(suite.duration_ms);
         let _ = writeln!(
             out,
-            "  [{icon}] {} ({}ms): {}",
-            suite.language, suite.duration_ms, suite.command
+            "  [{icon}] {} ({duration}): {}",
+            suite.language, suite.command
         );
     }
-    if let Some(excerpt) = &report.failure_excerpt {
-        let _ = writeln!(out, "\nFailure details:\n{excerpt}");
+    if let Some(ms) = report.total_duration_ms {
+        let _ = writeln!(out, "  Duration: {}", format_duration(ms));
+    }
+    if report.passed && report.proof_only {
+        let _ = writeln!(out, "{PROOF_ONLY_SUCCESS}");
+    }
+    for source in diagnostic_sources(report, stages) {
+        let evidence = extract_evidence(source.text);
+        if evidence.counterexample {
+            let _ = writeln!(out, "\nCounterexample ({})", source.title);
+            for (mark, content) in select_human_counterexample(&evidence.lines) {
+                let label = match mark {
+                    Mark::Witness => "Input",
+                    Mark::Expected => "Expected",
+                    Mark::Actual => "Actual",
+                    Mark::Note => continue,
+                };
+                let _ = writeln!(out, "  {label}: {}", evidence_value(mark, &content));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "\n{} details:\n{}",
+            source.title,
+            strip_ansi(source.text)
+        );
     }
     out
+}
+
+fn select_human_counterexample(lines: &[(Mark, String)]) -> Vec<(Mark, String)> {
+    let mut chunks: Vec<Vec<(Mark, String)>> = Vec::new();
+    let mut current: Vec<(Mark, String)> = Vec::new();
+    let mut saw_diff = false;
+    for (mark, content) in lines {
+        if *mark == Mark::Note {
+            continue;
+        }
+        if *mark == Mark::Witness && saw_diff {
+            chunks.push(std::mem::take(&mut current));
+            saw_diff = false;
+        }
+        saw_diff |= matches!(mark, Mark::Expected | Mark::Actual);
+        current.push((*mark, content.clone()));
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    let chosen = chunks
+        .into_iter()
+        .filter(|chunk| {
+            let has_expected = chunk.iter().any(|(mark, _)| *mark == Mark::Expected);
+            let has_actual = chunk.iter().any(|(mark, _)| *mark == Mark::Actual);
+            has_expected && has_actual
+        })
+        .min_by_key(|chunk| {
+            let no_witness = usize::from(!chunk.iter().any(|(mark, _)| *mark == Mark::Witness));
+            (no_witness, chunk.len())
+        })
+        .unwrap_or_else(|| {
+            lines
+                .iter()
+                .filter(|(mark, _)| *mark != Mark::Note)
+                .cloned()
+                .collect()
+        });
+
+    let mut deduped: Vec<(Mark, String)> = Vec::with_capacity(chosen.len());
+    for item in chosen {
+        let value = evidence_value(item.0, &item.1);
+        if deduped
+            .last()
+            .is_some_and(|(mark, prev)| *mark == item.0 && evidence_value(*mark, prev) == value)
+        {
+            continue;
+        }
+        deduped.push(item);
+    }
+    deduped
+}
+
+fn evidence_value(mark: Mark, content: &str) -> &str {
+    if mark == Mark::Witness
+        && let Some(index) = content.to_ascii_lowercase().find("counterexample input:")
+    {
+        return content[index + "counterexample input:".len()..].trim_start();
+    }
+    let labels: &[&str] = match mark {
+        Mark::Witness => &["counterexample", "input", "minimal failing input"],
+        Mark::Expected => &["expected", "left", "want", "oracle"],
+        Mark::Actual => &["actual", "received", "right", "got", "implementation"],
+        Mark::Note => &[],
+    };
+    if let Some((prefix, value)) = content.split_once(':')
+        && labels
+            .iter()
+            .any(|label| prefix.eq_ignore_ascii_case(label))
+    {
+        return value.trim_start();
+    }
+    content
 }
 
 #[cfg(test)]
@@ -381,6 +566,7 @@ fn pipeline(report: &VerifyReport) -> [Stage; 5] {
         parity,
     ];
     if !report.passed
+        && report.preflight_failure.is_none()
         && !stages.contains(&Stage::Failed)
         && let Some(first) = stages.iter_mut().find(|stage| **stage != Stage::Passed)
     {
@@ -400,7 +586,8 @@ fn render_heading(report: &VerifyReport, stages: [Stage; 5]) -> String {
             group_digits(report.specs_total)
         );
     }
-    let broken = stage_names(stages, Stage::broke);
+    let mut broken = stage_names(stages, Stage::broke);
+    broken.extend(report.preflight_failure);
     if broken.is_empty() {
         String::from("### ❌ Bluffproof verification failed\n")
     } else {
@@ -465,7 +652,9 @@ impl Body {
 fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) -> String {
     let mut body = Body::new(budget);
     body.push(&render_strip(report, stages));
-    if report.suites.is_empty() {
+    if report.proof_only {
+        body.push(&format!("{PROOF_ONLY_SUCCESS}\n"));
+    } else if report.suites.is_empty() {
         body.push(
             "> [!WARNING]\n> No differential suite ran. The formal specification proofs hold, but no implementation was tested against the compiled reference.\n",
         );
@@ -751,12 +940,12 @@ fn diagnostic_sources(report: &VerifyReport, stages: [Stage; 5]) -> Vec<Diagnost
             text: suite.detail.trim(),
         });
     }
-    sources.truncate(MAX_DIAGNOSTIC_BLOCKS);
     sources
 }
 
 fn render_diagnostics(report: &VerifyReport, stages: [Stage; 5], budget: usize) -> String {
-    let sources = diagnostic_sources(report, stages);
+    let mut sources = diagnostic_sources(report, stages);
+    sources.truncate(MAX_DIAGNOSTIC_BLOCKS);
     if sources.is_empty() {
         return String::new();
     }
@@ -784,7 +973,7 @@ fn render_diagnostic(source: &DiagnosticSource<'_>, budget: usize) -> String {
     );
     let close = "\n</details>\n";
     if !evidence.lines.is_empty() {
-        let mut diff = evidence.lines.join("\n");
+        let mut diff = evidence.diff();
         if evidence.truncated {
             diff.push_str("\n# more matching lines are in the log excerpt");
         }
@@ -876,18 +1065,22 @@ impl Mark {
 
 #[derive(Debug, Default)]
 struct Evidence {
-    lines: Vec<String>,
+    lines: Vec<(Mark, String)>,
     counterexample: bool,
     truncated: bool,
 }
 
 impl Evidence {
+    fn diff(&self) -> String {
+        self.lines
+            .iter()
+            .map(|(mark, content)| format!("{} {content}", mark.prefix()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn push(&mut self, mark: Mark, content: &str) {
-        let line = format!(
-            "{} {}",
-            mark.prefix(),
-            clip_line(content, EVIDENCE_LINE_BYTES)
-        );
+        let line = (mark, clip_line(content, EVIDENCE_LINE_BYTES));
         if self.lines.last() == Some(&line) {
             return;
         }
@@ -920,7 +1113,10 @@ fn extract_evidence(log: &str) -> Evidence {
             follow = Follow::None;
             continue;
         }
-        in_diff |= is_diff_legend(trimmed);
+        if is_diff_legend(trimmed) {
+            in_diff = true;
+            continue;
+        }
         if let Some(pairs) = json_line_pairs(trimmed) {
             for (mark, content) in pairs {
                 evidence.push(mark, &content);
@@ -996,14 +1192,28 @@ fn classify(trimmed: &str, in_diff: bool) -> Option<(Mark, &str)> {
             }
         }
     }
+    let stripped = trimmed.strip_prefix("E ").map_or(trimmed, str::trim_start);
+    let stripped_lower = stripped.to_ascii_lowercase();
+    let labeled = |prefix: &&str| {
+        stripped_lower
+            .strip_prefix(*prefix)
+            .is_some_and(|rest| prefix.ends_with(':') || rest.trim_start().starts_with(':'))
+    };
+    if EXPECTED_PREFIXES.iter().any(labeled) {
+        return Some((Mark::Expected, stripped));
+    }
+    if ACTUAL_PREFIXES.iter().any(labeled) {
+        return Some((Mark::Actual, stripped));
+    }
     let lower = trimmed.to_ascii_lowercase();
-    if EXPECTED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-        return Some((Mark::Expected, trimmed));
-    }
-    if ACTUAL_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-        return Some((Mark::Actual, trimmed));
-    }
-    if WITNESS_KEYWORDS.iter().any(|k| lower.contains(k)) {
+    if WITNESS_KEYWORDS.iter().any(|keyword| {
+        lower.match_indices(keyword).any(|(index, _)| {
+            lower[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        })
+    }) {
         return Some((Mark::Witness, trimmed));
     }
     if trimmed.contains("FAIL") || NOTE_KEYWORDS.iter().any(|k| lower.contains(k)) {
@@ -1168,6 +1378,13 @@ fn theorems_evidence(report: &VerifyReport) -> String {
     format!("{scan} · {audit}")
 }
 
+fn axiom_free_count(specs: &[SpecReportEntry]) -> usize {
+    specs
+        .iter()
+        .filter(|spec| spec.passed && spec.axioms.is_empty())
+        .count()
+}
+
 fn axiom_summary(specs: &[SpecReportEntry]) -> String {
     if specs.is_empty() {
         return String::from("axiom audit passed");
@@ -1178,9 +1395,9 @@ fn axiom_summary(specs: &[SpecReportEntry]) -> String {
             *usage.entry(axiom.as_str()).or_default() += 1;
         }
     }
-    let free = specs.iter().filter(|spec| spec.axioms.is_empty()).count();
-    if usage.is_empty() {
-        return format!("all {} axiom-free", count(specs.len(), "spec"));
+    let free = axiom_free_count(specs);
+    if free == 0 {
+        return String::from("standard axioms only");
     }
     let mut ranked: Vec<(&str, usize)> = usage.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -1828,6 +2045,7 @@ mod tests {
             run_url: Some(String::from(
                 "https://github.com/acme/limiter/actions/runs/7350012345",
             )),
+            ..VerifyReport::default()
         }
     }
 
@@ -2116,28 +2334,34 @@ mod tests {
         let evidence = extract_evidence(proptest);
         assert!(evidence.counterexample);
         assert_eq!(
-            evidence.lines[0],
+            evidence.diff().lines().next().unwrap(),
             "! thread 'prop_matches_oracle' panicked at tests/gcra.rs:88:9:"
         );
         assert_eq!(
-            evidence.lines[1],
+            evidence.diff().lines().nth(1).unwrap(),
             "! minimal failing input: input = Request {"
         );
-        assert_eq!(evidence.lines[2], "!     burst: 1,");
+        assert_eq!(evidence.diff().lines().nth(2).unwrap(), "!     burst: 1,");
 
         let hypothesis = "Falsifying example: test_matches_oracle(\n    payload={'capacity': 0},\n)\nE   AssertionError: assert {'ok': False} == {'ok': True}\n";
         let evidence = extract_evidence(hypothesis);
         assert!(evidence.counterexample);
         assert_eq!(evidence.lines.len(), 3);
         assert_eq!(
-            evidence.lines[2],
+            evidence.diff().lines().nth(2).unwrap(),
             "! E   AssertionError: assert {'ok': False} == {'ok': True}"
         );
 
         let rust_assert = "assertion `left == right` failed: oracle mismatch\n  left: Decision { allowed: false }\n right: Decision { allowed: true }\n";
         let evidence = extract_evidence(rust_assert);
-        assert_eq!(evidence.lines[1], "- left: Decision { allowed: false }");
-        assert_eq!(evidence.lines[2], "+ right: Decision { allowed: true }");
+        assert_eq!(
+            evidence.diff().lines().nth(1).unwrap(),
+            "- left: Decision { allowed: false }"
+        );
+        assert_eq!(
+            evidence.diff().lines().nth(2).unwrap(),
+            "+ right: Decision { allowed: true }"
+        );
 
         let quiet = extract_evidence("everything is fine\nnothing to see\n");
         assert!(quiet.lines.is_empty() && !quiet.counterexample);
@@ -2318,6 +2542,8 @@ mod tests {
             render_pr_comment(&suite_failure_report(), "<!-- x -->")
                 .starts_with("<!-- x -->\n### ❌")
         );
+        assert!(validate_comment_marker("<!-->").is_err());
+        assert!(validate_comment_marker("<!--->").is_err());
     }
 
     #[test]
@@ -2444,11 +2670,104 @@ mod tests {
     }
 
     #[test]
+    fn github_outputs_include_all_action_keys_and_multiline_paths() {
+        let path = Path::new("reports/\nBLUFFPROOF_OUTPUT\ncomment.md");
+        let text = render_github_output(&suite_failure_report(), 1, Some(path));
+        assert!(text.starts_with(
+            "status=failed\nexit-code=1\nfailed-stage=Oracle Parity\nspecs=36\ntheorems=198\naxiom-free=31\noracle-suites=4\nfailed-suites=1\n"
+        ));
+        assert!(text.ends_with(
+            "report-path<<BLUFFPROOF_OUTPUT_\nreports/\nBLUFFPROOF_OUTPUT\ncomment.md\nBLUFFPROOF_OUTPUT_\n"
+        ));
+    }
+
+    #[test]
+    fn axiom_summary_reports_standard_axioms_when_none_are_free() {
+        let mut entry = spec("TokenBucket", 0);
+        entry.axioms = vec!["propext".into()];
+        assert_eq!(axiom_summary(&[entry]), "standard axioms only");
+    }
+
+    #[test]
+    fn human_counterexample_omits_go_test_names_and_locations() {
+        let mut report = suite_failure_report();
+        report.suites[1].detail = String::from(
+            "=== RUN   TestCounterexample\n    case_test.go:42: counterexample input: 0\n        expected: 0\n        actual: 1\n--- FAIL: TestCounterexample (0.18s)\n",
+        );
+        let text = render_human(&report);
+        assert!(text.contains("  Input: 0\n  Expected: 0\n  Actual: 1\n"));
+        assert_eq!(text.matches("  Input: ").count(), 1);
+    }
+
+    #[test]
+    fn human_counterexample_deduplicates_multi_shrink_proptest_output() {
+        let mut report = suite_failure_report();
+        report.suites[1].detail = String::from(concat!(
+            "thread 'det' panicked:\n",
+            "assertion `left == right` failed: counterexample input: q1\n",
+            "  left: false\n",
+            " right: true\n",
+            "thread 'prop' panicked:\n",
+            "assertion `left == right` failed: counterexample input: q2\n",
+            "  left: false\n",
+            " right: true\n",
+            "minimal failing input: query = q2\n",
+        ));
+        report.failure_excerpt = None;
+        let text = render_human(&report);
+        assert!(text.contains("  Input: q1\n  Expected: false\n  Actual: true\n"));
+        assert_eq!(text.matches("  Input: ").count(), 1);
+        assert_eq!(text.matches("  Expected: ").count(), 1);
+        assert_eq!(text.matches("  Actual: ").count(), 1);
+    }
+
+    #[test]
     fn human_summary_renders_status_counts_and_failure_details() {
         let text = render_human(&suite_failure_report());
         assert!(text.starts_with("bluffproof verify FAILED: 36/36 specs, 198 theorems, "));
-        assert!(text.contains("  [ok] Rust (3412ms): cargo test --locked --workspace\n"));
-        assert!(text.contains("  [FAIL] TypeScript (2180ms): "));
-        assert!(text.contains("\nFailure details:\nTypeScript ("));
+        assert!(text.contains("  [ok] Rust (3.4s): cargo test --locked --workspace\n"));
+        assert!(text.contains("  [FAIL] TypeScript (2.1s): "));
+        assert!(text.contains("Failed stage: Oracle Parity"));
+        assert!(text.contains("Proofs: passed | Corpus: passed | Parity: failed"));
+        assert!(text.contains("  Input: [{\"capacity\":5"));
+        assert!(text.contains("  Expected:   \"allowedCount\": 2,"));
+        assert!(text.contains("  Actual:   \"allowedCount\": 1,"));
+        assert!(text.contains("TypeScript suite details:"));
+    }
+
+    #[test]
+    fn human_counterexample_handles_python_scaffold_pytest_output() {
+        let mut report = suite_failure_report();
+        report.suites[1].language = String::from("Python");
+        report.suites[1].detail = String::from(concat!(
+            "    for expected, value in zip(responses, values):\n",
+            "        actual = evaluate(value)\n",
+            ">       assert expected == actual, _mismatch(value, expected, actual)\n",
+            "E       AssertionError: counterexample input: 3\n",
+            "E       expected: {'result': 3}\n",
+            "E       actual: {'result': 4}\n",
+            "E       assert {'result': 3} == {'result': 4}\n",
+        ));
+        report.failure_excerpt = None;
+        let text = render_human(&report);
+        assert!(text.contains("  Input: 3\n  Expected: {'result': 3}\n  Actual: {'result': 4}\n"));
+        assert_eq!(text.matches("  Expected: ").count(), 1);
+        assert_eq!(text.matches("  Actual: ").count(), 1);
+    }
+
+    #[test]
+    fn spec_discovery_failure_reports_spec_discovery_and_skips_corpus() {
+        let discovery = VerifyReport {
+            forbidden_scan: GateStatus::Passed,
+            failure_excerpt: Some(String::from(
+                "Spec discovery failed:\nno matching spec modules discovered under formal/Specs",
+            )),
+            ..VerifyReport::default()
+        };
+        let human = render_human(&discovery);
+        assert!(human.contains("Failed stage: Spec Discovery\n"));
+        assert!(human.contains("Proofs: failed | Corpus: skipped | Parity: skipped\n"));
+        let gh = render_github_output(&discovery, 1, None);
+        assert!(gh.contains("failed-stage=Spec Discovery\n"));
     }
 }

@@ -1,6 +1,10 @@
 name: "Bluffproof"
 description: "Test AI-generated code with differential fuzzing against a reference compiled from a formally proven specification."
 
+branding:
+  icon: shield
+  color: green
+
 inputs:
   working-directory:
     description: "Repository directory containing formal/"
@@ -13,7 +17,28 @@ inputs:
   require-suites:
     description: "Fail verification when no differential test suite is detected"
     required: false
+    default: "true"
+  proof-only:
+    description: "Verify Lean proofs without running differential suites"
     default: "false"
+  config:
+    description: "Path to a Bluffproof configuration file"
+    default: ""
+  suite:
+    description: "Suite names separated by commas or newlines"
+    default: ""
+  version:
+    description: "CLI release version, defaults to the version in the Action checkout"
+    default: ""
+  binary:
+    description: "Use this executable, relative to working-directory or absolute"
+    default: ""
+  format:
+    description: "Report format (human, json, markdown, or pr-comment)"
+    default: "pr-comment"
+  report-file:
+    description: "Write the report to this path, relative to working-directory or absolute"
+    default: ""
   comment:
     description: "Post or update a sticky pull request comment with verification results"
     required: false
@@ -31,15 +56,39 @@ outputs:
   status:
     description: "Verification outcome ('passed' or 'failed')"
     value: ${{ steps.run-verify.outputs.status }}
+  exit-code:
+    description: "Verification exit code"
+    value: ${{ steps.run-verify.outputs.exit-code }}
+  failed-stage:
+    description: "Stage that failed verification"
+    value: ${{ steps.run-verify.outputs.failed-stage }}
+  specs:
+    description: "Number of verified specs"
+    value: ${{ steps.run-verify.outputs.specs }}
+  theorems:
+    description: "Number of verified theorems"
+    value: ${{ steps.run-verify.outputs.theorems }}
+  axiom-free:
+    description: "Number of verified specs that use no axioms"
+    value: ${{ steps.run-verify.outputs.axiom-free }}
+  oracle-suites:
+    description: "Number of oracle suites"
+    value: ${{ steps.run-verify.outputs.oracle-suites }}
+  failed-suites:
+    description: "Number of suites that failed verification"
+    value: ${{ steps.run-verify.outputs.failed-suites }}
+  report-path:
+    description: "Path to the rendered report"
+    value: ${{ steps.run-verify.outputs.report-path }}
   specs-verified:
     description: "Number of verified Lean 4 spec modules"
-    value: ${{ steps.run-verify.outputs.specs_verified }}
+    value: ${{ steps.run-verify.outputs.specs }}
   theorems-verified:
     description: "Number of zero-sorry audited Lean 4 theorems"
-    value: ${{ steps.run-verify.outputs.theorems_verified }}
+    value: ${{ steps.run-verify.outputs.theorems }}
   report:
-    description: "Path to the rendered Markdown report file"
-    value: ${{ steps.run-verify.outputs.report }}
+    description: "Path to the rendered report file"
+    value: ${{ steps.run-verify.outputs.report-path }}
 
 runs:
   using: "composite"
@@ -49,117 +98,115 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       run: |
-        if [ -f formal/lean-toolchain ]; then
-          echo "version=$(tr -d '[:space:]' < formal/lean-toolchain)" >> "$GITHUB_OUTPUT"
-        else
-          echo "version=leanprover/lean4:stable" >> "$GITHUB_OUTPUT"
+        if [[ ! -s formal/lean-toolchain ]]; then
+          echo "::error::Bluffproof requires formal/lean-toolchain in the working directory to verify Lean proofs."
+          exit 1
         fi
+        version=$(cat formal/lean-toolchain)
+        version=${version%$'\r'}
+        if [[ -z "$version" || "$version" == *[[:space:]]* || "$version" == -* ]]; then
+          echo "::error::Expected one Lean toolchain identifier in formal/lean-toolchain"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Cache elan toolchain
       uses: actions/cache@v4
       with:
         path: ~/.elan
-        key: ${{ runner.os }}-elan-${{ steps.lean-toolchain.outputs.version }}
+        key: ${{ runner.os }}-${{ runner.arch }}-elan-${{ steps.lean-toolchain.outputs.version }}
 
     - name: Cache formal Lake build artifacts
       uses: actions/cache@v4
       with:
         path: ${{ inputs.working-directory }}/formal/.lake
-        key: ${{ runner.os }}-lake-${{ steps.lean-toolchain.outputs.version }}-${{ hashFiles(format('{0}/formal/lakefile.toml', inputs.working-directory), format('{0}/formal/**/*.lean', inputs.working-directory)) }}
+        key: ${{ runner.os }}-${{ runner.arch }}-lake-${{ steps.lean-toolchain.outputs.version }}-${{ hashFiles(format('{0}/formal/lake*.toml', inputs.working-directory), format('{0}/formal/lake-manifest.json', inputs.working-directory), format('{0}/formal/**/*.lean', inputs.working-directory)) }}
         restore-keys: |
-          ${{ runner.os }}-lake-${{ steps.lean-toolchain.outputs.version }}-
+          ${{ runner.os }}-${{ runner.arch }}-lake-${{ steps.lean-toolchain.outputs.version }}-
 
     - name: Install elan and pinned Lean 4 toolchain
       shell: bash
       env:
         LEAN_TOOLCHAIN: ${{ steps.lean-toolchain.outputs.version }}
       run: |
-        if [ ! -x "$HOME/.elan/bin/elan" ]; then
-          TMP_ELAN="$(mktemp "${RUNNER_TEMP:-/tmp}/elan-init.XXXXXX.sh")"
-          curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP_ELAN" \
-            https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh
-          sh "$TMP_ELAN" -y --no-modify-path --default-toolchain "$LEAN_TOOLCHAIN"
-          rm -f "$TMP_ELAN"
+        case "${RUNNER_OS:-}" in
+          Windows|MINGW*|MSYS*|CYGWIN*)
+            echo "::error::Bluffproof supports Linux, macOS, and WSL2. Native Windows runners are not supported."
+            exit 2
+            ;;
+        esac
+        if [[ ! -x "$HOME/.elan/bin/elan" ]]; then
+          tmp=$(mktemp -d)
+          curl -fsSL --retry 3 -o "$tmp/elan-init.sh" https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh
+          sh "$tmp/elan-init.sh" -y --no-modify-path --default-toolchain "$LEAN_TOOLCHAIN"
         else
           "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
         fi
         echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+    - name: Install Bluffproof
+      id: install
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        VERSION: ${{ inputs.version }}
+        BINARY: ${{ inputs.binary }}
+      run: |
+        BLUFFPROOF_VERSION="${VERSION:-${BLUFFPROOF_VERSION:-}}" BLUFFPROOF_BINARY="${BINARY:-${BLUFFPROOF_BINARY:-}}" \
+          bash "$GITHUB_ACTION_PATH/scripts/action/install.sh"
 
     - name: Run Bluffproof verification
       id: run-verify
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
-        ACTION_PATH: ${{ github.action_path }}
-        INPUT_COMMENT_MARKER: ${{ inputs.comment-marker }}
-        INPUT_SPEC: ${{ inputs.spec }}
-        INPUT_REQUIRE_SUITES: ${{ inputs.require-suites }}
+        CLI: ${{ steps.install.outputs.binary }}
+        MARKER: ${{ inputs.comment-marker }}
+        SPEC: ${{ inputs.spec }}
+        REQUIRE_SUITES: ${{ inputs.require-suites }}
+        PROOF_ONLY: ${{ inputs.proof-only }}
+        CONFIG: ${{ inputs.config }}
+        SUITES: ${{ inputs.suite }}
+        FORMAT: ${{ inputs.format }}
+        REPORT_FILE: ${{ inputs.report-file }}
         FALLBACK_SHA: ${{ github.sha }}
       run: |
-        RUN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bluffproof-run.XXXXXX")"
-        CLI_ROOT="$RUN_DIR/cli"
-        REPORT_MD="$RUN_DIR/bluffproof-comment.md"
-        REPORT_JSON="$RUN_DIR/bluffproof-report.json"
-
-        if [ -z "${BLUFFPROOF_COMMIT_SHA:-}" ] && [ -z "${LEAN_SPEC_COMMIT_SHA:-}" ]; then
-          BLUFFPROOF_COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || printf '%s' "$FALLBACK_SHA")"
+        if [[ -z ${BLUFFPROOF_COMMIT_SHA:-} && -z ${LEAN_SPEC_COMMIT_SHA:-} ]]; then
+          BLUFFPROOF_COMMIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo "$FALLBACK_SHA")
           export BLUFFPROOF_COMMIT_SHA
         fi
-
-        ARGS=(
-          verify
-          --format pr-comment
-          --comment-marker "$INPUT_COMMENT_MARKER"
-          --output "$REPORT_MD"
-          --json-output "$REPORT_JSON"
-        )
-        if [ -n "$INPUT_SPEC" ]; then
-          ARGS+=(--spec "$INPUT_SPEC")
+        case "$REQUIRE_SUITES/$PROOF_ONLY" in
+          true/true|false/true|true/false|false/false) ;;
+          *) echo "::error::require-suites and proof-only must be true or false"; exit 2 ;;
+        esac
+        report=${REPORT_FILE:-$(mktemp -d "$RUNNER_TEMP/bluffproof-report.XXXXXX")/report}
+        mkdir -p "$(dirname "$report")"
+        report="$(cd "$(dirname "$report")" && pwd -P)/$(basename "$report")"
+        args=(verify --format "$FORMAT" --output "$report" --comment-marker "$MARKER" --github-output "$GITHUB_OUTPUT")
+        if [[ -n "$SPEC" ]]; then args+=(--spec "$SPEC"); fi
+        if [[ -n "$CONFIG" ]]; then args+=(--config "$CONFIG"); fi
+        if [[ "$PROOF_ONLY" == true ]]; then
+          args+=(--proof-only)
+        elif [[ "$REQUIRE_SUITES" == true ]]; then
+          args+=(--require-suites)
         fi
-        if [ "$INPUT_REQUIRE_SUITES" = "true" ]; then
-          ARGS+=(--require-suites)
-        fi
-
-        # Build from the Action checkout so consumer .cargo/config.toml does not alter target/toolchain settings.
-        set +e
-        (
-          cd "$ACTION_PATH" &&
-          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ACTION_PATH/target}" \
-            cargo install --debug --quiet --locked --path crates/bluffproof --root "$CLI_ROOT"
-        )
-        CODE=$?
-        if [ "$CODE" -eq 0 ]; then
-          "$CLI_ROOT/bin/bluffproof" "${ARGS[@]}"
-          CODE=$?
-        fi
-        set -e
-
-        echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
-        echo "report=$REPORT_MD" >> "$GITHUB_OUTPUT"
-        if [ "$CODE" -eq 0 ]; then
-          echo "status=passed" >> "$GITHUB_OUTPUT"
-        else
-          echo "status=failed" >> "$GITHUB_OUTPUT"
-        fi
-
-        if [ -f "$REPORT_JSON" ]; then
-          python3 - "$REPORT_JSON" "$GITHUB_OUTPUT" <<'PY'
-        import json, sys
-        data = json.load(open(sys.argv[1], encoding="utf-8"))
-        with open(sys.argv[2], "a", encoding="utf-8") as out:
-            out.write(f"specs_verified={data.get('specsPassed', 0)}\n")
-            out.write(f"theorems_verified={data.get('theoremsVerified', 0)}\n")
-        PY
-        else
-          echo "specs_verified=0" >> "$GITHUB_OUTPUT"
-          echo "theorems_verified=0" >> "$GITHUB_OUTPUT"
+        while IFS= read -r name; do
+          name="${name#"${name%%[![:space:]]*}"}"
+          name="${name%"${name##*[![:space:]]}"}"
+          if [[ -n "$name" ]]; then args+=(--suite "$name"); fi
+        done <<< "${SUITES//,/$'\n'}"
+        code=0
+        "$CLI" "${args[@]}" || code=$?
+        if (( code != 0 )); then
+          grep -q '^status=' "$GITHUB_OUTPUT" 2>/dev/null || printf 'status=failed\nexit-code=%s\n' "$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
         fi
 
     - name: Append report to GitHub Job Summary
       if: always()
       shell: bash
       env:
-        REPORT_PATH: ${{ steps.run-verify.outputs.report }}
+        REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
       run: |
         if [ -f "$REPORT_PATH" ]; then
           cat "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
@@ -170,8 +217,9 @@ runs:
       uses: actions/github-script@v7
       env:
         ACTION_PATH: ${{ github.action_path }}
+        DEFAULT_TOKEN: ${{ inputs.github-token == github.token }}
         COMMENT_MARKER: ${{ inputs.comment-marker }}
-        REPORT_PATH: ${{ steps.run-verify.outputs.report }}
+        REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
@@ -182,14 +230,8 @@ runs:
           await mod.upsertBluffproofComment({
             github,
             context,
+            defaultToken: process.env.DEFAULT_TOKEN === "true",
             marker: process.env.COMMENT_MARKER,
             bodyPath: process.env.REPORT_PATH,
             core,
           });
-
-    - name: Fail job if verification failed
-      if: steps.run-verify.outputs.exit_code != '0'
-      shell: bash
-      env:
-        VERIFY_EXIT_CODE: ${{ steps.run-verify.outputs.exit_code }}
-      run: exit "$VERIFY_EXIT_CODE"

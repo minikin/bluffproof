@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bluffproof hero</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=Fira+Code:wght@400;600&display=block" rel="stylesheet">
+<script>
+  document.documentElement.dataset.theme =
+    new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light";
+</script>
+<style>
+:root {
+  --paper: #f4f4f6;
+  --card: #ffffff;
+  --ink: #18181b;
+  --muted: #71717a;
+  --line: #e4e4e7;
+  --accent: #5046e5;
+  --shadow: 0 1px 2px rgba(80, 70, 229, .06), 0 8px 28px rgba(24, 24, 27, .07);
+  --term: #101217;
+  --term-ink: #d4d4d8;
+  --red: #f87171;
+  --green: #4ade80;
+  --good: #1a7f37;
+  --good-bg: #dafbe1;
+  --good-edge: #2da44e;
+  --bad: #cf222e;
+  --bad-bg: #ffebe9;
+  --bad-edge: #e5534b;
+  --code-ink: #1f2328;
+  --code-muted: #59636e;
+  --code-line: #d1d9e0;
+  --code-subtle: #f6f8fa;
+}
+:root[data-theme="dark"] {
+  --paper: #0b0d12;
+  --card: #161b22;
+  --ink: #e6edf3;
+  --muted: #8b949e;
+  --line: #30363d;
+  --accent: #8b84ff;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(0, 0, 0, .35);
+  --term: #0d1015;
+  --good: #56d364;
+  --good-bg: rgba(46, 160, 67, .15);
+  --good-edge: #3fb950;
+  --bad: #ff7b72;
+  --bad-bg: rgba(248, 81, 73, .15);
+  --bad-edge: #f85149;
+  --code-ink: #e6edf3;
+  --code-muted: #8b949e;
+  --code-line: #30363d;
+  --code-subtle: #151b23;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  font-variant-ligatures: none;
+  width: 1600px;
+  height: 1136px;
+  padding: 48px 60px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 15px/1.45 "DM Sans", system-ui, sans-serif;
+  overflow: hidden;
+}
+
+/* Header */
+header {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: end;
+  gap: 40px;
+  margin-bottom: 26px;
+}
+.eyebrows { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  font-size: 19px;
+}
+.eyebrow b { font-weight: 700; }
+.eyebrow span { color: var(--muted); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.dot.ok { background: var(--good-edge); }
+.dot.bad { background: var(--bad-edge); }
+h1 {
+  margin: 0;
+  font-size: 52px;
+  line-height: 1.06;
+  letter-spacing: -.035em;
+  font-weight: 700;
+}
+h1 em { font-style: normal; color: var(--bad); }
+.side { text-align: right; display: grid; justify-items: end; gap: 16px; }
+.tagline { margin: 0; font-size: 19px; line-height: 1.4; color: var(--muted); max-width: 500px; }
+.tagline b { color: var(--ink); font-weight: 600; }
+.badge-row { display: flex; align-items: center; gap: 8px; }
+.badge-row img { height: 29px; width: auto; display: block; }
+.badge-row .pill-dark, :root[data-theme="dark"] .badge-row .pill-light { display: none; }
+:root[data-theme="dark"] .badge-row .pill-dark { display: block; }
+
+/* Panels */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  grid-template-rows: 364px 456px;
+  gap: 22px 22px;
+}
+.slot { display: flex; flex-direction: column; min-height: 0; }
+.t-unit { grid-column: span 5; }
+.t-parity { grid-column: span 7; }
+.t-cx { grid-column: span 5; }
+.t-code { grid-column: span 7; }
+.label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 9px 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.label code {
+  font: 500 12.5px "Fira Code", ui-monospace, Menlo, monospace;
+  color: var(--muted);
+  font-weight: 400;
+}
+.card {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+
+/* Terminals */
+.term {
+  background: var(--term);
+  border-color: transparent;
+  color: var(--term-ink);
+  display: flex;
+  flex-direction: column;
+}
+:root[data-theme="dark"] .term { border-color: var(--line); }
+.term-bar { display: flex; gap: 7px; padding: 12px 14px 0; }
+.term-bar i { width: 11px; height: 11px; border-radius: 50%; background: #3f3f46; }
+.term pre {
+  margin: 0;
+  padding: 12px 18px 16px;
+  font: 12.4px/1.34 "Fira Code", ui-monospace, Menlo, monospace;
+  white-space: pre;
+}
+.term .prompt { color: #a1a1aa; display: inline-block; margin-bottom: 6px; }
+.term .prompt b { color: #e4e4e7; font-weight: 600; }
+.red { color: var(--red); }
+.green { color: var(--green); }
+.bold { font-weight: 600; }
+.dim { opacity: .55; }
+
+/* Counterexample */
+.cx-card { padding: 18px 20px; display: grid; align-content: start; gap: 10px; }
+.cx {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: inset 4px 0 0 var(--muted);
+}
+.cx.good { background: var(--good-bg); box-shadow: inset 4px 0 0 var(--good-edge); border-color: transparent; }
+.cx.bad { background: var(--bad-bg); box-shadow: inset 4px 0 0 var(--bad-edge); border-color: transparent; }
+.cx-k { font-weight: 700; font-size: 15px; letter-spacing: .01em; }
+.cx.good .cx-k { color: var(--good); }
+.cx.bad .cx-k { color: var(--bad); }
+.cx-v { font: 13px/1.5 "Fira Code", ui-monospace, Menlo, monospace; display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.cx-v b { font-weight: 600; }
+.who { flex: none; font: 500 12.5px "DM Sans", sans-serif; color: var(--muted); }
+.cx-test { margin-top: 4px; border: 1px solid var(--code-line); border-radius: 9px; overflow: hidden; color: var(--code-ink); }
+.cx-test .code-head { border-bottom: 1px solid var(--code-line); }
+
+/* Code panels */
+.code-card { display: grid; grid-template-rows: auto auto auto 1fr; color: var(--code-ink); }
+.code-head {
+  padding: 8px 16px;
+  background: var(--code-subtle);
+  border-bottom: 1px solid var(--code-line);
+  font: 600 12px "Fira Code", ui-monospace, Menlo, monospace;
+  display: flex;
+  justify-content: space-between;
+}
+.code-card .code-head + .code-body + .code-head { border-top: 1px solid var(--code-line); }
+.code-head span { color: var(--code-muted); font-weight: 400; }
+.code-body { padding: 6px 0; }
+.dl { font: 11.8px/1.5 "Fira Code", ui-monospace, Menlo, monospace; white-space: pre; padding: 0 16px; }
+.dl.hot { box-shadow: inset 4px 0 0 var(--good-edge); background: var(--good-bg); }
+.code-bad .dl.hot { box-shadow: inset 4px 0 0 var(--bad-edge); background: var(--bad-bg); }
+pre, code, .dl, .label code { font-variant-ligatures: none; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="eyebrows">
+      <div class="eyebrow"><span class="dot"></span><b>Bluffproof</b><span>a Lean 4 oracle for AI-written code</span></div>
+    </div>
+    <h1>The agent wrote the code and the tests.<br><em>Lean caught the bluff.</em></h1>
+  </div>
+  <div class="side">
+    <p class="tagline">Self-written tests share the author's blind spots. <b>Bluffproof</b> fuzzes the code against a reference compiled from a <b>proven spec</b>.</p>
+    <div class="badge-row">{{BADGES}}</div>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="slot t-unit">
+    <div class="label"><span class="dot ok"></span>The agent's own tests <code>cargo test --lib</code></div>
+    <div class="card term">
+      <div class="term-bar"><i></i><i></i><i></i></div>
+<pre><span class="prompt">$ <b>cargo test --lib</b></span>
+{{UNIT}}</pre>
+    </div>
+  </section>
+
+  <section class="slot t-parity">
+    <div class="label"><span class="dot bad"></span>Differential run against the Lean oracle <code>{{PARITY_CMD}}</code></div>
+    <div class="card term">
+      <div class="term-bar"><i></i><i></i><i></i></div>
+<pre><span class="prompt">$ <b>{{PARITY_CMD}}</b></span>
+{{PARITY}}</pre>
+    </div>
+  </section>
+
+  <section class="slot t-cx">
+    <div class="label"><span class="dot bad"></span>Counterexample <code>Input / Expected / Actual</code></div>
+    <div class="card cx-card">{{COUNTEREXAMPLE}}
+      <div class="cx-test">
+        <div class="code-head">bluff/lib.rs <span>the agent's test for this rule</span></div>
+        <div class="code-body">{{TEST_CODE}}</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="slot t-code">
+    <div class="label"><span class="dot"></span>Where they disagree <code>Rule 3: ^0.0.z pins the whole version</code></div>
+    <div class="card code-card">
+      <div class="code-head">formal/Specs/SemverCaret.lean <span>the spec</span></div>
+      <div class="code-body">{{LEAN}}</div>
+      <div class="code-head">bluff/lib.rs <span>^0.0.z handled like ^0.y.z</span></div>
+      <div class="code-body code-bad">{{RUST}}</div>
+    </div>
+  </section>
+</main>
+</body>
+</html>

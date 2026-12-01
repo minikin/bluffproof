@@ -1,3 +1,4 @@
+mod config;
 mod lean_audit;
 mod report;
 mod verify;
@@ -8,14 +9,74 @@ use std::process::ExitCode;
 
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use verify::{
-    InstallScope, VerifyOptions, find_init_root, find_repo_root, run_doctor, run_init,
-    run_toolchain, run_verify,
+    InitLanguage, InstallScope, SuiteOptions, VerifyOptions, find_init_root, find_repo_root,
+    run_doctor, run_init, run_toolchain, run_verify,
 };
 
-fn print_usage() {
-    println!(
-        "bluffproof {}\n\nUsage:\n  bluffproof verify [--format human|json|markdown|pr-comment] [--output PATH] [--json-output PATH] [--comment-marker STR] [--spec FILTER] [--require-suites]\n  bluffproof doctor\n  bluffproof toolchain [--local]\n  bluffproof init --name SLUG",
+const EXIT_CODES: &str = "\
+EXIT CODES
+  0  Success
+  1  Verification, setup, or output failed
+  2  Invalid arguments, invalid config, or missing Lean tools";
+
+fn usage_text() -> String {
+    format!(
+        "\
+bluffproof {}
+
+USAGE
+  bluffproof <command> [options]
+
+COMMANDS
+  verify     Check Lean proofs and run oracle parity suites
+  doctor     Check this project's Lean toolchain, config, oracle, and suites
+  toolchain  Install the pinned Lean toolchain (--local uses .elan/)
+  init       Scaffold a Lean spec and a parity test
+
+OPTIONS
+  -h, --help     Print help
+  -V, --version  Print version
+
+EXAMPLES
+  bluffproof init --name 01-rate-limit --lang rust
+  bluffproof toolchain --local
+  bluffproof verify --proof-only
+
+{EXIT_CODES}",
         env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn print_usage() {
+    println!("{}", usage_text());
+}
+
+fn print_verify_usage() {
+    println!(
+        "\
+USAGE
+  bluffproof verify [options]
+
+OPTIONS
+  --config <path>          Load a config file (default: .bluffproof.toml at repo root)
+  --suite <name>           Run a configured suite by name (repeatable)
+  --spec <filter>          Match Lean module names by substring
+  --require-suites         Fail if no oracle parity suites are selected
+  --proof-only             Verify Lean proofs and skip oracle parity
+  --format <format>        Render human, json, markdown, or pr-comment (default: human)
+  --pr-comment             Alias for --format pr-comment
+  --comment-marker <text>  Set the sticky PR comment marker
+  --output <path>          Write the rendered report to a file
+  --json-output <path>     Also write the JSON report to a file
+  --github-output <path>   Append verification outputs for GitHub Actions
+  -h, --help               Print help
+
+EXAMPLES
+  bluffproof verify --proof-only
+  bluffproof verify --suite rust --suite python --require-suites
+  bluffproof verify --format markdown --output verification.md
+
+{EXIT_CODES}"
     );
 }
 
@@ -24,144 +85,181 @@ enum ParseOutcome<T> {
     Help,
 }
 
-fn parse_verify_args(args: &[String]) -> Result<ParseOutcome<VerifyOptions>, String> {
+type Args<'a, 'b> = std::iter::Copied<std::slice::Iter<'a, &'b str>>;
+
+fn next_value<'a>(args: &mut Args<'_, 'a>, flag: &str) -> Result<&'a str, String> {
+    args.next()
+        .filter(|value| !value.starts_with("--") && !value.is_empty())
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_suite_flag(
+    options: &mut SuiteOptions,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<(), String> {
+    match flag {
+        "--config" => options.config_path = Some(next_value(args, flag)?.into()),
+        "--suite" => options.names.push(next_value(args, flag)?.into()),
+        "--require-suites" => options.require_suites = true,
+        other => return Err(format!("unknown argument '{other}'")),
+    }
+    Ok(())
+}
+
+fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, String> {
     let mut opts = VerifyOptions {
         format: OutputFormat::Human,
         output_path: None,
         json_output_path: None,
-        comment_marker: String::from(DEFAULT_MARKER),
+        github_output_path: None,
+        comment_marker: DEFAULT_MARKER.into(),
         spec_filter: None,
-        require_suites: false,
+        proof_only: false,
+        suites: SuiteOptions::default(),
     };
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--format" => {
-                let val = args.get(i + 1).ok_or("--format requires a value")?;
-                opts.format = val.parse()?;
-                i += 2;
-            }
-            "--output" => {
-                let val = args.get(i + 1).ok_or("--output requires a path")?;
-                opts.output_path = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--json-output" => {
-                let val = args.get(i + 1).ok_or("--json-output requires a path")?;
-                opts.json_output_path = Some(PathBuf::from(val));
-                i += 2;
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--format" => opts.format = next_value(&mut args, flag)?.parse()?,
+            "--pr-comment" => opts.format = OutputFormat::PrComment,
+            "--output" => opts.output_path = Some(next_value(&mut args, flag)?.into()),
+            "--json-output" => opts.json_output_path = Some(next_value(&mut args, flag)?.into()),
+            "--github-output" => {
+                opts.github_output_path = Some(next_value(&mut args, flag)?.into());
             }
             "--comment-marker" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or("--comment-marker requires a string")?;
-                opts.comment_marker = validate_comment_marker(val)?;
-                i += 2;
+                opts.comment_marker = validate_comment_marker(next_value(&mut args, flag)?)?;
             }
-            "--spec" => {
-                let val = args.get(i + 1).ok_or("--spec requires a filter")?;
-                opts.spec_filter = Some(val.clone());
-                i += 2;
-            }
-            "--require-suites" => {
-                opts.require_suites = true;
-                i += 1;
-            }
+            "--spec" => opts.spec_filter = Some(next_value(&mut args, flag)?.into()),
+            "--proof-only" => opts.proof_only = true,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
-            other => return Err(format!("unknown argument '{other}'")),
+            _ => parse_suite_flag(&mut opts.suites, flag, &mut args)?,
         }
     }
 
+    if opts.proof_only && opts.suites.require_suites {
+        return Err("--proof-only conflicts with --require-suites".into());
+    }
     Ok(ParseOutcome::Ready(opts))
 }
 
-fn parse_toolchain_args(args: &[String]) -> Result<ParseOutcome<InstallScope>, String> {
+fn parse_doctor_args(args: &[&str]) -> Result<ParseOutcome<SuiteOptions>, String> {
+    let mut options = SuiteOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        if matches!(flag, "-h" | "--help") {
+            return Ok(ParseOutcome::Help);
+        }
+        parse_suite_flag(&mut options, flag, &mut args)?;
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
+fn parse_toolchain_args(args: &[&str]) -> Result<ParseOutcome<InstallScope>, String> {
     match args {
         [] => Ok(ParseOutcome::Ready(InstallScope::Global)),
-        [flag] if flag == "--local" => Ok(ParseOutcome::Ready(InstallScope::Local)),
-        [flag] if flag == "-h" || flag == "--help" => Ok(ParseOutcome::Help),
-        [other, ..] => Err(format!("unknown argument '{other}' for toolchain")),
+        ["--local"] => Ok(ParseOutcome::Ready(InstallScope::Local)),
+        ["-h" | "--help"] => Ok(ParseOutcome::Help),
+        [other, ..] => Err(format!(
+            "unexpected argument '{other}' for toolchain; usage: bluffproof toolchain [--local]"
+        )),
     }
 }
 
-fn parse_init_slug(args: &[String]) -> Result<ParseOutcome<&str>, String> {
-    let mut slug: Option<&str> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--name" => {
-                let val = args.get(i + 1).ok_or("--name requires a slug")?;
-                slug = Some(val.as_str());
-                i += 2;
+fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<(&'a str, InitLanguage)>, String> {
+    let mut slug = None;
+    let mut language = InitLanguage::Rust;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        let name = match arg {
+            "--name" => next_value(&mut args, arg)?,
+            "--lang" => {
+                language = next_value(&mut args, arg)?.parse()?;
+                continue;
             }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
+            name if !name.starts_with('-') => name,
             other => return Err(format!("unknown argument '{other}' for init")),
+        };
+        if slug.replace(name).is_some() {
+            return Err("init accepts one spec name".into());
         }
     }
-    slug.map(ParseOutcome::Ready)
-        .ok_or_else(|| String::from("--name SLUG is required"))
+    slug.map(|name| ParseOutcome::Ready((name, language)))
+        .ok_or_else(|| "init requires a slug or --name <slug>".into())
+}
+
+fn dispatch<T>(
+    parsed: Result<ParseOutcome<T>, String>,
+    help: impl FnOnce(),
+    run: impl FnOnce(T) -> i32,
+) -> i32 {
+    match parsed {
+        Ok(ParseOutcome::Ready(options)) => run(options),
+        Ok(ParseOutcome::Help) => {
+            help();
+            0
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            2
+        }
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo_root = find_repo_root(&cwd);
 
-    let Some(cmd) = args.first().map(String::as_str) else {
-        print_usage();
-        return ExitCode::from(2);
-    };
-
-    let code = match cmd {
-        "-h" | "--help" | "help" => {
+    let code = match args.as_slice() {
+        [] => {
+            eprintln!("{}", usage_text());
+            2
+        }
+        ["help", "verify"] => {
+            print_verify_usage();
+            0
+        }
+        ["-h" | "--help" | "help"] => {
             print_usage();
             0
         }
-        "-V" | "--version" => {
+        ["-V" | "--version"] => {
             println!("bluffproof {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        "doctor" => run_doctor(&repo_root),
-        "toolchain" => match parse_toolchain_args(&args[1..]) {
-            Ok(ParseOutcome::Help) => {
-                print_usage();
-                0
-            }
-            Ok(ParseOutcome::Ready(scope)) => run_toolchain(&repo_root, scope),
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                2
-            }
-        },
-        "init" => match parse_init_slug(&args[1..]) {
-            Ok(ParseOutcome::Help) => {
-                print_usage();
-                0
-            }
-            Ok(ParseOutcome::Ready(slug)) => {
-                let init_root = find_init_root(&cwd);
-                run_init(&init_root, slug)
-            }
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                2
-            }
-        },
-        "verify" => match parse_verify_args(&args[1..]) {
-            Ok(ParseOutcome::Help) => {
-                print_usage();
-                0
-            }
-            Ok(ParseOutcome::Ready(opts)) => run_verify(&repo_root, &opts),
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                2
-            }
-        },
-        other => {
-            eprintln!("error: unknown subcommand '{other}'");
-            print_usage();
+        ["doctor", args @ ..] => dispatch(
+            parse_doctor_args(args),
+            || {
+                println!(
+                    "USAGE\n  bluffproof doctor [--config <path>] [--suite <name>] [--require-suites]"
+                );
+            },
+            |opts| run_doctor(&repo_root, &opts),
+        ),
+        ["toolchain", args @ ..] => dispatch(
+            parse_toolchain_args(args),
+            || println!("USAGE\n  bluffproof toolchain [--local]"),
+            |scope| run_toolchain(&repo_root, scope),
+        ),
+        ["init", args @ ..] => dispatch(
+            parse_init_args(args),
+            || {
+                println!(
+                    "USAGE\n  bluffproof init <slug> [--lang rust|ts|python|go]\n  bluffproof init --name <slug> [--lang rust|ts|python|go]"
+                );
+            },
+            |(slug, language)| run_init(&find_init_root(&cwd), slug, language),
+        ),
+        ["verify", args @ ..] => dispatch(parse_verify_args(args), print_verify_usage, |opts| {
+            run_verify(&repo_root, &opts)
+        }),
+        [other, ..] => {
+            eprintln!("error: unknown subcommand '{other}'\n{}", usage_text());
             2
         }
     };
@@ -173,49 +271,58 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn vec_args(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_owned()).collect()
-    }
-
     #[test]
     fn toolchain_parser_rejects_typos_and_accepts_empty_or_local() {
         assert!(matches!(
-            parse_toolchain_args(&vec_args(&[])),
+            parse_toolchain_args(&[]),
             Ok(ParseOutcome::Ready(InstallScope::Global))
         ));
         assert!(matches!(
-            parse_toolchain_args(&vec_args(&["--local"])),
+            parse_toolchain_args(&["--local"]),
             Ok(ParseOutcome::Ready(InstallScope::Local))
         ));
-        assert!(parse_toolchain_args(&vec_args(&["--locl"])).is_err());
-        assert!(parse_toolchain_args(&vec_args(&["--local", "extra"])).is_err());
+        assert!(parse_toolchain_args(&["--locl"]).is_err());
+        assert!(parse_toolchain_args(&["--local", "extra"]).is_err());
     }
 
     #[test]
     fn init_parser_requires_name_and_rejects_unknown_flags() {
-        assert!(parse_init_slug(&vec_args(&[])).is_err());
-        assert!(parse_init_slug(&vec_args(&["--bogus"])).is_err());
+        assert!(parse_init_args(&[]).is_err());
+        assert!(parse_init_args(&["--bogus"]).is_err());
         assert!(matches!(
-            parse_init_slug(&vec_args(&["--name", "37-rate-limit"])),
-            Ok(ParseOutcome::Ready("37-rate-limit"))
+            parse_init_args(&["--name", "37-rate-limit"]),
+            Ok(ParseOutcome::Ready(("37-rate-limit", InitLanguage::Rust)))
         ));
     }
 
     #[test]
+    fn proof_only_conflicts_with_an_explicit_requirement() {
+        assert!(
+            matches!(parse_verify_args(&["--proof-only"]), Ok(ParseOutcome::Ready(opts)) if opts.proof_only)
+        );
+        assert!(
+            matches!(parse_verify_args(&["--proof-only", "--require-suites"]), Err(message) if message.contains("conflicts"))
+        );
+        assert!(
+            matches!(parse_verify_args(&["--pr-comment"]), Ok(ParseOutcome::Ready(opts)) if opts.format == OutputFormat::PrComment)
+        );
+    }
+
+    #[test]
     fn verify_parser_validates_format_and_comment_marker() {
-        let ok = parse_verify_args(&vec_args(&[
+        let ok = parse_verify_args(&[
             "--format",
             "pr-comment",
             "--comment-marker",
             "  <!-- team-marker --> ",
             "--require-suites",
-        ]));
+        ]);
         let Ok(ParseOutcome::Ready(opts)) = ok else {
             panic!("expected valid verify options");
         };
         assert_eq!(opts.format, OutputFormat::PrComment);
         assert_eq!(opts.comment_marker, "<!-- team-marker -->");
-        assert!(opts.require_suites);
+        assert!(opts.suites.require_suites);
 
         for bad in [
             "",
@@ -225,10 +332,10 @@ mod tests {
             "<!-- x --> -->",
         ] {
             assert!(
-                parse_verify_args(&vec_args(&["--comment-marker", bad])).is_err(),
+                parse_verify_args(&["--comment-marker", bad]).is_err(),
                 "marker should fail validation: {bad:?}"
             );
         }
-        assert!(parse_verify_args(&vec_args(&["--format", "xml"])).is_err());
+        assert!(parse_verify_args(&["--format", "xml"]).is_err());
     }
 }

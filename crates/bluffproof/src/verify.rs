@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -13,13 +13,14 @@ use std::time::Instant;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+use crate::config::Config;
 use crate::lean_audit::{
     DiscoveredSpec, build_combined_axiom_check_script, discover_specs, scan_forbidden_tokens,
     verify_axiom_output,
 };
 use crate::report::{
-    GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport, render_human,
-    render_pr_comment, suite_failure_header,
+    GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport,
+    render_github_output, render_human, render_pr_comment, suite_failure_header,
 };
 
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
@@ -58,25 +59,164 @@ pub(crate) enum InstallScope {
     Global,
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct VerifyOptions {
     pub(crate) format: OutputFormat,
     pub(crate) output_path: Option<PathBuf>,
     pub(crate) json_output_path: Option<PathBuf>,
+    pub(crate) github_output_path: Option<PathBuf>,
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
+    pub(crate) proof_only: bool,
+    pub(crate) suites: SuiteOptions,
+}
+
+#[derive(Default)]
+pub(crate) struct SuiteOptions {
+    pub(crate) config_path: Option<PathBuf>,
+    pub(crate) names: Vec<String>,
     pub(crate) require_suites: bool,
 }
 
-struct SuiteSpec<'a> {
-    language: &'a str,
-    repo_root: &'a Path,
-    program: &'a OsStr,
-    args: &'a [&'a str],
-    oracle_bin: &'a Path,
-    path_env: &'a OsStr,
-    elan_home: Option<&'a Path>,
-    extra_env: &'a [(&'a str, &'a str)],
+struct SuitePlan {
+    config_path: Option<PathBuf>,
+    require_suites: bool,
+    suites: Vec<Suite>,
+}
+
+struct Suite {
+    name: String,
+    cwd: PathBuf,
+    argv: Vec<String>,
+    spec: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+impl Suite {
+    fn new(name: &str, cwd: &Path, argv: &[&str]) -> Self {
+        Self {
+            name: name.into(),
+            cwd: cwd.into(),
+            argv: argv.iter().map(|arg| (*arg).into()).collect(),
+            spec: None,
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn program(&self) -> PathBuf {
+        let path = Path::new(&self.argv[0]);
+        if path.file_name() == Some(path.as_os_str()) {
+            path.into()
+        } else {
+            self.cwd.join(path)
+        }
+    }
+
+    fn path_env<'a>(&'a self, default: &'a OsStr) -> &'a OsStr {
+        self.env.get("PATH").map_or(default, OsStr::new)
+    }
+
+    fn check(&self, path_env: &OsStr) -> Result<(), String> {
+        if !self.cwd.is_dir() {
+            return Err(format!(
+                "working directory does not exist: {}",
+                self.cwd.display()
+            ));
+        }
+        let program = self.program();
+        if !command_in_path(&program, self.path_env(path_env), &self.cwd) {
+            let hint = match self.argv[0].as_str() {
+                "./node_modules/.bin/vitest" => "; run `npm ci`",
+                "pytest" => "; install pytest in PATH or .venv/bin",
+                _ => "",
+            };
+            return Err(format!("program {} is missing{hint}", program.display()));
+        }
+        Ok(())
+    }
+}
+
+impl SuitePlan {
+    fn resolve(repo_root: &Path, options: &SuiteOptions, proof_only: bool) -> Result<Self, String> {
+        let loaded = Config::load(repo_root, options.config_path.as_deref())?;
+        let (config_path, config) = match loaded {
+            Some((path, config)) => (Some(path), config),
+            None => (None, Config::default()),
+        };
+
+        if !options.names.is_empty() {
+            let configured = config
+                .suites
+                .as_ref()
+                .filter(|suites| !suites.is_empty())
+                .ok_or("--suite requires at least one configured suite")?;
+            for name in &options.names {
+                if !configured.contains_key(name) {
+                    return Err(format!(
+                        "unknown suite {name:?}; configured suites: {}",
+                        configured.keys().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+        }
+
+        let suites = if proof_only {
+            Vec::new()
+        } else if let Some(configured) = config.suites {
+            let config_dir = config_path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(repo_root);
+            configured
+                .into_iter()
+                .filter(|(name, _)| options.names.is_empty() || options.names.contains(name))
+                .map(|(name, suite)| Suite {
+                    name,
+                    cwd: suite
+                        .cwd
+                        .map_or_else(|| config_dir.to_path_buf(), |cwd| config_dir.join(cwd)),
+                    argv: suite.command,
+                    spec: suite.spec,
+                    env: suite.env.unwrap_or_default(),
+                })
+                .collect()
+        } else {
+            detect_suites(repo_root)
+        };
+
+        Ok(Self {
+            config_path,
+            require_suites: !proof_only
+                && (options.require_suites || config.require_suites.unwrap_or(false)),
+            suites,
+        })
+    }
+}
+
+fn detect_suites(repo_root: &Path) -> Vec<Suite> {
+    let mut suites = Vec::new();
+    for (manifest, name, argv) in [
+        (
+            "Cargo.toml",
+            "Rust",
+            &["cargo", "test", "--locked", "--workspace"][..],
+        ),
+        (
+            "package.json",
+            "TypeScript",
+            &["./node_modules/.bin/vitest", "run"],
+        ),
+        ("go.mod", "Go", &["go", "test", "-v", "./..."]),
+        ("pyproject.toml", "Python", &["pytest"]),
+    ] {
+        if repo_root.join(manifest).is_file() {
+            let mut suite = Suite::new(name, repo_root, argv);
+            if name == "Go" {
+                suite.env.insert("RAPID_CHECKS".into(), "1000".into());
+            }
+            suites.push(suite);
+        }
+    }
+    suites
 }
 
 const DEFAULT_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0\n";
@@ -197,17 +337,91 @@ fn read_toolchain(repo_root: &Path) -> String {
         .unwrap_or_else(|| String::from("leanprover/lean4:stable"))
 }
 
-fn command_in_path(cmd: &str, path_env: &OsStr) -> bool {
-    for dir in env::split_paths(path_env) {
-        let candidate = dir.join(cmd);
-        if candidate.is_file() {
-            return true;
-        }
+fn command_in_path(program: &Path, path_env: &OsStr, cwd: &Path) -> bool {
+    fn executable(path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|metadata| {
+            if !metadata.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            return metadata.permissions().mode() & 0o111 != 0;
+            #[cfg(not(unix))]
+            true
+        })
     }
-    false
+
+    let available = |path: &Path| {
+        executable(path)
+            || (cfg!(windows)
+                && path.extension().is_none()
+                && ["exe", "cmd", "bat", "com"]
+                    .iter()
+                    .any(|ext| executable(&path.with_extension(ext))))
+    };
+    if program.file_name() != Some(program.as_os_str()) {
+        return available(&cwd.join(program));
+    }
+    env::split_paths(path_env).any(|dir| available(&cwd.join(dir).join(program)))
 }
 
-pub(crate) fn run_doctor(repo_root: &Path) -> i32 {
+fn toolchain_installed(elan: &mut Command, toolchain: &str) -> Result<bool, String> {
+    let output = elan
+        .args(["toolchain", "list"])
+        .output()
+        .map_err(|err| format!("cannot list installed Lean toolchains: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "elan toolchain list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(toolchain)))
+}
+
+fn oracle_build_readiness(repo_root: &Path) -> Result<String, String> {
+    if let Ok(binary) = resolve_oracle_binary(repo_root) {
+        return Ok(format!("built ({})", binary.display()));
+    }
+    for key in ["BLUFFPROOF_ORACLE_BIN", "LEAN_ORACLE_BIN"] {
+        if env::var_os(key)
+            .as_deref()
+            .and_then(normalize_env_path)
+            .is_some()
+        {
+            return resolve_oracle_binary(repo_root).map(|p| p.display().to_string());
+        }
+    }
+    let source = fs::read_to_string(repo_root.join("formal/lakefile.toml"))
+        .map_err(|err| format!("cannot read formal/lakefile.toml: {err}"))?;
+    let lakefile: toml::Table = source
+        .parse()
+        .map_err(|err| format!("invalid formal/lakefile.toml: {err}"))?;
+    let oracle = lakefile
+        .get("lean_exe")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|target| {
+            matches!(
+                target.get("name").and_then(toml::Value::as_str),
+                Some("bluffproof-oracle" | "spec-oracle")
+            )
+        })
+        .ok_or("no bluffproof-oracle or spec-oracle executable in formal/lakefile.toml")?;
+    let root = oracle
+        .get("root")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("Main");
+    let source = repo_root.join(format!("formal/{}.lean", root.replace('.', "/")));
+    if !source.is_file() {
+        return Err(format!("oracle source is missing: {}", source.display()));
+    }
+    Ok("ready to build".into())
+}
+
+pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
     let (path_env, elan_home) = match augmented_env(repo_root) {
         Ok(env_pair) => env_pair,
         Err(err) => {
@@ -217,48 +431,132 @@ pub(crate) fn run_doctor(repo_root: &Path) -> i32 {
     };
     let toolchain = read_toolchain(repo_root);
 
-    let has_lake = command_in_path("lake", &path_env);
-    let has_cargo = command_in_path("cargo", &path_env);
-    let has_node = command_in_path("node", &path_env);
-    let has_vitest = repo_root.join("node_modules/.bin/vitest").is_file();
-    let has_pytest = command_in_path("pytest", &path_env);
-    let has_go = command_in_path("go", &path_env);
-
     println!("Repository: {}", repo_root.display());
     println!("Pinned Lean toolchain: {toolchain}");
-    if let Some(eh) = elan_home {
-        println!("ELAN_HOME (workspace-local): {}", eh.display());
+    let mut ready = true;
+    for tool in ["lean", "lake"] {
+        let found = command_in_path(Path::new(tool), &path_env, repo_root);
+        let status = if found { "available" } else { "missing" };
+        println!("  {tool}: {status}");
+        ready &= found;
     }
-    println!("  lake:   {}", if has_lake { "ok" } else { "MISSING" });
-    println!("  cargo:  {}", if has_cargo { "ok" } else { "missing" });
-    println!("  node:   {}", if has_node { "ok" } else { "missing" });
-    println!(
-        "  vitest: {}",
-        if has_vitest {
-            "ok"
-        } else {
-            "missing (run: npm ci)"
+    if command_in_path(Path::new("elan"), &path_env, repo_root) {
+        let mut elan = Command::new("elan");
+        elan.env("PATH", &path_env).current_dir(repo_root);
+        if let Some(home) = elan_home {
+            elan.env("ELAN_HOME", home);
         }
-    );
-    println!(
-        "  pytest: {}",
-        if has_pytest {
-            "ok"
-        } else {
-            "missing (run: uv venv .venv && uv pip install --python .venv/bin/python -e \".[dev]\")"
+        match toolchain_installed(&mut elan, &toolchain) {
+            Ok(true) => println!("  Toolchain: installed"),
+            Ok(false) => {
+                println!("  Toolchain: not installed via elan");
+                ready = false;
+            }
+            Err(err) => {
+                println!("  Toolchain: {err}");
+                ready = false;
+            }
         }
-    );
-    println!("  go:     {}", if has_go { "ok" } else { "not installed" });
+    }
+    if !ready {
+        eprintln!("Install Lean and Lake with `bluffproof toolchain --local`.");
+    }
 
-    if !has_lake {
-        eprintln!("hint: install Lean 4 ({toolchain}) with: bluffproof toolchain --local");
-        return 2;
+    let plan = match SuitePlan::resolve(repo_root, options, false) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 2;
+        }
+    };
+    if let Some(path) = &plan.config_path {
+        println!("  Config: {} (valid)", path.display());
+    } else {
+        println!("  Config: no .bluffproof.toml");
     }
-    0
+
+    let mut project_ready = true;
+    match oracle_build_readiness(repo_root) {
+        Ok(status) => println!("  Oracle: {status}"),
+        Err(err) => {
+            println!("  Oracle: {err}");
+            project_ready = false;
+        }
+    }
+    if plan.suites.is_empty() {
+        let status = if plan.require_suites {
+            "required but none selected"
+        } else {
+            "none selected"
+        };
+        println!("  Parity suites: {status}");
+        project_ready &= !plan.require_suites;
+    }
+    for suite in &plan.suites {
+        match suite.check(&path_env) {
+            Ok(()) => println!(
+                "  Suite {}: {} ({})",
+                suite.name,
+                suite.argv.join(" "),
+                suite.cwd.display()
+            ),
+            Err(err) => {
+                println!("  Suite {}: {err}", suite.name);
+                project_ready = false;
+            }
+        }
+    }
+    if ready { i32::from(!project_ready) } else { 2 }
 }
 
 pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     let toolchain = read_toolchain(repo_root);
+    let home = match scope {
+        InstallScope::Local => Some(repo_root.join(".elan")),
+        InstallScope::Global => env::var_os("ELAN_HOME").map(PathBuf::from),
+    };
+    let default_home = env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan"));
+    let installed_elan = home
+        .as_ref()
+        .or(default_home.as_ref())
+        .map(|home| {
+            home.join("bin")
+                .join(format!("elan{}", env::consts::EXE_SUFFIX))
+        })
+        .filter(|bin| bin.is_file());
+    let path_env = env::var_os("PATH").unwrap_or_default();
+    let elan_bin = installed_elan.or_else(|| {
+        (scope == InstallScope::Global && command_in_path(Path::new("elan"), &path_env, repo_root))
+            .then(|| PathBuf::from("elan"))
+    });
+
+    if let Some(bin) = elan_bin {
+        let new_command = || {
+            let mut cmd = Command::new(&bin);
+            if let Some(home) = &home {
+                cmd.env("ELAN_HOME", home);
+            }
+            cmd
+        };
+        match toolchain_installed(&mut new_command(), &toolchain) {
+            Ok(true) => {
+                println!("{toolchain} is already installed.");
+                return 0;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("error: {err}");
+                return 1;
+            }
+        }
+        return print_install_result(
+            &toolchain,
+            new_command()
+                .args(["toolchain", "install", &toolchain])
+                .status(),
+        );
+    }
+
     let temp_dir = match TempDirGuard::new("bluffproof-elan-init") {
         Ok(dir) => dir,
         Err(err) => {
@@ -278,7 +576,7 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
         Ok(status) if status.success() => {}
         Ok(status) => {
             eprintln!("error: curl failed to download elan installer ({status})");
-            return status.code().unwrap_or(1);
+            return 1;
         }
         Err(err) => {
             eprintln!("failed to run curl for elan installer: {err}");
@@ -295,16 +593,24 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     cmd.arg(&tmp_script)
         .args(["-y", "--no-modify-path", "--default-toolchain"])
         .arg(&toolchain);
-    if scope == InstallScope::Local {
-        cmd.env("ELAN_HOME", repo_root.join(".elan"));
+    if let Some(home) = home {
+        cmd.env("ELAN_HOME", home);
     }
-    let result = cmd.status();
+    print_install_result(&toolchain, cmd.status())
+}
 
+fn print_install_result(toolchain: &str, result: std::io::Result<std::process::ExitStatus>) -> i32 {
     match result {
-        Ok(status) if status.success() => 0,
-        Ok(status) => status.code().unwrap_or(1),
+        Ok(status) if status.success() => {
+            println!("Installed {toolchain}.");
+            0
+        }
+        Ok(status) => {
+            eprintln!("error: installation failed ({status})");
+            1
+        }
         Err(err) => {
-            eprintln!("failed to execute elan installer: {err}");
+            eprintln!("error: failed to install {toolchain}: {err}");
             1
         }
     }
@@ -395,7 +701,208 @@ def main : IO Unit := do
     )
 }
 
-pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
+#[derive(Clone, Copy)]
+pub(crate) enum InitLanguage {
+    Rust,
+    TypeScript,
+    Python,
+    Go,
+}
+
+impl std::str::FromStr for InitLanguage {
+    type Err = String;
+
+    fn from_str(lang: &str) -> Result<Self, Self::Err> {
+        match lang {
+            "rust" => Ok(Self::Rust),
+            "ts" => Ok(Self::TypeScript),
+            "python" => Ok(Self::Python),
+            "go" => Ok(Self::Go),
+            _ => Err(format!(
+                "unknown --lang {lang:?}; expected rust, ts, python, or go"
+            )),
+        }
+    }
+}
+
+const RUST_PARITY_TEMPLATE: &str = r##"use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn evaluate(value: u64) -> String {
+    format!(r#"{{"result":{value}}}"#)
+}
+
+#[test]
+fn matches_lean_oracle() {
+    let Some(bin) = std::env::var_os("BLUFFPROOF_ORACLE_BIN") else {
+        return;
+    };
+    let mut oracle = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start Lean oracle");
+    for value in [0_u64, 3, 9_007_199_254_740_991] {
+        writeln!(
+            oracle.stdin.as_mut().expect("oracle stdin"),
+            r#"{{"spec":"@slug@","input":{{"value":{value}}}}}"#
+        ).expect("write oracle request");
+    }
+    let output = oracle.wait_with_output().expect("read oracle responses");
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 response");
+    let responses: Vec<_> = stdout.lines().collect();
+    assert_eq!(responses.len(), 3);
+    for (expected, value) in responses.into_iter().zip([0, 3, 9_007_199_254_740_991]) {
+        assert_eq!(expected, evaluate(value), "counterexample input: {value}");
+    }
+}
+"##;
+
+const TYPESCRIPT_PARITY_TEMPLATE: &str = r#"import { spawnSync } from "node:child_process";
+import { expect, test } from "vitest";
+
+function evaluate(value: number) {
+  return { result: value };
+}
+
+test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("matches the Lean oracle", () => {
+  const values = [0, 3, Number.MAX_SAFE_INTEGER];
+  const input = values.map(value => JSON.stringify({ spec: "@slug@", input: { value } })).join("\n");
+  const oracle = spawnSync(process.env.BLUFFPROOF_ORACLE_BIN!, [], {
+    input: input + "\n",
+    encoding: "utf8",
+  });
+  expect(oracle.status, oracle.error?.message ?? oracle.stderr).toBe(0);
+  const responses = oracle.stdout.trim().split("\n").map(line => JSON.parse(line));
+  expect(responses).toHaveLength(values.length);
+  for (const [index, value] of values.entries()) {
+    expect(evaluate(value), `counterexample input: ${value}`).toEqual(responses[index]);
+  }
+});
+"#;
+
+const PYTHON_PARITY_TEMPLATE: &str = r#"import json
+import os
+import subprocess
+
+import pytest
+
+
+def evaluate(value):
+    return {"result": value}
+
+
+def _mismatch(value, expected, actual):
+    return f"counterexample input: {value}\nexpected: {expected}\nactual: {actual}"
+
+
+def test_matches_lean_oracle():
+    binary = os.environ.get("BLUFFPROOF_ORACLE_BIN")
+    if not binary:
+        pytest.skip("run bluffproof verify to supply the Lean oracle")
+    values = (0, 3, 9_007_199_254_740_991)
+    requests = [json.dumps({"spec": "@slug@", "input": {"value": value}}) for value in values]
+    oracle = subprocess.run(
+        [binary], input="\n".join(requests) + "\n", capture_output=True, text=True, check=True
+    )
+    responses = [json.loads(line) for line in oracle.stdout.splitlines()]
+    assert len(responses) == len(values)
+    for expected, value in zip(responses, values):
+        actual = evaluate(value)
+        assert expected == actual, _mismatch(value, expected, actual)
+"#;
+
+const GO_PARITY_TEMPLATE: &str = r#"package @package@
+
+import (
+    "bytes"
+    "encoding/json"
+    "fmt"
+    "os"
+    "os/exec"
+    "testing"
+)
+
+func evaluate@name@(value uint64) uint64 {
+    return value
+}
+
+func TestOracleParity@name@(t *testing.T) {
+    binary := os.Getenv("BLUFFPROOF_ORACLE_BIN")
+    if binary == "" {
+        t.Skip("run bluffproof verify to supply the Lean oracle")
+    }
+    values := []uint64{0, 3, 9007199254740991}
+    var requests bytes.Buffer
+    for _, value := range values {
+        fmt.Fprintf(&requests, `{"spec":"@slug@","input":{"value":%d}}`+"\n", value)
+    }
+    oracle := exec.Command(binary)
+    oracle.Stdin = &requests
+    out, err := oracle.Output()
+    if err != nil {
+        t.Fatal(err)
+    }
+    responses := json.NewDecoder(bytes.NewReader(out))
+    for _, value := range values {
+        var expected struct { Result *uint64 `json:"result"` }
+        if err := responses.Decode(&expected); err != nil {
+            t.Fatal(err)
+        }
+        if expected.Result == nil {
+            t.Fatalf("oracle response has no result for input: %d", value)
+        }
+        if actual := evaluate@name@(value); *expected.Result != actual {
+            t.Fatalf("counterexample input: %d\nexpected: %d\nactual: %d", value, *expected.Result, actual)
+        }
+    }
+}
+"#;
+
+fn scaffold_parity(repo_root: &Path, slug: &str, language: InitLanguage) -> (PathBuf, String) {
+    let snake = slug.replace('-', "_");
+    let (path, template) = match language {
+        InitLanguage::Rust => (format!("tests/{snake}_oracle.rs"), RUST_PARITY_TEMPLATE),
+        InitLanguage::TypeScript => (
+            format!("tests/{snake}.oracle.test.ts"),
+            TYPESCRIPT_PARITY_TEMPLATE,
+        ),
+        InitLanguage::Python => (
+            format!("tests/test_{snake}_oracle.py"),
+            PYTHON_PARITY_TEMPLATE,
+        ),
+        InitLanguage::Go => (format!("{snake}_oracle_test.go"), GO_PARITY_TEMPLATE),
+    };
+    let mut source = template.replace("@slug@", slug);
+    if matches!(language, InitLanguage::Go) {
+        source = source
+            .replace("@package@", &go_package(repo_root))
+            .replace("@name@", &to_pascal_case(strip_numeric_prefix(slug)));
+    }
+    (repo_root.join(path), source)
+}
+
+fn go_package(repo_root: &Path) -> String {
+    fs::read_dir(repo_root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .find_map(|source| {
+            source.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next()? == "package")
+                    .then(|| fields.next().map(str::to_owned))
+                    .flatten()
+            })
+        })
+        .unwrap_or_else(|| "main".into())
+}
+
+pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> i32 {
     if !is_valid_slug(slug) {
         eprintln!(
             "error: invalid spec slug '{slug}'; expected lowercase [0-9a-z][0-9a-z_-]* (not 'oracle-wire')"
@@ -423,14 +930,7 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
     let lean_spec_path = formal_dir.join(format!("Specs/{pascal}.lean"));
     let lean_check_path = formal_dir.join(format!("Specs/{pascal}Check.lean"));
 
-    if let Err(err) = create_dir_all_for(&spec_path)
-        .and_then(|()| create_dir_all_for(&lean_spec_path))
-        .and_then(|()| create_dir_all_for(&lean_check_path))
-    {
-        eprintln!("init error: {err}");
-        return 1;
-    }
-
+    let (parity_path, parity_content) = scaffold_parity(repo_root, slug, language);
     let dispatch_arm = render_dispatch_arm(slug, short_slug, &pascal);
     let specs_entry_content =
         format!("import Specs.OracleWire\nimport Specs.{pascal}\nimport Specs.{pascal}Check\n");
@@ -444,7 +944,7 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
     let lean_check_content =
         format!("import Specs.{pascal}\n\n#print axioms Specs.{pascal}.evaluate_identity\n");
 
-    let files: [(&Path, &str); 8] = [
+    let files: [(&Path, &str); 9] = [
         (&toolchain_path, DEFAULT_LEAN_TOOLCHAIN),
         (&lakefile_path, LAKEFILE_TEMPLATE),
         (&oracle_wire_path, ORACLE_WIRE_TEMPLATE),
@@ -453,23 +953,15 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
         (&spec_path, &spec_doc_content),
         (&lean_spec_path, &lean_spec_content),
         (&lean_check_path, &lean_check_content),
+        (&parity_path, &parity_content),
     ];
 
     let mut created = Vec::new();
     let mut existing = Vec::new();
-    let mut specs_entry_created = false;
-    let mut main_entry_created = false;
     for (path, content) in files {
-        match write_new_file(path, content) {
-            Ok(true) => {
-                if path == specs_entry_path {
-                    specs_entry_created = true;
-                } else if path == main_entry_path {
-                    main_entry_created = true;
-                }
-                created.push(path.display().to_string());
-            }
-            Ok(false) => existing.push(path.display().to_string()),
+        match create_dir_all_for(path).and_then(|()| write_new_file(path, content)) {
+            Ok(true) => created.push(path),
+            Ok(false) => existing.push(path),
             Err(err) => {
                 eprintln!("{err}");
                 return 1;
@@ -478,29 +970,47 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
     }
 
     if !created.is_empty() {
-        println!("Created for {slug}: {}", created.join(", "));
+        println!("Created for {slug}: {}", display_paths(&created));
     }
     if !existing.is_empty() {
-        println!("Skipped existing files: {}", existing.join(", "));
+        println!("Skipped existing files: {}", display_paths(&existing));
     }
 
     let mut next_steps = Vec::new();
-    if !specs_entry_created {
+    if existing.contains(&specs_entry_path.as_path()) {
         next_steps.push(format!(
             "Add `import Specs.{pascal}` and `import Specs.{pascal}Check` to formal/Specs.lean"
         ));
     }
-    if !main_entry_created {
-        next_steps.push(format!("Register `{dispatch_arm}` in formal/Main.lean"));
+    if existing.contains(&main_entry_path.as_path()) {
+        next_steps.push(format!("Add `import Specs.{pascal}` to formal/Main.lean."));
+        next_steps.push(format!(
+            "Add `{dispatch_arm}` to the dispatch in formal/Main.lean."
+        ));
     }
     next_steps.push(String::from(
-        "Run `bluffproof verify` to check the Lean proofs and build formal/.lake/build/bin/bluffproof-oracle.",
+        "Run `bluffproof verify --proof-only` to check the Lean proofs first.",
+    ));
+    next_steps.push(format!(
+        "Call your implementation from {} and run `bluffproof verify --require-suites`.",
+        parity_path
+            .strip_prefix(repo_root)
+            .unwrap_or(&parity_path)
+            .display()
     ));
     println!("Next steps:");
     for (idx, step) in next_steps.iter().enumerate() {
         println!("  {}. {step}", idx + 1);
     }
     0
+}
+
+fn display_paths(paths: &[&Path]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn strip_numeric_prefix(slug: &str) -> &str {
@@ -541,74 +1051,91 @@ pub(crate) fn to_pascal_case(slug: &str) -> String {
 
 pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
     let started = Instant::now();
-    let (path_env, elan_home) = match augmented_env(repo_root) {
-        Ok(env_pair) => env_pair,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
-    };
-    let toolchain = read_toolchain(repo_root);
-
-    if !command_in_path("lake", &path_env) {
-        eprintln!(
-            "error: 'lake' not found. Install Lean 4 ({toolchain}) with: bluffproof toolchain --local"
-        );
-        return 2;
-    }
-
     let mut report = VerifyReport {
-        toolchain,
+        toolchain: read_toolchain(repo_root),
         commit_sha: ci_commit_sha(),
         run_url: ci_run_url(),
+        proof_only: opts.proof_only,
         ..VerifyReport::default()
     };
-    let code = run_pipeline(
-        repo_root,
-        opts,
-        &path_env,
-        elan_home.as_deref(),
-        &mut report,
-    );
+    let code = match SuitePlan::resolve(repo_root, &opts.suites, opts.proof_only) {
+        Ok(plan) => verify_project(repo_root, opts, &plan, &mut report),
+        Err(err) => {
+            report.preflight_failure = Some("Config");
+            report.failure_excerpt = Some(err);
+            2
+        }
+    };
     report.total_duration_ms = Some(elapsed_ms(started));
     finalize_verify(&report, opts, code)
 }
 
-fn run_pipeline(
+fn verify_project(
     repo_root: &Path,
     opts: &VerifyOptions,
+    plan: &SuitePlan,
+    report: &mut VerifyReport,
+) -> i32 {
+    let (path_env, elan_home) = match augmented_env(repo_root) {
+        Ok(env_pair) => env_pair,
+        Err(err) => {
+            report.preflight_failure = Some("Toolchain");
+            report.failure_excerpt = Some(err);
+            return 1;
+        }
+    };
+    if !command_in_path(Path::new("lake"), &path_env, repo_root) {
+        report.preflight_failure = Some("Toolchain");
+        report.failure_excerpt = Some(format!(
+            "'lake' not found. Install Lean 4 ({}) with `bluffproof toolchain --local`.",
+            report.toolchain
+        ));
+        return 2;
+    }
+    if !run_lean_gates(
+        repo_root,
+        opts.spec_filter.as_deref(),
+        &path_env,
+        elan_home.as_deref(),
+        report,
+    ) {
+        return 1;
+    }
+    if opts.proof_only {
+        report.passed = true;
+        return 0;
+    }
+    run_parity(repo_root, plan, &path_env, elan_home.as_deref(), report)
+}
+
+fn run_parity(
+    repo_root: &Path,
+    plan: &SuitePlan,
     path_env: &OsStr,
     elan_home: Option<&Path>,
     report: &mut VerifyReport,
 ) -> i32 {
-    if !run_lean_gates(
-        repo_root,
-        opts.spec_filter.as_deref(),
-        path_env,
-        elan_home,
-        report,
-    ) {
+    if plan.require_suites && plan.suites.is_empty() {
+        report.oracle_parity = GateStatus::Failed;
+        report.failure_excerpt = Some(
+            "no differential test suites were selected (--require-suites or require_suites)".into(),
+        );
         return 1;
     }
 
     let oracle_bin = match resolve_oracle_binary(repo_root) {
         Ok(path) => path,
         Err(err) => {
+            report.oracle_parity = GateStatus::Failed;
             report.failure_excerpt = Some(err);
             return 1;
         }
     };
-
-    run_detected_suites(repo_root, &oracle_bin, path_env, elan_home, report);
-
-    if opts.require_suites && report.suites.is_empty() {
-        report.passed = false;
-        report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(String::from(
-            "no differential test suites were detected (--require-suites)",
-        ));
-        return 1;
-    }
+    report.suites.extend(
+        plan.suites
+            .iter()
+            .map(|suite| run_suite_cmd(suite, &oracle_bin, path_env, elan_home)),
+    );
 
     let all_suites_ok = report.suites.iter().all(|s| s.passed);
     report.oracle_parity = if report.suites.is_empty() {
@@ -618,11 +1145,7 @@ fn run_pipeline(
     } else {
         GateStatus::Failed
     };
-    report.passed = report.forbidden_scan == GateStatus::Passed
-        && report.lake_build == GateStatus::Passed
-        && report.kernel_check == GateStatus::Passed
-        && report.axiom_audit == GateStatus::Passed
-        && all_suites_ok;
+    report.passed = all_suites_ok;
 
     if !report.passed && report.failure_excerpt.is_none() {
         let details = report
@@ -707,7 +1230,7 @@ fn run_lean_gates(
     };
     report.specs_total = specs.len();
 
-    if let Err(err) = run_lake_build(&formal_dir, path_env, elan_home) {
+    if let Err(err) = run_lake_build(&formal_dir, path_env, elan_home, report.proof_only) {
         report.lake_build = GateStatus::Failed;
         report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
         return false;
@@ -777,6 +1300,8 @@ fn finalize_verify(report: &VerifyReport, opts: &VerifyOptions, code: i32) -> i3
         }
     };
 
+    let mut final_code = code;
+
     if let Some(path) = &opts.output_path
         && let Err(err) = create_dir_all_for(path).and_then(|()| {
             fs::write(path, &rendered)
@@ -784,7 +1309,7 @@ fn finalize_verify(report: &VerifyReport, opts: &VerifyOptions, code: i32) -> i3
         })
     {
         eprintln!("{err}");
-        return 1;
+        final_code = 1;
     }
 
     if let Some(json_path) = &opts.json_output_path {
@@ -795,24 +1320,46 @@ fn finalize_verify(report: &VerifyReport, opts: &VerifyOptions, code: i32) -> i3
                 .map_err(|e| format!("failed writing {}: {e}", json_path.display()))
         }) {
             eprintln!("{err}");
-            return 1;
+            final_code = 1;
         }
     }
 
-    println!("{rendered}");
-    code
+    if let Some(path) = &opts.github_output_path
+        && let Err(err) = create_dir_all_for(path).and_then(|()| {
+            let contents = render_github_output(report, final_code, opts.output_path.as_deref());
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(contents.as_bytes()))
+                .map_err(|err| format!("failed appending to {}: {err}", path.display()))
+        })
+    {
+        eprintln!("{err}");
+        final_code = 1;
+    }
+
+    print!("{rendered}");
+    if !rendered.ends_with('\n') {
+        println!();
+    }
+    final_code
 }
 
 fn run_lake_build(
     formal_dir: &Path,
     path_env: &OsStr,
     elan_home: Option<&Path>,
+    proof_only: bool,
 ) -> Result<(), String> {
     let mut cmd = Command::new("lake");
     cmd.arg("build")
         .arg("--wfail")
         .current_dir(formal_dir)
         .env("PATH", path_env);
+    if proof_only {
+        cmd.arg("Specs");
+    }
     if let Some(eh) = elan_home {
         cmd.env("ELAN_HOME", eh);
     }
@@ -991,91 +1538,6 @@ fn resolve_oracle_binary(repo_root: &Path) -> Result<PathBuf, String> {
     resolve_oracle_binary_with(repo_root, bluffproof_bin.as_deref(), legacy_bin.as_deref())
 }
 
-fn run_detected_suites(
-    repo_root: &Path,
-    oracle_bin: &Path,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
-    report: &mut VerifyReport,
-) {
-    if repo_root.join("Cargo.toml").is_file() {
-        report.suites.push(run_suite_cmd(&SuiteSpec {
-            language: "Rust",
-            repo_root,
-            program: OsStr::new("cargo"),
-            args: &["test", "--locked", "--workspace"],
-            oracle_bin,
-            path_env,
-            elan_home,
-            extra_env: &[],
-        }));
-    }
-
-    if repo_root.join("package.json").is_file() {
-        let vitest_bin = repo_root.join("node_modules/.bin/vitest");
-        let suite = if vitest_bin.is_file() {
-            run_suite_cmd(&SuiteSpec {
-                language: "TypeScript",
-                repo_root,
-                program: vitest_bin.as_os_str(),
-                args: &["run"],
-                oracle_bin,
-                path_env,
-                elan_home,
-                extra_env: &[],
-            })
-        } else {
-            SuiteReportEntry {
-                language: String::from("TypeScript"),
-                command: String::from("./node_modules/.bin/vitest run"),
-                passed: false,
-                duration_ms: 0,
-                detail: String::from("vitest missing under node_modules/.bin; run `npm ci`"),
-            }
-        };
-        report.suites.push(suite);
-    }
-
-    if repo_root.join("go.mod").is_file() {
-        report.suites.push(run_suite_cmd(&SuiteSpec {
-            language: "Go",
-            repo_root,
-            program: OsStr::new("go"),
-            args: &["test", "-v", "./..."],
-            oracle_bin,
-            path_env,
-            elan_home,
-            extra_env: &[("RAPID_CHECKS", "1000")],
-        }));
-    }
-
-    if repo_root.join("pyproject.toml").is_file() {
-        let suite = if command_in_path("pytest", path_env) {
-            run_suite_cmd(&SuiteSpec {
-                language: "Python",
-                repo_root,
-                program: OsStr::new("pytest"),
-                args: &[],
-                oracle_bin,
-                path_env,
-                elan_home,
-                extra_env: &[],
-            })
-        } else {
-            SuiteReportEntry {
-                language: String::from("Python"),
-                command: String::from("pytest"),
-                passed: false,
-                duration_ms: 0,
-                detail: String::from(
-                    "pytest missing in PATH or .venv/bin; run `uv venv .venv && uv pip install --python .venv/bin/python -e \".[dev]\"`",
-                ),
-            }
-        };
-        report.suites.push(suite);
-    }
-}
-
 fn create_oracle_shim(guard: &TempDirGuard) -> Result<(PathBuf, PathBuf), String> {
     let hits_path = guard.path().join("oracle.hits");
     fs::write(&hits_path, b"")
@@ -1096,20 +1558,30 @@ fn create_oracle_shim(guard: &TempDirGuard) -> Result<(PathBuf, PathBuf), String
     Ok((shim_path, hits_path))
 }
 
-fn run_suite_cmd(spec: &SuiteSpec<'_>) -> SuiteReportEntry {
-    let program_display = spec.program.to_string_lossy();
-    let command_str = if spec.args.is_empty() {
-        program_display.into_owned()
-    } else {
-        format!("{program_display} {}", spec.args.join(" "))
-    };
+fn run_suite_cmd(
+    suite: &Suite,
+    oracle_bin: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+) -> SuiteReportEntry {
+    let command_str = suite.argv.join(" ");
     let start = Instant::now();
+
+    if let Err(detail) = suite.check(path_env) {
+        return SuiteReportEntry {
+            language: suite.name.clone(),
+            command: command_str,
+            passed: false,
+            duration_ms: elapsed_ms(start),
+            detail,
+        };
+    }
 
     let shim_dir = match TempDirGuard::new("bluffproof-oracle-shim") {
         Ok(guard) => guard,
         Err(err) => {
             return SuiteReportEntry {
-                language: spec.language.to_owned(),
+                language: suite.name.clone(),
                 command: command_str,
                 passed: false,
                 duration_ms: elapsed_ms(start),
@@ -1121,7 +1593,7 @@ fn run_suite_cmd(spec: &SuiteSpec<'_>) -> SuiteReportEntry {
         Ok(pair) => pair,
         Err(err) => {
             return SuiteReportEntry {
-                language: spec.language.to_owned(),
+                language: suite.name.clone(),
                 command: command_str,
                 passed: false,
                 duration_ms: elapsed_ms(start),
@@ -1130,19 +1602,20 @@ fn run_suite_cmd(spec: &SuiteSpec<'_>) -> SuiteReportEntry {
         }
     };
 
-    let mut cmd = Command::new(spec.program);
-    cmd.args(spec.args)
-        .current_dir(spec.repo_root)
-        .env("PATH", spec.path_env)
+    let mut cmd = Command::new(suite.program());
+    cmd.args(&suite.argv[1..])
+        .current_dir(&suite.cwd)
+        .envs(&suite.env)
+        .env("PATH", suite.path_env(path_env))
         .env("BLUFFPROOF_ORACLE_BIN", &shim_bin)
         .env("LEAN_ORACLE_BIN", &shim_bin)
-        .env("__BLUFFPROOF_REAL_ORACLE", spec.oracle_bin)
+        .env("__BLUFFPROOF_REAL_ORACLE", oracle_bin)
         .env("__BLUFFPROOF_ORACLE_HITS", &hits_path);
-    if let Some(eh) = spec.elan_home {
+    if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
         cmd.env("ELAN_HOME", eh);
     }
-    for &(k, v) in spec.extra_env {
-        cmd.env(k, v);
+    if let Some(spec) = &suite.spec {
+        cmd.env("BLUFFPROOF_SPEC", spec);
     }
 
     match cmd.output() {
@@ -1156,7 +1629,7 @@ fn run_suite_cmd(spec: &SuiteSpec<'_>) -> SuiteReportEntry {
             let oracle_invoked = fs::metadata(&hits_path).is_ok_and(|meta| meta.len() > 0);
             if out.status.success() && oracle_invoked {
                 SuiteReportEntry {
-                    language: spec.language.to_owned(),
+                    language: suite.name.clone(),
                     command: command_str,
                     passed: true,
                     duration_ms,
@@ -1171,7 +1644,7 @@ fn run_suite_cmd(spec: &SuiteSpec<'_>) -> SuiteReportEntry {
                     detail.push_str(combined.trim_end());
                 }
                 SuiteReportEntry {
-                    language: spec.language.to_owned(),
+                    language: suite.name.clone(),
                     command: command_str,
                     passed: false,
                     duration_ms,
@@ -1179,7 +1652,7 @@ fn run_suite_cmd(spec: &SuiteSpec<'_>) -> SuiteReportEntry {
                 }
             } else {
                 SuiteReportEntry {
-                    language: spec.language.to_owned(),
+                    language: suite.name.clone(),
                     command: command_str,
                     passed: false,
                     duration_ms,
@@ -1188,11 +1661,11 @@ fn run_suite_cmd(spec: &SuiteSpec<'_>) -> SuiteReportEntry {
             }
         }
         Err(err) => SuiteReportEntry {
-            language: spec.language.to_owned(),
+            language: suite.name.clone(),
             command: command_str,
             passed: false,
             duration_ms: elapsed_ms(start),
-            detail: format!("failed spawning {}: {err}", spec.program.to_string_lossy()),
+            detail: format!("failed spawning {}: {err}", suite.program().display()),
         },
     }
 }
@@ -1211,6 +1684,61 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("formal/.lake/build/bin")).expect("create test bin dir");
         dir
+    }
+
+    #[test]
+    fn configured_suites_replace_detection_and_resolve_from_config_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let configs = root.path().join("configs");
+        let work = configs.join("case with spaces");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(root.path().join("Cargo.toml"), "").unwrap();
+        fs::write(root.path().join(".bluffproof.toml"), "[suites]\n").unwrap();
+        let defaults = SuitePlan::resolve(root.path(), &SuiteOptions::default(), false).unwrap();
+        assert!(defaults.suites.is_empty());
+        let config_path = configs.join("ci.toml");
+        fs::write(
+            &config_path,
+            r#"
+require_suites = true
+
+[suites.selected]
+command = ["./check"]
+cwd = "case with spaces"
+spec = "01-token-bucket"
+env = { FIXTURE = "edge", BLUFFPROOF_SPEC = "from-env" }
+
+[suites.unselected]
+command = ["broken"]
+"#,
+        )
+        .unwrap();
+        let mut options = SuiteOptions {
+            config_path: Some(config_path),
+            names: vec!["selected".into(), "selected".into()],
+            require_suites: false,
+        };
+        let plan = SuitePlan::resolve(root.path(), &options, false).unwrap();
+        assert!(plan.require_suites);
+        assert_eq!(plan.suites.len(), 1);
+        let suite = &plan.suites[0];
+        assert_eq!(suite.cwd, work);
+        assert_eq!(suite.program(), work.join("check"));
+        assert_eq!(suite.spec.as_deref(), Some("01-token-bucket"));
+        assert_eq!(suite.env["FIXTURE"], "edge");
+
+        let proofs = SuitePlan::resolve(root.path(), &options, true).unwrap();
+        assert!(!proofs.require_suites);
+        assert!(proofs.suites.is_empty());
+
+        options.names.push("unknown".into());
+        assert!(
+            matches!(SuitePlan::resolve(root.path(), &options, false), Err(err) if err.contains("unknown suite"))
+        );
+        options.config_path = None;
+        assert!(
+            matches!(SuitePlan::resolve(root.path(), &options, false), Err(err) if err.contains("--suite requires"))
+        );
     }
 
     #[test]
@@ -1350,16 +1878,12 @@ mod tests {
         }
         let path_env = env::var_os("PATH").unwrap_or_default();
 
-        let no_oracle_call = run_suite_cmd(&SuiteSpec {
-            language: "Rust",
-            repo_root: &root,
-            program: OsStr::new("sh"),
-            args: &["-c", "echo ordinary unit tests ok"],
-            oracle_bin: &fake_oracle,
-            path_env: &path_env,
-            elan_home: None,
-            extra_env: &[],
-        });
+        let no_oracle_call = run_suite_cmd(
+            &Suite::new("Rust", &root, &["sh", "-c", "echo ordinary unit tests ok"]),
+            &fake_oracle,
+            &path_env,
+            None,
+        );
         assert!(!no_oracle_call.passed);
         assert!(
             no_oracle_call
@@ -1369,16 +1893,12 @@ mod tests {
             no_oracle_call.detail
         );
 
-        let with_oracle_call = run_suite_cmd(&SuiteSpec {
-            language: "Rust",
-            repo_root: &root,
-            program: OsStr::new("sh"),
-            args: &["-c", "\"$BLUFFPROOF_ORACLE_BIN\""],
-            oracle_bin: &fake_oracle,
-            path_env: &path_env,
-            elan_home: None,
-            extra_env: &[],
-        });
+        let with_oracle_call = run_suite_cmd(
+            &Suite::new("Rust", &root, &["sh", "-c", "\"$BLUFFPROOF_ORACLE_BIN\""]),
+            &fake_oracle,
+            &path_env,
+            None,
+        );
         assert!(
             with_oracle_call.passed,
             "detail: {}",
@@ -1403,8 +1923,10 @@ mod tests {
     fn oracle_wire_template_matches_workspace_oracle_wire() {
         let workspace_wire =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/Specs/OracleWire.lean");
-        let expected = fs::read_to_string(&workspace_wire)
-            .expect("read workspace formal/Specs/OracleWire.lean");
+        let Ok(expected) = fs::read_to_string(&workspace_wire) else {
+            // Standalone cargo package builds omit the repository formal/ directory.
+            return;
+        };
         assert_eq!(ORACLE_WIRE_TEMPLATE, expected);
     }
 
@@ -1414,7 +1936,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create init test root");
 
-        assert_eq!(run_init(&root, "01-semver-caret"), 0);
+        assert_eq!(run_init(&root, "01-semver-caret", InitLanguage::Rust), 0);
         for rel in [
             "formal/lean-toolchain",
             "formal/lakefile.toml",
@@ -1438,7 +1960,7 @@ mod tests {
         fs::write(root.join("formal/Specs.lean"), specs_marker).expect("overwrite Specs.lean");
         fs::write(root.join("formal/Main.lean"), main_marker).expect("overwrite Main.lean");
 
-        assert_eq!(run_init(&root, "02-other-spec"), 0);
+        assert_eq!(run_init(&root, "02-other-spec", InitLanguage::Python), 0);
         assert_eq!(
             fs::read_to_string(root.join("formal/Specs.lean")).expect("read Specs.lean"),
             specs_marker
@@ -1455,7 +1977,10 @@ mod tests {
             env::temp_dir().join(format!("bluffproof-init-unprefixed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&unprefixed_root);
         fs::create_dir_all(&unprefixed_root).expect("create unprefixed root");
-        assert_eq!(run_init(&unprefixed_root, "semver-caret"), 0);
+        assert_eq!(
+            run_init(&unprefixed_root, "semver-caret", InitLanguage::TypeScript),
+            0
+        );
         let unprefixed_main = fs::read_to_string(unprefixed_root.join("formal/Main.lean"))
             .expect("read unprefixed Main.lean");
         assert!(

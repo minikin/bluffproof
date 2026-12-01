@@ -33,7 +33,7 @@ fn assert_matches_oracle(request: &OracleRequest) {
     let (request_json, oracle_resp) = query_oracle(request);
     let rust_resp = evaluate(request).expect("generated request satisfies MAX_SAFE_INT");
     assert_eq!(
-        rust_resp, oracle_resp,
+        oracle_resp, rust_resp,
         "counterexample input: {request_json}"
     );
 }

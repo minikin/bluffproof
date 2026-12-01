@@ -1,0 +1,156 @@
+# GitHub Action
+
+Two steps check the proofs and run the parity suites on every push and pull request:
+
+```yaml
+# .github/workflows/bluffproof.yml
+name: Bluffproof
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: minikin/bluffproof@v1
+```
+
+`pull-requests: write` lets the Action post its report as a pull request comment. Without
+it, the report still goes to the job summary.
+
+## What it does
+
+1. Reads `formal/lean-toolchain` in `working-directory` and fails if it is missing.
+2. Restores `~/.elan` and `formal/.lake` from the Actions cache, keyed on the runner, the
+   toolchain and a hash of the Lean sources, then installs elan and the pinned toolchain
+   when they are not cached.
+3. Installs `bluffproof`. By default it downloads the release archive matching the version
+   in the Action's own `crates/bluffproof/Cargo.toml` and checks it against the release's
+   `SHA256SUMS`. When no archive exists for the runner, it builds that version from source
+   with `cargo install`. `version` and `binary` change this.
+4. Runs `bluffproof verify` with `--format`, `--output`, `--comment-marker` and
+   `--github-output`, plus `--proof-only` or `--require-suites`, `--config`, `--spec` and
+   one `--suite` per name, from the inputs below.
+5. Appends the report to the job summary.
+6. On `pull_request` events, posts the report as a comment, or updates the comment it
+   posted before. The comment is found by its first line, `comment-marker`.
+
+The step fails when `verify` exits non-zero. Steps 5 and 6 run either way, so a failing
+check still leaves its counterexample on the pull request.
+
+The Action installs Lean and the CLI, not your test runner. `ubuntu-latest` runners ship
+`cargo`, so a Rust project needs only the two steps above. For other suites, add the setup
+before the Bluffproof step:
+
+```yaml
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - uses: astral-sh/setup-uv@v5
+      - run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python pytest hypothesis
+      - uses: minikin/bluffproof@v1
+```
+
+`verify` puts `.venv/bin` from the project root on `PATH` itself.
+
+## Inputs
+
+| Input | Default | Effect |
+|---|---|---|
+| `require-suites` | `"true"` | Pass `--require-suites`, so a run in which no suite is selected fails. Set `"false"` to omit the flag (if `.bluffproof.toml` sets `require_suites = true`, suites are still required, so use `proof-only: "true"` to skip them). |
+| `proof-only` | `"false"` | Pass `--proof-only` instead of `--require-suites` to run Lean stages only and skip suites (still reads `.bluffproof.toml` and validates `--suite`). |
+| `config` | `""` | Pass `--config` with this path. |
+| `suite` | `""` | Suite names, separated by commas or newlines. Each becomes one `--suite`. |
+| `spec` | `""` | Pass `--spec` with this module-name filter. |
+| `version` | `""` | Release to install, such as `0.1.0` or `v0.1.0`. Empty means the version in the Action checkout. |
+| `binary` | `""` | Use this executable instead of installing one. Relative to `working-directory`, or absolute. |
+| `working-directory` | `.` | Directory that contains `formal/`. |
+| `format` | `"pr-comment"` | `human`, `json`, `markdown` or `pr-comment`. Applies to the job summary and the comment. |
+| `report-file` | `""` | Also keep the report at this path, relative to `working-directory`, or absolute. Empty means a temporary file. |
+| `comment` | `"true"` | Post or update the pull request comment. |
+| `comment-marker` | `<!-- bluffproof-report -->` | First line of the comment, used to find it again. |
+| `github-token` | `${{ github.token }}` | Token used for the comment. |
+
+`require-suites` and `proof-only` accept only `"true"` or `"false"`. Anything else fails
+the step with exit 2.
+
+`require-suites` is `"true"` in `@v1` so that a workflow whose test suites are missing or
+misdetected fails instead of passing on proofs alone. Every suite that does run must call
+the oracle regardless of this input.
+
+## Outputs
+
+| Output | Value |
+|---|---|
+| `status` | `passed` or `failed` |
+| `exit-code` | Exit code of `bluffproof verify` |
+| `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit` or `Oracle Parity`. Empty on success. |
+| `specs` | Spec modules that passed |
+| `theorems` | Theorems audited |
+| `axiom-free` | Spec modules whose theorems use no axioms |
+| `oracle-suites` | Suites that ran |
+| `failed-suites` | Suites that failed |
+| `report-path` | Path of the rendered report |
+| `specs-verified`, `theorems-verified`, `report` | Older names for `specs`, `theorems` and `report-path` |
+
+Read them from a later step with `if: always()`, because the Bluffproof step fails when
+verification does:
+
+```yaml
+      - uses: minikin/bluffproof@v1
+        id: bluffproof
+      - if: always()
+        env:
+          STAGE: ${{ steps.bluffproof.outputs.failed-stage }}
+        run: |
+          echo "failed stage: ${STAGE:-none}"
+```
+
+## Recipes
+
+**Proofs only, while the harness is not written yet:**
+
+```yaml
+      - uses: minikin/bluffproof@v1
+        with:
+          proof-only: "true"
+```
+
+**A subdirectory project, with named suites from its config:**
+
+```yaml
+      - uses: minikin/bluffproof@v1
+        with:
+          working-directory: services/billing
+          suite: core, web
+```
+
+**A CLI built earlier in the same job.** This repository's own
+[CI workflow](../../.github/workflows/ci.yml) builds the CLI from the pull request and
+hands it to the Action from the same checkout, so every pull request tests both together:
+
+```yaml
+      - run: cargo build --locked -p bluffproof --bin bluffproof
+      - uses: ./
+        with:
+          binary: target/debug/bluffproof
+          require-suites: "true"
+```
+
+## Pull requests from forks
+
+A fork's `GITHUB_TOKEN` is read-only. The comment step logs a warning on HTTP 403 or 404
+and does not fail, so the check result depends only on verification. The report is in the
+job summary.

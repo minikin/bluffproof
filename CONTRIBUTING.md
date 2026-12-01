@@ -1,0 +1,133 @@
+# Contributing to Bluffproof
+
+Bluffproof tells people their code matches a proven model, so a false pass is the worst bug
+it can have. Every change has to keep three things true: the Lean stages reject what they
+claim to reject, every suite actually reaches the oracle, and the docs describe the CLI
+that ships. This page is what you need to get a pull request through.
+
+## Which kind of change is yours
+
+**A bug fix.** Open an issue, or send the pull request directly. Write the failing test
+first, then the smallest change that makes it pass.
+
+**A change to the CLI, the config file or the Action.** Open an issue first and describe
+the problem, not only the flag you want. New per-project settings belong in
+`.bluffproof.toml`. A new flag needs a reason to differ from run to run, the way `--suite`
+or `--output` does. Update [docs/reference/cli.md](docs/reference/cli.md) or
+[docs/reference/config.md](docs/reference/config.md) in the same pull request: a test
+checks them against the binary.
+
+**A new spec in the corpus.** Follow the checklist in
+[specs/README.md](specs/README.md#adding-a-spec-to-the-corpus). A spec lands with its Lean
+model, theorems, check module, three implementations and three generator modules together.
+
+**Docs only.** Send the pull request. If a test fails because of it, the docs disagreed
+with the code, and one of them needs fixing.
+
+## Setup
+
+Rust 1.88 or later, Node 20.11 or later, Python 3.11 or later, and `uv`. From the
+repository root:
+
+```bash
+npm ci
+uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
+cargo run --locked -p bluffproof -- toolchain --local
+cargo run --locked -p bluffproof -- doctor
+```
+
+`toolchain --local` installs elan and `leanprover/lean4:v4.36.0` into `.elan/`, which is
+ignored by git. `doctor` should report every line as available and the Rust, TypeScript
+and Python suites as found.
+
+## Before you push
+
+```bash
+just check            # or: mise run check
+just verify-examples  # or: mise run verify-examples
+```
+
+`check` runs, in order:
+
+| Step | Command |
+|---|---|
+| `fmt` | `cargo fmt --check` |
+| `lint` | `cargo clippy` over the workspace with warnings as errors, then `tsc` with no emit |
+| `doc` | `cargo doc` over the workspace with `RUSTDOCFLAGS="-D warnings"` |
+| `verify-specs` | [scripts/verify-specs.sh](scripts/verify-specs.sh), which runs `bluffproof verify` on this repository: the five stages over all 36 specs and the Rust, TypeScript and Python suites |
+
+`verify-examples` builds the CLI and runs
+[scripts/verify-examples.sh](scripts/verify-examples.sh), which checks formatting, lints and
+`bluffproof verify --require-suites` in each of the three projects under `examples/`.
+
+CI, in [.github/workflows/ci.yml](.github/workflows/ci.yml), runs `fmt`, `lint` and `doc`,
+builds the CLI, runs the repository's own Action against it with `require-suites: "true"`,
+and then runs `verify-examples`. A `v*` tag triggers
+[.github/workflows/release.yml](.github/workflows/release.yml), which builds four Unix
+release archives, smoke-tests the Linux archive through the Action, publishes them with
+`SHA256SUMS`, publishes the crate to crates.io when `CARGO_REGISTRY_TOKEN` is configured,
+and moves the floating `v1` tag on stable releases.
+
+## Tests
+
+- **CLI unit tests** sit in `#[cfg(test)]` modules next to the code in
+  `crates/bluffproof/src/`. Parsers, the forbidden-token scanner, the axiom output parser,
+  the evidence extractor and the report renderer each have their own.
+- **Docs tests** in [crates/bluffproof/tests/docs.rs](crates/bluffproof/tests/docs.rs)
+  check that every `--flag` in `docs/reference/cli.md` appears in `--help`, that every
+  `toml` block in `docs/reference/config.md` parses as a config, that `README.md` states the
+  corpus totals, that each row of the `specs/README.md` table matches its Lean module's
+  theorem and example counts, that relative links in the docs
+  resolve, and that each block marked `<!-- output: bluffproof verify --help -->` matches the
+  command's real stdout.
+- **Corpus suites** in `tests/` compare the Rust, TypeScript and Python implementations
+  with the oracle: `lean_oracle_corpus.rs`, `lean_oracle_corpus.test.ts` and
+  `test_lean_oracle_corpus.py` for specs 02 to 36, and the three `lean_oracle_token_bucket`
+  harnesses for spec 01. Each runs 1,000 generated cases per spec and replays
+  [tests/fixtures/shared_wire_rejections.json](tests/fixtures/shared_wire_rejections.json).
+- **The PR comment script** in `actions/bluffproof/upsert-comment.mjs` is tested by
+  [tests/upsert_comment.test.ts](tests/upsert_comment.test.ts).
+
+When `proptest` finds a counterexample it writes a seed under `tests/proptest-regressions/`.
+Commit that file: it replays the case on every later run.
+
+Assert with the oracle on the expected side (`assert_eq!(oracle, implementation)` in Rust,
+`expect(implementation).toStrictEqual(oracle)` in vitest), so a failure renders as a
+counterexample. [How it works](docs/explanation/how-it-works.md#failure-evidence) has the
+rules the report follows.
+
+## Lean code
+
+Everything under `formal/` passes the five stages or the change does not merge:
+
+- No `sorry`, `admit`, `axiom`, `partial` (outside the one loop in `Main.lean`), `unsafe`,
+  `opaque`, `native_decide`, `set_option`, macros or the rest of the
+  [forbidden list](docs/explanation/how-it-works.md#forbidden-scan).
+- Every public theorem has a `#print axioms` line in its module's `*Check.lean`.
+- Theorems use only `propext`, `Classical.choice` and `Quot.sound`.
+
+When a suite disagrees with the oracle, read the spec's rules before changing either side.
+If the model is wrong, fix the model and its theorems. Never weaken a theorem so that an
+implementation passes.
+
+## Finding your way around
+
+| Path | What it is |
+|---|---|
+| `crates/bluffproof/` | CLI crate where `main.rs` parses arguments, `verify.rs` runs stages and `init`, `lean_audit.rs` audits Lean, `report.rs` renders reports and `config.rs` reads `.bluffproof.toml` |
+| `formal/` | Lean 4 workspace holding `Specs/OracleWire.lean`, 36 spec modules, 36 check modules and `Main.lean`, which Lake builds into `bluffproof-oracle` |
+| `specs/` | One Markdown spec per corpus entry, indexed in [specs/README.md](specs/README.md) |
+| `src/`, `ts/`, `py/bluffproof_specs/` | Rust, TypeScript and Python implementations of the corpus, and their wire decoders |
+| `tests/` | Corpus differential suites, generators, oracle resolvers and shared fixtures |
+| `examples/` | Three standalone projects that test open-source packages against their own specs |
+| `action.yml`, `actions/bluffproof/`, `scripts/action/` | The GitHub Action, its comment script and its installer |
+| `docs/` | User documentation, indexed in [docs/SUMMARY.md](docs/SUMMARY.md) |
+
+## Pull requests
+
+- One fix, feature or spec per pull request.
+- Subject lines in the imperative, as in the existing history: "Add MIT license and package
+  license metadata".
+- Say what changes for someone running `bluffproof`, and which stage or suite proves it.
+
+Contributions are licensed under the [MIT license](LICENSE).

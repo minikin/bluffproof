@@ -12,7 +12,7 @@ This standalone example compares `evaluateSessionCache` in `src/sessionCache.ts`
 | `formal/Specs/OracleWire.lean` | Shared JSON key and safe integer validation helpers. |
 | `formal/Main.lean` | NDJSON stdin and stdout loop dispatching `lru-session-cache`. |
 | `src/sessionCache.ts` | TypeScript wrapper calling `LRUCache` from `lru-cache`. |
-| `tests/lru_oracle.test.ts` | Vitest suite running 1,000 `fast-check` traces against the compiled oracle. |
+| `tests/lru_oracle.test.ts` | Vitest suite running 1,000 `fast-check` traces and three fixed edge traces against the compiled oracle. |
 
 ## Verification
 
@@ -21,8 +21,13 @@ Install JavaScript dependencies, check TypeScript types, and run the full Lean p
 ```sh
 npm install
 npm run typecheck
-npm test
 bluffproof verify --require-suites
 ```
 
-`tests/lru_oracle.test.ts` spawns one persistent oracle process from `BLUFFPROOF_ORACLE_BIN` or `formal/.lake/build/bin/bluffproof-oracle`, sends `{"spec":"lru-session-cache","input":...}` lines over stdin, and closes stdin in `afterAll`. The property test covers capacities 1 to 6 with traces of 0 to 25 operations across keys 0 to 7 and values 0 to 1000, and a separate test checks that capacity zero returns an `error` object from the oracle and throws `RangeError` in TypeScript.
+`bluffproof verify` builds `formal/.lake/build/bin/bluffproof-oracle` and runs `vitest run` against it. To run Vitest alone with `npm test`, build the oracle first with `lake build` in `formal/`. `bluffproof toolchain --local` installs the pinned Lean toolchain.
+
+`tests/lru_oracle.test.ts` spawns one persistent oracle process from `BLUFFPROOF_ORACLE_BIN` or `formal/.lake/build/bin/bluffproof-oracle`, sends `{"spec":"lru-session-cache","input":...}` lines over stdin, and closes stdin in `afterAll`. It holds three tests:
+
+- 1,000 `fast-check` traces with capacities 1 to 6 and 0 to 25 operations over keys 0 to 7 and values 0 to 1000.
+- Three fixed traces covering eviction, `get` promotion against `peek`, and `delete`.
+- Capacity zero: the oracle returns an `error` object and the TypeScript wrapper throws `RangeError`.

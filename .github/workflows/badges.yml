@@ -1,0 +1,75 @@
+name: Badges
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    branches: [main]
+    types: [completed]
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-badges
+  cancel-in-progress: false
+
+jobs:
+  render:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 20
+          persist-credentials: false
+      - name: Render CI and corpus badges
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion=unknown
+          for candidate in $(git rev-list --max-count=20 HEAD); do
+            git diff --quiet "$candidate" HEAD -- . ':!docs/assets/badges/' || break
+            found=$(gh run list --workflow ci.yml --branch main --commit "$candidate" --event push --status completed --limit 1 \
+              --json conclusion --jq '.[0].conclusion // ""')
+            if [[ -n "$found" ]]; then
+              conclusion=$found
+              break
+            fi
+          done
+          case "$conclusion" in
+            success) ci=passing ;;
+            failure|timed_out|action_required|startup_failure) ci=failing ;;
+            *) ci=${conclusion:-unknown} ;;
+          esac
+          python3 scripts/badges/render.py docs/assets/badges --ci "$ci"
+      - name: Commit changed badges
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -- docs/assets/badges/*.svg
+          if git diff --cached --quiet; then exit 0; fi
+          # GitHub signs the commit and rejects a stale checkout if main advanced after rendering.
+          python3 - <<'PY' | gh api graphql --input - --silent
+          import base64, json, os, pathlib, subprocess
+          paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "-z"]).split(b"\0")
+          additions = []
+          for path in filter(None, paths):
+              file = pathlib.Path(os.fsdecode(path))
+              additions.append({"path": str(file), "contents": base64.b64encode(file.read_bytes()).decode()})
+          print(json.dumps({
+              "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              "variables": {"input": {
+                  "branch": {"repositoryNameWithOwner": os.environ["GITHUB_REPOSITORY"], "branchName": "main"},
+                  "expectedHeadOid": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                  "message": {"headline": "chore: update verification badges"},
+                  "fileChanges": {"additions": additions},
+              }},
+          }))
+          PY
