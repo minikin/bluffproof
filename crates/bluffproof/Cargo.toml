@@ -3,9 +3,13 @@ name = "bluffproof"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-publish = false
 license = "MIT"
 repository = "https://github.com/minikin/bluffproof"
+homepage = "https://github.com/minikin/bluffproof#readme"
+documentation = "https://github.com/minikin/bluffproof/tree/main/docs"
+readme = "../../README.md"
+keywords = ["lean", "formal-verification", "differential-testing", "fuzzing"]
+categories = ["command-line-utilities", "development-tools::testing"]
 description = "Test AI-generated code with differential fuzzing against a reference compiled from a formally proven specification."
 
 [[bin]]
@@ -15,6 +19,18 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+shlex = "1"
+tempfile = "3"
+toml = { version = "0.8", features = ["display"] }
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/bluffproof-v{ version }-{ target }.tar.gz"
+bin-dir = "bluffproof{ binary-ext }"
+pkg-fmt = "tgz"
 
 [lints]
 workspace = true

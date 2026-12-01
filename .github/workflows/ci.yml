@@ -60,11 +60,27 @@ jobs:
           mise run lint
           mise run doc
 
+      - name: Build local bluffproof CLI
+        run: cargo build --locked -p bluffproof --bin bluffproof
+
       - name: Run Bluffproof verification and PR scorecard
         uses: ./
         with:
+          binary: target/debug/bluffproof
           require-suites: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify standalone open-source examples
         run: ./scripts/verify-examples.sh
+
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: Check CLI MSRV (Rust 1.88)
+        run: cargo check --locked -p bluffproof

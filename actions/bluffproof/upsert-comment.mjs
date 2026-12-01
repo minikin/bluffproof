@@ -2,6 +2,11 @@ import fs from "node:fs";
 
 const DEFAULT_MARKER = "<!-- bluffproof-report -->";
 const LEGACY_MARKER = "<!-- lean-spec-report -->";
+const MAX_COMMENT_CHARS = 65_000;
+const TRUNCATION_NOTICE = "\n\n_(truncated to fit GitHub comment limit; see Job Summary for full report)_";
+
+/** @param {string | undefined} login */
+const normalizeLogin = (login) => login?.toLowerCase().replace(/\[bot\]$/, "");
 
 /**
  * @param {string} marker
@@ -31,8 +36,10 @@ function normalizeCommentMarker(marker) {
 /**
  * @param {{
  *   github: {
- *     paginate: { iterator: (fn: unknown, params: Record<string, unknown>) => AsyncIterable<{ data: Array<{ id: number; body?: string; user?: { type?: string } }> }> };
+ *     paginate: { iterator: (fn: unknown, params: Record<string, unknown>) => AsyncIterable<{ data: Array<{ id: number; body?: string; user?: { type?: string; login?: string }; performed_via_github_app?: { slug?: string } | null }> }> };
+ *     graphql?: (query: string) => Promise<{ viewer?: { login?: string } }>;
  *     rest: {
+ *       users: { getAuthenticated: () => Promise<{ data: { login?: string } }> };
  *       issues: {
  *         listComments: unknown;
  *         createComment: (params: Record<string, unknown>) => Promise<{ data: { id: number } }>;
@@ -45,6 +52,7 @@ function normalizeCommentMarker(marker) {
  *     payload?: { pull_request?: { number?: number } };
  *     issue?: { number?: number };
  *   };
+ *   defaultToken?: boolean;
  *   marker: string;
  *   bodyPath?: string;
  *   body?: string;
@@ -55,6 +63,7 @@ function normalizeCommentMarker(marker) {
 export async function upsertBluffproofComment({
   github,
   context,
+  defaultToken = false,
   marker,
   bodyPath,
   body,
@@ -68,19 +77,42 @@ export async function upsertBluffproofComment({
     return { action: "skipped" };
   }
 
-  const commentBody =
+  const report =
     body ?? (bodyPath && fs.existsSync(bodyPath) ? fs.readFileSync(bodyPath, "utf8") : "");
-  if (!commentBody.trim()) {
-    // The report is missing when the CLI build fails. Throwing here would mask that error.
+  if (!report.trim()) {
     core?.warning?.("Bluffproof report is missing or empty. Skipping the PR comment.");
     return { action: "skipped" };
+  }
+  let commentBody = report.split(/\r?\n/, 1)[0].trim() === normalizedMarker
+    ? report
+    : `${normalizedMarker}\n${report}`;
+  const codePoints = Array.from(commentBody);
+  if (codePoints.length > MAX_COMMENT_CHARS) {
+    const keep = Math.max(0, MAX_COMMENT_CHARS - Array.from(TRUNCATION_NOTICE).length);
+    commentBody = codePoints.slice(0, keep).join("") + TRUNCATION_NOTICE;
   }
   const { owner, repo } = context.repo;
 
   try {
-    /** @type {{ id: number; body?: string; user?: { type?: string } } | null} */
+    let viewerLogin;
+    if (!defaultToken) {
+      try {
+        viewerLogin = (await github.rest.users.getAuthenticated()).data.login;
+      } catch (error) {
+        // Installation tokens cannot use GET /user.
+        if (![403, 404].includes(error.status ?? error.response?.status)) throw error;
+      }
+      if (!viewerLogin && github.graphql) {
+        try {
+          viewerLogin = (await github.graphql("query { viewer { login } }")).viewer?.login;
+        } catch {
+          // Treat unavailable GraphQL viewer lookups as unknown instead of failing verification.
+        }
+      }
+    }
+    /** @type {{ id: number; body?: string; user?: { type?: string; login?: string }; performed_via_github_app?: { slug?: string } | null } | null} */
     let existing = null;
-    /** @type {{ id: number; body?: string; user?: { type?: string } } | null} */
+    /** @type {{ id: number; body?: string; user?: { type?: string; login?: string }; performed_via_github_app?: { slug?: string } | null } | null} */
     let legacy = null;
 
     for await (const page of github.paginate.iterator(
@@ -93,7 +125,14 @@ export async function upsertBluffproofComment({
       },
     )) {
       for (const c of page.data) {
-        if (c.user?.type !== "Bot" || typeof c.body !== "string") {
+        const owned =
+          (defaultToken &&
+            c.user?.type === "Bot" &&
+            (c.performed_via_github_app?.slug === "github-actions" ||
+              normalizeLogin(c.user?.login) === "github-actions")) ||
+          (Boolean(viewerLogin) &&
+            normalizeLogin(c.user?.login) === normalizeLogin(viewerLogin));
+        if (!owned || typeof c.body !== "string") {
           continue;
         }
         const firstLine = c.body.split(/\r?\n/, 1)[0].trim();
@@ -139,10 +178,10 @@ export async function upsertBluffproofComment({
   } catch (err) {
     const anyErr = /** @type {{ status?: number; response?: { status?: number } }} */ (err);
     const status = anyErr?.status ?? anyErr?.response?.status;
-    if (status === 403 || status === 404) {
-      // Fork PRs receive read-only GITHUB_TOKEN; warn instead of failing the verification check.
+    if (status === 403 || status === 404 || status === 422) {
+      // Fork PR tokens or oversized bodies should warn instead of failing the verification check.
       core?.warning?.(
-        `Could not post PR comment (HTTP ${status}); check pull-requests: write permission or fork PR token scope.`,
+        `Could not post PR comment (HTTP ${status}); check pull-requests: write permission or job summary.`,
       );
       return { action: "skipped" };
     }

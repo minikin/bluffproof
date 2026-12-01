@@ -39,8 +39,8 @@ fn assert_boundaries_and_rejections(
             "[{slug}] Lean oracle rejected valid boundary '{raw}': {oracle_val}"
         );
         assert_eq!(
-            impl_val, oracle_val,
-            "[{slug}] boundary mismatch for input: {raw}"
+            oracle_val, impl_val,
+            "[{slug}] boundary mismatch; counterexample input: {raw}"
         );
     }
 
@@ -79,7 +79,10 @@ fn assert_generated_case(
             "[{slug}] Lean rejected generated input: {oracle_val}\ninput: {raw}"
         )));
     }
-    prop_assert_eq!(impl_val, oracle_val, "[{}] mismatch on {}", slug, raw);
+    prop_assert!(
+        oracle_val == impl_val,
+        "[{slug}] counterexample input: {raw}\nexpected: {oracle_val}\nactual: {impl_val}"
+    );
     Ok(())
 }
 
@@ -204,9 +207,9 @@ fn shared_wire_rejection_and_edge_fixture_matches_oracle() {
             case.reason
         );
         assert_eq!(
-            rust_val, oracle_val,
-            "[{}] shared acceptance mismatch '{}'",
-            case.spec, case.reason
+            oracle_val, rust_val,
+            "[{}] shared acceptance mismatch '{}'; counterexample input: {}",
+            case.spec, case.reason, case.raw
         );
     }
 }

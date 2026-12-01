@@ -186,10 +186,7 @@ fn assert_parity(query: &CaretQuery) {
         .query_caret(query)
         .unwrap_or_else(|err| panic!("oracle call failed for {query:?}: {err}"));
 
-    assert_eq!(
-        oracle_json, rust_json,
-        "parity mismatch for query {query:?}: oracle={oracle_json}, rust={rust_json}"
-    );
+    assert_eq!(oracle_json, rust_json, "counterexample input: {query:?}");
 
     let oracle_verdict: CaretVerdict = serde_json::from_value(oracle_json.clone())
         .unwrap_or_else(|err| panic!("failed decoding oracle verdict {oracle_json}: {err}"));
@@ -272,14 +269,14 @@ fn deterministic_caret_cases_match_oracle() {
     ];
 
     for (query, expected) in cases {
+        assert_parity(&query);
         let verdict = evaluate_caret(&query).expect("valid safe-int query must succeed");
-        assert_eq!(verdict, expected, "unexpected Rust verdict for {query:?}");
+        assert_eq!(expected, verdict, "counterexample input: {query:?}");
         let raw_query = serde_json::to_string(&query).expect("serialize query");
         let wire_out = evaluate_wire_json(&raw_query).expect("wire json evaluation must succeed");
         let round_tripped: CaretVerdict =
             serde_json::from_str(&wire_out).expect("deserialize wire output");
-        assert_eq!(round_tripped, expected);
-        assert_parity(&query);
+        assert_eq!(expected, round_tripped, "counterexample input: {query:?}");
     }
 }
 

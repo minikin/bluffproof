@@ -1,0 +1,94 @@
+# Configuration file
+
+`bluffproof verify` and `bluffproof doctor` read `.bluffproof.toml` from the
+[project root](cli.md#project-root), the nearest directory at or above the current one that
+holds `formal/lakefile.toml` or `.git`. `--config <path>` reads another file instead. The
+file is optional: without it, suites are detected from manifests.
+
+A command-line flag overrides the file, and the file overrides the built-in default.
+Unknown keys are rejected, so a misspelt key fails the run with exit 2 instead of being
+ignored.
+
+```toml
+# .bluffproof.toml
+require_suites = true
+
+[suites.core]
+command = ["cargo", "test", "--locked", "--test", "oracle_parity"]
+cwd = "crates/core"
+spec = "rate-limit"
+
+[suites.web]
+command = ["./node_modules/.bin/vitest", "run", "tests/oracle"]
+cwd = "web"
+
+[suites.worker]
+command = ["go", "test", "-run", "TestOracleParity", "./worker"]
+env = { RAPID_CHECKS = "5000" }
+```
+
+## Keys
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `require_suites` | bool | `false` | Fail when no suite is selected. `--require-suites` turns it on for one run. `--proof-only` ignores it. |
+| `[suites.<name>]` | table | none | One test suite. `<name>` is what `--suite` selects and what the report shows. |
+| `command` | array of strings | required | The program and its arguments, run without a shell. The first element must not be empty. |
+| `cwd` | string | the config file's directory | Working directory, resolved relative to the directory holding the config file (relative segments such as `..` are allowed). Absolute paths are rejected. |
+| `spec` | string | none | Exported to the suite as `BLUFFPROOF_SPEC`, for a harness that serves several specs and picks the `spec` slug of its wire requests from the environment. |
+| `env` | table of strings | none | Extra environment variables for the suite. |
+
+`require_suites` is spelt with an underscore. The GitHub Action input is `require-suites`.
+
+`command` runs as given. A bare program name such as `cargo` or `pytest` is looked up on
+`PATH`. A name containing a path separator, such as `./node_modules/.bin/vitest`, is
+resolved against `cwd`. `verify` puts the Lean `bin` directory and `.venv/bin` from the
+project root in front of the inherited `PATH`. Setting `PATH` in `env` replaces that whole
+value for the suite.
+
+`env` cannot change `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. `verify` always points
+them at its recording shim, which is how it checks that the suite called the oracle. See
+[Oracle Parity](../explanation/how-it-works.md#oracle-parity).
+
+Suites run one at a time, in name order.
+
+## Automatic detection
+
+Without a `[suites]` table, `verify` looks for these manifests in the project root and runs
+one suite for each it finds, in this order:
+
+| Manifest | Suite name | Command | Extra environment |
+|---|---|---|---|
+| `Cargo.toml` | `Rust` | `cargo test --locked --workspace` | |
+| `package.json` | `TypeScript` | `./node_modules/.bin/vitest run` | |
+| `go.mod` | `Go` | `go test -v ./...` | `RAPID_CHECKS=1000` |
+| `pyproject.toml` | `Python` | `pytest` | |
+
+Every suite runs in the project root. Manifests in subdirectories are not detected. A
+monorepo whose tests live below the root needs `[suites]` tables with `cwd`.
+
+Any `[suites]` table replaces detection completely, including an empty one. A project with
+proofs and no harness yet can turn detection off:
+
+```toml
+[suites]
+```
+
+`--suite <name>` selects from configured suites only. With automatic detection it stops
+with `--suite requires at least one configured suite`.
+
+## Errors
+
+All of these exit with 2 and report `Config` as the failed stage.
+
+| Message | Cause |
+|---|---|
+| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected `require_suites` or `suites` `` | A misspelt or unsupported key |
+| `invalid config <path>: suite "web" must have a non-empty command` | `command = []` or an empty first element |
+| `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |
+| `cannot read config <path>: No such file or directory (os error 2)` | `--config` names a missing file |
+| `unknown suite "rust"; configured suites: core, web, worker` | `--suite` names a table that does not exist |
+
+A `cwd` that does not exist, or a program that cannot be found, fails only that suite at
+run time: `working directory does not exist: <path>` or `program <path> is missing`.
+`bluffproof doctor` reports both before a run.

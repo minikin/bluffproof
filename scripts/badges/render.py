@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Renders the README badges as glass pill SVGs.
+
+    render.py [OUT_DIR] [--ci STATUS] [--specs N] [--theorems N] [--license SPDX]
+
+Writes ci.svg, specs.svg, theorems.svg and license.svg into OUT_DIR
+(docs/assets/badges by default). --ci defaults to "passing" and is green for
+"passing", red for "failing" and orange for anything else. Without --specs
+and --theorems the counts come from formal/: one spec per Specs/*Check.lean
+module and one theorem per `#print axioms` line in those modules, the same
+numbers `bluffproof verify` reports. Without --license the SPDX id comes from
+the root Cargo.toml, then from the first line of LICENSE. Each SVG follows
+prefers-color-scheme, so one file serves GitHub's light and dark themes.
+Ported from minikin/cargo-crap's scripts/badges/render.py.
+"""
+
+import argparse
+import re
+from html import escape
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_OUT = ROOT / "docs" / "assets" / "badges"
+
+# SF Pro advance widths per 1000 units at weights 400 and 600, read from
+# SFNS.ttf with fontTools. Segoe UI and Roboto are close enough for padding.
+REGULAR = {
+    "a": 552, "b": 614, "c": 560, "d": 614, "e": 571, "f": 362, "g": 609,
+    "h": 588, "i": 247, "j": 247, "k": 543, "l": 253, "m": 870, "n": 583,
+    "o": 591, "p": 610, "q": 609, "r": 381, "s": 523, "t": 363, "u": 583,
+    "v": 542, "w": 774, "x": 524, "y": 543, "z": 539, "A": 674, "B": 657,
+    "C": 716, "D": 727, "E": 596, "F": 572, "G": 747, "H": 742, "I": 268,
+    "J": 538, "K": 659, "L": 568, "M": 874, "N": 742, "O": 771, "P": 635,
+    "Q": 771, "R": 653, "S": 637, "T": 634, "U": 737, "V": 674, "W": 968,
+    "X": 679, "Y": 655, "Z": 662, "0": 630, "1": 464, "2": 604, "3": 627,
+    "4": 644, "5": 618, "6": 637, "7": 569, "8": 639, "9": 637, ".": 297,
+    "%": 925, "-": 472, " ": 281, ",": 297,
+}
+SEMIBOLD = {
+    "a": 577, "b": 639, "c": 578, "d": 639, "e": 591, "f": 393, "g": 633,
+    "h": 618, "i": 274, "j": 273, "k": 582, "l": 281, "m": 912, "n": 613,
+    "o": 610, "p": 635, "q": 635, "r": 417, "s": 552, "t": 396, "u": 613,
+    "v": 569, "w": 823, "x": 562, "y": 579, "z": 557, "A": 713, "B": 681,
+    "C": 733, "D": 740, "E": 613, "F": 589, "G": 756, "H": 770, "I": 301,
+    "J": 580, "K": 692, "L": 586, "M": 896, "N": 759, "O": 781, "P": 661,
+    "Q": 781, "R": 681, "S": 663, "T": 651, "U": 752, "V": 706, "W": 996,
+    "X": 712, "Y": 690, "Z": 671, "0": 667, "1": 496, "2": 630, "3": 655,
+    "4": 672, "5": 648, "6": 668, "7": 593, "8": 675, "9": 668, ".": 331,
+    "%": 999, "-": 480, " ": 266, ",": 331,
+}
+FONT_SIZE = 11.5
+FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,Helvetica,Arial,sans-serif"
+HEIGHT = 24
+MARGIN = 2
+PAD_LEFT = 10
+PAD_RIGHT = 11
+DOT = 3.5
+HALO = 5.5
+GAP = 6
+
+STYLE = (
+    ".a{stop-color:#fff}.b{stop-color:#f1f2f6}"
+    ".e{stroke:#141428;stroke-opacity:.1}"
+    ".t{stop-color:#fff;stop-opacity:1}"
+    ".h{fill-opacity:.18}.l{fill:#686874}.v{fill:#18181c}"
+    "@media (prefers-color-scheme:dark){"
+    ".a{stop-color:#2a2b31}.b{stop-color:#1b1c21}"
+    ".e{stroke:#fff;stroke-opacity:.08}"
+    ".t{stop-opacity:.12}"
+    ".h{fill-opacity:.28}.l{fill:#9a9aa5}.v{fill:#f2f2f5}}"
+    f"text{{font-family:{FONT};font-size:{FONT_SIZE}px}}.v{{font-weight:600}}"
+)
+
+BLUE = "#0a84ff"
+GREEN = "#30d158"
+ORANGE = "#ff9f0a"
+RED = "#ff453a"
+PURPLE = "#bf5af2"
+TEAL = "#40c8e0"
+
+# Any other status (unknown, cancelled) is not a verdict, so it stays orange.
+CI_COLORS = {"passing": GREEN, "failing": RED}
+
+
+
+def text_width(text, bold=False):
+    widths = SEMIBOLD if bold else REGULAR
+    return sum(widths.get(ch, 640) for ch in text) * FONT_SIZE / 1000
+
+
+def badge(label, value, color):
+    label_w = text_width(label)
+    value_w = text_width(value, bold=True)
+    # Measured as shown, written escaped: "CRAP > 15" is nine characters wide.
+    label, value = escape(label), escape(value)
+    pill_w = round(PAD_LEFT + 2 * DOT + GAP + label_w + GAP + value_w + PAD_RIGHT)
+    width = pill_w + 2 * MARGIN
+    height = HEIGHT + 2 * MARGIN + 1
+    m = MARGIN
+    radius = (HEIGHT - 1) / 2
+    cx = m + PAD_LEFT + DOT
+    cy = m + HEIGHT / 2
+    x_label = m + PAD_LEFT + 2 * DOT + GAP
+    x_value = x_label + label_w + GAP
+    y_text = cy + FONT_SIZE * 0.36
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
+        f'height="{height}" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="{label}: {value}">'
+        f"<title>{label}: {value}</title>"
+        f"<style>{STYLE}</style>"
+        "<defs>"
+        '<linearGradient id="f" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" class="a"/><stop offset="1" class="b"/>'
+        "</linearGradient>"
+        '<linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" class="t"/>'
+        '<stop offset=".45" stop-color="#fff" stop-opacity="0"/>'
+        "</linearGradient>"
+        '<filter id="s" x="-10%" y="-20%" width="120%" height="160%">'
+        '<feDropShadow dx="0" dy="1" stdDeviation="1" '
+        'flood-color="#141428" flood-opacity=".1"/>'
+        "</filter>"
+        "</defs>"
+        f'<rect x="{m + 0.5}" y="{m + 0.5}" width="{pill_w - 1}" '
+        f'height="{HEIGHT - 1}" rx="{radius}" fill="url(#f)" class="e" '
+        'filter="url(#s)"/>'
+        f'<rect x="{m + 1.5}" y="{m + 1.5}" width="{pill_w - 3}" '
+        f'height="{HEIGHT - 3}" rx="{radius - 1}" fill="none" '
+        'stroke="url(#g)"/>'
+        f'<circle cx="{cx}" cy="{cy}" r="{HALO}" fill="{color}" class="h"/>'
+        f'<circle cx="{cx}" cy="{cy}" r="{DOT}" fill="{color}"/>'
+        f'<text class="l" x="{x_label:.1f}" y="{y_text:.1f}">{label}</text>'
+        f'<text class="v" x="{x_value:.1f}" y="{y_text:.1f}">{value}</text>'
+        "</svg>\n"
+    )
+
+
+def check_modules(root):
+    return sorted(root.glob("formal/Specs/*Check.lean"))
+
+
+def count_specs(root):
+    return len(check_modules(root))
+
+
+def count_theorems(root):
+    return sum(
+        len(re.findall(r"^#print axioms\b", module.read_text(), re.M))
+        for module in check_modules(root)
+    )
+
+
+def detect_license(root):
+    manifest = root / "Cargo.toml"
+    if manifest.exists():
+        found = re.search(r'^license\s*=\s*"([^"]+)"', manifest.read_text(), re.M)
+        if found:
+            return found.group(1)
+    licence = root / "LICENSE"
+    if licence.exists():
+        first = licence.read_text().strip().splitlines()[0]
+        return re.sub(r"\s+License.*$", "", first).strip() or "unknown"
+    raise SystemExit("no license: pass --license or add a license to Cargo.toml")
+
+
+def badges(args):
+    specs = args.specs if args.specs is not None else count_specs(ROOT)
+    theorems = args.theorems if args.theorems is not None else count_theorems(ROOT)
+    license_id = args.license or detect_license(ROOT)
+    specs_label = f"{specs} verified" if args.ci == "passing" else f"{specs} in tree"
+    theorems_label = f"{theorems} proved" if args.ci == "passing" else f"{theorems} in tree"
+    return {
+        "ci": badge("CI", args.ci, CI_COLORS.get(args.ci, ORANGE)),
+        "specs": badge("specs", specs_label, BLUE),
+        "theorems": badge("theorems", theorems_label, TEAL),
+        "license": badge("license", license_id, PURPLE),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("out", nargs="?", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--ci", default="passing")
+    parser.add_argument("--specs", type=int)
+    parser.add_argument("--theorems", type=int)
+    parser.add_argument("--license")
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    for name, svg in badges(args).items():
+        (args.out / f"{name}.svg").write_text(svg)
+
+
+if __name__ == "__main__":
+    main()
