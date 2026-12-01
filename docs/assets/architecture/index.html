@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bluffproof architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=Fira+Code:wght@400;500;600&display=block" rel="stylesheet">
+<script>
+  document.documentElement.dataset.theme =
+    new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light";
+</script>
+<style>
+/* Tokens shared with docs/assets/hero/index.html. */
+:root {
+  --paper: #f4f4f6;
+  --card: #ffffff;
+  --ink: #18181b;
+  --muted: #71717a;
+  --line: #e4e4e7;
+  --accent: #5046e5;
+  --shadow: 0 1px 2px rgba(80, 70, 229, .06), 0 8px 28px rgba(24, 24, 27, .07);
+  --good: #1a7f37;
+  --good-bg: #dafbe1;
+  --good-edge: #2da44e;
+  --bad: #cf222e;
+  --bad-bg: #ffebe9;
+  --bad-edge: #e5534b;
+  --wire: #a1a1aa;
+  --zone-a: color-mix(in srgb, var(--accent) 5%, var(--paper));
+  --zone-a-line: color-mix(in srgb, var(--accent) 22%, var(--line));
+  --zone-b: color-mix(in srgb, var(--ink) 1.5%, var(--paper));
+  --tint: color-mix(in srgb, var(--accent) 7%, var(--card));
+  --tint-line: color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+:root[data-theme="dark"] {
+  --paper: #0b0d12;
+  --card: #161b22;
+  --ink: #e6edf3;
+  --muted: #8b949e;
+  --line: #30363d;
+  --accent: #8b84ff;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(0, 0, 0, .35);
+  --good: #56d364;
+  --good-bg: rgba(46, 160, 67, .15);
+  --good-edge: #3fb950;
+  --bad: #ff7b72;
+  --bad-bg: rgba(248, 81, 73, .15);
+  --bad-edge: #f85149;
+  --wire: #5b636e;
+  --zone-a: color-mix(in srgb, var(--accent) 8%, var(--paper));
+  --zone-a-line: color-mix(in srgb, var(--accent) 26%, var(--line));
+  --zone-b: color-mix(in srgb, var(--ink) 2%, var(--paper));
+  --tint: color-mix(in srgb, var(--accent) 10%, var(--card));
+  --tint-line: color-mix(in srgb, var(--accent) 38%, var(--line));
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  position: relative;
+  width: 1600px;
+  padding: 52px 56px 56px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 17px/1.45 "DM Sans", system-ui, sans-serif;
+  font-optical-sizing: auto;
+  font-variant-ligatures: none;
+}
+code, .mono { font-family: "Fira Code", ui-monospace, Menlo, monospace; font-variant-ligatures: none; }
+p { margin: 0; }
+
+.top {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: end;
+  gap: 40px;
+  margin-bottom: 36px;
+}
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px 6px 12px;
+  margin-bottom: 18px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  font-size: 19px;
+}
+.eyebrow b { font-weight: 700; }
+.eyebrow span { color: var(--muted); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+h1 {
+  margin: 0;
+  font-size: 52px;
+  line-height: 1.06;
+  letter-spacing: -.035em;
+  font-weight: 700;
+}
+h1 em { font-style: normal; color: var(--accent); }
+.tagline { max-width: 470px; font-size: 19px; line-height: 1.4; color: var(--muted); text-align: right; }
+.tagline b { color: var(--ink); font-weight: 600; }
+
+/* Markers: filled = proven, ring = fuzz-tested, dashed = trusted. */
+.m { display: inline-block; flex: none; width: 12px; height: 12px; border-radius: 50%; }
+.m.proven { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.m.tested { border: 2px solid var(--ink); }
+.m.trusted { border: 1.6px dashed var(--muted); }
+
+/* Stage grid: zone panels are grid items behind the cards, so cards on both
+   sides share row tracks and the bridge lands on aligned edges. */
+.stage {
+  display: grid;
+  grid-template-columns: 24px 656px 24px 1fr 24px 472px 24px;
+  grid-template-rows: 26px auto 30px auto 50px auto 50px auto 50px auto 26px;
+}
+.zone { grid-row: 1 / -1; border-radius: 18px; }
+.zone-a { grid-column: 1 / 4; background: var(--zone-a); border: 1px solid var(--zone-a-line); }
+.zone-b { grid-column: 5 / 8; background: var(--zone-b); border: 1px solid var(--line); }
+.head { grid-row: 2; position: relative; z-index: 2; }
+.head-a { grid-column: 2; }
+.head-b { grid-column: 6; }
+.head-c { grid-column: 4; text-align: center; }
+.kicker { font: 500 16px/1 "Fira Code", monospace; color: var(--muted); letter-spacing: .01em; margin-bottom: 12px; }
+.zone-title { display: flex; align-items: center; gap: 12px; font-size: 30px; line-height: 1.1; font-weight: 600; letter-spacing: -.02em; }
+.head-c .zone-title { justify-content: center; }
+
+.r1 { grid-row: 4; } .r2 { grid-row: 6; } .r3 { grid-row: 8; } .r4 { grid-row: 10; }
+.span12 { grid-row: 4 / 7; } .span34 { grid-row: 8 / 11; }
+.col-a { grid-column: 2; } .col-b { grid-column: 6; }
+
+.card {
+  position: relative;
+  z-index: 2;
+  min-width: 0;
+  padding: 20px 22px 22px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.label { font-size: 16px; font-weight: 500; color: var(--muted); }
+.path { font: 600 20px/1.35 "Fira Code", monospace; letter-spacing: -.01em; white-space: nowrap; }
+.path .dim { color: var(--muted); font-weight: 400; }
+.cap { margin-top: 6px; color: var(--muted); font-size: 18px; line-height: 1.4; }
+.cap code { font-size: 16px; color: var(--ink); }
+.tags { display: flex; gap: 8px; margin-top: 16px; flex-wrap: nowrap; }
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 16px;
+  line-height: 1.2;
+  white-space: nowrap;
+  background: var(--card);
+}
+.tag.trusted { border-style: dashed; border-color: color-mix(in srgb, var(--muted) 70%, transparent); }
+.tag code { font-size: 15px; }
+.tag .m { width: 10px; height: 10px; }
+.tag .m.proven { box-shadow: none; }
+
+.rail { display: flex; align-items: center; margin-top: 4px; }
+.rail i { flex: 1 1 0; min-width: 10px; height: 1px; background: var(--tint-line); }
+.gate {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px 6px 7px;
+  border: 1px solid var(--tint-line);
+  border-radius: 999px;
+  background: var(--tint);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.gate b {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--card);
+  font: 600 12.5px/1 "Fira Code", monospace;
+}
+
+.impl { display: flex; flex-direction: column; }
+.langs { display: grid; gap: 12px; margin-top: auto; }
+.lang {
+  display: grid;
+  grid-template-columns: 38px auto 1fr;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 16px 13px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--card);
+}
+.mono-mark {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  font: 600 14px/1 "Fira Code", monospace;
+  letter-spacing: .02em;
+}
+.lang-name { font-size: 19px; font-weight: 600; letter-spacing: -.01em; }
+.lang-fw { justify-self: end; font: 400 16px "Fira Code", monospace; color: var(--muted); white-space: nowrap; }
+
+.harness { display: flex; flex-direction: column; }
+.cx-block { margin-top: auto; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
+.cx-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+  font-size: 16px;
+  font-weight: 600;
+}
+.cx-head span { font: 400 14.5px "Fira Code", monospace; color: var(--muted); }
+.cx-rows { display: grid; gap: 6px; padding: 10px; }
+.cx {
+  display: grid;
+  grid-template-columns: 88px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  box-shadow: inset 3px 0 0 var(--wire);
+}
+.cx.good { background: var(--good-bg); box-shadow: inset 3px 0 0 var(--good-edge); }
+.cx.bad { background: var(--bad-bg); box-shadow: inset 3px 0 0 var(--bad-edge); }
+.cx-k { font-size: 16.5px; font-weight: 700; }
+.cx.good .cx-k { color: var(--good); }
+.cx.bad .cx-k { color: var(--bad); }
+.cx-v { font: 400 16.5px "Fira Code", monospace; white-space: nowrap; }
+.cx-v b { font-weight: 600; }
+.cx-who { font-size: 15px; color: var(--muted); white-space: nowrap; }
+
+.bridge-copy {
+  grid-column: 4;
+  grid-row: 4 / 7;
+  align-self: start;
+  position: relative;
+  z-index: 2;
+  padding: 2px 8px 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 17px;
+  line-height: 1.45;
+}
+.bridge-copy code { color: var(--ink); font-size: 15px; }
+.bridge-copy .rule {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 7px 12px;
+  border: 1px solid color-mix(in srgb, var(--bad-edge) 35%, var(--line));
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--ink);
+  font-size: 15.5px;
+  line-height: 1.35;
+  text-align: left;
+}
+.rule .x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bad-bg);
+  color: var(--bad);
+  font: 700 12px/1 "DM Sans", sans-serif;
+}
+
+/* Overlay: wires below cards, ports and bridge labels above them. */
+.overlay { position: absolute; inset: 0; pointer-events: none; }
+#wires { z-index: 1; }
+#ports { z-index: 3; }
+.wire-label {
+  position: absolute;
+  z-index: 3;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  font: 400 16px "Fira Code", monospace;
+  color: var(--muted);
+}
+.chan-tag {
+  position: absolute;
+  z-index: 3;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  white-space: nowrap;
+  font: 400 15.5px "Fira Code", monospace;
+}
+.chan-tag span { font: 600 12.5px "DM Sans", sans-serif; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.chan-note {
+  position: absolute;
+  z-index: 3;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 15.5px;
+}
+.chan-note b { color: var(--ink); font-weight: 600; }
+.collar {
+  position: absolute;
+  z-index: 3;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  padding: 0 14px;
+  height: 46px;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--accent);
+  font: 600 15.5px "Fira Code", monospace;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.trust {
+  position: relative;
+  z-index: 2;
+  margin-top: 28px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+.trust-head {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  padding: 20px 28px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.trust-head h2 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+.trust-head span { color: var(--muted); font-size: 18px; }
+.trust-cols { display: grid; grid-template-columns: repeat(3, 1fr); }
+.trust-col { padding: 20px 28px 24px; min-width: 0; }
+.trust-col + .trust-col { border-left: 1px solid var(--line); }
+.trust-col h3 { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
+.trust-col p { color: var(--muted); font-size: 18px; line-height: 1.45; }
+.trust-col p code { color: var(--ink); font-size: 16px; }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+.chip {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--paper);
+  font: 400 15.5px/1.3 "Fira Code", monospace;
+  white-space: nowrap;
+}
+.chip.proven { border-color: var(--tint-line); background: var(--tint); }
+.chip.trusted { border-style: dashed; border-color: color-mix(in srgb, var(--muted) 70%, transparent); background: transparent; }
+.chip.sans { font: 400 16.5px/1.3 "DM Sans", sans-serif; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <div class="eyebrow"><span class="dot"></span><b>Bluffproof</b><span>architecture</span></div>
+    <h1>What is <em>proven</em>, and what is tested</h1>
+  </div>
+  <p class="tagline">Lean's kernel checks the model. <b>Your property tests</b> hold your code to the binary compiled from it.</p>
+</header>
+
+<main class="stage">
+  <div class="zone zone-a" id="zone-a"></div>
+  <div class="zone zone-b" id="zone-b"></div>
+
+  <div class="head head-a">
+    <div class="kicker">Stages 1–4</div>
+    <div class="zone-title"><span class="m proven"></span>Proven by Lean's kernel</div>
+  </div>
+  <div class="head head-c" id="head-c">
+    <div class="kicker">Stage 5</div>
+    <div class="zone-title">Oracle Parity</div>
+  </div>
+  <div class="head head-b">
+    <div class="kicker">Rust · TypeScript · Python</div>
+    <div class="zone-title"><span class="m tested"></span>Tested by differential fuzzing</div>
+  </div>
+
+  <section class="card col-a r1" id="c-spec">
+    <div class="card-top"><span class="label">Spec</span></div>
+    <div class="path">specs/NN-name.md</div>
+    <p class="cap">Rules and wire contract, reviewed by a person</p>
+  </section>
+
+  <section class="card col-a r2" id="c-model">
+    <div class="card-top"><span class="label">Lean model</span></div>
+    <div class="path">formal/Specs/&lt;Name&gt;.lean <span class="dim">+ &lt;Name&gt;Check.lean</span></div>
+    <p class="cap">Executable pure model, its theorems and an <code>example</code> corpus</p>
+    <div class="tags">
+      <span class="tag"><span class="m proven"></span>theorems kernel-checked</span>
+      <span class="tag trusted"><span class="m trusted"></span>statements read by a person</span>
+    </div>
+  </section>
+
+  <section class="card col-a r3" id="c-gates">
+    <div class="card-top"><span class="label">Kernel gates</span><span class="label">stops at the first failure</span></div>
+    <div class="rail">
+      <span class="gate"><b>1</b>Forbidden Scan</span><i></i>
+      <span class="gate"><b>2</b>Lake Build</span><i></i>
+      <span class="gate"><b>3</b>Kernel Check</span><i></i>
+      <span class="gate"><b>4</b>Axiom Audit</span>
+    </div>
+  </section>
+
+  <section class="card col-a r4" id="c-oracle">
+    <div class="card-top"><span class="label">Compiled artifact</span></div>
+    <div class="path" id="oracle-name">bluffproof-oracle</div>
+    <p class="cap">Native binary Lake builds from the same model</p>
+    <div class="tags">
+      <span class="tag trusted"><span class="m trusted"></span>wire codec <code>Main.lean</code> + <code>OracleWire.lean</code></span>
+    </div>
+  </section>
+
+  <div class="bridge-copy" id="bridge-copy">
+    <p><code>bluffproof verify</code> sets <code>BLUFFPROOF_ORACLE_BIN</code> to a shim that checks for a non-error oracle reply.</p>
+    <div class="rule"><span class="x">&#x2715;</span><span>Exit 0 without a valid reply fails the suite</span></div>
+  </div>
+
+  <section class="card col-b span12 impl" id="c-impl">
+    <div class="card-top"><span class="label">Your implementation</span></div>
+    <p class="cap">Called in-process with every generated input</p>
+    <div class="langs">
+      <div class="lang"><span class="mono-mark">RS</span><span class="lang-name">Rust</span><span class="lang-fw">proptest</span></div>
+      <div class="lang"><span class="mono-mark">TS</span><span class="lang-name">TypeScript</span><span class="lang-fw">fast-check + vitest</span></div>
+      <div class="lang"><span class="mono-mark">PY</span><span class="lang-name">Python</span><span class="lang-fw">hypothesis + pytest</span></div>
+    </div>
+  </section>
+
+  <section class="card col-b span34 harness" id="c-harness">
+    <div class="card-top"><span class="label">Property-test harness</span></div>
+    <p class="cap">Sends each generated input to both sides, compares the outputs and shrinks any mismatch.</p>
+    <div class="cx-block">
+      <div class="cx-head">Minimal counterexample <span>after shrinking</span></div>
+      <div class="cx-rows">
+        <div class="cx"><span class="cx-k">Input</span><span class="cx-v"><b>^0.0.0</b> vs <b>0.0.1</b></span><span class="cx-who"></span></div>
+        <div class="cx good"><span class="cx-k">Expected</span><span class="cx-v">compatible: <b>false</b></span><span class="cx-who">Lean oracle</span></div>
+        <div class="cx bad"><span class="cx-k">Actual</span><span class="cx-v">compatible: <b>true</b></span><span class="cx-who">your code</span></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<section class="trust" id="trust">
+  <div class="trust-head"><h2>Trust boundary</h2><span>What a passing run establishes, and what it takes on trust</span></div>
+  <div class="trust-cols">
+    <div class="trust-col">
+      <h3><span class="m proven"></span>Proven</h3>
+      <p>Each Lean model's theorems, checked by the kernel with no axioms beyond three:</p>
+      <div class="chips"><span class="chip proven">propext</span><span class="chip proven">Classical.choice</span><span class="chip proven">Quot.sound</span></div>
+    </div>
+    <div class="trust-col">
+      <h3><span class="m tested"></span>Fuzz-tested</h3>
+      <p>Your implementation, on the inputs your generators produce and shrink, checked by your test assertions.</p>
+      <div class="chips"><span class="chip">proptest</span><span class="chip">fast-check</span><span class="chip">hypothesis</span></div>
+    </div>
+    <div class="trust-col">
+      <h3><span class="m trusted"></span>Trusted base</h3>
+      <p>Outside the proofs, and taken on trust:</p>
+      <div class="chips">
+        <span class="chip trusted"><code>Main.lean</code> + <code>OracleWire.lean</code> wire codec</span>
+        <span class="chip trusted sans">Lean compiler and runtime</span>
+        <span class="chip trusted">leanchecker</span>
+        <span class="chip trusted sans">Human review of theorem statements</span>
+        <span class="chip trusted sans">Suite assertions call your code</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<svg class="overlay" id="wires" aria-hidden="true"></svg>
+<svg class="overlay" id="ports" aria-hidden="true"></svg>
+
+<script>
+const FACES = [
+  '400 20px "DM Sans"', '500 20px "DM Sans"', '600 20px "DM Sans"', '700 20px "DM Sans"',
+  '400 20px "Fira Code"', '500 20px "Fira Code"', '600 20px "Fira Code"',
+];
+const SVG = "http://www.w3.org/2000/svg";
+// 4/3 CSS px is exactly 4 device pixels at the 3x render scale, so wires on
+// integer coordinates stay sharp.
+const STROKE = 4 / 3;
+
+function box(el) {
+  const r = el.getBoundingClientRect();
+  const o = document.body.getBoundingClientRect();
+  return { l: r.left - o.left, r: r.right - o.left, t: r.top - o.top, b: r.bottom - o.top,
+           x: (r.left + r.right) / 2 - o.left, y: (r.top + r.bottom) / 2 - o.top };
+}
+
+function el(parent, name, attrs) {
+  const node = document.createElementNS(SVG, name);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  parent.appendChild(node);
+  return node;
+}
+
+function line(svg, d, color, extra = {}) {
+  return el(svg, "path", { d, fill: "none", stroke: color, "stroke-width": STROKE,
+                           "stroke-linecap": "round", "stroke-linejoin": "round", ...extra });
+}
+
+// Open chevron with its tip at (x, y), pointing along (dx, dy).
+function head(svg, x, y, dx, dy, color) {
+  const s = 7, w = 5.5;
+  const bx = x - dx * s, by = y - dy * s;
+  line(svg, `M${bx - dy * w},${by + dx * w} L${x},${y} L${bx + dy * w},${by - dx * w}`, color);
+}
+
+function label(text, x, y) {
+  const node = document.createElement("div");
+  node.className = "wire-label";
+  node.textContent = text;
+  node.style.left = x + "px";
+  node.style.top = y + "px";
+  document.body.appendChild(node);
+  return node;
+}
+
+function draw() {
+  const wires = document.getElementById("wires");
+  const ports = document.getElementById("ports");
+  const css = getComputedStyle(document.documentElement);
+  const wire = css.getPropertyValue("--wire").trim();
+  const accent = css.getPropertyValue("--accent").trim();
+  const card = css.getPropertyValue("--card").trim();
+  const H = Math.ceil(document.body.getBoundingClientRect().height);
+  for (const svg of [wires, ports]) {
+    svg.setAttribute("width", 1600);
+    svg.setAttribute("height", H);
+    svg.setAttribute("viewBox", `0 0 1600 ${H}`);
+  }
+
+  const down = (a, b, text) => {
+    const A = box(document.getElementById(a)), B = box(document.getElementById(b));
+    const x = Math.round(A.l + 64);
+    const y1 = Math.round(A.b), y2 = Math.round(B.t) - 1;
+    line(wires, `M${x},${y1} L${x},${y2}`, wire);
+    head(wires, x, y2, 0, 1, wire);
+    if (text) label(text, x + 16, (y1 + y2) / 2).style.transform = "translate(0, -50%)";
+  };
+  down("c-spec", "c-model", "modeled in Lean 4");
+  down("c-model", "c-gates", "bluffproof verify");
+  down("c-gates", "c-oracle", "lake build --wfail");
+
+  const impl = box(document.getElementById("c-impl"));
+  const harness = box(document.getElementById("c-harness"));
+  const ix = Math.round(impl.l + 64);
+  const iy1 = Math.round(impl.b) + 1, iy2 = Math.round(harness.t) - 1;
+  line(wires, `M${ix},${iy1} L${ix},${iy2}`, wire);
+  head(wires, ix, iy1, 0, -1, wire);
+  head(wires, ix, iy2, 0, 1, wire);
+  label("in-process call", ix + 16, (iy1 + iy2) / 2).style.transform = "translate(0, -50%)";
+
+  const oracle = box(document.getElementById("c-oracle"));
+  const name = box(document.getElementById("oracle-name"));
+  const Y = Math.round(name.y);
+  const xo = Math.round(oracle.r), xh = Math.round(harness.l);
+  const gap = 9;
+  line(wires, `M${xh},${Y - gap} L${xo + 7},${Y - gap}`, accent);
+  head(wires, xo + 7, Y - gap, -1, 0, accent);
+  line(wires, `M${xo},${Y + gap} L${xh - 7},${Y + gap}`, accent);
+  head(wires, xh - 7, Y + gap, 1, 0, accent);
+  for (const x of [xo, xh]) {
+    el(ports, "rect", { x: x - 4, y: Y - 18, width: 8, height: 36, rx: 4,
+                        fill: card, stroke: accent, "stroke-width": STROKE });
+  }
+
+  const zoneA = box(document.getElementById("zone-a"));
+  const zoneB = box(document.getElementById("zone-b"));
+  const cx = Math.round((zoneA.r + zoneB.l) / 2);
+
+  const collar = document.createElement("div");
+  collar.className = "collar";
+  collar.textContent = "shim";
+  collar.style.left = cx + "px";
+  collar.style.top = Y + "px";
+  document.body.appendChild(collar);
+
+  const tag = (kind, text, y, above) => {
+    const node = document.createElement("div");
+    node.className = "chan-tag";
+    node.innerHTML = `<span>${kind}</span>${text}`;
+    node.style.left = cx + "px";
+    node.style.top = y + "px";
+    document.body.appendChild(node);
+    if (above) node.style.transform = "translate(-50%, -100%)";
+    return node;
+  };
+  const req = tag("stdin", '{"spec","input"}', Y - 38, true);
+  const rep = tag("stdout", "verdict JSON", Y + 38, false);
+  const note = document.createElement("div");
+  note.className = "chan-note";
+  note.innerHTML = "<b>NDJSON</b> · one line per case";
+  note.style.left = cx + "px";
+  note.style.top = Math.round(box(rep).b + 10) + "px";
+  document.body.appendChild(note);
+
+  const copy = box(document.getElementById("bridge-copy"));
+  const reqBox = box(req);
+  const ly1 = Math.round(copy.b) + 14, ly2 = Math.round(reqBox.t) - 1;
+  line(wires, `M${cx},${ly1} L${cx},${ly2}`, accent, { "stroke-dasharray": "2 6", opacity: 0.7 });
+  el(wires, "circle", { cx, cy: ly1, r: 3, fill: accent, opacity: 0.7 });
+
+  return check({ Y, harness, zoneA, zoneB, labels: [req, rep, collar, note], copy });
+}
+
+function check({ Y, harness, zoneA, zoneB, labels, copy }) {
+  const problems = [];
+  if (Y < harness.t + 24 || Y > harness.b - 24) problems.push("channel misses the harness card");
+  for (const node of labels) {
+    const b = box(node);
+    if (b.l < zoneA.r + 6 || b.r > zoneB.l - 6) problems.push(`bridge label crosses a zone: ${node.textContent}`);
+  }
+  if (copy.l < zoneA.r || copy.r > zoneB.l) problems.push("stage 5 copy crosses a zone");
+  const trust = box(document.getElementById("trust"));
+  for (const node of document.querySelectorAll(".wire-label, .chan-tag, .chan-note, .collar")) {
+    if (box(node).b > trust.t - 8) problems.push(`overlay reaches the trust strip: ${node.textContent}`);
+  }
+  for (const node of document.querySelectorAll(".card, .rail, .gate, .tag, .lang, .cx, .chip, .trust-col, .path")) {
+    if (node.scrollWidth > node.clientWidth + 1) problems.push(`overflow: ${node.className} ${node.textContent.trim().slice(0, 30)}`);
+  }
+  const rail = document.querySelector(".rail");
+  for (const gap of rail.querySelectorAll("i")) {
+    if (gap.getBoundingClientRect().width < 10) problems.push("gate rail is too tight");
+  }
+  return problems;
+}
+
+Promise.all(FACES.map((face) => document.fonts.load(face)))
+  // requestAnimationFrame does not fire reliably under headless --dump-dom.
+  .then(() => new Promise((resolve) => setTimeout(resolve, 50)))
+  .then(() => {
+    const problems = draw();
+    document.body.dataset.problems = problems.join("; ").replace(/\s+/g, " ");
+    document.body.dataset.height = Math.ceil(document.body.getBoundingClientRect().height);
+    document.body.dataset.ready = FACES.every((face) => document.fonts.check(face)) ? "1" : "0";
+  })
+  .catch((error) => { document.body.dataset.problems = String(error); });
+</script>
+</body>
+</html>

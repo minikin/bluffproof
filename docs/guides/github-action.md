@@ -63,7 +63,9 @@ before the Bluffproof step:
       - uses: minikin/bluffproof@v1
 ```
 
-`verify` puts `.venv/bin` from the project root on `PATH` itself.
+`verify` puts `.venv/bin` from the project root on `PATH` itself. The
+[TypeScript](typescript.md#continuous-integration) and
+[Python](python.md#continuous-integration) guides show the setup steps for npm, uv and pip.
 
 ## Inputs
 

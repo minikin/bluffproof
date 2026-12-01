@@ -29,7 +29,7 @@ jobs:
           ref: main
           fetch-depth: 20
           persist-credentials: false
-      - name: Render CI and corpus badges
+      - name: Render status badges
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -48,7 +48,14 @@ jobs:
             failure|timed_out|action_required|startup_failure) ci=failing ;;
             *) ci=${conclusion:-unknown} ;;
           esac
-          python3 scripts/badges/render.py docs/assets/badges --ci "$ci"
+          # Before the first publish crates.io has no record, and render.py reads Cargo.toml instead.
+          ver=$(curl -fsSL --max-time 10 -H "User-Agent: bluffproof-badges (https://github.com/minikin/bluffproof)" \
+            https://crates.io/api/v1/crates/bluffproof | jq -r '.crate.max_stable_version // empty' 2>/dev/null || true)
+          version_args=()
+          if [[ -n "$ver" ]]; then
+            version_args=(--version "v$ver")
+          fi
+          python3 scripts/badges/render.py docs/assets/badges --ci "$ci" "${version_args[@]}"
       - name: Commit changed badges
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,7 +75,7 @@ jobs:
               "variables": {"input": {
                   "branch": {"repositoryNameWithOwner": os.environ["GITHUB_REPOSITORY"], "branchName": "main"},
                   "expectedHeadOid": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                  "message": {"headline": "chore: update verification badges"},
+                  "message": {"headline": "chore: update status badges"},
                   "fileChanges": {"additions": additions},
               }},
           }))

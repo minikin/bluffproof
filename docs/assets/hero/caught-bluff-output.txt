@@ -7,17 +7,17 @@ $ cargo test --lib
 
 running 10 tests
 test tests::caret_1_2_3_accepts_minor_and_patch_bumps ... ok
-test tests::ordering_compares_requirement_against_candidate ... ok
-test tests::caret_1_2_3_rejects_next_major_and_older_versions ... ok
 test tests::caret_0_2_3_pins_the_minor ... ok
+test tests::caret_1_2_3_rejects_next_major_and_older_versions ... ok
+test tests::ordering_compares_requirement_against_candidate ... ok
 test tests::caret_0_0_3_accepts_itself_and_rejects_a_minor_bump ... ok
-test tests::rejects_components_above_max_safe_int ... ok
 test tests::wire_json_rejects_unknown_fields ... ok
+test tests::rejects_components_above_max_safe_int ... ok
 test tests::wire_json_round_trips_a_verdict ... ok
 test tests::every_version_matches_its_own_caret ... ok
 test tests::a_different_major_never_matches ... ok
 
-test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
 $ BLUFFPROOF_ORACLE_BIN=examples/rust-semver/formal/.lake/build/bin/bluffproof-oracle \
     cargo test --test oracle_parity
@@ -56,7 +56,7 @@ minimal failing input: query = CaretQuery {
         patch: 1,
     },
 }
-	successes: 60
+	successes: 70
 	local rejects: 0
 	global rejects: 0
 
@@ -64,7 +64,7 @@ failures:
     deterministic_caret_cases_match_oracle
     rust_matches_lean_oracle_over_1000_cases
 
-test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
 
 error: test failed, to rerun pass `--test oracle_parity`
 
@@ -72,8 +72,8 @@ $ bluffproof verify --require-suites
 bluffproof verify FAILED: 1/1 specs, 4 theorems, 3 examples (leanprover/lean4:v4.36.0)
 Failed stage: Oracle Parity
   Proofs: passed | Corpus: passed | Parity: failed
-  [FAIL] Rust (855ms): cargo test --locked --workspace
-  Duration: 2.4s
+  [FAIL] Rust (901ms): cargo test --locked --workspace
+  Duration: 7.3s
 
 Counterexample (Rust suite)
   Input: CaretQuery { requirement: SemverTriple { major: 0, minor: 0, patch: 3 }, candidate: SemverTriple { major: 0, minor: 0, patch: 4 } }
@@ -82,18 +82,18 @@ Counterexample (Rust suite)
 
 Rust suite details:
 running 10 tests
+test tests::caret_1_2_3_rejects_next_major_and_older_versions ... ok
+test tests::caret_0_2_3_pins_the_minor ... ok
+test tests::caret_1_2_3_accepts_minor_and_patch_bumps ... ok
 test tests::caret_0_0_3_accepts_itself_and_rejects_a_minor_bump ... ok
 test tests::ordering_compares_requirement_against_candidate ... ok
-test tests::caret_1_2_3_rejects_next_major_and_older_versions ... ok
-test tests::caret_1_2_3_accepts_minor_and_patch_bumps ... ok
-test tests::caret_0_2_3_pins_the_minor ... ok
 test tests::rejects_components_above_max_safe_int ... ok
 test tests::wire_json_rejects_unknown_fields ... ok
 test tests::wire_json_round_trips_a_verdict ... ok
 test tests::every_version_matches_its_own_caret ... ok
 test tests::a_different_major_never_matches ... ok
 
-test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
 running 4 tests
 test oracle_rejects_malformed_wire_payloads ... ok
@@ -128,7 +128,7 @@ minimal failing input: query = CaretQuery {
         patch: 1,
     },
 }
-	successes: 215
+	successes: 10
 	local rejects: 0
 	global rejects: 0
 
@@ -136,7 +136,7 @@ failures:
     deterministic_caret_cases_match_oracle
     rust_matches_lean_oracle_over_1000_cases
 
-test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
 
      Running unittests src/lib.rs
      Running tests/oracle_parity.rs

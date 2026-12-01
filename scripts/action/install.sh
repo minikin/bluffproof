@@ -70,8 +70,7 @@ if [[ -n "$target" && "$source_install" == false ]]; then
     case "$status" in
         200)
             curl "${curl_args[@]}" --fail -o SHA256SUMS "$url/SHA256SUMS"
-            expected=$(awk -v file="$archive" '$2 == file { print $1 }' SHA256SUMS)
-            [[ $expected =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Missing or ambiguous checksum for $archive" >&2; exit 1; }
+            expected=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) || { echo "Missing or ambiguous checksum for $archive" >&2; exit 1; }
             if command -v sha256sum >/dev/null; then
                 printf '%s  %s\n' "$expected" "$archive" | sha256sum -c - >&2
             else

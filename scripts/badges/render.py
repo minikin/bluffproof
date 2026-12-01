@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Renders the README badges as glass pill SVGs.
 
-    render.py [OUT_DIR] [--ci STATUS] [--specs N] [--theorems N] [--license SPDX]
+    render.py [OUT_DIR] [--ci STATUS] [--version VERSION] [--languages TEXT] [--license SPDX]
 
-Writes ci.svg, specs.svg, theorems.svg and license.svg into OUT_DIR
+Writes ci.svg, crates.svg, languages.svg and license.svg into OUT_DIR
 (docs/assets/badges by default). --ci defaults to "passing" and is green for
-"passing", red for "failing" and orange for anything else. Without --specs
-and --theorems the counts come from formal/: one spec per Specs/*Check.lean
-module and one theorem per `#print axioms` line in those modules, the same
-numbers `bluffproof verify` reports. Without --license the SPDX id comes from
-the root Cargo.toml, then from the first line of LICENSE. Each SVG follows
+"passing", red for "failing" and orange for anything else. Without --version
+the version comes from crates/bluffproof/Cargo.toml, then from the root
+Cargo.toml, and is shown with a leading "v". The Badges workflow passes the
+version crates.io reports once the crate is published. --languages defaults
+to the three harness languages. Without --license the SPDX id comes from the
+root Cargo.toml, then from the first line of LICENSE. Each SVG follows
 prefers-color-scheme, so one file serves GitHub's light and dark themes.
 Ported from minikin/cargo-crap's scripts/badges/render.py.
 """
@@ -34,7 +35,7 @@ REGULAR = {
     "Q": 771, "R": 653, "S": 637, "T": 634, "U": 737, "V": 674, "W": 968,
     "X": 679, "Y": 655, "Z": 662, "0": 630, "1": 464, "2": 604, "3": 627,
     "4": 644, "5": 618, "6": 637, "7": 569, "8": 639, "9": 637, ".": 297,
-    "%": 925, "-": 472, " ": 281, ",": 297,
+    "%": 925, "-": 472, " ": 281, ",": 297, "·": 297, "/": 380,
 }
 SEMIBOLD = {
     "a": 577, "b": 639, "c": 578, "d": 639, "e": 591, "f": 393, "g": 633,
@@ -46,7 +47,7 @@ SEMIBOLD = {
     "Q": 781, "R": 681, "S": 663, "T": 651, "U": 752, "V": 706, "W": 996,
     "X": 712, "Y": 690, "Z": 671, "0": 667, "1": 496, "2": 630, "3": 655,
     "4": 672, "5": 648, "6": 668, "7": 593, "8": 675, "9": 668, ".": 331,
-    "%": 999, "-": 480, " ": 266, ",": 331,
+    "%": 999, "-": 480, " ": 266, ",": 331, "·": 331, "/": 410,
 }
 FONT_SIZE = 11.5
 FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,Helvetica,Arial,sans-serif"
@@ -80,7 +81,8 @@ TEAL = "#40c8e0"
 
 # Any other status (unknown, cancelled) is not a verdict, so it stays orange.
 CI_COLORS = {"passing": GREEN, "failing": RED}
-
+LANGUAGES = "Rust · TS · Python"
+MANIFESTS = (ROOT / "crates" / "bluffproof" / "Cargo.toml", ROOT / "Cargo.toml")
 
 
 def text_width(text, bold=False):
@@ -136,19 +138,17 @@ def badge(label, value, color):
     )
 
 
-def check_modules(root):
-    return sorted(root.glob("formal/Specs/*Check.lean"))
+def detect_version(manifests=MANIFESTS):
+    for manifest in manifests:
+        if manifest.exists():
+            found = re.search(r'^version\s*=\s*"([^"]+)"', manifest.read_text(), re.M)
+            if found:
+                return found.group(1)
+    raise SystemExit("no version: pass --version or add a version to Cargo.toml")
 
 
-def count_specs(root):
-    return len(check_modules(root))
-
-
-def count_theorems(root):
-    return sum(
-        len(re.findall(r"^#print axioms\b", module.read_text(), re.M))
-        for module in check_modules(root)
-    )
+def version_label(version):
+    return "v" + version.strip().removeprefix("v")
 
 
 def detect_license(root):
@@ -165,15 +165,12 @@ def detect_license(root):
 
 
 def badges(args):
-    specs = args.specs if args.specs is not None else count_specs(ROOT)
-    theorems = args.theorems if args.theorems is not None else count_theorems(ROOT)
+    version = version_label(args.version or detect_version())
     license_id = args.license or detect_license(ROOT)
-    specs_label = f"{specs} verified" if args.ci == "passing" else f"{specs} in tree"
-    theorems_label = f"{theorems} proved" if args.ci == "passing" else f"{theorems} in tree"
     return {
         "ci": badge("CI", args.ci, CI_COLORS.get(args.ci, ORANGE)),
-        "specs": badge("specs", specs_label, BLUE),
-        "theorems": badge("theorems", theorems_label, TEAL),
+        "crates": badge("crates.io", version, BLUE),
+        "languages": badge("languages", args.languages or LANGUAGES, TEAL),
         "license": badge("license", license_id, PURPLE),
     }
 
@@ -182,13 +179,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out", nargs="?", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--ci", default="passing")
-    parser.add_argument("--specs", type=int)
-    parser.add_argument("--theorems", type=int)
+    parser.add_argument("--version")
+    parser.add_argument("--languages")
     parser.add_argument("--license")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for name, svg in badges(args).items():
-        (args.out / f"{name}.svg").write_text(svg)
+        (args.out / f"{name}.svg").write_text(svg, encoding="utf-8")
 
 
 if __name__ == "__main__":

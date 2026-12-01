@@ -7,6 +7,9 @@
 
 # Guides
 
+- [TypeScript](guides/typescript.md)
+- [Python](guides/python.md)
+- [Rust](guides/rust.md)
 - [Writing a spec](guides/writing-a-spec.md)
 - [GitHub Action](guides/github-action.md)
 

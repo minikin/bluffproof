@@ -10,16 +10,7 @@ compiles the same model into `bluffproof-oracle`, and your property tests compar
 implementation against that binary on generated inputs. A test that agrees with itself no
 longer counts: the expected value comes from a definition with proofs attached.
 
-```text
- specs/NN-name.md          formal/Specs/Name.lean          your code
- (rules, wire contract) -> (model, theorems, examples)     (any language)
-                                    |                           |
-                       lake build --wfail                       |
-                                    v                           v
-                   formal/.lake/build/bin/bluffproof-oracle <-> property tests
-                         (NDJSON over stdin and stdout)    (proptest, fast-check,
-                                                            hypothesis, rapid)
-```
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/architecture-dark.webp"><img src="../assets/architecture-light.webp" alt="Architecture of Bluffproof: human-reviewed Markdown specs and Lean 4 models pass four kernel-checked proof gates to compile bluffproof-oracle, which communicates via newline-delimited JSON and the BLUFFPROOF_ORACLE_BIN shim with differential property tests in Rust, TypeScript and Python, leaving the trust boundary explicit."></picture></p>
 
 ## The five stages
 
@@ -97,13 +88,21 @@ stage fails when:
 `verify` resolves the oracle binary from `BLUFFPROOF_ORACLE_BIN`, then `LEAN_ORACLE_BIN`,
 then `formal/.lake/build/bin/bluffproof-oracle`. It then runs each test suite with
 `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` pointing at a small shell shim in a temporary
-directory. The shim appends a line to a hit file and `exec`s the real oracle.
+directory. The shim records each invocation and tees stdout so `verify` sees whether the
+real oracle returned at least one non-error JSON reply.
 
-A suite passes only when it exits 0 and the hit file is not empty. A suite of ordinary unit
-tests that never starts the oracle fails with:
+A suite passes only when it exits 0, invoked the shim and received at least one non-error
+JSON reply. Ordinary unit tests that never start the oracle fail with:
 
 ```text
 test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN; ordinary unit tests do not establish Oracle Parity
+```
+
+Runs that launch the oracle without receiving a non-error JSON reply (for example, an
+idle child or wire-rejection tests on their own) fail with:
+
+```text
+test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wire-rejection checks or idle oracle processes do not establish Oracle Parity
 ```
 
 Every suite that runs is held to this rule. `--require-suites` controls a different case:
@@ -142,7 +141,12 @@ oracle value lands there:
 |---|---|---|
 | Rust | `assert_eq!(oracle, implementation)` | `left:` becomes `-`, `right:` becomes `+` |
 | vitest | `expect(implementation).toStrictEqual(oracle)` | vitest prints the oracle under `- Expected` and the implementation under `+ Received` |
+| Any | A failure message whose lines start with `counterexample input:`, `expected:` and `actual:` | The first line becomes the witness, the other two become `-` and `+` |
 | Any | Print a one-line JSON object with `expected` and `actual` keys | Each key becomes one diff line |
+
+The [Python](../guides/python.md) and [Rust](../guides/rust.md) guides use the
+`counterexample input:` form. The [TypeScript](../guides/typescript.md) guide uses the vitest
+form and starts the assertion message with `counterexample input:`.
 
 A JSON line is the most portable form. The report reads the first key it finds from
 `expected`, `oracle`, `want` for the expected side and from `actual`, `received`, `got`,
@@ -176,6 +180,7 @@ inputs your generators produce and the fixtures you replay. Coverage depends on 
 generators.
 
 `formal/Main.lean` and `formal/Specs/OracleWire.lean` carry no theorems. The JSON decoding
-and dispatch in them, Lean's compiler and runtime, and the `leanchecker` binary are part of
-the trusted base. So is the spec itself: a theorem proves what it states, and a person has
-to read the statement to know it states the right thing.
+and dispatch in them, Lean's compiler and runtime, the `leanchecker` binary, and the test
+assertions calling your code and comparing replies are part of the trusted base. So is
+the spec itself: a theorem proves what it states, and a person has to read the statement
+to know it states the right thing.

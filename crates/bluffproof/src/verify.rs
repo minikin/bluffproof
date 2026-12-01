@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -205,15 +205,10 @@ fn detect_suites(repo_root: &Path) -> Vec<Suite> {
             "TypeScript",
             &["./node_modules/.bin/vitest", "run"],
         ),
-        ("go.mod", "Go", &["go", "test", "-v", "./..."]),
         ("pyproject.toml", "Python", &["pytest"]),
     ] {
         if repo_root.join(manifest).is_file() {
-            let mut suite = Suite::new(name, repo_root, argv);
-            if name == "Go" {
-                suite.env.insert("RAPID_CHECKS".into(), "1000".into());
-            }
-            suites.push(suite);
+            suites.push(Suite::new(name, repo_root, argv));
         }
     }
     suites
@@ -253,7 +248,6 @@ pub(crate) fn find_init_root(start: &Path) -> PathBuf {
         "Cargo.toml",
         "package.json",
         "pyproject.toml",
-        "go.mod",
     ];
     if manifests.iter().any(|name| start.join(name).is_file()) || start.join(".git").exists() {
         return start.to_path_buf();
@@ -701,12 +695,11 @@ def main : IO Unit := do
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitLanguage {
     Rust,
     TypeScript,
     Python,
-    Go,
 }
 
 impl std::str::FromStr for InitLanguage {
@@ -717,9 +710,8 @@ impl std::str::FromStr for InitLanguage {
             "rust" => Ok(Self::Rust),
             "ts" => Ok(Self::TypeScript),
             "python" => Ok(Self::Python),
-            "go" => Ok(Self::Go),
             _ => Err(format!(
-                "unknown --lang {lang:?}; expected rust, ts, python, or go"
+                "unknown --lang {lang:?}; expected rust, ts, or python"
             )),
         }
     }
@@ -811,53 +803,7 @@ def test_matches_lean_oracle():
     for expected, value in zip(responses, values):
         actual = evaluate(value)
         assert expected == actual, _mismatch(value, expected, actual)
-"#;
-
-const GO_PARITY_TEMPLATE: &str = r#"package @package@
-
-import (
-    "bytes"
-    "encoding/json"
-    "fmt"
-    "os"
-    "os/exec"
-    "testing"
-)
-
-func evaluate@name@(value uint64) uint64 {
-    return value
-}
-
-func TestOracleParity@name@(t *testing.T) {
-    binary := os.Getenv("BLUFFPROOF_ORACLE_BIN")
-    if binary == "" {
-        t.Skip("run bluffproof verify to supply the Lean oracle")
-    }
-    values := []uint64{0, 3, 9007199254740991}
-    var requests bytes.Buffer
-    for _, value := range values {
-        fmt.Fprintf(&requests, `{"spec":"@slug@","input":{"value":%d}}`+"\n", value)
-    }
-    oracle := exec.Command(binary)
-    oracle.Stdin = &requests
-    out, err := oracle.Output()
-    if err != nil {
-        t.Fatal(err)
-    }
-    responses := json.NewDecoder(bytes.NewReader(out))
-    for _, value := range values {
-        var expected struct { Result *uint64 `json:"result"` }
-        if err := responses.Decode(&expected); err != nil {
-            t.Fatal(err)
-        }
-        if expected.Result == nil {
-            t.Fatalf("oracle response has no result for input: %d", value)
-        }
-        if actual := evaluate@name@(value); *expected.Result != actual {
-            t.Fatalf("counterexample input: %d\nexpected: %d\nactual: %d", value, *expected.Result, actual)
-        }
-    }
-}
+        assert type(actual.get("result")) is int, _mismatch(value, expected, actual)
 "#;
 
 fn scaffold_parity(repo_root: &Path, slug: &str, language: InitLanguage) -> (PathBuf, String) {
@@ -872,34 +818,8 @@ fn scaffold_parity(repo_root: &Path, slug: &str, language: InitLanguage) -> (Pat
             format!("tests/test_{snake}_oracle.py"),
             PYTHON_PARITY_TEMPLATE,
         ),
-        InitLanguage::Go => (format!("{snake}_oracle_test.go"), GO_PARITY_TEMPLATE),
     };
-    let mut source = template.replace("@slug@", slug);
-    if matches!(language, InitLanguage::Go) {
-        source = source
-            .replace("@package@", &go_package(repo_root))
-            .replace("@name@", &to_pascal_case(strip_numeric_prefix(slug)));
-    }
-    (repo_root.join(path), source)
-}
-
-fn go_package(repo_root: &Path) -> String {
-    fs::read_dir(repo_root)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
-        .filter_map(|path| fs::read_to_string(path).ok())
-        .find_map(|source| {
-            source.lines().find_map(|line| {
-                let mut fields = line.split_whitespace();
-                (fields.next()? == "package")
-                    .then(|| fields.next().map(str::to_owned))
-                    .flatten()
-            })
-        })
-        .unwrap_or_else(|| "main".into())
+    (repo_root.join(path), template.replace("@slug@", slug))
 }
 
 pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> i32 {
@@ -1115,12 +1035,18 @@ fn run_parity(
     elan_home: Option<&Path>,
     report: &mut VerifyReport,
 ) -> i32 {
-    if plan.require_suites && plan.suites.is_empty() {
-        report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(
-            "no differential test suites were selected (--require-suites or require_suites)".into(),
-        );
-        return 1;
+    if plan.suites.is_empty() {
+        if plan.require_suites {
+            report.oracle_parity = GateStatus::Failed;
+            report.failure_excerpt = Some(
+                "no differential test suites were selected (--require-suites or require_suites)"
+                    .into(),
+            );
+            return 1;
+        }
+        report.oracle_parity = GateStatus::Pending;
+        report.passed = true;
+        return 0;
     }
 
     let oracle_bin = match resolve_oracle_binary(repo_root) {
@@ -1138,9 +1064,7 @@ fn run_parity(
     );
 
     let all_suites_ok = report.suites.iter().all(|s| s.passed);
-    report.oracle_parity = if report.suites.is_empty() {
-        GateStatus::Pending
-    } else if all_suites_ok {
+    report.oracle_parity = if all_suites_ok {
         GateStatus::Passed
     } else {
         GateStatus::Failed
@@ -1539,11 +1463,20 @@ fn resolve_oracle_binary(repo_root: &Path) -> Result<PathBuf, String> {
 }
 
 fn create_oracle_shim(guard: &TempDirGuard) -> Result<(PathBuf, PathBuf), String> {
-    let hits_path = guard.path().join("oracle.hits");
-    fs::write(&hits_path, b"")
-        .map_err(|err| format!("failed creating {}: {err}", hits_path.display()))?;
+    let replies_dir = guard.path().join("replies");
+    fs::create_dir_all(&replies_dir)
+        .map_err(|err| format!("failed creating {}: {err}", replies_dir.display()))?;
     let shim_path = guard.path().join("bluffproof-oracle");
-    let script = "#!/bin/sh\nprintf '1\\n' >> \"$__BLUFFPROOF_ORACLE_HITS\"\nexec \"$__BLUFFPROOF_REAL_ORACLE\" \"$@\"\n";
+    // Resolve POSIX utilities even when the suite overrides PATH, and `exec` the
+    // oracle so harness signals (SIGTERM/SIGKILL) hit its PID directly.
+    let script = "\
+#!/bin/sh
+reply_file=$(PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" mktemp \"$__BLUFFPROOF_ORACLE_REPLIES/reply.XXXXXX\") || exit 1
+fifo=\"${reply_file}.fifo\"
+PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" mkfifo \"$fifo\" || exit 1
+PATH=\"/usr/bin:/bin${PATH:+:$PATH}\" tee \"$reply_file\" < \"$fifo\" &
+exec \"$__BLUFFPROOF_REAL_ORACLE\" \"$@\" > \"$fifo\"
+";
     fs::write(&shim_path, script)
         .map_err(|err| format!("failed writing {}: {err}", shim_path.display()))?;
     #[cfg(unix)]
@@ -1555,7 +1488,41 @@ fn create_oracle_shim(guard: &TempDirGuard) -> Result<(PathBuf, PathBuf), String
         fs::set_permissions(&shim_path, perms)
             .map_err(|err| format!("failed chmod {}: {err}", shim_path.display()))?;
     }
-    Ok((shim_path, hits_path))
+    Ok((shim_path, replies_dir))
+}
+
+fn dir_has_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
+}
+
+fn dir_has_non_error_reply(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+                && !value.is_null()
+                && value.as_object().is_none_or(|map| {
+                    !(map.len() == 1 && map.get("error").is_some_and(serde_json::Value::is_string))
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn run_suite_cmd(
@@ -1589,7 +1556,7 @@ fn run_suite_cmd(
             };
         }
     };
-    let (shim_bin, hits_path) = match create_oracle_shim(&shim_dir) {
+    let (shim_bin, replies_dir) = match create_oracle_shim(&shim_dir) {
         Ok(pair) => pair,
         Err(err) => {
             return SuiteReportEntry {
@@ -1610,7 +1577,7 @@ fn run_suite_cmd(
         .env("BLUFFPROOF_ORACLE_BIN", &shim_bin)
         .env("LEAN_ORACLE_BIN", &shim_bin)
         .env("__BLUFFPROOF_REAL_ORACLE", oracle_bin)
-        .env("__BLUFFPROOF_ORACLE_HITS", &hits_path);
+        .env("__BLUFFPROOF_ORACLE_REPLIES", &replies_dir);
     if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
         cmd.env("ELAN_HOME", eh);
     }
@@ -1619,47 +1586,7 @@ fn run_suite_cmd(
     }
 
     match cmd.output() {
-        Ok(out) => {
-            let duration_ms = elapsed_ms(start);
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let oracle_invoked = fs::metadata(&hits_path).is_ok_and(|meta| meta.len() > 0);
-            if out.status.success() && oracle_invoked {
-                SuiteReportEntry {
-                    language: suite.name.clone(),
-                    command: command_str,
-                    passed: true,
-                    duration_ms,
-                    detail: String::new(),
-                }
-            } else if out.status.success() {
-                let mut detail = String::from(
-                    "test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN; ordinary unit tests do not establish Oracle Parity",
-                );
-                if !combined.trim().is_empty() {
-                    detail.push_str("\n\n");
-                    detail.push_str(combined.trim_end());
-                }
-                SuiteReportEntry {
-                    language: suite.name.clone(),
-                    command: command_str,
-                    passed: false,
-                    duration_ms,
-                    detail,
-                }
-            } else {
-                SuiteReportEntry {
-                    language: suite.name.clone(),
-                    command: command_str,
-                    passed: false,
-                    duration_ms,
-                    detail: combined,
-                }
-            }
-        }
+        Ok(out) => suite_outcome(suite, command_str, &out, elapsed_ms(start), &replies_dir),
         Err(err) => SuiteReportEntry {
             language: suite.name.clone(),
             command: command_str,
@@ -1667,6 +1594,61 @@ fn run_suite_cmd(
             duration_ms: elapsed_ms(start),
             detail: format!("failed spawning {}: {err}", suite.program().display()),
         },
+    }
+}
+
+fn suite_outcome(
+    suite: &Suite,
+    command_str: String,
+    out: &std::process::Output,
+    duration_ms: u64,
+    replies_dir: &Path,
+) -> SuiteReportEntry {
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (passed, detail) = if out.status.success() {
+        let oracle_invoked = dir_has_files(replies_dir);
+        let mut valid_reply = oracle_invoked && dir_has_non_error_reply(replies_dir);
+        // tee runs in the background after exec and can flush its reply file just after the runner exits.
+        if oracle_invoked && !valid_reply {
+            for _ in 0..5 {
+                thread::sleep(Duration::from_millis(10));
+                if dir_has_non_error_reply(replies_dir) {
+                    valid_reply = true;
+                    break;
+                }
+            }
+        }
+        if oracle_invoked && valid_reply {
+            (true, String::new())
+        } else {
+            let mut detail = if oracle_invoked {
+                String::from(
+                    "test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wire-rejection checks or idle oracle processes do not establish Oracle Parity",
+                )
+            } else {
+                String::from(
+                    "test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN; ordinary unit tests do not establish Oracle Parity",
+                )
+            };
+            if !combined.trim().is_empty() {
+                detail.push_str("\n\n");
+                detail.push_str(combined.trim_end());
+            }
+            (false, detail)
+        }
+    } else {
+        (false, combined)
+    };
+    SuiteReportEntry {
+        language: suite.name.clone(),
+        command: command_str,
+        passed,
+        duration_ms,
+        detail,
     }
 }
 
@@ -1684,6 +1666,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("formal/.lake/build/bin")).expect("create test bin dir");
         dir
+    }
+
+    #[test]
+    fn detect_suites_ignores_go_and_detects_supported_manifests() {
+        let root = tempfile::tempdir().expect("create test repo");
+        fs::write(root.path().join("go.mod"), "module example.test/parity\n")
+            .expect("write go.mod");
+        assert!(detect_suites(root.path()).is_empty());
+
+        for manifest in ["Cargo.toml", "package.json", "pyproject.toml"] {
+            fs::write(root.path().join(manifest), "").expect("write test manifest");
+        }
+        let suites = detect_suites(root.path());
+        let names: Vec<_> = suites.iter().map(|suite| suite.name.as_str()).collect();
+        assert_eq!(names, ["Rust", "TypeScript", "Python"]);
+    }
+
+    #[test]
+    fn init_language_rejects_go() {
+        let error = "go".parse::<InitLanguage>().unwrap_err();
+        assert!(error.contains("expected rust, ts, or python"), "{error}");
     }
 
     #[test]
@@ -1865,17 +1868,28 @@ command = ["broken"]
         );
     }
 
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, body).expect("write test script");
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
     #[test]
     fn suite_runner_rejects_passing_ordinary_tests_that_skip_the_oracle() {
         let root = temp_test_dir("oracle-shim");
         let fake_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
-        fs::write(&fake_oracle, "#!/bin/sh\nexit 0\n").expect("write fake oracle");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&fake_oracle).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&fake_oracle, perms).unwrap();
-        }
+        let idle_oracle = root.join("formal/.lake/build/bin/idle-oracle");
+        let error_only_oracle = root.join("formal/.lake/build/bin/error-only-oracle");
+        write_script(&fake_oracle, "#!/bin/sh\nprintf '{\"result\":0}\\n'\n");
+        write_script(&idle_oracle, "#!/bin/sh\nexit 0\n");
+        write_script(
+            &error_only_oracle,
+            "#!/bin/sh\nprintf '{\"error\":\"bad\"}\\n'\n",
+        );
         let path_env = env::var_os("PATH").unwrap_or_default();
 
         let no_oracle_call = run_suite_cmd(
@@ -1893,6 +1907,23 @@ command = ["broken"]
             no_oracle_call.detail
         );
 
+        for silent_bin in [&idle_oracle, &error_only_oracle] {
+            let no_valid_reply = run_suite_cmd(
+                &Suite::new("Rust", &root, &["sh", "-c", "\"$BLUFFPROOF_ORACLE_BIN\""]),
+                silent_bin,
+                &path_env,
+                None,
+            );
+            assert!(!no_valid_reply.passed);
+            assert!(
+                no_valid_reply
+                    .detail
+                    .contains("without any non-error reply from BLUFFPROOF_ORACLE_BIN"),
+                "unexpected detail: {}",
+                no_valid_reply.detail
+            );
+        }
+
         let with_oracle_call = run_suite_cmd(
             &Suite::new("Rust", &root, &["sh", "-c", "\"$BLUFFPROOF_ORACLE_BIN\""]),
             &fake_oracle,
@@ -1905,6 +1936,69 @@ command = ["broken"]
             with_oracle_call.detail
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oracle_shim_handles_restricted_path_and_signals() {
+        let root = temp_test_dir("oracle-shim-signals");
+        let fake_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
+        let sleeping_oracle = root.join("formal/.lake/build/bin/sleeping-oracle");
+        write_script(&fake_oracle, "#!/bin/sh\nprintf '{\"result\":0}\\n'\n");
+        write_script(
+            &sleeping_oracle,
+            "#!/bin/sh\nprintf '{\"result\":1}\\n'\nexec /bin/sleep 10\n",
+        );
+        let path_env = env::var_os("PATH").unwrap_or_default();
+
+        let mut restricted_path_suite = Suite::new(
+            "Rust",
+            &root,
+            &["/bin/sh", "-c", "\"$BLUFFPROOF_ORACLE_BIN\""],
+        );
+        restricted_path_suite
+            .env
+            .insert("PATH".into(), String::new());
+        let restricted_path = run_suite_cmd(&restricted_path_suite, &fake_oracle, &path_env, None);
+        assert!(restricted_path.passed, "detail: {}", restricted_path.detail);
+
+        let hung_killed = run_suite_cmd(
+            &Suite::new(
+                "Python",
+                &root,
+                &[
+                    "python3",
+                    "-c",
+                    "import os, signal, subprocess; p = subprocess.Popen([os.environ['BLUFFPROOF_ORACLE_BIN']], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); assert p.stdout.readline().strip() == '{\"result\":1}'; p.send_signal(signal.SIGTERM); p.wait(timeout=2); p2 = subprocess.Popen([os.environ['BLUFFPROOF_ORACLE_BIN']], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); assert p2.stdout.readline().strip() == '{\"result\":1}'; p2.send_signal(signal.SIGKILL); p2.wait(timeout=2)",
+                ],
+            ),
+            &sleeping_oracle,
+            &path_env,
+            None,
+        );
+        assert!(hung_killed.passed, "detail: {}", hung_killed.detail);
+        assert!(
+            hung_killed.duration_ms < 2_000,
+            "hung oracle waited {}ms instead of terminating immediately",
+            hung_killed.duration_ms
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn optional_empty_suite_plan_passes_without_oracle_binary() {
+        let root = temp_test_dir("empty-optional-plan");
+        let plan = SuitePlan {
+            config_path: None,
+            suites: Vec::new(),
+            require_suites: false,
+        };
+        let mut report = VerifyReport::default();
+        let exit_code = run_parity(&root, &plan, OsStr::new(""), None, &mut report);
+        assert_eq!(exit_code, 0);
+        assert!(report.passed);
+        assert_eq!(report.oracle_parity, GateStatus::Pending);
         let _ = fs::remove_dir_all(&root);
     }
 

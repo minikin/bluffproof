@@ -220,10 +220,12 @@ def badges():
     spec = importlib.util.spec_from_file_location("render", ROOT / "scripts" / "badges" / "render.py")
     render = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(render)
-    args = type("Args", (), {"ci": "passing", "specs": None, "theorems": None, "license": None})
+    args = type("Args", (), {"ci": "passing", "version": None, "languages": None, "license": None})
+    rendered = render.badges(args)
     out = []
-    for name in ("specs", "theorems", "license"):
-        svg = render.badges(args)[name]
+    # CI is left out: a static image cannot follow the live workflow status.
+    for name in ("crates", "languages", "license"):
+        svg = rendered[name]
         dark = re.search(r"@media \(prefers-color-scheme:dark\)\{(.*?\})\}", svg)
         light_svg = svg[: dark.start()] + svg[dark.end():]
         dark_svg = svg[: dark.start()] + dark.group(1) + svg[dark.end():]
