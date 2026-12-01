@@ -2,6 +2,7 @@
   "name": "bluffproof-specs",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Spec implementations and fast-check differential suite for Bluffproof",
   "repository": {
     "type": "git",

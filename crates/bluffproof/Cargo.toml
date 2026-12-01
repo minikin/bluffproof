@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
+license = "MIT"
 repository = "https://github.com/minikin/bluffproof"
 description = "Test AI-generated code with differential fuzzing against a reference compiled from a formally proven specification."
 
