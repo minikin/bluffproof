@@ -1,0 +1,11 @@
+import Specs.TwoPhaseCommit
+
+#print axioms Specs.TwoPhaseCommit.initState_eq
+#print axioms Specs.TwoPhaseCommit.step_committed_absorbing
+#print axioms Specs.TwoPhaseCommit.step_aborted_absorbing
+#print axioms Specs.TwoPhaseCommit.runSteps_committed_absorbing
+#print axioms Specs.TwoPhaseCommit.runSteps_aborted_absorbing
+#print axioms Specs.TwoPhaseCommit.step_init_only_to_preparing
+#print axioms Specs.TwoPhaseCommit.step_timeout_in_preparing_aborts
+#print axioms Specs.TwoPhaseCommit.evaluate_commit_requires_all_yes
+#print axioms Specs.TwoPhaseCommit.evaluate_trace_accounting

@@ -1,0 +1,155 @@
+use std::env;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+const PRIMARY_ORACLE_REL_PATH: &str = "formal/.lake/build/bin/bluffproof-oracle";
+const LEGACY_ORACLE_REL_PATH: &str = "formal/.lake/build/bin/spec-oracle";
+const ORACLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct OracleProcess {
+    child: Child,
+    stdin: BufWriter<ChildStdin>,
+    rx: Receiver<Result<String, String>>,
+}
+
+static ORACLE: OnceLock<Mutex<OracleProcess>> = OnceLock::new();
+
+fn resolve_oracle_path() -> PathBuf {
+    let from_env = env::var("BLUFFPROOF_ORACLE_BIN")
+        .ok()
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
+        .or_else(|| {
+            env::var("LEAN_ORACLE_BIN")
+                .ok()
+                .map(|val| val.trim().to_owned())
+                .filter(|val| !val.is_empty())
+        });
+    let path = if let Some(val) = from_env {
+        PathBuf::from(val)
+    } else {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let primary = root.join(PRIMARY_ORACLE_REL_PATH);
+        if primary.is_file() {
+            primary
+        } else {
+            let legacy = root.join(LEGACY_ORACLE_REL_PATH);
+            if legacy.is_file() { legacy } else { primary }
+        }
+    };
+    assert!(
+        path.is_file(),
+        "Lean oracle binary not found at {}; build it with `cd formal && lake build bluffproof-oracle` or set BLUFFPROOF_ORACLE_BIN",
+        path.display()
+    );
+    path
+}
+
+impl OracleProcess {
+    fn spawn() -> Self {
+        let path = resolve_oracle_path();
+        let mut child = Command::new(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Inherit stderr so unexpected Lean diagnostics surface immediately instead of blocking a pipe.
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap_or_else(|err| {
+                panic!("failed to spawn Lean oracle at {}: {err}", path.display())
+            });
+
+        let stdin = BufWriter::new(
+            child
+                .stdin
+                .take()
+                .expect("piped stdin handle must exist on spawned Lean oracle"),
+        );
+        let stdout = child
+            .stdout
+            .take()
+            .expect("piped stdout handle must exist on spawned Lean oracle");
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err(String::from("Lean oracle closed stdout (EOF)")));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(format!(
+                            "failed to read response line from Lean oracle: {err}"
+                        )));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self { child, stdin, rx }
+    }
+
+    fn send_raw_line(&mut self, request_line: &str) -> String {
+        if let Some(status) = self
+            .child
+            .try_wait()
+            .expect("failed to poll Lean oracle child status")
+        {
+            panic!(
+                "Lean oracle exited unexpectedly with status {status} before handling input: {request_line}"
+            );
+        }
+
+        writeln!(self.stdin, "{request_line}").unwrap_or_else(|err| {
+            panic!("failed to write request to Lean oracle: {err}; input: {request_line}")
+        });
+        self.stdin.flush().unwrap_or_else(|err| {
+            panic!("failed to flush Lean oracle stdin: {err}; input: {request_line}")
+        });
+
+        match self.rx.recv_timeout(ORACLE_READ_TIMEOUT) {
+            Ok(Ok(line)) => line,
+            Ok(Err(msg)) => {
+                let status = self.child.try_wait();
+                panic!("{msg} on input: {request_line}; status: {status:?}");
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!(
+                    "Lean oracle timed out after {}s waiting for response to: {request_line}",
+                    ORACLE_READ_TIMEOUT.as_secs()
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let status = self.child.try_wait();
+                panic!(
+                    "Lean oracle stdout reader disconnected on input: {request_line}; status: {status:?}"
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn query_raw_oracle(raw_line: &str) -> String {
+    // Release the lock immediately after pipe I/O; panics in send_raw_line poison the mutex intentionally.
+    let raw_response = {
+        let mutex = ORACLE.get_or_init(|| Mutex::new(OracleProcess::spawn()));
+        let mut oracle = mutex.lock().expect("Lean oracle mutex poisoned");
+        oracle.send_raw_line(raw_line)
+    };
+    raw_response.trim_end_matches(['\r', '\n']).to_owned()
+}

@@ -1,0 +1,11 @@
+import Specs.ConsistentHash
+
+#print axioms Specs.ConsistentHash.evaluate_empty_ring
+#print axioms Specs.ConsistentHash.evaluate_zero_replication
+#print axioms Specs.ConsistentHash.evaluate_replicas_nodup
+#print axioms Specs.ConsistentHash.evaluate_replicas_subset
+#print axioms Specs.ConsistentHash.evaluate_returned_count_eq_min
+#print axioms Specs.ConsistentHash.evaluate_distinct_node_count_le
+#print axioms Specs.ConsistentHash.evaluate_start_index_bound
+#print axioms Specs.ConsistentHash.insertByHash_eq_hash_head
+#print axioms Specs.ConsistentHash.evaluate_equal_hash_tie_order

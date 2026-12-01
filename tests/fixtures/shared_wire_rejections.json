@@ -1,0 +1,226 @@
+{
+  "rejections": [
+    {
+      "spec": "aimd-backoff",
+      "reason": "object-form unit enum in AimdEvent.kind",
+      "raw": "{\"config\":{\"minCwnd\":2,\"maxCwnd\":12,\"initSsthresh\":7,\"baseBackoffMs\":100,\"maxBackoffMs\":350},\"events\":[{\"kind\":{\"ack\":null}}]}"
+    },
+    {
+      "spec": "circuit-breaker",
+      "reason": "object-form unit enum in BreakerEvent.kind",
+      "raw": "{\"config\":{\"failureThreshold\":2,\"openTimeoutMs\":50,\"halfOpenSuccesses\":3},\"events\":[{\"kind\":{\"probe\":null},\"timestampMs\":10}]}"
+    },
+    {
+      "spec": "g-counter",
+      "reason": "object-form unit enum in CounterOp.op",
+      "raw": "{\"initial\":[1,0,2],\"operations\":[{\"op\":{\"increment\":null},\"replica\":1,\"delta\":4,\"peer\":[]}]}"
+    },
+    {
+      "spec": "http-byte-range",
+      "reason": "object-form unit enum in HttpByteRange.kind",
+      "raw": "{\"entityLen\":1000,\"kind\":{\"bounds\":null},\"start\":500,\"end\":1500}"
+    },
+    {
+      "spec": "json-merge-patch",
+      "reason": "object-form unit enum in MapEntry.kind",
+      "raw": "{\"target\":[{\"key\":\"a\",\"kind\":{\"uint\":null},\"uintVal\":1,\"strVal\":\"\",\"boolVal\":false}],\"patch\":[]}"
+    },
+    {
+      "spec": "json-merge-patch",
+      "reason": "object-form unit enum in PatchEntry.op",
+      "raw": "{\"target\":[],\"patch\":[{\"key\":\"a\",\"op\":{\"deleteNull\":null},\"uintVal\":0,\"strVal\":\"\",\"boolVal\":false}]}"
+    },
+    {
+      "spec": "json-pointer",
+      "reason": "object-form unit enum in AstNode.kind",
+      "raw": "{\"nodes\":[{\"kind\":{\"arr\":null},\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[]}],\"rootIdx\":0,\"pointer\":\"\",\"rawTokens\":[]}"
+    },
+    {
+      "spec": "lamport-clock",
+      "reason": "object-form unit enum in ClockEvent.kind",
+      "raw": "{\"initialClocks\":[0],\"events\":[{\"nodeIdx\":0,\"kind\":{\"local\":null},\"remoteClock\":0}]}"
+    },
+    {
+      "spec": "lease-lock",
+      "reason": "object-form unit enum in LeaseOp.op",
+      "raw": "{\"operations\":[{\"op\":{\"acquire\":null},\"clientId\":1,\"nowMs\":100,\"ttlMs\":15}]}"
+    },
+    {
+      "spec": "lfu-cache",
+      "reason": "object-form unit enum in LfuCacheOp.kind",
+      "raw": "{\"capacity\":2,\"ops\":[{\"kind\":{\"get\":null},\"key\":1,\"value\":0}]}"
+    },
+    {
+      "spec": "lru-cache",
+      "reason": "object-form unit enum in LruCacheOp.kind",
+      "raw": "{\"capacity\":2,\"ops\":[{\"kind\":{\"put\":null},\"key\":1,\"value\":10}]}"
+    },
+    {
+      "spec": "lww-register",
+      "reason": "object-form unit enum in LwwOp.op",
+      "raw": "{\"initial\":{\"value\":7,\"timestamp\":3,\"nodeId\":2},\"operations\":[{\"op\":{\"write\":null},\"value\":20,\"timestamp\":4,\"nodeId\":9}]}"
+    },
+    {
+      "spec": "mv-register",
+      "reason": "object-form unit enum in RegisterOp.kind",
+      "raw": "{\"nodeCount\":2,\"initial\":[],\"operations\":[{\"kind\":{\"write\":null},\"replica\":0,\"value\":10,\"peer\":[]}]}"
+    },
+    {
+      "spec": "or-set",
+      "reason": "object-form unit enum in OrSetOp.kind",
+      "raw": "{\"initial\":{\"live\":[],\"tombstones\":[]},\"operations\":[{\"kind\":{\"add\":null},\"elem\":20,\"peerLive\":[],\"peerTombstones\":[]}]}"
+    },
+    {
+      "spec": "pn-counter",
+      "reason": "object-form unit enum in PnOp.op",
+      "raw": "{\"initial\":{\"p\":[2],\"n\":[1]},\"operations\":[{\"op\":{\"decrement\":null},\"replica\":0,\"delta\":1,\"peer\":{\"p\":[],\"n\":[]}}]}"
+    },
+    {
+      "spec": "rbac-policy",
+      "reason": "object-form unit enum in PolicyRule.effect",
+      "raw": "{\"rules\":[{\"effect\":{\"allow\":null},\"action\":\"*\",\"resource\":\"*\"}],\"query\":{\"action\":\"read\",\"resource\":\"doc\"}}"
+    },
+    {
+      "spec": "ring-buffer",
+      "reason": "object-form unit enum in RingOp.kind",
+      "raw": "{\"capacity\":3,\"ops\":[{\"kind\":{\"push\":null},\"value\":10}]}"
+    },
+    {
+      "spec": "semver",
+      "reason": "object-form unit enum in Semver.bumpKind",
+      "raw": "{\"left\":{\"major\":1,\"minor\":2,\"patch\":3},\"right\":{\"major\":1,\"minor\":5,\"patch\":0},\"caretBase\":{\"major\":1,\"minor\":2,\"patch\":0},\"bumpKind\":{\"major\":null}}"
+    },
+    {
+      "spec": "two-phase-commit",
+      "reason": "object-form unit enum in TwoPhaseCommit.kind",
+      "raw": "{\"participantCount\":2,\"events\":[{\"kind\":{\"startPrepare\":null},\"participantId\":0}]}"
+    },
+    {
+      "spec": "two-phase-set",
+      "reason": "object-form unit enum in TwoPhaseSet.op",
+      "raw": "{\"initial\":{\"addSet\":[10],\"removeSet\":[]},\"operations\":[{\"op\":{\"add\":null},\"element\":20,\"peer\":{\"addSet\":[],\"removeSet\":[]}}]}"
+    },
+    {
+      "spec": "vector-clock",
+      "reason": "object-form unit enum in VectorClock.kind",
+      "raw": "{\"initialClocks\":[[0]],\"operations\":[{\"kind\":{\"tick\":null},\"nodeA\":0,\"nodeB\":0}]}"
+    },
+    {
+      "spec": "leaky-bucket",
+      "reason": "positional tuple array as top-level struct",
+      "raw": "[[10,1,0],[]]"
+    },
+    {
+      "spec": "leaky-bucket",
+      "reason": "positional tuple array as nested Config struct",
+      "raw": "{\"config\":[10,1,0],\"ops\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "positional tuple array as nested Config struct",
+      "raw": "{\"config\":[10,4,2,100],\"requests\":[]}"
+    },
+    {
+      "spec": "interval-merge",
+      "reason": "positional tuple array as element Interval struct",
+      "raw": "{\"intervals\":[[1,5]]}"
+    },
+    {
+      "spec": "leaky-bucket",
+      "reason": "duplicate top-level object key",
+      "raw": "{\"config\":{\"capacity\":10,\"leakPerMs\":1,\"initialTimeMs\":0},\"config\":{\"capacity\":20,\"leakPerMs\":1,\"initialTimeMs\":0},\"ops\":[]}"
+    },
+    {
+      "spec": "leaky-bucket",
+      "reason": "duplicate nested object key",
+      "raw": "{\"config\":{\"capacity\":10,\"capacity\":20,\"leakPerMs\":1,\"initialTimeMs\":0},\"ops\":[]}"
+    },
+    {
+      "spec": "leaky-bucket",
+      "reason": "escaped duplicate nested object key collision",
+      "raw": "{\"config\":{\"\\u0063apacity\":10,\"capacity\":10,\"leakPerMs\":1,\"initialTimeMs\":0},\"ops\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "duplicate nested object key in config",
+      "raw": "{\"config\":{\"capacity\":10,\"capacity\":20,\"initialTokens\":0,\"refillPerMs\":0,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "unknown top-level key",
+      "raw": "{\"extra\":1,\"config\":{\"capacity\":10,\"initialTokens\":0,\"refillPerMs\":0,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "json-pointer",
+      "reason": "unknown nested key in AstNode",
+      "raw": "{\"nodes\":[{\"kind\":\"null\",\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[],\"extra\":1}],\"rootIdx\":0,\"pointer\":\"\",\"rawTokens\":[]}"
+    },
+    {
+      "spec": "json-pointer",
+      "reason": "lone high UTF-16 surrogate escape",
+      "raw": "{\"nodes\":[{\"kind\":\"null\",\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[]}],\"rootIdx\":0,\"pointer\":\"\\uD800\",\"rawTokens\":[]}"
+    },
+    {
+      "spec": "json-pointer",
+      "reason": "lone low UTF-16 surrogate escape",
+      "raw": "{\"nodes\":[{\"kind\":\"null\",\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[]}],\"rootIdx\":0,\"pointer\":\"\\uDC00\",\"rawTokens\":[]}"
+    },
+    {
+      "spec": "json-pointer",
+      "reason": "high surrogate followed by BMP escape",
+      "raw": "{\"nodes\":[{\"kind\":\"null\",\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[]}],\"rootIdx\":0,\"pointer\":\"\\uD800\\u0041\",\"rawTokens\":[]}"
+    },
+    {
+      "spec": "json-pointer",
+      "reason": "high surrogate followed by high surrogate",
+      "raw": "{\"nodes\":[{\"kind\":\"null\",\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[]}],\"rootIdx\":0,\"pointer\":\"\\uD800\\uD800\",\"rawTokens\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "integer above MAX_SAFE_INT",
+      "raw": "{\"config\":{\"capacity\":9007199254740992,\"initialTokens\":0,\"refillPerMs\":0,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "fractional float rounding into safe integer",
+      "raw": "{\"config\":{\"capacity\":9007199254740990.5,\"initialTokens\":0,\"refillPerMs\":0,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "fractional float token",
+      "raw": "{\"config\":{\"capacity\":1.5,\"initialTokens\":0,\"refillPerMs\":0,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "integral decimal token 1.0",
+      "raw": "{\"config\":{\"capacity\":10,\"initialTokens\":0,\"refillPerMs\":1.0,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "scientific notation token 1e1",
+      "raw": "{\"config\":{\"capacity\":10,\"initialTokens\":0,\"refillPerMs\":1e1,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "token-bucket",
+      "reason": "negative zero token -0",
+      "raw": "{\"config\":{\"capacity\":10,\"initialTokens\":0,\"refillPerMs\":-0,\"initialTimeMs\":0},\"requests\":[]}"
+    },
+    {
+      "spec": "leaky-bucket",
+      "reason": "negative integer token -1",
+      "raw": "{\"config\":{\"capacity\":-1,\"leakPerMs\":1,\"initialTimeMs\":0},\"ops\":[]}"
+    }
+  ],
+  "acceptances": [
+    {
+      "spec": "json-pointer",
+      "reason": "valid UTF-16 surrogate pair \\uD83D\\uDE00 resolves matching key",
+      "raw": "{\"nodes\":[{\"kind\":\"obj\",\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[{\"key\":\"\\uD83D\\uDE00\",\"nodeIdx\":1}]},{\"kind\":\"uint\",\"boolVal\":false,\"uintVal\":42,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[]}],\"rootIdx\":0,\"pointer\":\"/\\uD83D\\uDE00\",\"rawTokens\":[\"\\uD83D\\uDE00\"]}"
+    },
+    {
+      "spec": "json-pointer",
+      "reason": "5000-digit canonical decimal array index returns outOfBounds without int overflow",
+      "raw": "{\"nodes\":[{\"kind\":\"arr\",\"boolVal\":false,\"uintVal\":0,\"strVal\":\"\",\"arrElems\":[1],\"objEntries\":[]},{\"kind\":\"uint\",\"boolVal\":false,\"uintVal\":7,\"strVal\":\"\",\"arrElems\":[],\"objEntries\":[]}],\"rootIdx\":0,\"pointer\":\"/10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"rawTokens\":[]}"
+    }
+  ]
+}

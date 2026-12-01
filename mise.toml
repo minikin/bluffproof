@@ -1,0 +1,36 @@
+[tasks.install-cli]
+description = "Install the bluffproof binary into ~/.cargo/bin"
+run = "cargo install --locked --path crates/bluffproof"
+
+[tasks.verify-specs]
+description = "Build Lean 4 proofs/oracle, audit axioms, and run polyglot differential suites"
+run = "./scripts/verify-specs.sh"
+
+[tasks.pr-comment]
+description = "Run verification and render a GitHub PR comment summary"
+run = "./scripts/verify-specs.sh --format pr-comment"
+
+[tasks.fmt]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks.lint]
+description = "Run Rust Clippy and TypeScript typecheck"
+run = [
+  "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+  "./node_modules/.bin/tsc --noEmit",
+]
+
+[tasks.doc]
+description = "Build Rust docs with warnings denied"
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --workspace --no-deps"
+
+[tasks.check]
+description = "Run all static checks, Lean proof/axiom audits, and differential tests"
+run = [
+  "mise run fmt",
+  "mise run lint",
+  "mise run doc",
+  "mise run verify-specs",
+]

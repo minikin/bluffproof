@@ -1,0 +1,24 @@
+{
+  "name": "bluffproof-specs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Spec implementations and fast-check differential suite for Bluffproof",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/minikin/bluffproof.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "fast-check": "^3.23.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

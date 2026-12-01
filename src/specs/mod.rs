@@ -1,0 +1,37 @@
+//! Canonical RFC and open-source algorithm specifications (`02` through `36`).
+
+pub mod aimd_backoff;
+pub mod circuit_breaker;
+pub mod consistent_hash;
+pub mod double_entry_ledger;
+pub mod edf_scheduler;
+pub mod g_counter;
+pub mod gcra;
+pub mod http_byte_range;
+pub mod interval_merge;
+pub mod ipv4_cidr;
+pub mod json_merge_patch;
+pub mod json_pointer;
+pub mod lamport_clock;
+pub mod leaky_bucket;
+pub mod lease_lock;
+pub mod leb128;
+pub mod lfu_cache;
+pub mod lru_cache;
+pub mod luhn_checksum;
+pub mod lww_register;
+pub mod mv_register;
+pub mod or_set;
+pub mod pn_counter;
+pub mod raft_vote;
+pub mod rbac_policy;
+pub mod ring_buffer;
+pub mod semver;
+pub mod sliding_window;
+pub mod smooth_wrr;
+pub mod snowflake_id;
+pub mod totp_window;
+pub mod two_phase_commit;
+pub mod two_phase_set;
+pub mod utf8_validator;
+pub mod vector_clock;

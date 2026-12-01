@@ -1,0 +1,12 @@
+import Specs.DoubleEntryLedger
+
+#print axioms Specs.DoubleEntryLedger.evaluate_empty_transfers
+#print axioms Specs.DoubleEntryLedger.step_reject_out_of_bounds
+#print axioms Specs.DoubleEntryLedger.step_reject_self_transfer
+#print axioms Specs.DoubleEntryLedger.step_reject_insufficient_balance
+#print axioms Specs.DoubleEntryLedger.step_reject_overflow
+#print axioms Specs.DoubleEntryLedger.step_applied_effects
+#print axioms Specs.DoubleEntryLedger.step_conserves_and_bounds
+#print axioms Specs.DoubleEntryLedger.evaluate_conserves_sum_and_bounds
+#print axioms Specs.DoubleEntryLedger.step_rejected_atomic
+#print axioms Specs.DoubleEntryLedger.evaluate_trace_accounting

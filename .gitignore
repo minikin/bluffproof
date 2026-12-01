@@ -1,0 +1,11 @@
+.elan/
+formal/.lake/
+target/
+node_modules/
+.venv/
+__pycache__/
+.hypothesis/
+.pytest_cache/
+*.egg-info/
+dist/
+.DS_Store

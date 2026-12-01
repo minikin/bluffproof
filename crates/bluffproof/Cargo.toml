@@ -1,0 +1,19 @@
+[package]
+name = "bluffproof"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+repository = "https://github.com/minikin/bluffproof"
+description = "Test AI-generated code with differential fuzzing against a reference compiled from a formally proven specification."
+
+[[bin]]
+name = "bluffproof"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
