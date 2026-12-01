@@ -1,5 +1,7 @@
 [workspace]
 members = [".", "crates/bluffproof"]
+# Example packages maintain independent manifests so external adoption mirrors real repos.
+exclude = ["examples"]
 resolver = "2"
 
 [workspace.lints.rust]
@@ -8,6 +10,8 @@ unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+# Return types (WireError, RangeError) carry the error contract across 36 spec modules.
+missing_errors_doc = "allow"
 
 [package]
 name = "bluffproof-specs"

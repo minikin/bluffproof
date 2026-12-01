@@ -52,16 +52,12 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Installation target for `bluffproof toolchain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallScope {
-    /// Install into workspace-local `.elan`.
     Local,
-    /// Install into default global `$ELAN_HOME` or `~/.elan`.
     Global,
 }
 
-/// Options controlling `bluffproof verify` execution and output formatting.
 #[derive(Debug, Clone)]
 pub(crate) struct VerifyOptions {
     pub(crate) format: OutputFormat,
@@ -83,7 +79,20 @@ struct SuiteSpec<'a> {
     extra_env: &'a [(&'a str, &'a str)],
 }
 
-/// Finds the repository root by walking upward for `formal/lakefile.toml` or `.git`.
+const DEFAULT_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0\n";
+const ORACLE_WIRE_TEMPLATE: &str = include_str!("oracle_wire_template.lean");
+const LAKEFILE_TEMPLATE: &str = "\
+name = \"formal\"
+defaultTargets = [\"Specs\", \"bluffproof-oracle\"]
+
+[[lean_lib]]
+name = \"Specs\"
+
+[[lean_exe]]
+name = \"bluffproof-oracle\"
+root = \"Main\"
+";
+
 #[must_use]
 pub(crate) fn find_repo_root(start: &Path) -> PathBuf {
     let mut cur = start.to_path_buf();
@@ -97,22 +106,74 @@ pub(crate) fn find_repo_root(start: &Path) -> PathBuf {
     }
 }
 
+#[must_use]
+pub(crate) fn find_init_root(start: &Path) -> PathBuf {
+    let manifests = [
+        "formal/lakefile.toml",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+    ];
+    if manifests.iter().any(|name| start.join(name).is_file()) || start.join(".git").exists() {
+        return start.to_path_buf();
+    }
+    find_repo_root(start)
+}
+
+fn resolve_elan_dirs(
+    repo_root: &Path,
+    explicit_elan: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let local_elan = repo_root.join(".elan");
+    let local_bin = local_elan.join("bin");
+    if local_bin.is_dir() {
+        return (Some(local_bin), Some(local_elan));
+    }
+
+    if let Some(raw) = explicit_elan
+        && let Some(eh) = normalize_env_path(raw)
+    {
+        let bin = eh.join("bin");
+        if bin.is_dir() {
+            return (Some(bin), Some(eh));
+        }
+    }
+
+    // Stop at `.git` so monorepo examples can share the parent checkout's `.elan` without escaping the repo.
+    for anc in repo_root.ancestors().skip(1) {
+        let cand = anc.join(".elan");
+        let cand_bin = cand.join("bin");
+        if cand_bin.is_dir() {
+            return (Some(cand_bin), Some(cand));
+        }
+        if anc.join(".git").exists() {
+            break;
+        }
+    }
+
+    if let Some(raw) = home
+        && let Some(home_dir) = normalize_env_path(raw)
+    {
+        let home_bin = home_dir.join(".elan/bin");
+        if home_bin.is_dir() {
+            return (Some(home_bin), None);
+        }
+    }
+
+    (None, None)
+}
+
 fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String> {
     let mut entries: Vec<PathBuf> = Vec::new();
-    let local_elan = repo_root.join(".elan");
-    let local_elan_bin = local_elan.join("bin");
-    let elan_home = if local_elan_bin.is_dir() {
-        entries.push(local_elan_bin);
-        Some(local_elan)
-    } else if let Some(home) = env::var_os("HOME") {
-        let home_elan_bin = PathBuf::from(home).join(".elan/bin");
-        if home_elan_bin.is_dir() {
-            entries.push(home_elan_bin);
-        }
-        None
-    } else {
-        None
-    };
+    let explicit_elan = env::var_os("ELAN_HOME");
+    let home = env::var_os("HOME");
+    let (elan_bin, elan_home) =
+        resolve_elan_dirs(repo_root, explicit_elan.as_deref(), home.as_deref());
+    if let Some(bin) = elan_bin {
+        entries.push(bin);
+    }
 
     let venv_bin = repo_root.join(".venv/bin");
     if venv_bin.is_dir() {
@@ -146,9 +207,6 @@ fn command_in_path(cmd: &str, path_env: &OsStr) -> bool {
     false
 }
 
-/// Diagnoses local Lean, Rust, Node, Python, and Go prerequisites.
-///
-/// Returns exit code `0` when `lake` is found, or `2` when missing.
 pub(crate) fn run_doctor(repo_root: &Path) -> i32 {
     let (path_env, elan_home) = match augmented_env(repo_root) {
         Ok(env_pair) => env_pair,
@@ -199,7 +257,6 @@ pub(crate) fn run_doctor(repo_root: &Path) -> i32 {
     0
 }
 
-/// Provisions `elan` and the pinned Lean toolchain either workspace-locally (`.elan`) or globally.
 pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     let toolchain = read_toolchain(repo_root);
     let temp_dir = match TempDirGuard::new("bluffproof-elan-init") {
@@ -277,7 +334,67 @@ fn write_new_file(path: &Path, content: &str) -> Result<bool, String> {
     }
 }
 
-/// Scaffolds a new spec Markdown file, Lean module with `evalWireJson`, and paired `*Check.lean`.
+fn render_dispatch_arm(slug: &str, short_slug: &str, pascal: &str) -> String {
+    if short_slug == slug {
+        format!("| \"{slug}\" => Specs.{pascal}.evalWireJson inputJson")
+    } else {
+        format!("| \"{short_slug}\" | \"{slug}\" => Specs.{pascal}.evalWireJson inputJson")
+    }
+}
+
+fn render_main_lean_template(dispatch_arm: &str, pascal: &str) -> String {
+    format!(
+        "\
+import Lean.Data.Json
+import Specs.OracleWire
+import Specs.{pascal}
+
+open Lean
+open Specs.OracleWire
+
+private def dispatchSpec (slug : String) (inputJson : Json) : Except String Json :=
+  match slug with
+  {dispatch_arm}
+  | other => Except.error s!\"unknown spec '{{other}}'\"
+
+private def processPayload (j : Json) : Except String Json := do
+  checkExactKeys \"envelope\" [\"spec\", \"input\"] j
+  let specJson ← getObjField \"envelope\" \"spec\" j
+  let slug ← specJson.getStr?
+  let inputJson ← getObjField \"envelope\" \"input\" j
+  dispatchSpec slug inputJson
+
+private def processLine (line : String) : String :=
+  let outcome : Except String Json := do
+    validateRawNumberTokens false line
+    let j ← Json.parse line
+    processPayload j
+  match outcome with
+  | Except.ok out => out.compress
+  | Except.error msg => (Json.mkObj [(\"error\", toJson msg)]).compress
+
+private partial def loop (stdin stdout : IO.FS.Stream) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then
+    pure ()
+  else
+    let trimmed := line.trimAscii.toString
+    if trimmed.isEmpty then
+      stdout.putStrLn (Json.mkObj [(\"error\", toJson \"empty request line\")]).compress
+      stdout.flush
+    else
+      stdout.putStrLn (processLine trimmed)
+      stdout.flush
+    loop stdin stdout
+
+def main : IO Unit := do
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  loop stdin stdout
+"
+    )
+}
+
 pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
     if !is_valid_slug(slug) {
         eprintln!(
@@ -298,6 +415,11 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
 
     let spec_path = repo_root.join(format!("specs/{slug}.md"));
     let formal_dir = repo_root.join("formal");
+    let toolchain_path = formal_dir.join("lean-toolchain");
+    let lakefile_path = formal_dir.join("lakefile.toml");
+    let oracle_wire_path = formal_dir.join("Specs/OracleWire.lean");
+    let specs_entry_path = formal_dir.join("Specs.lean");
+    let main_entry_path = formal_dir.join("Main.lean");
     let lean_spec_path = formal_dir.join(format!("Specs/{pascal}.lean"));
     let lean_check_path = formal_dir.join(format!("Specs/{pascal}Check.lean"));
 
@@ -309,30 +431,44 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
         return 1;
     }
 
-    let files = [
-        (
-            &spec_path,
-            format!(
-                "# Spec: {pascal}\n\n## Wire Contract\n\n- Input `{{\"value\": <uint 0 .. 9007199254740991>}}`.\n\n## Rules\n\n- **Rule 1:** Output `result` equals `value`.\n"
-            ),
-        ),
-        (
-            &lean_spec_path,
-            format!(
-                "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{pascal}\n\nopen Lean (FromJson Json ToJson)\n\nstructure SpecInput where\n  value : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\nstructure SpecOutput where\n  result : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\ndef evaluate (input : SpecInput) : SpecOutput :=\n  {{ result := input.value }}\n\ndef evalWireJson (j : Json) : Except String Json := do\n  OracleWire.checkExactKeys \"payload\" [\"value\"] j\n  let input ← Lean.fromJson? (α := SpecInput) j\n  OracleWire.checkSafeNat \"payload.value\" input.value\n  pure (Lean.toJson (evaluate input))\n\nexample : evaluate {{ value := 3 }} = {{ result := 3 }} := by\n  decide\n\ntheorem evaluate_identity (x : SpecInput) : (evaluate x).result = x.value := by\n  rfl\n\nend Specs.{pascal}\n"
-            ),
-        ),
-        (
-            &lean_check_path,
-            format!("import Specs.{pascal}\n\n#print axioms Specs.{pascal}.evaluate_identity\n"),
-        ),
+    let dispatch_arm = render_dispatch_arm(slug, short_slug, &pascal);
+    let specs_entry_content =
+        format!("import Specs.OracleWire\nimport Specs.{pascal}\nimport Specs.{pascal}Check\n");
+    let main_entry_content = render_main_lean_template(&dispatch_arm, &pascal);
+    let spec_doc_content = format!(
+        "# Spec: {pascal}\n\n**Status:** Draft\n**Module:** `formal/Specs/{pascal}.lean`.\n\n## Context\n\nDescribe the state-machine problem and the boundary cases this spec pins.\n\n## Wire contract\n\nUnsigned integers in `0 .. 9007199254740991`, `camelCase` keys.\n\n- `SpecInput`: `{{\"value\": uint}}`\n- `SpecOutput`: `{{\"result\": uint}}`\n\n## Rules\n\n- **Rule 1:** Output `result` equals `value`.\n\n## Acceptance tests\n\n### Scenario: Identity round trip\n\n```text\nGiven value = 3\nWhen  evaluating SpecInput\nThen  result = 3\n```\n"
+    );
+    let lean_spec_content = format!(
+        "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{pascal}\n\nopen Lean (FromJson Json ToJson)\n\nstructure SpecInput where\n  value : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\nstructure SpecOutput where\n  result : Nat\n  deriving Repr, DecidableEq, FromJson, ToJson\n\ndef evaluate (input : SpecInput) : SpecOutput :=\n  {{ result := input.value }}\n\ndef evalWireJson (j : Json) : Except String Json := do\n  OracleWire.checkExactKeys \"payload\" [\"value\"] j\n  let input ← Lean.fromJson? (α := SpecInput) j\n  OracleWire.checkSafeNat \"payload.value\" input.value\n  pure (Lean.toJson (evaluate input))\n\nexample : evaluate {{ value := 3 }} = {{ result := 3 }} := by\n  decide\n\ntheorem evaluate_identity (x : SpecInput) : (evaluate x).result = x.value := by\n  rfl\n\nend Specs.{pascal}\n"
+    );
+    let lean_check_content =
+        format!("import Specs.{pascal}\n\n#print axioms Specs.{pascal}.evaluate_identity\n");
+
+    let files: [(&Path, &str); 8] = [
+        (&toolchain_path, DEFAULT_LEAN_TOOLCHAIN),
+        (&lakefile_path, LAKEFILE_TEMPLATE),
+        (&oracle_wire_path, ORACLE_WIRE_TEMPLATE),
+        (&specs_entry_path, &specs_entry_content),
+        (&main_entry_path, &main_entry_content),
+        (&spec_path, &spec_doc_content),
+        (&lean_spec_path, &lean_spec_content),
+        (&lean_check_path, &lean_check_content),
     ];
 
     let mut created = Vec::new();
     let mut existing = Vec::new();
+    let mut specs_entry_created = false;
+    let mut main_entry_created = false;
     for (path, content) in files {
-        match write_new_file(path, &content) {
-            Ok(true) => created.push(path.display().to_string()),
+        match write_new_file(path, content) {
+            Ok(true) => {
+                if path == specs_entry_path {
+                    specs_entry_created = true;
+                } else if path == main_entry_path {
+                    main_entry_created = true;
+                }
+                created.push(path.display().to_string());
+            }
             Ok(false) => existing.push(path.display().to_string()),
             Err(err) => {
                 eprintln!("{err}");
@@ -347,13 +483,23 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str) -> i32 {
     if !existing.is_empty() {
         println!("Skipped existing files: {}", existing.join(", "));
     }
+
+    let mut next_steps = Vec::new();
+    if !specs_entry_created {
+        next_steps.push(format!(
+            "Add `import Specs.{pascal}` and `import Specs.{pascal}Check` to formal/Specs.lean"
+        ));
+    }
+    if !main_entry_created {
+        next_steps.push(format!("Register `{dispatch_arm}` in formal/Main.lean"));
+    }
+    next_steps.push(String::from(
+        "Run `bluffproof verify` to check the Lean proofs and build formal/.lake/build/bin/bluffproof-oracle.",
+    ));
     println!("Next steps:");
-    println!(
-        "  1. Add `import Specs.{pascal}` and `import Specs.{pascal}Check` to formal/Specs.lean"
-    );
-    println!(
-        "  2. Register `| \"{short_slug}\" | \"{slug}\" => Specs.{pascal}.evalWireJson inputJson` in formal/Main.lean"
-    );
+    for (idx, step) in next_steps.iter().enumerate() {
+        println!("  {}. {step}", idx + 1);
+    }
     0
 }
 
@@ -393,7 +539,6 @@ pub(crate) fn to_pascal_case(slug: &str) -> String {
         .collect()
 }
 
-/// Executes the full Lean + polyglot verification pipeline and emits the formatted report.
 pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
     let started = Instant::now();
     let (path_env, elan_home) = match augmented_env(repo_root) {
@@ -429,7 +574,6 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
     finalize_verify(&report, opts, code)
 }
 
-/// Runs the Lean gates and the differential suites into `report` and returns the exit code.
 fn run_pipeline(
     repo_root: &Path,
     opts: &VerifyOptions,
@@ -1253,5 +1397,156 @@ mod tests {
             to_pascal_case(strip_numeric_prefix("37-2p-set"))
                 .starts_with(|c: char| c.is_ascii_digit())
         );
+    }
+
+    #[test]
+    fn oracle_wire_template_matches_workspace_oracle_wire() {
+        let workspace_wire =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/Specs/OracleWire.lean");
+        let expected = fs::read_to_string(&workspace_wire)
+            .expect("read workspace formal/Specs/OracleWire.lean");
+        assert_eq!(ORACLE_WIRE_TEMPLATE, expected);
+    }
+
+    #[test]
+    fn run_init_bootstraps_fresh_repo_and_preserves_existing_entrypoints() {
+        let root = env::temp_dir().join(format!("bluffproof-init-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create init test root");
+
+        assert_eq!(run_init(&root, "01-semver-caret"), 0);
+        for rel in [
+            "formal/lean-toolchain",
+            "formal/lakefile.toml",
+            "formal/Specs/OracleWire.lean",
+            "formal/Specs.lean",
+            "formal/Main.lean",
+            "specs/01-semver-caret.md",
+            "formal/Specs/SemverCaret.lean",
+            "formal/Specs/SemverCaretCheck.lean",
+        ] {
+            assert!(root.join(rel).is_file(), "missing bootstrapped file {rel}");
+        }
+        let main_src = fs::read_to_string(root.join("formal/Main.lean")).expect("read Main.lean");
+        assert!(
+            main_src.contains("| \"semver-caret\" | \"01-semver-caret\" => Specs.SemverCaret.evalWireJson inputJson"),
+            "unexpected Main.lean content:\n{main_src}"
+        );
+
+        let specs_marker = "-- keep existing Specs.lean\n";
+        let main_marker = "-- keep existing Main.lean\n";
+        fs::write(root.join("formal/Specs.lean"), specs_marker).expect("overwrite Specs.lean");
+        fs::write(root.join("formal/Main.lean"), main_marker).expect("overwrite Main.lean");
+
+        assert_eq!(run_init(&root, "02-other-spec"), 0);
+        assert_eq!(
+            fs::read_to_string(root.join("formal/Specs.lean")).expect("read Specs.lean"),
+            specs_marker
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("formal/Main.lean")).expect("read Main.lean"),
+            main_marker
+        );
+        assert!(root.join("specs/02-other-spec.md").is_file());
+        assert!(root.join("formal/Specs/OtherSpec.lean").is_file());
+        assert!(root.join("formal/Specs/OtherSpecCheck.lean").is_file());
+
+        let unprefixed_root =
+            env::temp_dir().join(format!("bluffproof-init-unprefixed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&unprefixed_root);
+        fs::create_dir_all(&unprefixed_root).expect("create unprefixed root");
+        assert_eq!(run_init(&unprefixed_root, "semver-caret"), 0);
+        let unprefixed_main = fs::read_to_string(unprefixed_root.join("formal/Main.lean"))
+            .expect("read unprefixed Main.lean");
+        assert!(
+            unprefixed_main
+                .contains("| \"semver-caret\" => Specs.SemverCaret.evalWireJson inputJson"),
+            "unexpected unprefixed Main.lean content:\n{unprefixed_main}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&unprefixed_root);
+    }
+
+    #[test]
+    fn find_init_root_stops_at_subproject_manifest_or_walks_up_from_src() {
+        let root = env::temp_dir().join(format!("bluffproof-init-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sub = root.join("examples/rust-semver");
+        let root_src = root.join("src");
+        fs::create_dir_all(&sub).expect("create sub");
+        fs::create_dir_all(&root_src).expect("create root_src");
+        fs::create_dir_all(root.join(".git")).expect("create .git");
+        fs::create_dir_all(root.join("formal")).expect("create formal");
+        fs::write(root.join("formal/lakefile.toml"), LAKEFILE_TEMPLATE).expect("write lakefile");
+        fs::write(sub.join("Cargo.toml"), "[package]\nname = \"ex\"\n").expect("write sub Cargo");
+
+        assert_eq!(find_init_root(&sub), sub);
+        assert_eq!(find_init_root(&root_src), root);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_elan_dirs_prefers_local_then_env_then_git_ancestor() {
+        let root = env::temp_dir().join(format!("bluffproof-elan-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let outer_elan = root.join("outer/.elan");
+        let repo = root.join("outer/repo");
+        let repo_elan = repo.join(".elan");
+        let ex1 = repo.join("examples/ex1");
+        let env_elan = root.join("env-elan");
+        let fake_home = root.join("fake-home");
+        let isolated = root.join("outer/repo_no_elan");
+        let isolated_sub = isolated.join("nested");
+
+        for dir in [
+            outer_elan.join("bin"),
+            repo.join(".git"),
+            repo_elan.join("bin"),
+            ex1.clone(),
+            env_elan.join("bin"),
+            fake_home.join(".elan/bin"),
+            isolated.join(".git"),
+            isolated_sub.clone(),
+        ] {
+            fs::create_dir_all(&dir).expect("create test dir");
+        }
+
+        assert_eq!(
+            resolve_elan_dirs(
+                &ex1,
+                Some(env_elan.as_os_str()),
+                Some(fake_home.as_os_str()),
+            ),
+            (Some(env_elan.join("bin")), Some(env_elan.clone()))
+        );
+
+        let ex1_elan = ex1.join(".elan");
+        fs::create_dir_all(ex1_elan.join("bin")).expect("create ex1 .elan");
+        assert_eq!(
+            resolve_elan_dirs(
+                &ex1,
+                Some(env_elan.as_os_str()),
+                Some(fake_home.as_os_str()),
+            ),
+            (Some(ex1_elan.join("bin")), Some(ex1_elan))
+        );
+
+        let ex2 = repo.join("examples/ex2");
+        fs::create_dir_all(&ex2).expect("create ex2");
+        assert_eq!(
+            resolve_elan_dirs(&ex2, None, Some(fake_home.as_os_str())),
+            (Some(repo_elan.join("bin")), Some(repo_elan))
+        );
+
+        // Must stop at `isolated/.git` and ignore `outer/.elan`.
+        assert_eq!(
+            resolve_elan_dirs(&isolated_sub, None, Some(fake_home.as_os_str())),
+            (Some(fake_home.join(".elan/bin")), None)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

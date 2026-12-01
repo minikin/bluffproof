@@ -6,70 +6,50 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Specification slug for the Earliest-Deadline-First task scheduler.
 pub const SPEC_SLUG: &str = "edf-scheduler";
 
-/// Ready task descriptor in the EDF scheduler queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskSpec {
-    /// Task identifier used for deterministic equal-deadline tie-breaking.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub task_id: u64,
-    /// Task deadline (smaller values have higher scheduling priority).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub deadline: u64,
-    /// Remaining execution ticks required (`0` means finished).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub exec_time: u64,
 }
 
-/// Contiguous execution slice emitted for a single task during `step_ticks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecSlice {
-    /// Executed task identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub task_id: u64,
-    /// Deadline of the executed task.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub deadline: u64,
-    /// Ticks granted to this task in this slice.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ran_ticks: u64,
-    /// Remaining ticks left on the task after this slice (`0` when finished).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub remaining_after: u64,
-    /// Whether the task completed and was dropped from `remaining_tasks`.
     pub finished: bool,
 }
 
-/// Top-level input batch for the EDF scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Ready tasks available at tick `0`.
     pub tasks: Vec<TaskSpec>,
-    /// Total discrete tick budget to execute.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub step_ticks: u64,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Execution slices in chronological priority order.
     pub slices: Vec<ExecSlice>,
-    /// Task identifiers that finished during `step_ticks`, in completion order.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub completed_task_ids: Vec<u64>,
-    /// Active tasks (`exec_time > 0`) still pending after `step_ticks`, sorted by priority.
     pub remaining_tasks: Vec<TaskSpec>,
-    /// Total ticks consumed executing tasks (`<= step_ticks`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ticks_executed: u64,
-    /// Unused ticks when all active tasks finished before `step_ticks`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub idle_ticks: u64,
 }
@@ -83,11 +63,6 @@ fn check_safe_field(field: &str, value: u64) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Evaluates an [`SpecInput`] EDF schedule after validating all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if `step_ticks` or any task field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     for (idx, task) in input.tasks.iter().enumerate() {
         check_safe_field(&format!("tasks[{idx}].taskId"), task.task_id)?;
@@ -181,12 +156,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON violates integer token rules, contains unknown or missing
-/// keys, or has values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

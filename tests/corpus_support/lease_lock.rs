@@ -2,7 +2,6 @@ use super::next_word;
 use bluffproof_specs::MAX_SAFE_INT;
 use bluffproof_specs::specs::lease_lock::{LeaseOp, LeaseOpKind, SpecInput};
 
-/// Returns representative valid boundary JSON payloads matching the specification traces.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -19,7 +18,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Returns invalid JSON payloads that must be rejected across all wire validators.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -44,7 +42,6 @@ fn pick_safe_uint(word: u64) -> u64 {
     }
 }
 
-/// Deterministically maps arbitrary `u64` entropy words to a valid [`SpecInput`] JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let op_count = usize::try_from(next_word(entropy, 0, 4) % 25).unwrap_or(0);

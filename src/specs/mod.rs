@@ -1,5 +1,3 @@
-//! Canonical RFC and open-source algorithm specifications (`02` through `36`).
-
 pub mod aimd_backoff;
 pub mod circuit_breaker;
 pub mod consistent_hash;

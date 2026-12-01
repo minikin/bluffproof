@@ -4,119 +4,82 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification slug for the Add-Wins Observed-Remove Set CRDT.
 pub const SPEC_SLUG: &str = "or-set";
 
-/// Unique `(elem, tag)` pair tracked by an OR-Set replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TagPair {
-    /// Element value in the logical set.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub elem: u64,
-    /// Globally unique tag attached to this element instance.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub tag: u64,
 }
 
-/// Operation variant supported by the OR-Set state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OrSetOpKind {
-    /// Insert `elem` paired with a strictly fresh tag.
     Add,
-    /// Move all currently observed live pairs for `elem` into `tombstones`.
     Remove,
-    /// Merge remote `peer_live` and `peer_tombstones` into local state.
     Merge,
 }
 
-/// Single OR-Set operation input record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrSetOp {
-    /// Operation kind to execute.
     pub kind: OrSetOpKind,
-    /// Target element for `Add` or `Remove`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub elem: u64,
-    /// Remote live pairs supplied for `Merge`.
     pub peer_live: Vec<TagPair>,
-    /// Remote tombstone pairs supplied for `Merge`.
     pub peer_tombstones: Vec<TagPair>,
 }
 
-/// Canonical OR-Set state holding disjoint live and tombstoned `(elem, tag)` pairs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrSetState {
-    /// Sorted unique active `(elem, tag)` pairs.
     pub live: Vec<TagPair>,
-    /// Sorted unique removed `(elem, tag)` pairs.
     pub tombstones: Vec<TagPair>,
 }
 
-/// Execution outcome for an OR-Set operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepOutcome {
-    /// Operation succeeded and updated or merged state.
     Applied,
-    /// Operation had no effect (`Add` tag overflow or `Remove` on absent element).
     Rejected,
 }
 
-/// Per-operation evaluation trace record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrSetStep {
-    /// Input operation variant.
     pub kind: OrSetOpKind,
-    /// Step outcome.
     pub outcome: StepOutcome,
-    /// Echoed element field from the input operation.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub elem: u64,
-    /// Fresh tag allocated by an applied `Add` (`0` otherwise).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub assigned_tag: u64,
-    /// Number of observed pairs tombstoned by an applied `Remove` (`0` otherwise).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub removed_count: u64,
-    /// Sorted unique logical elements present after this step.
     pub elements: Vec<u64>,
-    /// Number of live `(elem, tag)` pairs after this step.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub live_count: u64,
-    /// Number of tombstoned `(elem, tag)` pairs after this step.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub tombstone_count: u64,
 }
 
-/// Top-level input payload for [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Starting OR-Set state before executing `operations`.
     pub initial: OrSetState,
-    /// Ordered sequence of operations to evaluate.
     pub operations: Vec<OrSetOp>,
 }
 
-/// Top-level output returned by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final canonical OR-Set state.
     pub final_state: OrSetState,
-    /// Sorted unique elements remaining in `final_state.live`.
     pub final_elements: Vec<u64>,
-    /// Per-operation trace records in input order.
     pub steps: Vec<OrSetStep>,
-    /// Count of `StepOutcome::Applied` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Count of `StepOutcome::Rejected` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub rejected_count: u64,
 }
@@ -138,7 +101,6 @@ fn check_safe_pairs(ctx: &str, pairs: &[TagPair]) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Returns `pairs` sorted lexicographically by `(elem, tag)` with duplicates removed.
 #[must_use]
 pub fn normalize_pairs(pairs: &[TagPair]) -> Vec<TagPair> {
     let mut out = pairs.to_vec();
@@ -147,7 +109,6 @@ pub fn normalize_pairs(pairs: &[TagPair]) -> Vec<TagPair> {
     out
 }
 
-/// Returns the sorted deduplicated union of two `TagPair` slices.
 #[must_use]
 pub fn union_pairs(a: &[TagPair], b: &[TagPair]) -> Vec<TagPair> {
     let mut combined = Vec::with_capacity(a.len() + b.len());
@@ -158,7 +119,6 @@ pub fn union_pairs(a: &[TagPair], b: &[TagPair]) -> Vec<TagPair> {
     combined
 }
 
-/// Removes any pair appearing in `tombstones` from `live` while preserving order.
 #[must_use]
 pub fn diff_pairs(live: &[TagPair], tombstones: &[TagPair]) -> Vec<TagPair> {
     live.iter()
@@ -167,7 +127,6 @@ pub fn diff_pairs(live: &[TagPair], tombstones: &[TagPair]) -> Vec<TagPair> {
         .collect()
 }
 
-/// Extracts sorted unique logical elements from `live`.
 #[must_use]
 pub fn elements_of(live: &[TagPair]) -> Vec<u64> {
     let mut elems: Vec<u64> = live.iter().map(|pair| pair.elem).collect();
@@ -176,7 +135,6 @@ pub fn elements_of(live: &[TagPair]) -> Vec<u64> {
     elems
 }
 
-/// Computes the maximum `tag` present across `live` and `tombstones` (`0` when empty).
 #[must_use]
 pub fn max_tag(state: &OrSetState) -> u64 {
     let max_live = state.live.iter().map(|p| p.tag).max().unwrap_or(0);
@@ -184,7 +142,6 @@ pub fn max_tag(state: &OrSetState) -> u64 {
     max_live.max(max_tomb)
 }
 
-/// Joins two OR-Set states by unioning tombstones and subtracting them from unioned live pairs.
 #[must_use]
 pub fn merge_states(a: &OrSetState, b: &OrSetState) -> OrSetState {
     let tombstones = union_pairs(&a.tombstones, &b.tombstones);
@@ -192,7 +149,6 @@ pub fn merge_states(a: &OrSetState, b: &OrSetState) -> OrSetState {
     OrSetState { live, tombstones }
 }
 
-/// Normalizes an arbitrary starting state so `live` and `tombstones` are sorted and disjoint.
 #[must_use]
 pub fn init_state(initial: &OrSetState) -> OrSetState {
     let empty = OrSetState {
@@ -304,7 +260,6 @@ fn apply_remove(state: OrSetState, elem: u64) -> (OrSetState, OrSetStep) {
     }
 }
 
-/// Applies one [`OrSetOp`] to `state`, returning the updated state and trace step.
 #[must_use]
 pub fn step(state: OrSetState, op: &OrSetOp) -> (OrSetState, OrSetStep) {
     match op.kind {
@@ -334,11 +289,6 @@ pub fn step(state: OrSetState, op: &OrSetOp) -> (OrSetState, OrSetStep) {
     }
 }
 
-/// Evaluates a [`SpecInput`] trace after verifying all integer fields satisfy `<= MAX_SAFE_INT`.
-///
-/// # Errors
-///
-/// Returns an error string if any element or tag in `initial` or `operations` exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     check_safe_pairs("initial.live", &input.initial.live)?;
     check_safe_pairs("initial.tombstones", &input.initial.tombstones)?;
@@ -376,12 +326,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON fails token validation, has unknown or missing keys, or
-/// violates [`MAX_SAFE_INT`] bounds.
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

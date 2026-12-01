@@ -1,7 +1,6 @@
 use super::EntropyRng;
 use std::fmt::Write as _;
 
-/// Representative valid JSON payloads matching the Lean `decide` examples and boundaries.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -20,7 +19,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Invalid JSON payloads that must be rejected by every wire parser.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -45,7 +43,6 @@ pub(crate) fn invalid_inputs() -> Vec<String> {
     ]
 }
 
-/// Deterministically maps arbitrary `u64` entropy words into a valid [`SpecInput`] JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let mut rng = EntropyRng::from_slice(entropy);

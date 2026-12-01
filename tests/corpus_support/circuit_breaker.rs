@@ -2,7 +2,6 @@ use super::EntropyRng;
 use bluffproof_specs::MAX_SAFE_INT;
 use std::fmt::Write as _;
 
-/// Representative valid JSON payloads matching the Lean `decide` examples and boundaries.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -21,7 +20,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Invalid JSON payloads that must be rejected by every wire parser.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -46,7 +44,6 @@ pub(crate) fn invalid_inputs() -> Vec<String> {
     ]
 }
 
-/// Deterministically maps arbitrary `u64` entropy words into a valid [`SpecInput`] JSON string.
 #[must_use]
 fn pick_threshold(rng: &mut EntropyRng) -> u64 {
     let r = rng.next_u64();

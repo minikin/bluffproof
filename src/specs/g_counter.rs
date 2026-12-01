@@ -6,89 +6,63 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Specification slug for the state-based G-Counter CRDT.
 pub const SPEC_SLUG: &str = "g-counter";
 
-/// Operation kind applied to a G-Counter replica vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CounterOpKind {
-    /// Increment a single replica slot by `delta` (clamped at [`MAX_SAFE_INT`]).
     Increment,
-    /// Pointwise-maximum merge with a remote `peer` state vector.
     Merge,
 }
 
-/// Single G-Counter operation input record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CounterOp {
-    /// Operation variant.
     pub op: CounterOpKind,
-    /// Target replica index for `Increment`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub replica: u64,
-    /// Non-negative increment amount for `Increment`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub delta: u64,
-    /// Remote replica vector for `Merge`.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub peer: Vec<u64>,
 }
 
-/// Evaluation outcome for a single G-Counter operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepOutcome {
-    /// Operation updated or converged the counter state.
     Applied,
-    /// Increment targeted an out-of-range replica index.
     Rejected,
 }
 
-/// Per-operation evaluation trace record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CounterStep {
-    /// Input operation kind.
     pub op: CounterOpKind,
-    /// Resulting step outcome.
     pub outcome: StepOutcome,
-    /// Post-step replica vector.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub state: Vec<u64>,
-    /// Post-step clamped counter value.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
 }
 
-/// Top-level input batch for the G-Counter CRDT.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Initial replica vector.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub initial: Vec<u64>,
-    /// Ordered sequence of operations to evaluate.
     pub operations: Vec<CounterOp>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final replica vector after all operations.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub final_state: Vec<u64>,
-    /// Final clamped counter sum.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub final_value: u64,
-    /// Per-operation step records in input order.
     pub steps: Vec<CounterStep>,
-    /// Number of `StepOutcome::Applied` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Number of `StepOutcome::Rejected` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub rejected_count: u64,
 }
@@ -113,7 +87,6 @@ fn check_safe_field(field: &str, val: u64) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Computes the pointwise maximum of two replica vectors, padding the shorter with `0`.
 #[must_use]
 pub fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
     let len = a.len().max(b.len());
@@ -126,7 +99,6 @@ pub fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
-/// Computes the clamped logical counter sum over `state` using `u128` addition.
 #[must_use]
 pub fn value(state: &[u64]) -> u64 {
     let mut total = 0_u128;
@@ -140,7 +112,6 @@ pub fn value(state: &[u64]) -> u64 {
     u64::try_from(total).unwrap_or(MAX_SAFE_INT)
 }
 
-/// Applies one [`CounterOp`] to `state`, returning the updated vector and step trace.
 #[must_use]
 pub fn step(mut state: Vec<u64>, op: &CounterOp) -> (Vec<u64>, CounterStep) {
     match op.op {
@@ -184,11 +155,6 @@ pub fn step(mut state: Vec<u64>, op: &CounterOp) -> (Vec<u64>, CounterStep) {
     }
 }
 
-/// Evaluates a [`SpecInput`] trace after validating all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if any initial, operation, or peer value exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     check_safe_slice("initial", &input.initial)?;
     for (idx, op) in input.operations.iter().enumerate() {
@@ -222,12 +188,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON violates integer token rules, contains unknown or missing
-/// keys, or has values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

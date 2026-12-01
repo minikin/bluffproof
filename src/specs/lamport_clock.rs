@@ -6,99 +6,69 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Canonical slug identifying this specification.
 pub const SPEC_SLUG: &str = "lamport-clock";
 
-/// Event kind inside a Lamport logical clock trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EventKind {
-    /// Internal node step advancing clock by `1`.
     Local,
-    /// Outgoing message event advancing clock by `1`.
     Send,
-    /// Incoming message event advancing clock to `max(local, remoteClock) + 1`.
     Recv,
 }
 
-/// Input event targeted at a single distributed node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClockEvent {
-    /// Zero-based index into `initialClocks`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_idx: u64,
-    /// Event kind (`local`, `send`, or `recv`).
     pub kind: EventKind,
-    /// Sender clock carried by `recv` events (ignored for `local` and `send`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub remote_clock: u64,
 }
 
-/// Outcome status emitted for each simulated [`ClockEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EventStatus {
-    /// Node clock strictly incremented within safe-integer bounds.
     Applied,
-    /// `nodeIdx` fell outside `initialClocks.len()`.
     InvalidNode,
-    /// Incrementing `base + 1` would exceed [`MAX_SAFE_INT`].
     Overflow,
 }
 
-/// Per-event execution trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventTrace {
-    /// Node index targeted by the event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_idx: u64,
-    /// Event kind echoed from the input.
     pub kind: EventKind,
-    /// Remote clock echoed from the input.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub remote_clock: u64,
-    /// Execution status.
     pub status: EventStatus,
-    /// Node clock before the step (`0` when `status == EventStatus::InvalidNode`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub prev_clock: u64,
-    /// Node clock after the step (`0` when `status == EventStatus::InvalidNode`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub next_clock: u64,
 }
 
-/// Input payload accepted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Initial logical clocks for each node.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub initial_clocks: Vec<u64>,
-    /// Ordered sequence of events to simulate.
     pub events: Vec<ClockEvent>,
 }
 
-/// Deterministic output produced by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final logical clocks across all nodes.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub final_clocks: Vec<u64>,
-    /// Per-event execution trace in input order.
     pub traces: Vec<EventTrace>,
-    /// Number of events with [`EventStatus::Applied`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Number of events with [`EventStatus::InvalidNode`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub invalid_node_count: u64,
-    /// Number of events with [`EventStatus::Overflow`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub overflow_count: u64,
-    /// Maximum value in `final_clocks`, or `0` if empty.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub max_clock: u64,
 }
@@ -167,11 +137,6 @@ fn step(clocks: &mut [u64], event: ClockEvent) -> EventTrace {
     }
 }
 
-/// Evaluates Lamport logical clock simulation on a validated [`SpecInput`].
-///
-/// # Errors
-///
-/// Returns an error if any integer field in `input` exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let mut clocks = input.initial_clocks.clone();
@@ -201,12 +166,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses and evaluates a strict JSON wire string for [`SpecInput`].
-///
-/// # Errors
-///
-/// Returns an error if the JSON contains non-canonical number tokens, unknown fields,
-/// invalid types, or integers exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

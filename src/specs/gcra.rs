@@ -4,95 +4,68 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification identifier slug.
 pub const SPEC_SLUG: &str = "gcra";
 
-/// GCRA configuration parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    /// Theoretical arrival time increment per unit of cost.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub emission_interval: u64,
-    /// Maximum tolerated earliness (burst allowance) in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub delay_tolerance: u64,
 }
 
-/// Incoming rate-limited request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    /// Request arrival timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp_ms: u64,
-    /// Request cost weight in emission units.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cost: u64,
 }
 
-/// Decision status emitted for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
-    /// Arrival fell within `delay_tolerance` of current theoretical arrival time.
     Allowed,
-    /// Arrival was too early relative to theoretical arrival time.
     Denied,
 }
 
-/// Wire-safe representation of theoretical arrival time (`tat`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireState {
-    /// `tat` clamped to `MAX_SAFE_INT`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub tat_capped: u64,
-    /// `true` iff internal exact `tat` exceeds `MAX_SAFE_INT`.
     pub tat_overflowed: bool,
 }
 
-/// Per-request evaluation trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Decision {
-    /// Arrival timestamp echoed from the input request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp_ms: u64,
-    /// Cost echoed from the input request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cost: u64,
-    /// Evaluation outcome.
     pub outcome: Outcome,
-    /// Resulting `tat` clamped to `MAX_SAFE_INT`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub tat_capped: u64,
-    /// `true` iff resulting exact `tat` exceeds `MAX_SAFE_INT`.
     pub tat_overflowed: bool,
 }
 
-/// Batch input accepted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Rate limiter configuration for the run.
     pub config: Config,
-    /// Ordered sequence of incoming requests.
     pub requests: Vec<Request>,
 }
 
-/// Batch output emitted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Wire-bounded representation of final `tat`.
     pub final_state: WireState,
-    /// Per-request decisions in input order.
     pub decisions: Vec<Decision>,
-    /// Number of requests resulting in `Outcome::Allowed`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub allowed_count: u64,
-    /// Number of requests resulting in `Outcome::Denied`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub denied_count: u64,
 }
@@ -116,7 +89,6 @@ fn validate_input(input: &SpecInput) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Converts exact internal `tat` (`u128`) into a wire-bounded [`WireState`].
 #[must_use]
 pub fn to_wire_state(tat: u128) -> WireState {
     let max_safe = u128::from(MAX_SAFE_INT);
@@ -128,7 +100,6 @@ pub fn to_wire_state(tat: u128) -> WireState {
     }
 }
 
-/// Applies one request against internal exact `tat`, returning updated `tat` and decision.
 #[must_use]
 pub fn step(config: Config, tat: u128, request: Request) -> (u128, Decision) {
     let ts = u128::from(request.timestamp_ms);
@@ -158,11 +129,6 @@ pub fn step(config: Config, tat: u128, request: Request) -> (u128, Decision) {
     }
 }
 
-/// Evaluates a [`SpecInput`] batch after validating [`MAX_SAFE_INT`] bounds.
-///
-/// # Errors
-///
-/// Returns an error string when any integer field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let mut tat = 0_u128;
@@ -188,12 +154,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string for non-canonical number tokens, unknown or missing keys,
-/// or integers above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

@@ -6,57 +6,38 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Canonical kebab-case specification identifier.
 pub const SPEC_SLUG: &str = "utf8-validator";
 
-/// Classification of RFC 3629 UTF-8 validation outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ValidationStatus {
-    /// Entire byte sequence is valid UTF-8.
     Valid,
-    /// At least one input value exceeded `255`.
     ByteOutOfRange,
-    /// Continuation byte (`0x80 ..= 0xBF`) appeared where a lead byte was expected.
     UnexpectedContinuation,
-    /// Lead byte fell in `0xF8 ..= 0xFF`.
     InvalidLeadByte,
-    /// Input ended before all continuation bytes of a multi-byte sequence arrived.
     TruncatedSequence,
-    /// Continuation position contained a byte outside `0x80 ..= 0xBF`.
     NonContinuationByte,
-    /// Multi-byte encoding did not use the minimal RFC 3629 representation.
     OverlongEncoding,
-    /// Three-byte sequence decoded into UTF-16 surrogate range `U+D800 ..= U+DFFF`.
     SurrogateCodepoint,
-    /// Four-byte sequence decoded above `U+10FFFF`.
     CodepointOutOfRange,
 }
 
-/// Wire input payload holding an array of candidate octets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Candidate byte sequence encoded as safe unsigned integers.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub bytes: Vec<u64>,
 }
 
-/// Wire output payload returned by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Whether `input.bytes` is valid RFC 3629 UTF-8.
     pub valid: bool,
-    /// Decoded scalar Unicode codepoints when `valid` is `true`, otherwise empty.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub codepoints: Vec<u64>,
-    /// Detailed validation status.
     pub status: ValidationStatus,
-    /// Total bytes consumed before termination or failure.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub consumed_bytes: u64,
-    /// Zero-based index of the offending byte on failure, or `0` when valid.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub error_index: u64,
 }
@@ -141,7 +122,6 @@ fn decode_four_byte(bytes: &[u64], idx: usize, b0: u64) -> Result<u64, SpecOutpu
     Ok(cp)
 }
 
-/// Validates and decodes an RFC 3629 UTF-8 octet slice into Unicode scalar codepoints.
 #[must_use]
 pub fn validate_utf8_bytes(bytes: &[u64]) -> SpecOutput {
     for (idx, &byte) in bytes.iter().enumerate() {
@@ -196,11 +176,6 @@ pub fn validate_utf8_bytes(bytes: &[u64]) -> SpecOutput {
     }
 }
 
-/// Evaluates a [`SpecInput`] after checking all byte elements satisfy [`MAX_SAFE_INT`].
-///
-/// # Errors
-///
-/// Returns an explanatory string if any element of `input.bytes` exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     for (idx, &byte) in input.bytes.iter().enumerate() {
         if byte > MAX_SAFE_INT {
@@ -212,12 +187,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     Ok(validate_utf8_bytes(&input.bytes))
 }
 
-/// Parses raw strict unsigned JSON, evaluates [`SpecInput`], and returns serialized JSON output.
-///
-/// # Errors
-///
-/// Returns an error string if the raw JSON violates strict unsigned integer syntax, uses
-/// unknown or missing keys, or contains values exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

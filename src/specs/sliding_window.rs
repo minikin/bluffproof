@@ -4,111 +4,79 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification identifier slug.
 pub const SPEC_SLUG: &str = "sliding-window";
 
-/// Basis-point scaling factor (`10_000`).
 pub const BASIS_POINTS: u64 = 10_000;
 
-/// Sliding window counter configuration parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    /// Width of each fixed window in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub window_ms: u64,
-    /// Maximum allowed weighted count before basis-point scaling.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub max_weight: u64,
 }
 
-/// Incoming weighted request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    /// Request timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp_ms: u64,
-    /// Request cost weight.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cost: u64,
 }
 
-/// Decision status emitted for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
-    /// Weighted current count plus request cost did not exceed `max_weight`.
     Allowed,
-    /// Weighted current count plus request cost exceeded `max_weight`.
     Denied,
 }
 
-/// Mutable state snapshot of the sliding window counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowState {
-    /// Accumulated weight in the immediately preceding window.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub prev_count: u64,
-    /// Accumulated weight in the current window.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cur_count: u64,
-    /// Start timestamp of the current window in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub window_start: u64,
 }
 
-/// Per-request evaluation trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Decision {
-    /// Arrival timestamp echoed from the input request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp_ms: u64,
-    /// Cost echoed from the input request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cost: u64,
-    /// Evaluation outcome.
     pub outcome: Outcome,
-    /// Previous window count after rotation.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub prev_count: u64,
-    /// Current window count after evaluating this request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cur_count: u64,
-    /// Current window start timestamp after rotation.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub window_start: u64,
-    /// Pre-request weighted basis-point count clamped to `MAX_SAFE_INT`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub weighted_bps_capped: u64,
-    /// `true` iff exact pre-request weighted basis points exceeded `MAX_SAFE_INT`.
     pub weighted_exceeded_safe: bool,
 }
 
-/// Batch input accepted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Sliding window configuration for the run.
     pub config: Config,
-    /// Ordered sequence of incoming requests.
     pub requests: Vec<Request>,
 }
 
-/// Batch output emitted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final window state after processing all requests.
     pub final_state: WindowState,
-    /// Per-request decisions in input order.
     pub decisions: Vec<Decision>,
-    /// Number of requests resulting in `Outcome::Allowed`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub allowed_count: u64,
-    /// Number of requests resulting in `Outcome::Denied`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub denied_count: u64,
 }
@@ -132,7 +100,6 @@ fn validate_input(input: &SpecInput) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Creates the initial zeroed window state at timestamp `0`.
 #[must_use]
 pub const fn init_state() -> WindowState {
     WindowState {
@@ -142,7 +109,6 @@ pub const fn init_state() -> WindowState {
     }
 }
 
-/// Advances the sliding window state to `now_ms`, returning the rotated state and `elapsed`.
 #[must_use]
 pub fn rotate_window(config: Config, state: WindowState, now_ms: u64) -> (WindowState, u64) {
     if config.window_ms == 0 {
@@ -187,7 +153,6 @@ pub fn rotate_window(config: Config, state: WindowState, now_ms: u64) -> (Window
     }
 }
 
-/// Computes exact weighted basis points `(prev*(window_ms-elapsed)*10000)/window_ms + cur*10000`.
 #[must_use]
 pub fn weighted_bps(config: Config, state: WindowState, elapsed: u64) -> u128 {
     let bps = u128::from(BASIS_POINTS);
@@ -200,7 +165,6 @@ pub fn weighted_bps(config: Config, state: WindowState, elapsed: u64) -> u128 {
     prev_term + cur_term
 }
 
-/// Applies one request to `state`, returning the updated state and decision.
 #[must_use]
 pub fn step(config: Config, state: WindowState, request: Request) -> (WindowState, Decision) {
     let (rot, elapsed) = rotate_window(config, state, request.timestamp_ms);
@@ -245,11 +209,6 @@ pub fn step(config: Config, state: WindowState, request: Request) -> (WindowStat
     }
 }
 
-/// Evaluates a [`SpecInput`] batch after validating [`MAX_SAFE_INT`] bounds.
-///
-/// # Errors
-///
-/// Returns an error string when any integer field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let mut state = init_state();
@@ -275,12 +234,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string for non-canonical number tokens, unknown or missing keys,
-/// or integers above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

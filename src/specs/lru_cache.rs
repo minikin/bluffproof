@@ -4,7 +4,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification slug for the bounded LRU cache.
 pub const SPEC_SLUG: &str = "lru-cache";
 
 fn deserialize_safe_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -22,112 +21,77 @@ where
     Ok(value)
 }
 
-/// Operation variant supported by the LRU cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CacheOpKind {
-    /// Look up `key` and promote to MRU on hit.
     Get,
-    /// Insert or update `(key, value)` at MRU, evicting LRU if full.
     Put,
 }
 
-/// Single LRU cache operation input record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CacheOp {
-    /// Operation kind.
     pub kind: CacheOpKind,
-    /// Target cache key.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub key: u64,
-    /// Value to store on `Put` (ignored on `Get`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
 }
 
-/// Cached `(key, value)` entry stored in MRU-to-LRU order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CacheEntry {
-    /// Entry key.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub key: u64,
-    /// Entry value.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
 }
 
-/// Outcome recorded for each cache operation step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepOutcome {
-    /// `Get` found `key` and promoted it to MRU.
     Hit,
-    /// `Get` did not find `key`.
     Miss,
-    /// `Put` inserted a fresh key while under capacity.
     Inserted,
-    /// `Put` updated an existing key and promoted it to MRU.
     Updated,
-    /// `Put` inserted a fresh key at full capacity and evicted the LRU tail.
     Evicted,
-    /// `Put` was ignored because `capacity == 0`.
     Ignored,
 }
 
-/// Per-operation evaluation trace record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CacheStep {
-    /// Input operation kind.
     pub kind: CacheOpKind,
-    /// Input operation key.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub key: u64,
-    /// Outcome produced by executing the operation.
     pub outcome: StepOutcome,
-    /// Found value on `StepOutcome::Hit`, or `None` otherwise.
     #[serde(deserialize_with = "deserialize_safe_opt_u64")]
     pub found_value: Option<u64>,
-    /// Key evicted from the LRU tail on `StepOutcome::Evicted`, or `None` otherwise.
     #[serde(deserialize_with = "deserialize_safe_opt_u64")]
     pub evicted_key: Option<u64>,
-    /// Exact MRU-to-LRU key order immediately after this step.
     pub order_keys: Vec<u64>,
 }
 
-/// Top-level input payload for [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Maximum number of entries retained by the cache.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub capacity: u64,
-    /// Ordered sequence of cache operations.
     pub ops: Vec<CacheOp>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Cache capacity echoed from input.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub capacity: u64,
-    /// Final cached entries in MRU-to-LRU order.
     pub entries: Vec<CacheEntry>,
-    /// Final key sequence in MRU-to-LRU order.
     pub order_keys: Vec<u64>,
-    /// Per-operation step records in input order.
     pub steps: Vec<CacheStep>,
-    /// Count of `StepOutcome::Hit` steps.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub hit_count: u64,
-    /// Count of `StepOutcome::Miss` steps.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub miss_count: u64,
-    /// Count of `StepOutcome::Evicted` steps.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub eviction_count: u64,
 }
@@ -219,7 +183,6 @@ fn apply_put(capacity: u64, entries: &mut Vec<CacheEntry>, key: u64, value: u64)
     }
 }
 
-/// Applies one [`CacheOp`] to `entries` under `capacity`, returning the updated entries and step.
 #[must_use]
 pub fn step(
     capacity: u64,
@@ -233,11 +196,6 @@ pub fn step(
     (entries, rec)
 }
 
-/// Evaluates a [`SpecInput`] LRU trace after verifying all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if `capacity` or any operation `key`/`value` exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     check_safe_field("capacity", input.capacity)?;
     for (idx, op) in input.ops.iter().enumerate() {
@@ -275,12 +233,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON fails token validation, has unknown or missing keys, or
-/// violates [`MAX_SAFE_INT`] bounds.
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

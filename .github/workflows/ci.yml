@@ -65,3 +65,6 @@ jobs:
         with:
           require-suites: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify standalone open-source examples
+        run: ./scripts/verify-examples.sh

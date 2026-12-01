@@ -6,105 +6,72 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Canonical specification slug.
 pub const SPEC_SLUG: &str = "two-phase-commit";
 
-/// Coordinator protocol phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
-    /// Initial idle phase before prepare begins.
     Init,
-    /// Collecting participant prepare votes.
     Preparing,
-    /// Terminal commit phase (absorbing).
     Committed,
-    /// Terminal abort phase (absorbing).
     Aborted,
 }
 
-/// Coordinator input event kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EventKind {
-    /// Transition from `Phase::Init` to `Phase::Preparing`.
     StartPrepare,
-    /// Participant votes yes during `Phase::Preparing`.
     VoteYes,
-    /// Participant votes no during `Phase::Preparing`.
     VoteNo,
-    /// Coordinator prepare timer expires during `Phase::Preparing`.
     Timeout,
 }
 
-/// Single event submitted to the coordinator state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Event {
-    /// Event kind.
     pub kind: EventKind,
-    /// Participant identifier (checked against `participant_count` for votes).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub participant_id: u64,
 }
 
-/// Mutable state of the two-phase commit coordinator.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CoordinatorState {
-    /// Current coordinator phase.
     pub phase: Phase,
-    /// Distinct participant IDs that voted yes while `Phase::Preparing`.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub yes_voters: Vec<u64>,
-    /// Distinct participant IDs that voted no while `Phase::Preparing`.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub no_voters: Vec<u64>,
-    /// Whether a `EventKind::Timeout` triggered abort.
     pub timed_out: bool,
 }
 
-/// Trace record produced for each processed event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventDecision {
-    /// Event kind from input.
     pub kind: EventKind,
-    /// Participant ID from input.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub participant_id: u64,
-    /// Whether the event changed state or recorded a new vote.
     pub applied: bool,
-    /// Coordinator phase immediately after handling this event.
     pub phase_after: Phase,
-    /// Number of distinct yes votes recorded after handling this event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub yes_count: u64,
 }
 
-/// Top-level input for two-phase commit verification.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Total number of registered participants (`0 .. participant_count - 1`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub participant_count: u64,
-    /// Ordered sequence of events.
     pub events: Vec<Event>,
 }
 
-/// Output produced by evaluating a two-phase commit trace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final coordinator state.
     pub final_state: CoordinatorState,
-    /// Per-event decisions in input order.
     pub decisions: Vec<EventDecision>,
-    /// Number of events with `applied == true`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Number of events with `applied == false`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ignored_count: u64,
 }
@@ -249,11 +216,6 @@ fn step_state(participant_count: u64, state: &mut CoordinatorState, ev: Event) -
     }
 }
 
-/// Evaluates a [`SpecInput`] two-phase commit event trace after validating safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an explanatory message if any numeric field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let mut state = init_state();
@@ -279,12 +241,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Validates strict unsigned JSON tokens, parses [`SpecInput`], and evaluates it to JSON.
-///
-/// # Errors
-///
-/// Returns an explanatory message on non-canonical numbers, unknown or missing keys, type
-/// mismatches, or integers exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

@@ -40,7 +40,6 @@ const LOG_BYTES: usize = 6_000;
 const LOG_LINES: usize = 80;
 const LOG_LINE_BYTES: usize = 400;
 const MIN_LOG_BYTES: usize = 256;
-/// Upper bound for the `[N lines omitted]` line of a clipped log.
 const OMISSION_LINE_BYTES: usize = 48;
 const JSON_PARSE_LIMIT: usize = 262_144;
 
@@ -166,16 +165,11 @@ const JSON_EXPECTED_KEYS: [&str; 3] = ["expected", "oracle", "want"];
 const JSON_ACTUAL_KEYS: [&str; 4] = ["actual", "received", "got", "implementation"];
 const JSON_WITNESS_KEYS: [&str; 5] = ["spec", "seed", "input", "request", "case"];
 
-/// Output format selected with `bluffproof verify --format`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
-    /// Plain text for a terminal.
     Human,
-    /// The serialized [`VerifyReport`].
     Json,
-    /// Markdown for a file or a GitHub Job Summary.
     Markdown,
-    /// Markdown that starts with the sticky-comment marker.
     PrComment,
 }
 
@@ -193,11 +187,6 @@ impl FromStr for OutputFormat {
     }
 }
 
-/// Validates that `marker` is a non-empty single-line HTML comment compatible with PR comment upserts.
-///
-/// # Errors
-///
-/// Returns an error if `marker` is empty, spans multiple lines, or is not a single HTML comment.
 pub(crate) fn validate_comment_marker(marker: &str) -> Result<String, String> {
     let trimmed = marker.trim();
     if trimmed.is_empty()
@@ -218,99 +207,63 @@ pub(crate) fn validate_comment_marker(marker: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// Outcome of one verification gate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum GateStatus {
-    /// The gate has not run, usually because an earlier gate failed.
     #[default]
     Pending,
-    /// The gate ran and passed.
     Passed,
-    /// The gate ran and failed.
     Failed,
 }
 
-/// Per-module result of the Lean gates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SpecReportEntry {
-    /// Lean module name, for example `Specs.TokenBucket`.
     pub(crate) module_name: String,
-    /// Source path relative to `formal/`.
     pub(crate) rel_path: String,
-    /// Number of public theorems covered by the axiom audit.
     pub(crate) theorem_count: usize,
-    /// Number of `example` declarations checked at build time.
     pub(crate) example_count: usize,
-    /// Union of the axioms the module's theorems depend on. Empty for constructive proofs.
     pub(crate) axioms: Vec<String>,
-    /// Whether every gate passed for this module.
     pub(crate) passed: bool,
 }
 
-/// Result of one polyglot differential suite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SuiteReportEntry {
-    /// Implementation language, for example `Rust` or `TypeScript`.
     pub(crate) language: String,
-    /// Command line that ran the suite.
     pub(crate) command: String,
-    /// Whether the suite ran the compiled oracle and exited successfully.
     pub(crate) passed: bool,
-    /// Wall-clock duration in milliseconds.
     pub(crate) duration_ms: u64,
-    /// Combined stdout and stderr of a failed suite. Empty on success.
     pub(crate) detail: String,
 }
 
-/// Full result of one `bluffproof verify` run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VerifyReport {
-    /// Whether every gate and every suite passed.
     pub(crate) passed: bool,
-    /// Pinned Lean toolchain, for example `leanprover/lean4:v4.36.0`.
     pub(crate) toolchain: String,
-    /// Number of spec modules discovered.
     pub(crate) specs_total: usize,
-    /// Number of spec modules that passed every Lean gate.
     pub(crate) specs_passed: usize,
-    /// Number of theorems covered by the axiom audit.
     pub(crate) theorems_verified: usize,
-    /// Number of `example` declarations checked at build time.
     pub(crate) examples_verified: usize,
-    /// Scan for `sorry`, `axiom`, `native_decide` and other banned constructs.
     pub(crate) forbidden_scan: GateStatus,
-    /// `lake build --wfail`.
     pub(crate) lake_build: GateStatus,
-    /// Standalone kernel replay via `lake env leanchecker`.
     #[serde(default)]
     pub(crate) kernel_check: GateStatus,
-    /// `#print axioms` audit of every public theorem.
     pub(crate) axiom_audit: GateStatus,
-    /// Differential suite oracle-parity gate status.
     #[serde(default)]
     pub(crate) oracle_parity: GateStatus,
-    /// Raw output of the failed gate, or the joined output of the failed suites.
     pub(crate) failure_excerpt: Option<String>,
-    /// Per-module results. Empty when a Lean gate failed before the audit finished.
     pub(crate) specs: Vec<SpecReportEntry>,
-    /// Differential suite results in execution order.
     pub(crate) suites: Vec<SuiteReportEntry>,
-    /// Wall-clock duration of the whole run in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) total_duration_ms: Option<u64>,
-    /// Commit the run verified. The footer shows the first seven characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) commit_sha: Option<String>,
-    /// URL of the CI run that produced the report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) run_url: Option<String>,
 }
 
-/// Renders the plain-text terminal summary.
 #[must_use]
 pub(crate) fn render_human(report: &VerifyReport) -> String {
     let mut out = String::new();
@@ -338,19 +291,12 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     out
 }
 
-/// Renders the Markdown report with the default sticky-comment marker.
 #[cfg(test)]
 #[must_use]
 fn render_markdown(report: &VerifyReport) -> String {
     render_pr_comment(report, DEFAULT_MARKER)
 }
 
-/// Renders the sticky PR comment.
-///
-/// The first line is `marker` with surrounding whitespace removed. The result never
-/// exceeds [`MAX_COMMENT_CHARS`] bytes: sections are composed against a byte budget,
-/// spec rows that do not fit are counted in a notice, and logs are clipped on line and
-/// character boundaries. A marker longer than the cap is itself truncated.
 #[must_use]
 pub(crate) fn render_pr_comment(report: &VerifyReport, marker: &str) -> String {
     let clean_marker = marker.trim();
@@ -378,7 +324,6 @@ pub(crate) fn render_pr_comment(report: &VerifyReport, marker: &str) -> String {
     out
 }
 
-/// Last-resort rendering for a marker that leaves no room for the report.
 fn render_minimal(report: &VerifyReport, marker: &str) -> String {
     let status = if report.passed {
         "### ✅ Bluffproof verified\n"
@@ -393,12 +338,10 @@ fn render_minimal(report: &VerifyReport, marker: &str) -> String {
     out
 }
 
-/// State of one pipeline stage as shown in the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Passed,
     Failed,
-    /// The run failed here without the stage reporting a failure of its own.
     Halted,
     NotRun,
 }
@@ -477,8 +420,6 @@ fn stage_names(stages: [Stage; 5], pick: fn(Stage) -> bool) -> Vec<&'static str>
         .collect()
 }
 
-/// Renders the pipeline as a chain of `<kbd>` chips. The chain ends in the end-of-proof
-/// mark only when all five stages passed.
 fn render_strip(report: &VerifyReport, stages: [Stage; 5]) -> String {
     let chips: Vec<String> = STAGE_NAMES
         .iter()
@@ -497,8 +438,6 @@ fn render_strip(report: &VerifyReport, stages: [Stage; 5]) -> String {
     line
 }
 
-/// Accumulates sections separated by blank lines and drops any section that would
-/// exceed the byte budget.
 struct Body {
     text: String,
     remaining: usize,
@@ -671,7 +610,6 @@ fn render_failure_alert(
     out
 }
 
-/// First line that states a cause. A label line ending in `:` is skipped when a line follows it.
 fn first_cause_line(excerpt: &str) -> Option<&str> {
     let mut lines = excerpt
         .lines()
@@ -735,7 +673,6 @@ fn failing_rows(report: &VerifyReport, stages: [Stage; 5], suspects: &[String]) 
     rows
 }
 
-/// Renders the failing gates, suites and specs as a table that stays outside `<details>`.
 fn render_failing_checks(
     report: &VerifyReport,
     stages: [Stage; 5],
@@ -774,14 +711,11 @@ fn more_notice(omitted: usize, noun: &str) -> String {
     )
 }
 
-/// One block of failure output with the label shown in its `<summary>`.
 struct DiagnosticSource<'a> {
     title: String,
     text: &'a str,
 }
 
-/// Shared header prefix used when joining failed suite outputs in [`verify`](crate::verify) and
-/// filtering duplicate excerpts in [`diagnostic_sources`].
 pub(crate) fn suite_failure_header(suite: &SuiteReportEntry) -> String {
     format!("{} ({}):", suite.language, suite.command)
 }
@@ -835,8 +769,6 @@ fn render_diagnostics(report: &VerifyReport, stages: [Stage; 5], budget: usize) 
     blocks.join("\n")
 }
 
-/// Renders one `<details open>` block: the extracted evidence as a `diff` fence, then the
-/// clipped log. With evidence present the log moves into a nested collapsed block.
 fn render_diagnostic(source: &DiagnosticSource<'_>, budget: usize) -> String {
     let evidence = extract_evidence(source.text);
     let label = if evidence.lines.is_empty() {
@@ -899,7 +831,6 @@ fn render_log(text: &str, max_bytes: usize, nested: bool) -> String {
     format!("\n<details>\n<summary>{summary}</summary>\n\n{fence}\n</details>\n")
 }
 
-/// Pretty-prints `text` when it is one JSON object or array that fits `max_bytes`.
 fn pretty_json(text: &str, max_bytes: usize) -> Option<String> {
     let value = parse_json_container(text)?;
     let pretty = serde_json::to_string_pretty(&value).ok()?;
@@ -914,7 +845,6 @@ fn parse_json_container(text: &str) -> Option<serde_json::Value> {
     serde_json::from_str(trimmed).ok()
 }
 
-/// Wraps `content` in a code fence longer than any backtick run inside it.
 fn fenced(language: &str, content: &str) -> String {
     let mut longest = 0_usize;
     let mut run = 0_usize;
@@ -926,7 +856,6 @@ fn fenced(language: &str, content: &str) -> String {
     format!("{fence}{language}\n{content}\n{fence}\n")
 }
 
-/// Role of an evidence line. It selects the `diff` prefix and with it the color GitHub applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     Expected,
@@ -945,7 +874,6 @@ impl Mark {
     }
 }
 
-/// Lines pulled out of a failure log for the `diff` fence.
 #[derive(Debug, Default)]
 struct Evidence {
     lines: Vec<String>,
@@ -972,12 +900,6 @@ impl Evidence {
     }
 }
 
-/// Extracts counterexample and diagnostic lines from a failure log.
-///
-/// It recognizes a JSON record with an expected and an actual value, the `-` and `+`
-/// lines of a vitest or jest diff, labeled `expected`, `actual`, `left:` and `right:`
-/// lines, the counterexample banners of proptest, fast-check, hypothesis and rapid, and
-/// compiler or audit error lines. Scanning stops once the block is full.
 fn extract_evidence(log: &str) -> Evidence {
     let mut evidence = Evidence::default();
     if let Some(pairs) = parse_json_container(log).as_ref().and_then(json_pairs) {
@@ -1017,13 +939,10 @@ fn extract_evidence(log: &str) -> Evidence {
     evidence
 }
 
-/// Lines that continue the previous evidence line without a marker of their own.
 #[derive(Debug, Clone, Copy)]
 enum Follow {
     None,
-    /// Indented lines of a multi-line counterexample value.
     Witness(usize),
-    /// The goal state Lean prints under an `error:` line.
     LeanGoal(usize),
 }
 
@@ -1100,7 +1019,6 @@ fn json_line_pairs(trimmed: &str) -> Option<Vec<(Mark, String)>> {
     json_pairs(&serde_json::from_str(trimmed).ok()?)
 }
 
-/// Turns a JSON record that carries an expected and an actual value into evidence lines.
 fn json_pairs(value: &serde_json::Value) -> Option<Vec<(Mark, String)>> {
     let object = value.as_object()?;
     let find = |keys: &[&'static str]| {
@@ -1120,7 +1038,6 @@ fn json_pairs(value: &serde_json::Value) -> Option<Vec<(Mark, String)>> {
     Some(lines)
 }
 
-/// Finds spec modules named by Lean diagnostics such as `Specs/TokenBucket.lean:12:4`.
 fn implicated_modules(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -1311,14 +1228,12 @@ fn suites_evidence(report: &VerifyReport) -> String {
     parts.join(" · ")
 }
 
-/// Computes `done * cells / total` rounded down, without overflow. `done` must not exceed `total`.
 fn scale(done: usize, total: usize, cells: usize) -> usize {
     let wide = |value: usize| u128::try_from(value).unwrap_or(u128::MAX);
     let scaled = wide(done) * wide(cells) / wide(total).max(1);
     usize::try_from(scaled).unwrap_or(cells)
 }
 
-/// Property-testing framework each differential suite uses, keyed by language.
 fn framework_of(language: &str) -> Option<&'static str> {
     match language.trim().to_ascii_lowercase().as_str() {
         "rust" => Some("proptest"),
@@ -1329,7 +1244,6 @@ fn framework_of(language: &str) -> Option<&'static str> {
     }
 }
 
-/// Drops the directory of the program so CI paths do not crowd the table.
 fn display_command(command: &str) -> &str {
     let program_end = command.find(char::is_whitespace).unwrap_or(command.len());
     command[..program_end]
@@ -1343,10 +1257,6 @@ struct MatrixRow<'a> {
     domain_key: String,
 }
 
-/// Renders the collapsed per-spec table, grouped by domain with failed specs first.
-///
-/// Rows are added while they fit `budget`. The rest are counted in a notice, and the
-/// closing `</details>` is always part of the reserved size.
 fn render_matrix(report: &VerifyReport, budget: usize) -> String {
     if report.specs.is_empty() {
         return String::new();
@@ -1457,7 +1367,6 @@ fn axiom_cell(axioms: &[String]) -> String {
     list_capped(names, axioms.len())
 }
 
-/// Module name without the `Specs.` root that every spec module shares.
 fn display_module(module_name: &str) -> &str {
     module_name
         .strip_prefix("Specs.")
@@ -1465,11 +1374,6 @@ fn display_module(module_name: &str) -> &str {
         .unwrap_or(module_name)
 }
 
-/// Derives a domain label from a Lean module name.
-///
-/// A namespace segment between the root and the leaf (`Specs.RateLimit.TokenBucket`)
-/// is authoritative. Otherwise the words of the leaf are matched against
-/// [`DOMAIN_VOCABULARY`], and anything unmatched is `General`.
 fn domain_of(module_name: &str) -> String {
     let segments: Vec<&str> = display_module(module_name)
         .split('.')
@@ -1502,8 +1406,6 @@ fn domain_of(module_name: &str) -> String {
         )
 }
 
-/// Splits an identifier on `_`, `-` and `PascalCase` boundaries. Digits stay with the
-/// word they follow, and an acronym ends before its last capital (`LWWRegister`).
 fn split_words(identifier: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let chars: Vec<(usize, char)> = identifier.char_indices().collect();
@@ -1532,7 +1434,6 @@ fn split_words(identifier: &str) -> Vec<&str> {
     words
 }
 
-/// Turns a namespace segment into a sentence-case label: `RateLimit` becomes `Rate limit`.
 fn humanize(segment: &str) -> String {
     let mut label = String::new();
     for word in split_words(segment) {
@@ -1607,7 +1508,6 @@ fn is_commit_sha(sha: &str) -> bool {
     (7..=64).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Accepts an `http` or `https` URL that is safe to place in an `href` attribute.
 fn safe_url(url: &str) -> Option<&str> {
     let url = url.trim();
     let has_scheme = url.starts_with("https://") || url.starts_with("http://");
@@ -1618,7 +1518,6 @@ fn safe_url(url: &str) -> Option<&str> {
     (has_scheme && is_plain).then_some(url)
 }
 
-/// Formats milliseconds as `420ms`, `3.4s`, `2m 05s` or `1h 02m`.
 fn format_duration(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
@@ -1634,7 +1533,6 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
-/// Formats a count with thousands separators: `3000` becomes `3,000`.
 fn group_digits(value: usize) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -1647,13 +1545,11 @@ fn group_digits(value: usize) -> String {
     out
 }
 
-/// Formats `value` with `noun`, adding a plural `s` unless the value is one.
 fn count(value: usize, noun: &str) -> String {
     let plural = if value == 1 { "" } else { "s" };
     format!("{} {noun}{plural}", group_digits(value))
 }
 
-/// Joins names as `A`, `A and B` or `A, B and C`.
 fn join_words(names: &[&str]) -> String {
     match names {
         [] => String::new(),
@@ -1662,7 +1558,6 @@ fn join_words(names: &[&str]) -> String {
     }
 }
 
-/// Joins the first [`MAX_LISTED_NAMES`] items and counts the rest.
 fn list_capped(items: impl Iterator<Item = String>, total: usize) -> String {
     let mut out = items.take(MAX_LISTED_NAMES).collect::<Vec<_>>().join(", ");
     if total > MAX_LISTED_NAMES {
@@ -1671,7 +1566,6 @@ fn list_capped(items: impl Iterator<Item = String>, total: usize) -> String {
     out
 }
 
-/// Truncates `text` to at most `max_bytes` bytes without splitting a UTF-8 character.
 fn truncate_bytes_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -1683,7 +1577,6 @@ fn truncate_bytes_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Removes ANSI escape sequences and control characters other than newline and tab.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -1713,14 +1606,11 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// Returns a single-line copy of `text` without control characters, clipped to
-/// `max_bytes` with an ASCII `...` suffix.
 fn clip_inline(text: &str, max_bytes: usize) -> String {
     let cleaned = strip_ansi(text).replace(['\n', '\t'], " ");
     clip_line(cleaned.trim(), max_bytes)
 }
 
-/// Clips one line to `max_bytes` on a character boundary and marks the cut with `...`.
 fn clip_line(line: &str, max_bytes: usize) -> String {
     if line.len() <= max_bytes {
         return line.to_owned();
@@ -1732,8 +1622,6 @@ fn clip_line(line: &str, max_bytes: usize) -> String {
     cut
 }
 
-/// Escapes text for Markdown and HTML contexts. Entities also neutralize table pipes,
-/// emphasis, links, `@mentions` and `#123` references.
 fn escape_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1751,13 +1639,10 @@ fn escape_text(text: &str) -> String {
     out
 }
 
-/// Clips and escapes a value for running text, table cells included.
 fn plain(value: &str, max_bytes: usize) -> String {
     escape_text(&clip_inline(value, max_bytes))
 }
 
-/// Renders a value as inline code: a backtick span when the value allows it, an escaped
-/// `<code>` element otherwise.
 fn code(value: &str, max_bytes: usize) -> String {
     let clipped = clip_inline(value, max_bytes);
     if clipped.is_empty() {
@@ -1773,15 +1658,12 @@ fn code(value: &str, max_bytes: usize) -> String {
     }
 }
 
-/// A log clipped to its head and tail.
 struct LogExcerpt {
     body: String,
     shown: usize,
     total: usize,
 }
 
-/// Keeps the first quarter and the last three quarters of the byte and line budget,
-/// with a one-line count of what was left out in between.
 fn clip_log(log: &str, max_bytes: usize, max_lines: usize) -> LogExcerpt {
     let lines: Vec<&str> = log.trim_matches('\n').lines().collect();
     let total = lines.len();
@@ -1823,8 +1705,6 @@ fn clean_log_line(line: &str) -> String {
     clip_line(strip_ansi(line).trim_end(), LOG_LINE_BYTES)
 }
 
-/// Takes cleaned lines while both budgets hold. Returns the lines and the bytes they
-/// use, counting one newline each.
 fn take_within<'a>(
     lines: impl Iterator<Item = &'a &'a str>,
     max_lines: usize,

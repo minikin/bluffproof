@@ -1,16 +1,15 @@
 # Spec 16: Two-Phase Commit Coordinator
 
-- **Status:** Draft
-- **Target Languages:** Lean 4, Rust, TypeScript, Python
-- **Wire Contract:** Unsigned safe integers (`0 .. 9007199254740991`) and `camelCase` JSON keys
+**Status:** Implemented
+**Module:** `formal/Specs/TwoPhaseCommit.lean`, `src/specs/two_phase_commit.rs`, `ts/specs/twoPhaseCommit.ts`, `py/bluffproof_specs/specs/two_phase_commit.py`.
 
 ## Context
 
-A two-phase commit coordinator drives `participantCount` participants from `init` through `preparing` to a terminal decision of `committed` or `aborted`. All implementations must enforce monotonic phase transitions, absorbing terminal states, deduplicated vote accounting, and the all-yes commit condition.
+A two-phase commit coordinator drives `participantCount` participants from `init` through `preparing` to terminal `committed` or `aborted`. Terminal phases absorb all later messages so timeouts arriving after commit or stray yes-votes arriving after abort cannot flip an already settled outcome.
 
-## Wire Contract
+## Wire contract
 
-All numeric wire values are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). Keys use `camelCase`:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys.
 
 - `Phase`: `"init" | "preparing" | "committed" | "aborted"`
 - `EventKind`: `"startPrepare" | "voteYes" | "voteNo" | "timeout"`
@@ -22,29 +21,33 @@ All numeric wire values are unsigned integers in `0 .. 9007199254740991` (`2^53 
 
 ## Rules
 
-- **Rule 1:** Start in `{ phase: "init", yesVoters: [], noVoters: [], timedOut: false }`.
-- **Rule 2:** In `"init"`, `startPrepare` transitions to `"preparing"` with `applied = true`. All other event kinds in `"init"` are ignored (`applied = false`, state unchanged).
-- **Rule 3:** Both `"committed"` and `"aborted"` are absorbing states: every event in either state leaves `phase`, `yesVoters`, `noVoters`, and `timedOut` unchanged and emits `applied = false`.
-- **Rule 4:** In `"preparing"`, `timeout` transitions to `"aborted"`, sets `timedOut = true`, and emits `applied = true`. A repeated `startPrepare` in `"preparing"` is ignored (`applied = false`).
-- **Rule 5:** In `"preparing"`, `voteNo` with `participantId < participantCount` transitions to `"aborted"`, appends `participantId` to `noVoters` if absent, and emits `applied = true`. An out-of-range `participantId >= participantCount` is ignored (`applied = false`).
-- **Rule 6:** In `"preparing"`, `voteYes` with `participantId < participantCount` and `participantId` not in `yesVoters` appends `participantId` to `yesVoters` and sets `applied = true`. If the updated `yesVoters.length == participantCount`, `phase` transitions to `"committed"`. Duplicate `voteYes` or out-of-range `participantId >= participantCount` is ignored (`applied = false`).
-- **Rule 7:** Reaching `"committed"` requires `participantCount > 0`, `yesVoters.length == participantCount` with pairwise distinct participant IDs below `participantCount`, `noVoters == []`, and `timedOut == false`. Also `decisions.length == events.length` and `appliedCount + ignoredCount == events.length`.
+- **Rule 1 (Initial state):** Start at `{ phase: "init", yesVoters: [], noVoters: [], timedOut: false }`.
+- **Rule 2 (Init transitions):** In `"init"`, `startPrepare` moves to `"preparing"` with `applied = true`. Other events leave state fixed with `applied = false`.
+- **Rule 3 (Absorbing terminals):** Once in `"committed"` or `"aborted"`, all events leave state fixed and emit `applied = false`.
+- **Rule 4 (Timeout in prepare):** In `"preparing"`, `timeout` sets `phase = "aborted"`, `timedOut = true`, and `applied = true`. Repeated `startPrepare` emits `applied = false`.
+- **Rule 5 (Vote no):** In `"preparing"`, `voteNo` with `participantId < participantCount` sets `phase = "aborted"`, appends `participantId` to `noVoters` if absent, and emits `applied = true`. Out-of-range IDs emit `applied = false`.
+- **Rule 6 (Vote yes and commit):** In `"preparing"`, `voteYes` with valid `participantId` not in `yesVoters` appends it and sets `applied = true`. Reaching `yesVoters.length == participantCount` transitions to `"committed"`. Duplicates or out-of-range IDs emit `applied = false`.
+- **Rule 7 (Commit invariants):** `"committed"` implies `participantCount > 0`, `yesVoters` holds `participantCount` distinct IDs below `participantCount`, `noVoters == []`, and `timedOut == false`. Also `decisions.length == events.length` and `appliedCount + ignoredCount == events.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Duplicate yes votes do not commit before all participants agree
+### Scenario: Duplicate yes votes do not commit early, and commit absorbs timeout
 
-- **Given** `participantCount = 2`
-- **When** processing `startPrepare`, `voteYes(0)`, `voteYes(0)`, `voteYes(1)`, and `timeout`
-- **Then**:
-  - `startPrepare` moves to `"preparing"`.
-  - First `voteYes(0)` is applied (`yesCount = 1`, `"preparing"`).
-  - Second `voteYes(0)` is ignored (`applied = false`, `yesCount = 1`, `"preparing"`).
-  - `voteYes(1)` commits (`yesCount = 2`, `"committed"`).
-  - Trailing `timeout` is absorbed (`applied = false`, stays `"committed"` with `timedOut = false`).
+```text
+Given participantCount = 2
+When  evaluating [startPrepare, voteYes(0), voteYes(0), voteYes(1), timeout]
+Then  startPrepare enters "preparing"
+And   first voteYes(0) applies with yesCount = 1
+And   duplicate voteYes(0) is ignored with yesCount = 1
+And   voteYes(1) transitions to "committed" with yesCount = 2
+And   trailing timeout is ignored leaving phase = "committed" and timedOut = false
+```
 
-### Scenario 2: Vote no and timeout abort paths
+### Scenario: Vote no aborts and absorbs trailing yes votes
 
-- **Given** `participantCount = 3`
-- **When** processing `startPrepare`, `voteYes(0)`, `voteNo(2)`, and `voteYes(1)`
-- **Then** `voteNo(2)` moves to `"aborted"` (`noVoters = [2]`), and trailing `voteYes(1)` is absorbed with `applied = false`.
+```text
+Given participantCount = 3
+When  evaluating [startPrepare, voteYes(0), voteNo(2), voteYes(1)]
+Then  voteNo(2) moves to "aborted" with noVoters = [2]
+And   trailing voteYes(1) is ignored leaving phase = "aborted"
+```

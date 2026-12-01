@@ -4,7 +4,6 @@ use bluffproof_specs::specs::ipv4_cidr::{CidrBlock, Ipv4Addr, is_valid_addr};
 
 use super::EntropyRng;
 
-/// Representative valid JSON payloads matching the Lean `decide` examples and boundaries.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -23,7 +22,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Invalid JSON payloads that must be rejected by every wire parser.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -95,7 +93,6 @@ fn pick_cidr(rng: &mut EntropyRng) -> CidrBlock {
     CidrBlock { addr, prefix }
 }
 
-/// Deterministically maps arbitrary `u64` entropy words into a valid input JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let mut rng = EntropyRng::from_slice(entropy);

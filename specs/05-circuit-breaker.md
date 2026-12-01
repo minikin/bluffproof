@@ -1,16 +1,15 @@
 # Spec 05: Circuit Breaker State Machine
 
-**Status:** Draft.
-**Target Languages:** Rust, TypeScript, and Python.
-**Wire Contract:** NDJSON over UTF-8 with JSON safe integers (`0 .. 9007199254740991`).
+**Status:** Implemented
+**Module:** `formal/Specs/CircuitBreaker.lean`, `src/specs/circuit_breaker.rs`, `ts/specs/circuitBreaker.ts`, `py/bluffproof_specs/specs/circuit_breaker.py`.
 
 ## Context
 
-Service clients use a three-state circuit breaker (`closed`, `open`, `halfOpen`) to stop cascading failures, hold traffic during cooldown windows, and recover gradually after downstream health returns. Each implementation in Rust, TypeScript, and Python must match one verified transition model across clock skew, zero thresholds, and safe-integer timestamps.
+Service clients isolate failing dependencies with a three-state breaker (`closed`, `open`, `halfOpen`) that trips after consecutive failures, blocks requests across a cooldown interval, and closes again after repeated successes. Cooldown comparison and monotonic clock tracking prevent skewed timestamps or zero thresholds from triggering premature recovery or 53-bit sum overflow.
 
-## Wire Contract
+## Wire contract
 
-All wire numbers are unsigned JSON integers in `0 .. 9007199254740991` (`2^53 - 1`), and all object keys use `camelCase`. Cooldown comparisons (`openedAtMs + openTimeoutMs <= effectiveTimeMs`) must avoid 53-bit precision loss or overflow by subtracting after `openedAtMs <= effectiveTimeMs` or widening to `Nat`, `u128`, `BigInt`, or `int`.
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys. Cooldown checks (`openedAtMs + openTimeoutMs <= effectiveTimeMs`) subtract when `openedAtMs <= effectiveTimeMs` or widen to `Nat`, `u128`, `BigInt`, or Python `int`.
 
 - `EventKind`: `"probe" | "success" | "failure"`
 - `BreakerState`: `"closed" | "open" | "halfOpen"`
@@ -23,42 +22,46 @@ All wire numbers are unsigned JSON integers in `0 .. 9007199254740991` (`2^53 - 
 
 ## Rules
 
-- **Rule 1 (Initial state and effective thresholds):** `initState` begins in `"closed"` with zero counters, `openedAtMs = 0`, and `lastTimestampMs = 0`. Effective thresholds normalize zero inputs via `effFailureThreshold = max(1, config.failureThreshold)` and `effHalfOpenSuccesses = max(1, config.halfOpenSuccesses)`.
-- **Rule 2 (Monotonic clock):** Every event computes `effectiveTimeMs = max(state.lastTimestampMs, event.timestampMs)` so backward timestamps never move `lastTimestampMs` or `openedAtMs` into the past.
-- **Rule 3 (Cooldown transition from open to halfOpen):** Before evaluating any event, if `state == "open"` and `openedAtMs + config.openTimeoutMs <= effectiveTimeMs`, the breaker moves to `"halfOpen"`. This resets `consecutiveFailures`, `halfOpenSuccesses`, and `openedAtMs` to `0`.
-- **Rule 4 (Open rejection before cooldown):** If `state == "open"` after the cooldown check, every incoming event is rejected with `allowed = false`. The breaker leaves `state`, counters, and `openedAtMs` unchanged.
-- **Rule 5 (Closed state transitions and tripping):** In `"closed"`, `"probe"` is allowed with no counter change, and `"success"` resets `consecutiveFailures` to `0`. A `"failure"` increments `consecutiveFailures` and trips to `"open"` at `effFailureThreshold`, setting `openedAtMs = effectiveTimeMs`, zeroing counters, and incrementing `tripCount`.
-- **Rule 6 (Half-open recovery and re-trip):** In `"halfOpen"`, `"probe"` is allowed without changing counters, and `"failure"` re-trips immediately to `"open"` with `openedAtMs = effectiveTimeMs` and increments `tripCount`. A `"success"` increments `halfOpenSuccesses` and recovers to `"closed"` at `effHalfOpenSuccesses`, zeroing counters and incrementing `recoveryCount`.
-- **Rule 7 (Trace and count invariants):** `decisions` preserves input event order with `allowedCount + rejectedCount == events.length`. Whenever the breaker ends in `"closed"`, `consecutiveFailures < effFailureThreshold`, and whenever it ends in `"halfOpen"`, `halfOpenSuccesses < effHalfOpenSuccesses`.
+- **Rule 1 (Initial state and threshold clamping):** `initState` starts in `"closed"` with zero counters, `openedAtMs = 0`, and `lastTimestampMs = 0`. Zero thresholds normalize to `1`: `effFailureThreshold = max(1, config.failureThreshold)` and `effHalfOpenSuccesses = max(1, config.halfOpenSuccesses)`.
+- **Rule 2 (Monotonic clock):** Each event computes `effectiveTimeMs = max(state.lastTimestampMs, event.timestampMs)`.
+- **Rule 3 (Cooldown transition):** Before handling an event, if `state == "open"` and `openedAtMs + config.openTimeoutMs <= effectiveTimeMs`, the state becomes `"halfOpen"`. `consecutiveFailures`, `halfOpenSuccesses`, and `openedAtMs` all reset to `0`.
+- **Rule 4 (Open block):** If `state == "open"` after Rule 3, the event returns `allowed = false` leaving state, counters, and `openedAtMs` unchanged.
+- **Rule 5 (Closed transitions):** In `"closed"`, `"probe"` is allowed with no counter change, and `"success"` sets `consecutiveFailures = 0`. `"failure"` increments `consecutiveFailures`, and reaching `effFailureThreshold` trips to `"open"` with `openedAtMs = effectiveTimeMs`, zeroed counters, and `tripCount + 1`.
+- **Rule 6 (Half-open recovery):** In `"halfOpen"`, `"probe"` leaves counters fixed and `"failure"` re-trips to `"open"` (`openedAtMs = effectiveTimeMs`, `tripCount + 1`). `"success"` increments `halfOpenSuccesses`, and reaching `effHalfOpenSuccesses` moves to `"closed"` with zeroed counters and `recoveryCount + 1`.
+- **Rule 7 (Bounds and trace accounting):** Ending in `"closed"` satisfies `consecutiveFailures < effFailureThreshold`, ending in `"halfOpen"` satisfies `halfOpenSuccesses < effHalfOpenSuccesses`, and `allowedCount + rejectedCount == events.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Trip, cooldown rejection, half-open re-trip, and recovery
+### Scenario: Trip, cooldown block, half-open re-trip, and recovery
 
-- **Given** `config = { failureThreshold: 2, openTimeoutMs: 50, halfOpenSuccesses: 3 }`.
-- **When** evaluating:
-  1. `{ kind: "probe", timestampMs: 10 }`
-  2. `{ kind: "failure", timestampMs: 20 }`
-  3. `{ kind: "failure", timestampMs: 35 }`
-  4. `{ kind: "probe", timestampMs: 84 }`
-  5. `{ kind: "success", timestampMs: 84 }`
-  6. `{ kind: "probe", timestampMs: 85 }`
-  7. `{ kind: "success", timestampMs: 90 }`
-  8. `{ kind: "failure", timestampMs: 97 }`
-  9. `{ kind: "probe", timestampMs: 147 }`
-  10. `{ kind: "success", timestampMs: 150 }`
-  11. `{ kind: "success", timestampMs: 160 }`
-  12. `{ kind: "success", timestampMs: 170 }`
-- **Then**:
-  - The second failure at `35` trips to `"open"` and events at `84` are rejected.
-  - The `"probe"` at `85` enters `"halfOpen"`, and the failure at `97` re-trips to `"open"`.
-  - Three successes from `150` to `170` recover to `"closed"`.
-  - Final counts are `allowedCount = 10`, `rejectedCount = 2`, `tripCount = 2`, and `recoveryCount = 1`.
+```text
+Given config = { failureThreshold: 2, openTimeoutMs: 50, halfOpenSuccesses: 3 }
+When  evaluating:
+      1. { kind: "probe", timestampMs: 10 }
+      2. { kind: "failure", timestampMs: 20 }
+      3. { kind: "failure", timestampMs: 35 }
+      4. { kind: "probe", timestampMs: 84 }
+      5. { kind: "success", timestampMs: 84 }
+      6. { kind: "probe", timestampMs: 85 }
+      7. { kind: "success", timestampMs: 90 }
+      8. { kind: "failure", timestampMs: 97 }
+      9. { kind: "probe", timestampMs: 147 }
+      10. { kind: "success", timestampMs: 150 }
+      11. { kind: "success", timestampMs: 160 }
+      12. { kind: "success", timestampMs: 170 }
+Then  step 3 trips to "open" at 35
+And   steps 4 and 5 at 84 are rejected (84 < 35 + 50)
+And   step 6 enters "halfOpen" and step 8 re-trips to "open" at 97
+And   steps 10 to 12 recover to "closed"
+And   allowedCount = 10, rejectedCount = 2, tripCount = 2, recoveryCount = 1
+```
 
-### Scenario 2: Zero thresholds and clock skew
+### Scenario: Zero thresholds and backward timestamp
 
-- **Given** `config = { failureThreshold: 0, openTimeoutMs: 25, halfOpenSuccesses: 0 }`.
-- **When** evaluating `failure` at `100`, `probe` at `60`, and `success` at `125`.
-- **Then**:
-  - The first failure trips immediately, and the skewed `probe` at `60` evaluates at `effectiveTimeMs = 100` with `allowed = false`.
-  - The `success` at `125` enters `"halfOpen"` and immediately recovers to `"closed"`.
+```text
+Given config = { failureThreshold: 0, openTimeoutMs: 25, halfOpenSuccesses: 0 }
+When  evaluating failure at 100, probe at 60, success at 125
+Then  failure at 100 trips immediately to "open"
+And   skewed probe at 60 sees effectiveTimeMs = 100 and allowed = false
+And   success at 125 enters "halfOpen" and closes immediately (recoveryCount = 1)
+```

@@ -4,128 +4,89 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Canonical specification slug for the circuit breaker spec.
 pub const SPEC_SLUG: &str = "circuit-breaker";
 
-/// Event kind applied to the circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EventKind {
-    /// Admission check at a candidate timestamp.
     Probe,
-    /// Successful downstream completion observed by the breaker.
     Success,
-    /// Failed downstream completion observed by the breaker.
     Failure,
 }
 
-/// Operating state of the circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BreakerState {
-    /// Normal traffic admission.
     Closed,
-    /// Short-circuited cooldown state rejecting traffic.
     Open,
-    /// Recovery probing state after cooldown elapses.
     HalfOpen,
 }
 
-/// Configuration for the circuit breaker state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    /// Consecutive closed-state failures required to trip to open (`0` acts as `1`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub failure_threshold: u64,
-    /// Cooldown duration in milliseconds before open transitions to half-open.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub open_timeout_ms: u64,
-    /// Consecutive half-open successes required to recover to closed (`0` acts as `1`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub half_open_successes: u64,
 }
 
-/// Single event submitted to the circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BreakerEvent {
-    /// Event kind (`probe`, `success`, or `failure`).
     pub kind: EventKind,
-    /// Candidate timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp_ms: u64,
 }
 
-/// Top-level input accepted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Circuit breaker configuration.
     pub config: Config,
-    /// Ordered sequence of events.
     pub events: Vec<BreakerEvent>,
 }
 
-/// Per-event decision emitted in input order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Decision {
-    /// Echoed event kind.
     pub kind: EventKind,
-    /// Monotonic effective timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub effective_time_ms: u64,
-    /// Whether the event was permitted rather than blocked during cooldown.
     pub allowed: bool,
-    /// Breaker state immediately after this event.
     pub state_after: BreakerState,
-    /// Consecutive failure count after this event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub consecutive_failures: u64,
-    /// Consecutive half-open success count after this event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub half_open_successes: u64,
 }
 
-/// Mutable state snapshot of the circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BreakerSnapshot {
-    /// Current breaker state.
     pub state: BreakerState,
-    /// Consecutive failures recorded in `closed`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub consecutive_failures: u64,
-    /// Consecutive successes recorded in `halfOpen`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub half_open_successes: u64,
-    /// Effective timestamp when `open` was entered (`0` when not `open`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub opened_at_ms: u64,
-    /// High-water monotonic timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub last_timestamp_ms: u64,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final breaker state after processing all events.
     pub final_state: BreakerSnapshot,
-    /// Per-event decisions in input order.
     pub decisions: Vec<Decision>,
-    /// Total allowed events.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub allowed_count: u64,
-    /// Total rejected events.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub rejected_count: u64,
-    /// Number of transitions into `open`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub trip_count: u64,
-    /// Number of recoveries from `halfOpen` to `closed`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub recovery_count: u64,
 }
@@ -149,7 +110,6 @@ fn validate_input(input: &SpecInput) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Effective failure threshold (`max(1, config.failure_threshold)`).
 #[must_use]
 pub const fn eff_failure_threshold(config: Config) -> u64 {
     if config.failure_threshold == 0 {
@@ -159,7 +119,6 @@ pub const fn eff_failure_threshold(config: Config) -> u64 {
     }
 }
 
-/// Effective half-open success threshold (`max(1, config.half_open_successes)`).
 #[must_use]
 pub const fn eff_half_open_successes(config: Config) -> u64 {
     if config.half_open_successes == 0 {
@@ -169,7 +128,6 @@ pub const fn eff_half_open_successes(config: Config) -> u64 {
     }
 }
 
-/// Initial state snapshot of the circuit breaker.
 #[must_use]
 pub const fn init_state() -> BreakerSnapshot {
     BreakerSnapshot {
@@ -181,7 +139,6 @@ pub const fn init_state() -> BreakerSnapshot {
     }
 }
 
-/// Advances the monotonic clock and performs the `open` to `halfOpen` cooldown transition if due.
 #[must_use]
 pub fn advance_cooldown(config: Config, state: BreakerSnapshot, now_ms: u64) -> BreakerSnapshot {
     let eff_time = state.last_timestamp_ms.max(now_ms);
@@ -219,7 +176,6 @@ const fn mk_decision(
     }
 }
 
-/// Evaluates a single [`BreakerEvent`] against `state`, returning `(next_state, decision, tripped, recovered)`.
 #[must_use]
 pub fn step(
     config: Config,
@@ -326,11 +282,6 @@ fn step_half_open(
     }
 }
 
-/// Evaluates a circuit breaker event trace after verifying `MAX_SAFE_INT` bounds.
-///
-/// # Errors
-///
-/// Returns an error string when any numeric field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let mut state = init_state();
@@ -367,12 +318,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Strictly parses raw JSON and evaluates the circuit breaker specification.
-///
-/// # Errors
-///
-/// Returns an error string if the raw JSON has non-canonical number tokens, unknown/missing keys,
-/// invalid enum strings, or values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

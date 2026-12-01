@@ -6,120 +6,77 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Canonical slug identifying this specification.
 pub const SPEC_SLUG: &str = "json-pointer";
 
-/// Tagged JSON value kind inside an [`AstNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ValueKind {
-    /// JSON `null`.
     Null,
-    /// JSON boolean.
     Bool,
-    /// Unsigned safe integer in `0 ..= MAX_SAFE_INT`.
     Uint,
-    /// UTF-8 string.
     Str,
-    /// Ordered array of child node indices.
     Arr,
-    /// Ordered list of object member entries.
     Obj,
 }
 
-/// Key-value edge inside an object [`AstNode`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObjEntry {
-    /// Unescaped member key.
     pub key: String,
-    /// Target child index inside [`SpecInput::nodes`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_idx: u64,
 }
 
-/// Non-recursive indexed AST node representing a JSON value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AstNode {
-    /// Value discriminant tag.
     pub kind: ValueKind,
-    /// Payload when `kind == ValueKind::Bool`.
     pub bool_val: bool,
-    /// Payload when `kind == ValueKind::Uint`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub uint_val: u64,
-    /// Payload when `kind == ValueKind::Str`.
     pub str_val: String,
-    /// Child node indices when `kind == ValueKind::Arr`.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub arr_elems: Vec<u64>,
-    /// Key-value entries when `kind == ValueKind::Obj`.
     pub obj_entries: Vec<ObjEntry>,
 }
 
-/// Input payload accepted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Indexed AST node table.
     pub nodes: Vec<AstNode>,
-    /// Starting node index for pointer traversal.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub root_idx: u64,
-    /// RFC 6901 JSON Pointer string to parse and look up.
     pub pointer: String,
-    /// Unescaped reference tokens to format and round-trip verify.
     pub raw_tokens: Vec<String>,
 }
 
-/// Deterministic outcome status of pointer parsing and AST traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LookupStatus {
-    /// Pointer resolved to a valid node in [`SpecInput::nodes`].
     Ok,
-    /// Non-empty pointer did not start with `'/'`.
     InvalidPointer,
-    /// Reference token contained an invalid `'~'` escape sequence.
     InvalidEscape,
-    /// Root or child node index was outside `nodes.len()`.
     DanglingRef,
-    /// Object member or `"-"` array token did not exist.
     NotFound,
-    /// Array token violated RFC 6901 array-index syntax.
     InvalidIndex,
-    /// Valid array index exceeded `arr_elems.len()`.
     OutOfBounds,
-    /// Traversal attempted to descend into a scalar node.
     TypeMismatch,
 }
 
-/// Deterministic output produced by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final lookup status.
     pub status: LookupStatus,
-    /// `true` if and only if `status == LookupStatus::Ok`.
     pub found: bool,
-    /// Index of the resolved node, or `0` on failure.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub matched_node_idx: u64,
-    /// Kind of the resolved node, or [`ValueKind::Null`] on failure.
     pub matched_kind: ValueKind,
-    /// Boolean payload when `matched_kind == ValueKind::Bool`, otherwise `false`.
     pub matched_bool_val: bool,
-    /// Integer payload when `matched_kind == ValueKind::Uint`, otherwise `0`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub matched_uint_val: u64,
-    /// String payload when `matched_kind == ValueKind::Str`, otherwise empty.
     pub matched_str_val: String,
-    /// Unescaped tokens from `pointer`, or empty if `pointer` failed to parse.
     pub parsed_tokens: Vec<String>,
-    /// RFC 6901 pointer formatted from `raw_tokens`.
     pub escaped_pointer: String,
-    /// Whether parsing `escaped_pointer` recovers `raw_tokens`.
     pub round_trip_ok: bool,
 }
 
@@ -276,11 +233,6 @@ fn project_failure(
     }
 }
 
-/// Evaluates RFC 6901 escaping and AST pointer lookup on a validated [`SpecInput`].
-///
-/// # Errors
-///
-/// Returns an error if any integer field in `input` exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let escaped_pointer = format_pointer(&input.raw_tokens);
@@ -332,12 +284,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     }
 }
 
-/// Parses and evaluates a strict JSON wire string for [`SpecInput`].
-///
-/// # Errors
-///
-/// Returns an error if the JSON contains non-canonical number tokens, unknown fields,
-/// invalid types, or integers exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

@@ -6,6 +6,9 @@ install-cli:
 verify-specs:
     ./scripts/verify-specs.sh
 
+verify-examples:
+    ./scripts/verify-examples.sh
+
 pr-comment:
     ./scripts/verify-specs.sh --format pr-comment
 

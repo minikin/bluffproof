@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+if [[ -d "$REPO_ROOT/.elan/bin" ]]; then
+  export ELAN_HOME="$REPO_ROOT/.elan"
+  export PATH="$REPO_ROOT/.elan/bin:$PATH"
+elif [[ -d "$HOME/.elan/bin" ]]; then
+  export PATH="$HOME/.elan/bin:$PATH"
+fi
+
+TOOLCHAIN="leanprover/lean4:stable"
+if [[ -f "$REPO_ROOT/formal/lean-toolchain" ]]; then
+  TOOLCHAIN="$(tr -d '[:space:]' < "$REPO_ROOT/formal/lean-toolchain")"
+fi
+
+if ! command -v lake >/dev/null 2>&1; then
+  echo "error: 'lake' not found. Run 'cargo run --locked -p bluffproof -- toolchain --local' to install Lean 4 ($TOOLCHAIN)." >&2
+  exit 1
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "error: 'cargo' not found. Install Rust from https://rustup.rs" >&2
+  exit 1
+fi
+
+cargo build --locked -p bluffproof
+BLUFFPROOF_BIN="$REPO_ROOT/target/debug/bluffproof"
+
+echo "==> Verifying examples/rust-semver"
+(
+  cd "$REPO_ROOT/examples/rust-semver"
+  cargo fmt --check
+  cargo clippy --all-targets --all-features -- -D warnings
+  "$BLUFFPROOF_BIN" verify --require-suites
+)
+
+echo "==> Verifying examples/typescript-lru-cache"
+(
+  cd "$REPO_ROOT/examples/typescript-lru-cache"
+  if [[ ! -x node_modules/.bin/vitest ]]; then
+    npm ci
+  fi
+  ./node_modules/.bin/tsc --noEmit
+  "$BLUFFPROOF_BIN" verify --require-suites
+)
+
+echo "==> Verifying examples/python-cidr-acl"
+(
+  cd "$REPO_ROOT/examples/python-cidr-acl"
+  if [[ ! -x .venv/bin/pytest ]]; then
+    uv venv .venv
+    uv pip install --python .venv/bin/python -e ".[dev]"
+  fi
+  "$BLUFFPROOF_BIN" verify --require-suites
+)

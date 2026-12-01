@@ -6,45 +6,31 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Canonical specification slug.
 pub const SPEC_SLUG: &str = "vector-clock";
 
-/// Vector clock operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OpKind {
-    /// Increment a node's own logical counter.
     Tick,
-    /// Pointwise maximum merge from `node_b` into `node_a`.
     Merge,
-    /// Partial causal comparison of `node_a` against `node_b`.
     Compare,
 }
 
-/// Partial causal ordering outcome between two vector clocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CausalOrder {
-    /// Left clock strictly precedes right clock.
     Before,
-    /// Left clock strictly follows right clock.
     After,
-    /// Both clocks are entrywise equal.
     Equal,
-    /// Neither clock dominates the other.
     Concurrent,
 }
 
-/// Single vector clock operation in a trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Operation {
-    /// Operation variant to execute.
     pub kind: OpKind,
-    /// Primary target node index.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_a: u64,
-    /// Secondary peer node index (ignored for `OpKind::Tick`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_b: u64,
 }
@@ -66,63 +52,44 @@ where
     Ok(rows)
 }
 
-/// Top-level vector clock specification input.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Initial per-node clock rows, normalized to `initial_clocks.len()`.
     #[serde(deserialize_with = "deserialize_safe_u64_matrix")]
     pub initial_clocks: Vec<Vec<u64>>,
-    /// Ordered sequence of operations to apply.
     pub operations: Vec<Operation>,
 }
 
-/// Per-operation trace record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StepResult {
-    /// Executed operation kind.
     pub kind: OpKind,
-    /// Primary node index from input.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_a: u64,
-    /// Secondary node index from input.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_b: u64,
-    /// Whether the node indices were in range and the operation ran.
     pub applied: bool,
-    /// Causal ordering when `kind == OpKind::Compare` and `applied == true`.
     pub order: Option<CausalOrder>,
-    /// Resulting or inspected clock at `node_a`, or empty when `applied == false`.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub clock: Vec<u64>,
 }
 
-/// Aggregated output for a vector clock trace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Number of nodes (`initial_clocks.len()`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_count: u64,
-    /// Final normalized clocks for all nodes.
     #[serde(deserialize_with = "deserialize_safe_u64_matrix")]
     pub final_clocks: Vec<Vec<u64>>,
-    /// Step-by-step trace aligned with input `operations`.
     pub steps: Vec<StepResult>,
-    /// Count of applied operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Count of `CausalOrder::Before` comparisons.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub before_count: u64,
-    /// Count of `CausalOrder::After` comparisons.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub after_count: u64,
-    /// Count of `CausalOrder::Equal` comparisons.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub equal_count: u64,
-    /// Count of `CausalOrder::Concurrent` comparisons.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub concurrent_count: u64,
 }
@@ -258,11 +225,6 @@ fn step_clock(clocks: &mut [Vec<u64>], op: Operation) -> StepResult {
     }
 }
 
-/// Evaluates a [`SpecInput`] vector clock trace after checking safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an explanatory message if any numeric field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let n = input.initial_clocks.len();
@@ -307,12 +269,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Validates strict unsigned JSON tokens, parses [`SpecInput`], and evaluates it to JSON.
-///
-/// # Errors
-///
-/// Returns an explanatory message on non-canonical numbers, unknown or missing keys, type
-/// mismatches, or integers exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

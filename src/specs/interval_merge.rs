@@ -4,48 +4,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Canonical specification slug.
 pub const SPEC_SLUG: &str = "interval-merge";
 
-/// Half-open integer interval `[start, stop)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Interval {
-    /// Inclusive lower bound.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub start: u64,
-    /// Exclusive upper bound.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub stop: u64,
 }
 
-/// Top-level input for half-open interval normalization and merging.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Unsorted, possibly empty or overlapping input intervals.
     pub intervals: Vec<Interval>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Strictly disjoint sorted intervals covering the exact input union.
     pub merged: Vec<Interval>,
-    /// Number of input intervals.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub input_count: u64,
-    /// Number of non-empty valid input intervals (`start < stop`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub kept_count: u64,
-    /// Number of discarded empty or inverted intervals (`stop <= start`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub dropped_count: u64,
-    /// Number of output intervals (`merged.len()`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub merged_count: u64,
-    /// Sum of `stop - start` across all `merged` intervals.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub total_covered: u64,
 }
@@ -70,7 +57,6 @@ fn validate_input(input: &SpecInput) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Filters valid intervals (`start < stop`), sorts by `(start, stop)`, and coalesces overlaps or adjacency.
 #[must_use]
 pub fn normalize_intervals(intervals: &[Interval]) -> (Vec<Interval>, usize) {
     let mut valid: Vec<Interval> = intervals
@@ -94,11 +80,6 @@ pub fn normalize_intervals(intervals: &[Interval]) -> (Vec<Interval>, usize) {
     (merged, kept)
 }
 
-/// Evaluates a [`SpecInput`] interval collection after validating safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error message if any interval endpoint or count exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let input_count = u64::try_from(input.intervals.len())
@@ -128,12 +109,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Validates strict unsigned JSON tokens, parses [`SpecInput`], and evaluates it to JSON.
-///
-/// # Errors
-///
-/// Returns an error message on non-canonical numeric tokens, unknown or missing keys, type
-/// mismatches, or integers exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

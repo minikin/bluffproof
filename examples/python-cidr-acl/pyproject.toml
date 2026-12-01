@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-cidr-acl-example"
+version = "0.1.0"
+description = "Standalone Bluffproof example verifying netaddr IPv4 CIDR ACLs against Lean 4"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["netaddr>=1.3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "hypothesis>=6"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

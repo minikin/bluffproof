@@ -1,16 +1,15 @@
 # Spec 35: Atomic Double-Entry Ledger
 
-**Status:** Draft
-**Target Languages:** Rust, TypeScript, Python
-**Wire Contract:** NDJSON over UTF-8 with JSON safe integers (`0 .. 9007199254740991`)
+**Status:** Implemented
+**Module:** `formal/Specs/DoubleEntryLedger.lean`, `src/specs/double_entry_ledger.rs`, `ts/specs/doubleEntryLedger.ts`, `py/bluffproof_specs/specs/double_entry_ledger.py`.
 
 ## Context
 
-Double-entry ledgers move value between indexed accounts without creating or destroying funds. Each transfer either debits the source account and credits the destination account atomically or rejects the operation with every balance intact. All four implementations must agree on validation precedence, atomic rejection, unbounded sum conservation, and safe-integer overflow guards.
+Double-entry ledgers transfer balances between indexed accounts while holding total value constant. Validation checks must execute in strict precedence order so invalid transfers leave all accounts untouched, and destination overflow must check `balances[toIdx] + amount > 9007199254740991` in wide arithmetic before mutating balances.
 
-## Wire Contract
+## Wire contract
 
-All numeric fields and array elements are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). Implementations must use `u128` (Rust), `BigInt` (TypeScript), `int` (Python), or `Nat` (Lean) when checking destination credit limits and summing balances before clamping wire totals to `9007199254740991`. Field names use `camelCase` in JSON:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys. Destination overflow checks and total balance sums widen to `Nat`, `u128`, `BigInt`, or Python `int` before clamping `initialTotal` and `finalTotal` to `9007199254740991`.
 
 - `TransferStatus`: `"applied" | "outOfBounds" | "selfTransfer" | "insufficientBalance" | "balanceOverflow"`
 - `Transfer`: `{ "fromIdx": uint, "toIdx": uint, "amount": uint }`
@@ -20,38 +19,48 @@ All numeric fields and array elements are unsigned integers in `0 .. 90071992547
 
 ## Rules
 
-- **Rule 1 (Account shape):** Set `accountCount` to `initialBalances.length`. Every step preserves `balances.length == accountCount`.
-- **Rule 2 (Validation precedence):** Given current `balances` of length `n` and transfer `{ fromIdx, toIdx, amount }`, apply rejection guards in order:
-  1. If `fromIdx >= n` or `toIdx >= n`, emit `status = "outOfBounds"`.
-  2. Otherwise if `fromIdx == toIdx`, emit `status = "selfTransfer"`.
-  3. Otherwise if `balances[fromIdx] < amount`, emit `status = "insufficientBalance"`.
-  4. Otherwise if `balances[toIdx] + amount > 9007199254740991`, emit `status = "balanceOverflow"`.
-  5. Otherwise emit `status = "applied"`.
-- **Rule 3 (Atomic debit and credit):** When `status == "applied"`, debit `amount` from `balances[fromIdx]` and credit `amount` to `balances[toIdx]`. Keep every other account unchanged and set `applied = true`. When `status != "applied"`, keep all balances unchanged and set `applied = false`.
-- **Rule 4 (Balance conservation and safe bounds):** Across every step and across the entire trace, `sum(finalBalances) == sum(initialBalances)` over unbounded integers. Wire fields `initialTotal` and `finalTotal` clamp `sum(balances)` to `min(9007199254740991, sum(balances))`, so `finalTotal == initialTotal`. Every balance in `finalBalances` and in each `step.balances` remains in `0 .. 9007199254740991`.
-- **Rule 5 (Step parity and accounting):** Every `TransferStep` copies the post-step `balances` vector and sets `applied == (status == "applied")`. Output `steps` preserves input `transfers` order (`steps.length == transfers.length`), and `appliedCount + rejectedCount == transfers.length`.
+- **Rule 1 (Account shape):** `accountCount = initialBalances.length`, and every step preserves `balances.length == accountCount`.
+- **Rule 2 (Guard precedence):** For `balances` of length `n` and `{ fromIdx, toIdx, amount }`, check in order:
+  1. If `fromIdx >= n` or `toIdx >= n`, emit `"outOfBounds"`.
+  2. Else if `fromIdx == toIdx`, emit `"selfTransfer"`.
+  3. Else if `balances[fromIdx] < amount`, emit `"insufficientBalance"`.
+  4. Else if `balances[toIdx] + amount > 9007199254740991`, emit `"balanceOverflow"`.
+  5. Else emit `"applied"`.
+- **Rule 3 (Atomic update):** On `"applied"`, subtract `amount` from `balances[fromIdx]` and add `amount` to `balances[toIdx]`. Keep other balances untouched with `applied = true`. Rejected transfers leave all balances unchanged with `applied = false`.
+- **Rule 4 (Sum conservation and bounds):** Over unbounded integers, `sum(finalBalances) == sum(initialBalances)`. `initialTotal` and `finalTotal` clamp `sum(balances)` to `9007199254740991` so `finalTotal == initialTotal`. Every balance stays in `0 .. 9007199254740991`, and `appliedCount + rejectedCount == transfers.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Applied transfers, self-transfer, insufficient funds, and out-of-bounds index
+### Scenario: Transfer precedence across self-transfer, low balance, and out-of-bounds
 
-- **Given** `initialBalances = [100, 40, 10]` and `transfers`:
-  1. `{ fromIdx: 0, toIdx: 1, amount: 35 }`
-  2. `{ fromIdx: 1, toIdx: 1, amount: 5 }`
-  3. `{ fromIdx: 2, toIdx: 0, amount: 11 }`
-  4. `{ fromIdx: 0, toIdx: 3, amount: 5 }`
-  5. `{ fromIdx: 1, toIdx: 2, amount: 25 }`
-- **Then** step 1 applies (`[65, 75, 10]`), step 2 rejects `"selfTransfer"`, step 3 rejects `"insufficientBalance"`, step 4 rejects `"outOfBounds"`, and step 5 applies (`[65, 50, 35]`). Output reports `accountCount = 3`, `initialTotal = 150`, `finalTotal = 150`, `appliedCount = 2`, and `rejectedCount = 3`.
+```text
+Given initialBalances = [100, 40, 10]
+When  evaluating:
+      1. { fromIdx: 0, toIdx: 1, amount: 35 }
+      2. { fromIdx: 1, toIdx: 1, amount: 5 }
+      3. { fromIdx: 2, toIdx: 0, amount: 11 }
+      4. { fromIdx: 0, toIdx: 3, amount: 5 }
+      5. { fromIdx: 1, toIdx: 2, amount: 25 }
+Then  step 1 applies -> [65, 75, 10]
+And   step 2 rejects "selfTransfer", step 3 rejects "insufficientBalance", step 4 rejects "outOfBounds"
+And   step 5 applies -> [65, 50, 35]
+And   accountCount = 3, initialTotal = 150, finalTotal = 150, appliedCount = 2, rejectedCount = 3
+```
 
-### Scenario 2: Zero-amount transfer and safe-integer credit overflow guard
+### Scenario: Zero-amount transfer and credit ceiling overflow guard
 
-- **Given** `initialBalances = [20, 9007199254740985]` and `transfers`:
-  1. `{ fromIdx: 0, toIdx: 1, amount: 0 }`
-  2. `{ fromIdx: 0, toIdx: 1, amount: 10 }`
-  3. `{ fromIdx: 0, toIdx: 1, amount: 6 }`
-- **Then** step 1 applies as a no-op keeping `[20, 9007199254740985]`, step 2 rejects `"balanceOverflow"` because `9007199254740985 + 10 > 9007199254740991`, and step 3 applies to reach `[14, 9007199254740991]`. Both `initialTotal` and `finalTotal` clamp to `9007199254740991` while preserving the exact sum `9007199254741005`. Final counts are `appliedCount = 2` and `rejectedCount = 1`.
+```text
+Given initialBalances = [20, 9007199254740985]
+When  evaluating [{ fromIdx: 0, toIdx: 1, amount: 0 }, { fromIdx: 0, toIdx: 1, amount: 10 }, { fromIdx: 0, toIdx: 1, amount: 6 }]
+Then  step 1 applies keeping [20, 9007199254740985]
+And   step 2 rejects "balanceOverflow"
+And   step 3 applies -> [14, 9007199254740991]
+And   initialTotal = 9007199254740991, finalTotal = 9007199254740991, appliedCount = 2, rejectedCount = 1
+```
 
-### Scenario 3: Empty account list
+### Scenario: Empty account table
 
-- **Given** `initialBalances = []` and `transfers = [{ fromIdx: 0, toIdx: 1, amount: 5 }]`.
-- **Then** step 1 rejects `"outOfBounds"`, `accountCount = 0`, `finalBalances = []`, `initialTotal = 0`, `finalTotal = 0`, `appliedCount = 0`, and `rejectedCount = 1`.
+```text
+Given initialBalances = [], transfers = [{ fromIdx: 0, toIdx: 1, amount: 5 }]
+Then  step 1 rejects "outOfBounds", accountCount = 0, finalBalances = [], initialTotal = 0, finalTotal = 0, appliedCount = 0, rejectedCount = 1
+```

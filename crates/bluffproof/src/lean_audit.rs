@@ -3,10 +3,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Standard Lean axioms permitted for proved specifications.
 const ALLOWED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
-/// Forbidden keywords or attributes across `formal/**/*.lean`.
 const FORBIDDEN_KEYWORDS: [&str; 20] = [
     "sorry",
     "admit",
@@ -44,11 +42,6 @@ struct ParsedTheoremAxioms {
     axioms: Vec<String>,
 }
 
-/// Collects all `.lean` source files under `formal/` while excluding build artifacts under `.lake/`.
-///
-/// # Errors
-///
-/// Returns an error if `formal/Specs` is missing or no `.lean` source files are found.
 pub(crate) fn collect_lean_files(formal_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let specs_dir = formal_dir.join("Specs");
     if !specs_dir.is_dir() {
@@ -294,13 +287,7 @@ fn match_raw_string_open(rest: &str) -> Option<usize> {
     after_r[hashes..].starts_with('"').then_some(hashes)
 }
 
-/// Replaces Lean comments, string/raw-string literals, and char literals with spaces,
-/// while preserving Lean code inside `s!"...{...}..."` interpolations (including nested strings)
-/// and line breaks.
-///
-/// # Errors
-///
-/// Returns an error if a block comment or string literal remains unterminated at EOF.
+// Preserve code inside `s!"...{...}..."` interpolations because arbitrary Lean expressions run there.
 pub(crate) fn strip_lean_comments_and_literals(src: &str) -> Result<String, String> {
     let mut state = StripState::new(src);
     while state.i < src.len() {
@@ -348,18 +335,13 @@ fn match_char_literal(rest: &str) -> Option<(usize, usize)> {
     }
 }
 
+// Main.lean uses one unbounded stdio read loop; no spec module may use `partial`.
 fn is_authorized_main_loop(tokens: &[&str]) -> bool {
     let valid_prefix = tokens.starts_with(&["private", "partial", "def", "loop"])
         || tokens.starts_with(&["partial", "def", "loop"]);
     valid_prefix && tokens.iter().filter(|&&tok| tok == "partial").count() == 1
 }
 
-/// Scans `formal/**/*.lean` (excluding `.lake/`) for forbidden placeholders, kernel bypasses,
-/// or metaprogramming escape hatches.
-///
-/// # Errors
-///
-/// Returns an error listing every forbidden construct occurrence with file and line number.
 pub(crate) fn scan_forbidden_tokens(formal_dir: &Path) -> Result<(), String> {
     let files = collect_lean_files(formal_dir)?;
     let main_path = formal_dir.join("Main.lean");
@@ -421,13 +403,6 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?')
 }
 
-/// Discovers every spec module under `formal/Specs/` (excluding `OracleWire.lean` and paired
-/// `*Check.lean` modules), extracts all public theorem full names and checked example counts,
-/// and verifies paired `*Check.lean` coverage.
-///
-/// # Errors
-///
-/// Returns an error if reading files fails or any spec module lacks a complete `*Check.lean`.
 pub(crate) fn discover_specs(
     formal_dir: &Path,
     filter: Option<&str>,
@@ -539,8 +514,6 @@ enum DeclExpect {
     TheoremName { hidden: bool },
 }
 
-/// Extracts public `theorem` full names (tracking `namespace`/`section`/`end` across newlines)
-/// and checked `example` counts from comment/string-stripped Lean source.
 #[must_use]
 pub(crate) fn extract_theorems_and_examples(stripped: &str) -> (Vec<String>, usize) {
     let mut scopes: Vec<Scope> = Vec::new();
@@ -699,9 +672,7 @@ fn extract_print_axioms_targets(stripped: &str) -> BTreeSet<String> {
     targets
 }
 
-/// Builds a combined Lean snippet that imports all discovered specs, cross-checks all
-/// elaborated public theorems in the compiled `.olean` headers alongside forbidden
-/// compiler/axiom attributes, and prints `#print axioms` for every declared public theorem.
+// Cross-check compiled `.olean` headers because macros can elaborate attributes or theorems hidden from syntactic scanning.
 #[must_use]
 pub(crate) fn build_combined_axiom_check_script(specs: &[DiscoveredSpec]) -> String {
     let mut out = String::from("import Lean\n");
@@ -752,15 +723,6 @@ pub(crate) fn build_combined_axiom_check_script(specs: &[DiscoveredSpec]) -> Str
     out
 }
 
-/// Verifies every elaborated non-auto public theorem in the compiled modules was discovered and
-/// audited, rejects elaborated forbidden declarations/attributes, and parses `#print axioms` output
-/// ensuring zero disallowed axioms or `sorryAx`.
-///
-/// # Errors
-///
-/// Returns an error if `sorryAx` appears, a forbidden declaration/attribute is elaborated, an
-/// elaborated public theorem escaped syntactic discovery, any disallowed axiom appears, or any
-/// expected theorem lacks an axiom report.
 pub(crate) fn verify_axiom_output(
     expected_theorems: &[String],
     output: &str,
