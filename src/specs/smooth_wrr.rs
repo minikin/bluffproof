@@ -4,111 +4,78 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification slug for the Nginx Smooth Weighted Round-Robin scheduler.
 pub const SPEC_SLUG: &str = "smooth-wrr";
 
-/// Weighted backend node configuration entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeWeight {
-    /// Logical node identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_id: u64,
-    /// Configured static scheduling weight (`> 0` for valid configurations).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub weight: u64,
 }
 
-/// Incoming routing request identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteRequest {
-    /// Request sequence or correlation identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub request_id: u64,
 }
 
-/// Configuration validation status for Smooth WRR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ConfigStatus {
-    /// All nodes have positive weights and scheduling executed.
     Valid,
-    /// Node list was empty.
     EmptyNodes,
-    /// At least one node specified a zero weight.
     ZeroWeight,
 }
 
-/// Sign tag for serialized signed dynamic weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WeightSign {
-    /// Weight is greater than or equal to zero.
     NonNegative,
-    /// Weight is strictly negative.
     Negative,
 }
 
-/// Wire-safe encoding of a signed dynamic node weight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignedWeight {
-    /// Sign of the dynamic weight (`nonNegative` for `0`).
     pub sign: WeightSign,
-    /// Absolute value clamped to [`MAX_SAFE_INT`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub magnitude_capped: u64,
-    /// Whether the exact magnitude exceeded [`MAX_SAFE_INT`].
     pub overflowed: bool,
 }
 
-/// Per-request Smooth WRR selection record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WrrStep {
-    /// Echoed request identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub request_id: u64,
-    /// Zero-based index of the selected node (`< nodes.len()`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub selected_index: u64,
-    /// Node ID of the selected node.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub selected_node_id: u64,
-    /// Post-step `currentWeight` vector encoded as [`SignedWeight`]s.
     pub current_weights: Vec<SignedWeight>,
 }
 
-/// Top-level input batch for the Smooth WRR scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Backend node weight configuration.
     pub nodes: Vec<NodeWeight>,
-    /// Ordered sequence of routing requests.
     pub requests: Vec<RouteRequest>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Configuration validation status.
     pub status: ConfigStatus,
-    /// Sum of node weights clamped to [`MAX_SAFE_INT`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub total_weight_capped: u64,
-    /// Whether the exact sum of weights exceeded [`MAX_SAFE_INT`].
     pub total_weight_overflowed: bool,
-    /// Selected `nodeId` sequence in request order.
     #[serde(deserialize_with = "deserialize_safe_u64_vec_import_free")]
     pub selected_node_ids: Vec<u64>,
-    /// Final `currentWeight` vector encoded as [`SignedWeight`]s.
     pub final_weights: Vec<SignedWeight>,
-    /// Detailed per-request trace records.
     pub steps: Vec<WrrStep>,
-    /// Whether the exact final `currentWeight` vector sums to zero.
     pub zero_sum_invariant: bool,
 }
 
@@ -128,7 +95,6 @@ fn check_safe_field(field: &str, value: u64) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Encodes an exact `i128` dynamic weight into a wire-safe [`SignedWeight`].
 #[must_use]
 pub fn to_signed_weight(value: i128) -> SignedWeight {
     let mag = value.unsigned_abs();
@@ -190,12 +156,6 @@ fn empty_output(status: ConfigStatus) -> SpecOutput {
     }
 }
 
-/// Evaluates a [`SpecInput`] Smooth WRR schedule after validating all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if any node or request integer exceeds [`MAX_SAFE_INT`] or if weight
-/// arithmetic exceeds `i128` range.
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     for (idx, node) in input.nodes.iter().enumerate() {
         check_safe_field(&format!("nodes[{idx}].nodeId"), node.node_id)?;
@@ -259,12 +219,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON violates integer token rules, contains unknown or missing
-/// keys, or has values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

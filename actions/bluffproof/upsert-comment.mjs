@@ -4,8 +4,6 @@ const DEFAULT_MARKER = "<!-- bluffproof-report -->";
 const LEGACY_MARKER = "<!-- lean-spec-report -->";
 
 /**
- * Validates that `marker` is a non-empty single-line HTML comment such as `<!-- bluffproof-report -->`.
- *
  * @param {string} marker
  * @returns {string}
  */
@@ -31,11 +29,6 @@ function normalizeCommentMarker(marker) {
 }
 
 /**
- * Creates or updates a sticky bot PR comment whose trimmed first line equals `marker`.
- * When `marker` is the default Bluffproof marker and none exists yet, an existing
- * legacy `<!-- lean-spec-report -->` bot comment is updated in place to avoid duplicates.
- * Returns `{ action: "created" | "updated" | "unchanged" | "skipped", commentId?: number }`.
- *
  * @param {{
  *   github: {
  *     paginate: { iterator: (fn: unknown, params: Record<string, unknown>) => AsyncIterable<{ data: Array<{ id: number; body?: string; user?: { type?: string } }> }> };

@@ -1,16 +1,15 @@
 # Spec 26: Bounded LFU Cache with LRU Tie-Breaking
 
-**Status:** Draft
-**Target Languages:** Lean 4, Rust, TypeScript, Python
-**Wire Contract:** Strict JSON with unsigned safe integers (`0 .. 9007199254740991`)
+**Status:** Implemented
+**Module:** `formal/Specs/LfuCache.lean`, `src/specs/lfu_cache.rs`, `ts/specs/lfuCache.ts`, `py/bluffproof_specs/specs/lfu_cache.py`.
 
 ## Context
 
-A Least-Frequently-Used (LFU) cache retains hot keys up to a fixed entry capacity while evicting the least-used item when full. When multiple cached entries share the minimum access frequency, Least-Recently-Used (LRU) ordering via a monotonic sequence counter selects the oldest entry deterministically across Lean 4, Rust, TypeScript, and Python.
+An LFU cache tracks access count (`freq`) per entry alongside a monotonic `seq` counter incremented on every cache hit, update, or insertion. When a fresh insertion occurs at full capacity, eviction removes the unique entry minimizing `(freq, seq)` rather than relying on insertion list order.
 
-## Wire Contract
+## Wire contract
 
-All numeric wire values are canonical unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`), and all JSON object keys use `camelCase`:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys.
 
 - `OpKind`: `"get" | "put"`
 - `CacheOp`: `{ "kind": OpKind, "key": uint, "value": uint }`
@@ -22,34 +21,33 @@ All numeric wire values are canonical unsigned integers in `0 .. 900719925474099
 
 ## Rules
 
-- **Rule 1 (Initial state):** Cache evaluation starts with an empty entry list (`entries = []`) and sequence counter `seq = 0`.
-- **Rule 2 (Get lookup and hit promotion):** On `"get"`, an absent `key` emits `outcome = "missed"` with `foundValue = null` and `evictedKey = null` while leaving state unchanged. When `key` is present with entry `e`, `seq` advances to `seq + 1`. That entry updates in place to `freq = e.freq + 1` and `seq = nextSeq`, emitting `outcome = "hit"` with `foundValue = e.value`.
-- **Rule 3 (Zero-capacity put):** When `capacity == 0`, any `"put"` leaves `entries` and `seq` unchanged. It emits `outcome = "ignored"` with `foundValue = null` and `evictedKey = null`.
-- **Rule 4 (Put update on existing key):** On `"put"` when `capacity > 0` and `key` exists in `entries`, `seq` advances to `seq + 1`. That entry updates in place to `value = op.value` with `freq = e.freq + 1` and `seq = nextSeq`, emitting `outcome = "updated"`.
-- **Rule 5 (Fresh put and min-freq/LRU eviction):** On `"put"` when `capacity > 0` and `key` is absent, `seq` advances to `seq + 1` and creates `{ key, value, freq: 1, seq: nextSeq }`. If `entries.length < capacity`, the new entry appends to `entries` with `outcome = "inserted"`. Otherwise, the unique victim minimizing `(e.freq, e.seq)` is removed while keeping the relative order of the remaining entries. The new entry then appends to `entries` with `outcome = "evictedAndInserted"` and `evictedKey = victim.key`.
-- **Rule 6 (Capacity, uniqueness, and trace accounting):** Every reachable state preserves `entries.length <= capacity`, pairwise distinct entry keys, and pairwise distinct positive `seq` counters. Output `steps` keeps input `ops` order and `finalLen == finalEntries.length`. Counter `hitCount` counts `"hit"` steps, `missCount` counts `"missed"` steps, and `evictionCount` counts `"evictedAndInserted"` steps.
+- **Rule 1 (Initial state):** Start with `entries = []` and `seq = 0`.
+- **Rule 2 (Get):** Absent keys leave state unchanged and emit `"missed"` (`foundValue = null`, `evictedKey = null`). Present keys advance `seq = seq + 1`, update the matching entry in place with `freq = e.freq + 1` and `seq`, and emit `"hit"` (`foundValue = e.value`).
+- **Rule 3 (Zero capacity put):** If `capacity == 0`, `"put"` leaves `entries` and `seq` unchanged and emits `"ignored"` (`foundValue = null`, `evictedKey = null`).
+- **Rule 4 (Put update):** When `capacity > 0` and `key` exists, set `seq = seq + 1` and update the entry in place to `value = op.value` and `freq = e.freq + 1`. Emit `"updated"`.
+- **Rule 5 (Put insert and eviction):** When `capacity > 0` and `key` is absent, advance `seq = seq + 1` and form `{ key, value, freq: 1, seq }`. If `entries.length < capacity`, append and emit `"inserted"`. Otherwise drop the entry with minimum `(e.freq, e.seq)` keeping the remaining relative order, append the new entry, and emit `"evictedAndInserted"` with `evictedKey = victim.key`.
+- **Rule 6 (Invariants and counts):** Every state preserves `entries.length <= capacity`, unique keys, and unique positive `seq` values. `steps.length == ops.length`, `finalLen == finalEntries.length`, and `hitCount`, `missCount`, and `evictionCount` count `"hit"`, `"missed"`, and `"evictedAndInserted"` outcomes.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Frequency promotion, LRU tie-breaking, and in-place put update
+### Scenario: Frequency promotion and LRU tie-break among equal frequencies
 
-- **Given** `capacity = 2` and `ops`:
-  1. `{ kind: "put", key: 1, value: 10 }`
-  2. `{ kind: "put", key: 2, value: 20 }`
-  3. `{ kind: "get", key: 1, value: 0 }`
-  4. `{ kind: "put", key: 3, value: 30 }`
-  5. `{ kind: "get", key: 2, value: 0 }`
-  6. `{ kind: "put", key: 3, value: 35 }`
-  7. `{ kind: "put", key: 4, value: 40 }`
-- **Then**:
-  - Step 3 hits key `1` (`foundValue = 10`), raising key `1` to `freq = 2, seq = 3`.
-  - Step 4 evicts key `2` (`freq = 1, seq = 2 < freq = 2, seq = 3`) and inserts key `3` (`freq = 1, seq = 4`).
-  - Step 5 misses key `2`.
-  - Step 6 updates key `3` to `value = 35, freq = 2, seq = 5`.
-  - Step 7 breaks the `freq = 2` tie between key `1` (`seq = 3`) and key `3` (`seq = 5`), evicting key `1`.
-  - Final output has `hitCount = 1`, `missCount = 1`, `evictionCount = 2`, and `finalEntries = [{ key: 3, value: 35, freq: 2, seq: 5 }, { key: 4, value: 40, freq: 1, seq: 6 }]`.
+```text
+Given capacity = 2
+When  evaluating put(1, 10), put(2, 20), get(1, 0), put(3, 30), get(2, 0), put(3, 35), put(4, 40)
+Then  step 3 promotes key 1 to freq = 2, seq = 3 (foundValue = 10)
+And   step 4 evicts key 2 (freq = 1, seq = 2) and inserts key 3 (freq = 1, seq = 4)
+And   step 5 misses key 2
+And   step 6 sets key 3 to value = 35, freq = 2, seq = 5
+And   step 7 breaks the freq = 2 tie against key 1 (seq = 3 < 5) and evicts key 1
+And   hitCount = 1, missCount = 1, evictionCount = 2
+And   finalEntries = [{ key: 3, value: 35, freq: 2, seq: 5 }, { key: 4, value: 40, freq: 1, seq: 6 }]
+```
 
-### Scenario 2: Zero-capacity cache
+### Scenario: Zero capacity rejects writes
 
-- **Given** `capacity = 0` and `ops = [{ kind: "put", key: 7, value: 99 }, { kind: "get", key: 7, value: 0 }]`.
-- **Then** step 1 returns `"ignored"`, step 2 returns `"missed"`, and `finalLen = 0`.
+```text
+Given capacity = 0
+When  evaluating put(7, 99), get(7, 0)
+Then  step 1 returns "ignored", step 2 returns "missed", finalLen = 0
+```

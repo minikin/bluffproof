@@ -4,7 +4,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification slug for the bounded LFU cache.
 pub const SPEC_SLUG: &str = "lfu-cache";
 
 fn deserialize_safe_option_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -22,127 +21,88 @@ where
     Ok(value)
 }
 
-/// Cache operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OpKind {
-    /// Lookup key and promote its frequency and sequence on hit.
     Get,
-    /// Insert or update a key-value pair, evicting the min `(freq, seq)` victim when full.
     Put,
 }
 
-/// Single cache operation input record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CacheOp {
-    /// Operation variant (`get` or `put`).
     pub kind: OpKind,
-    /// Target cache key.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub key: u64,
-    /// Associated value for `put` operations (`0` or ignored for `get`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
 }
 
-/// Stored cache entry snapshot with frequency and recency metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CacheEntry {
-    /// Entry key.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub key: u64,
-    /// Current stored value.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
-    /// Access frequency counter (`>= 1`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub freq: u64,
-    /// Monotonic sequence stamp of last access or insertion (`>= 1`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub seq: u64,
 }
 
-/// Evaluation outcome for one cache operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OpOutcome {
-    /// `get` found the key in the cache.
     Hit,
-    /// `get` did not find the key in the cache.
     Missed,
-    /// `put` updated an existing key in place.
     Updated,
-    /// `put` inserted a fresh key without eviction.
     Inserted,
-    /// `put` evicted the min `(freq, seq)` victim and inserted a fresh key.
     EvictedAndInserted,
-    /// `put` was ignored because `capacity == 0`.
     Ignored,
 }
 
-/// Per-operation evaluation trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StepResult {
-    /// Input operation kind.
     pub kind: OpKind,
-    /// Input key.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub key: u64,
-    /// Resulting step outcome.
     pub outcome: OpOutcome,
-    /// Value returned on a `get` hit, otherwise `None`.
     #[serde(deserialize_with = "deserialize_safe_option_u64")]
     pub found_value: Option<u64>,
-    /// Key evicted when `outcome == OpOutcome::EvictedAndInserted`, otherwise `None`.
     #[serde(deserialize_with = "deserialize_safe_option_u64")]
     pub evicted_key: Option<u64>,
-    /// Cache occupancy after this step.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cache_len: u64,
 }
 
-/// Top-level input batch for the bounded LFU cache.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Maximum number of entries retained in the cache.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub capacity: u64,
-    /// Ordered sequence of cache operations to evaluate.
     pub ops: Vec<CacheOp>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final cached entries in canonical state order.
     pub final_entries: Vec<CacheEntry>,
-    /// Final number of entries in the cache.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub final_len: u64,
-    /// Per-operation trace records in input order.
     pub steps: Vec<StepResult>,
-    /// Number of `OpOutcome::Hit` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub hit_count: u64,
-    /// Number of `OpOutcome::Missed` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub miss_count: u64,
-    /// Number of `OpOutcome::EvictedAndInserted` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub eviction_count: u64,
 }
 
-/// Internal mutable cache state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CacheState {
-    /// Cached entries in deterministic insertion/update order.
     pub entries: Vec<CacheEntry>,
-    /// Last assigned monotonic access sequence number.
     pub seq: u64,
 }
 
@@ -265,7 +225,6 @@ fn step_put(capacity: u64, state: &mut CacheState, key: u64, value: u64) -> Step
     }
 }
 
-/// Applies one [`CacheOp`] to `state`, returning the updated state and step record.
 #[must_use]
 pub fn step(capacity: u64, mut state: CacheState, op: CacheOp) -> (CacheState, StepResult) {
     let record = match op.kind {
@@ -275,11 +234,6 @@ pub fn step(capacity: u64, mut state: CacheState, op: CacheOp) -> (CacheState, S
     (state, record)
 }
 
-/// Evaluates a [`SpecInput`] cache workload after validating all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if `capacity` or any operation field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     check_safe_field("capacity", input.capacity)?;
     for (idx, op) in input.ops.iter().enumerate() {
@@ -316,12 +270,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON violates integer token rules, contains unknown or missing
-/// keys, or has values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

@@ -1,16 +1,15 @@
 # Spec 36: Half-Open Interval Normalizer and Coalescer
 
-**Status:** Draft
-**Target Languages:** Rust, TypeScript, Python
-**Wire Contract:** NDJSON over UTF-8 with JSON safe integers (`0 .. 9007199254740991`)
+**Status:** Implemented
+**Module:** `formal/Specs/IntervalMerge.lean`, `src/specs/interval_merge.rs`, `ts/specs/intervalMerge.ts`, `py/bluffproof_specs/specs/interval_merge.py`.
 
 ## Context
 
-Schedulers and quota tables normalize collections of half-open integer intervals `[start, stop)` into canonical sorted disjoint form. Discarding empty or inverted intervals and coalescing overlapping or touching ranges keeps membership checks and total coverage identical across Lean, Rust, TypeScript, and Python.
+Quota tables and schedulers normalize lists of half-open integer intervals `[start, stop)` into strictly disjoint sorted intervals. Filtering inverted or empty intervals (`stop <= start`) and merging touching or overlapping intervals preserves exact integer point membership and total covered length across languages.
 
-## Wire Contract
+## Wire contract
 
-All numeric fields are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). Implementations must use `u128` (Rust), `BigInt` (TypeScript), `int` (Python), or `Nat` (Lean) when summing covered lengths. Field names use `camelCase` in JSON:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys. Summing `stop - start` across disjoint intervals computes in `Nat`, `u128`, `BigInt`, or Python `int`.
 
 - `Interval`: `{ "start": uint, "stop": uint }`
 - `SpecInput`: `{ "intervals": Interval[] }`
@@ -18,31 +17,43 @@ All numeric fields are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`)
 
 ## Rules
 
-- **Rule 1 (Empty and inverted filtering):** An input interval `[start, stop)` is valid if and only if `start < stop`. Intervals with `stop <= start` are discarded. Output sets `inputCount = intervals.length`, `keptCount` to the count of valid input intervals, and `droppedCount` to the count of discarded intervals, satisfying `keptCount + droppedCount == inputCount`.
-- **Rule 2 (Lexicographic sorting):** Valid intervals are sorted by ascending `start`, breaking ties by ascending `stop`.
-- **Rule 3 (Overlap and adjacency coalescing):** Scanning the sorted valid intervals left to right, an active interval `[aStart, aStop)` merges with the next interval `[bStart, bStop)` into `[aStart, max(aStop, bStop))` whenever `bStart <= aStop`. Otherwise `[aStart, aStop)` is emitted and `[bStart, bStop)` becomes active.
-- **Rule 4 (Strict disjointness and idempotence):** Every interval `[start, stop)` in `merged` satisfies `start < stop`, and every consecutive pair `a, b` in `merged` satisfies `a.stop < b.start`. Running `evaluate` on `{ intervals: merged }` produces the identical `merged` list.
-- **Rule 5 (Point membership preservation):** For every unsigned integer `p`, `p` satisfies `iv.start <= p < iv.stop` for some `iv` in `merged` if and only if `p` satisfies that relation for some `iv` in `intervals`.
-- **Rule 6 (Coverage and safe bounds):** Output sets `mergedCount = merged.length` and `totalCovered` to the sum of `iv.stop - iv.start` over `merged`. When all inputs lie in `0 .. 9007199254740991`, every output endpoint and `totalCovered` stay within `0 .. 9007199254740991`.
+- **Rule 1 (Validity filtering):** An interval `[start, stop)` is valid iff `start < stop`. Intervals with `stop <= start` are discarded. `inputCount = intervals.length`, `keptCount` counts valid intervals, and `droppedCount` counts discarded ones (`keptCount + droppedCount == inputCount`).
+- **Rule 2 (Lexicographic sort):** Sort valid intervals ascending by `(start, stop)`.
+- **Rule 3 (Coalescing):** Scanning left to right, active interval `a` absorbs next interval `b` into `{ start: a.start, stop: max(a.stop, b.stop) }` whenever `b.start <= a.stop`. Otherwise `a` is emitted and `b` becomes active.
+- **Rule 4 (Disjointness and idempotence):** Every interval in `merged` has `start < stop`, every adjacent pair `(a, b)` satisfies `a.stop < b.start`, and re-running `evaluate` on `{ intervals: merged }` returns `merged` unchanged.
+- **Rule 5 (Point membership and coverage):** Any unsigned `p` lies in `[iv.start, iv.stop)` for some `iv` in `merged` iff it lies in some input interval. `mergedCount = merged.length`, `totalCovered` sums `iv.stop - iv.start` over `merged`, and `totalCovered` stays in `0 .. 9007199254740991`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Unsorted overlaps, touching edges, and dropped invalid intervals
+### Scenario: Unsorted overlaps, touching edges, and discarded invalid intervals
 
-- **Given** `intervals = [{ start: 10, stop: 15 }, { start: 2, stop: 5 }, { start: 4, stop: 4 }, { start: 9, stop: 3 }, { start: 5, stop: 8 }, { start: 12, stop: 14 }]`.
-- **Then** `[4, 4)` and `[9, 3)` are dropped, `[2, 5)` and `[5, 8)` coalesce to `[2, 8)`, and `[10, 15)` absorbs `[12, 14)`. Output yields `merged = [{ start: 2, stop: 8 }, { start: 10, stop: 15 }]`, `inputCount = 6`, `keptCount = 4`, `droppedCount = 2`, `mergedCount = 2`, and `totalCovered = 11`.
+```text
+Given intervals = [{ start: 10, stop: 15 }, { start: 2, stop: 5 }, { start: 4, stop: 4 }, { start: 9, stop: 3 }, { start: 5, stop: 8 }, { start: 12, stop: 14 }]
+Then  [4, 4) and [9, 3) are discarded
+And   [2, 5) and [5, 8) merge to [2, 8), and [10, 15) absorbs [12, 14)
+And   merged = [{ start: 2, stop: 8 }, { start: 10, stop: 15 }]
+And   inputCount = 6, keptCount = 4, droppedCount = 2, mergedCount = 2, totalCovered = 11
+```
 
-### Scenario 2: All empty or inverted inputs
+### Scenario: All empty or inverted inputs
 
-- **Given** `intervals = [{ start: 0, stop: 0 }, { start: 7, stop: 7 }, { start: 12, stop: 5 }]`.
-- **Then** output yields `merged = []`, `inputCount = 3`, `keptCount = 0`, `droppedCount = 3`, `mergedCount = 0`, and `totalCovered = 0`.
+```text
+Given intervals = [{ start: 0, stop: 0 }, { start: 7, stop: 7 }, { start: 12, stop: 5 }]
+Then  merged = [], inputCount = 3, keptCount = 0, droppedCount = 3, mergedCount = 0, totalCovered = 0
+```
 
-### Scenario 3: Full safe-integer span across touching endpoints
+### Scenario: Touching intervals spanning full safe-integer range
 
-- **Given** `intervals = [{ start: 9007199254740985, stop: 9007199254740991 }, { start: 0, stop: 9007199254740985 }]`.
-- **Then** sorting places `[0, 9007199254740985)` before `[9007199254740985, 9007199254740991)`, coalescing yields `merged = [{ start: 0, stop: 9007199254740991 }]`, `keptCount = 2`, `droppedCount = 0`, `mergedCount = 1`, and `totalCovered = 9007199254740991`.
+```text
+Given intervals = [{ start: 9007199254740985, stop: 9007199254740991 }, { start: 0, stop: 9007199254740985 }]
+Then  merged = [{ start: 0, stop: 9007199254740991 }]
+And   keptCount = 2, droppedCount = 0, mergedCount = 1, totalCovered = 9007199254740991
+```
 
-### Scenario 4: Nested duplicate starts and separated point intervals
+### Scenario: Shared starts and distinct adjacent gaps
 
-- **Given** `intervals = [{ start: 3, stop: 7 }, { start: 3, stop: 5 }, { start: 8, stop: 9 }, { start: 1, stop: 2 }]`.
-- **Then** output yields `merged = [{ start: 1, stop: 2 }, { start: 3, stop: 7 }, { start: 8, stop: 9 }]`, `inputCount = 4`, `keptCount = 4`, `droppedCount = 0`, `mergedCount = 3`, and `totalCovered = 6`.
+```text
+Given intervals = [{ start: 3, stop: 7 }, { start: 3, stop: 5 }, { start: 8, stop: 9 }, { start: 1, stop: 2 }]
+Then  merged = [{ start: 1, stop: 2 }, { start: 3, stop: 7 }, { start: 8, stop: 9 }]
+And   inputCount = 4, keptCount = 4, droppedCount = 0, mergedCount = 3, totalCovered = 6
+```

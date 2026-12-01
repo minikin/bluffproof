@@ -2,7 +2,6 @@ use super::next_word;
 use bluffproof_specs::MAX_SAFE_INT;
 use bluffproof_specs::specs::two_phase_set::{SetOp, SetOpKind, SpecInput, TwoPhaseState};
 
-/// Returns representative valid boundary JSON payloads matching the specification traces.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -19,7 +18,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Returns invalid JSON payloads that must be rejected across all wire validators.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -54,7 +52,6 @@ fn gen_vec(entropy: &[u64], offset: usize) -> Vec<u64> {
     out
 }
 
-/// Deterministically maps arbitrary `u64` entropy words to a valid [`SpecInput`] JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let initial = TwoPhaseState {

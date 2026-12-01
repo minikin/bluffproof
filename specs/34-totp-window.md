@@ -1,16 +1,15 @@
 # Spec 34: RFC 6238 TOTP Drift Window and Replay Protection
 
-- **Status:** Draft
-- **Target Languages:** Lean 4, Rust, TypeScript, Python
-- **Wire Contract:** Unsigned safe integers (`0 .. 9007199254740991`) and `camelCase` JSON keys
+**Status:** Implemented
+**Module:** `formal/Specs/TotpWindow.lean`, `src/specs/totp_window.rs`, `ts/specs/totpWindow.ts`, `py/bluffproof_specs/specs/totp_window.py`.
 
 ## Context
 
-Time-based One-Time Password (TOTP) verifiers under RFC 6238 tolerate bounded clock skew around the current time step while rejecting replayed or older steps. Implementations across Lean 4, Rust, TypeScript, and Python must derive the same current time step, clamp window bounds without overflow, and advance `lastAcceptedStep` strictly monotonically on acceptance.
+TOTP verifiers (RFC 6238) permit bounded clock drift around `currentStep = nowSec / stepSec` while tracking `lastAcceptedStep` so replayed or older time steps cannot authenticate twice. Wide `currentStep + windowSteps` must not overflow 53 bits before clamping `windowEnd`, and drift below zero saturates at `windowStart = 0`.
 
-## Wire Contract
+## Wire contract
 
-All numeric wire values are unsigned safe integers in `0 .. 9007199254740991` (`2^53 - 1`). Keys use `camelCase`, and sums like `currentStep + windowSteps` must use exact arithmetic before clamping `windowEnd` to `9007199254740991`:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys. `currentStep + windowSteps` computes in `Nat`, `u128`, `BigInt`, or Python `int` before clamping `windowEnd` to `9007199254740991`.
 
 - `Config`: `{ "stepSec": uint, "windowSteps": uint, "lastAcceptedStep": uint }`
 - `TotpAttempt`: `{ "nowSec": uint, "candidateStep": uint }`
@@ -22,40 +21,47 @@ All numeric wire values are unsigned safe integers in `0 .. 9007199254740991` (`
 
 ## Rules
 
-- **Rule 1 (Initial watermark):** `initState(config)` initializes `lastAcceptedStep` to `config.lastAcceptedStep`.
-- **Rule 2 (Zero step-period guard):** When `config.stepSec == 0`, reject every attempt with `accepted = false` and `reason = "invalidConfig"`. Set `currentStep`, `windowStart`, `windowEnd`, and `absDrift` to `0` while keeping `lastAcceptedStep` unchanged.
-- **Rule 3 (Current step and drift window):** When `config.stepSec > 0`, `currentStep = nowSec / config.stepSec` using integer floor division. Lower bound `windowStart = max(0, currentStep - windowSteps)` saturates at `0`, exact upper bound is `currentStep + windowSteps`, `windowEnd = min(9007199254740991, currentStep + windowSteps)`, and `absDrift = |candidateStep - currentStep|`.
-- **Rule 4 (Out-of-window rejection):** If `candidateStep < windowStart` or `candidateStep > currentStep + windowSteps`, reject with `accepted = false`, `reason = "outOfWindow"`, and leave `lastAcceptedStep` unchanged.
-- **Rule 5 (Replay protection):** When `candidateStep` is inside `[windowStart, currentStep + windowSteps]` and `candidateStep <= state.lastAcceptedStep`, reject with `accepted = false`, `reason = "replay"`, and leave `lastAcceptedStep` unchanged.
-- **Rule 6 (Acceptance and watermark advance):** When `candidateStep` is inside `[windowStart, currentStep + windowSteps]` and `candidateStep > state.lastAcceptedStep`, set `state.lastAcceptedStep = candidateStep` and emit `accepted = true` with `reason = "accepted"`.
-- **Rule 7 (Strict monotonicity and trace accounting):** Accepted `candidateStep` values form a strictly increasing sequence above `config.lastAcceptedStep`. Output `decisions` preserves attempt order with `acceptedCount + rejectedCount == attempts.length`.
+- **Rule 1 (Watermark init):** `initState(config)` initializes `lastAcceptedStep = config.lastAcceptedStep`.
+- **Rule 2 (Zero period guard):** When `config.stepSec == 0`, reject every attempt with `accepted = false` and `reason = "invalidConfig"`. Zero `currentStep`, `windowStart`, `windowEnd`, and `absDrift` leaving `lastAcceptedStep` fixed.
+- **Rule 3 (Step and window bounds):** When `config.stepSec > 0`, `currentStep = nowSec / config.stepSec` (floor division) and `windowStart = max(0, currentStep - windowSteps)` saturating at `0`. Set `windowEnd = min(9007199254740991, currentStep + windowSteps)` and `absDrift = |candidateStep - currentStep|`.
+- **Rule 4 (Out-of-window vs replay vs accept):** If `candidateStep < windowStart` or `candidateStep > currentStep + windowSteps`, reject with `"outOfWindow"`. Else if `candidateStep <= state.lastAcceptedStep`, reject with `"replay"`. Else update `state.lastAcceptedStep = candidateStep` and accept with `"accepted"`.
+- **Rule 5 (Monotonic watermark and counts):** Accepted steps strictly increase above `config.lastAcceptedStep`, `decisions.length == attempts.length`, and `acceptedCount + rejectedCount == attempts.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Clock drift acceptance, replay rejection, and out-of-window bounds
+### Scenario: Clock drift, replay rejection, and out-of-window rejection
 
-- **Given** `config = { stepSec: 30, windowSteps: 1, lastAcceptedStep: 99 }`
-- **When** evaluating:
-  1. `{ nowSec: 3005, candidateStep: 100 }`
-  2. `{ nowSec: 3015, candidateStep: 100 }`
-  3. `{ nowSec: 3030, candidateStep: 101 }`
-  4. `{ nowSec: 3030, candidateStep: 100 }`
-  5. `{ nowSec: 3030, candidateStep: 103 }`
-- **Then**:
-  - Attempt 1 is accepted at `currentStep = 100`, advancing `lastAcceptedStep` to `100`.
-  - Attempt 2 is rejected as `"replay"` (`100 <= 100`).
-  - Attempt 3 is accepted at `currentStep = 101`, advancing `lastAcceptedStep` to `101`.
-  - Attempt 4 is in `[100, 102]` with `absDrift = 1` but rejected as `"replay"` (`100 <= 101`).
-  - Attempt 5 is rejected as `"outOfWindow"` (`103 > 102`), leaving `acceptedCount = 2`, `rejectedCount = 3`, and `finalState.lastAcceptedStep = 101`.
+```text
+Given config = { stepSec: 30, windowSteps: 1, lastAcceptedStep: 99 }
+When  evaluating:
+      1. { nowSec: 3005, candidateStep: 100 }
+      2. { nowSec: 3015, candidateStep: 100 }
+      3. { nowSec: 3030, candidateStep: 101 }
+      4. { nowSec: 3030, candidateStep: 100 }
+      5. { nowSec: 3030, candidateStep: 103 }
+Then  attempt 1 accepts at currentStep = 100 (lastAcceptedStep = 100)
+And   attempt 2 rejects as "replay" (100 <= 100)
+And   attempt 3 accepts at currentStep = 101 (lastAcceptedStep = 101)
+And   attempt 4 rejects as "replay" (100 <= 101) even though absDrift = 1
+And   attempt 5 rejects as "outOfWindow" (103 > 102)
+And   acceptedCount = 2, rejectedCount = 3, finalState.lastAcceptedStep = 101
+```
 
-### Scenario 2: Near-zero saturation and backward drift within window
+### Scenario: Zero-clamped window start and step-0 replay
 
-- **Given** `config = { stepSec: 30, windowSteps: 2, lastAcceptedStep: 0 }`
-- **When** evaluating `[{ nowSec: 29, candidateStep: 0 }, { nowSec: 29, candidateStep: 2 }, { nowSec: 120, candidateStep: 3 }]`
-- **Then** attempt 1 (`0 <= 0`) is `"replay"`, attempt 2 (`absDrift = 2`) is `"accepted"` (`lastAcceptedStep = 2`), and attempt 3 (`currentStep = 4`, `absDrift = 1`) is `"accepted"` (`lastAcceptedStep = 3`).
+```text
+Given config = { stepSec: 30, windowSteps: 2, lastAcceptedStep: 0 }
+When  evaluating [{ nowSec: 29, candidateStep: 0 }, { nowSec: 29, candidateStep: 2 }, { nowSec: 120, candidateStep: 3 }]
+Then  attempt 1 rejects as "replay" (0 <= 0)
+And   attempt 2 accepts (absDrift = 2, lastAcceptedStep = 2)
+And   attempt 3 accepts (currentStep = 4, absDrift = 1, lastAcceptedStep = 3)
+```
 
-### Scenario 3: Invalid stepSec guard and maximum safe integer window clamping
+### Scenario: Zero stepSec guard and ceiling clamping
 
-- **Given** `{ stepSec: 0, windowSteps: 1, lastAcceptedStep: 50 }` with `{ nowSec: 3000, candidateStep: 100 }`, and `{ stepSec: 1, windowSteps: 5, lastAcceptedStep: 9007199254740989 }` with `{ nowSec: 9007199254740990, candidateStep: 9007199254740991 }`
-- **When** evaluating both inputs
-- **Then** the zero-step config rejects with `"invalidConfig"` keeping `lastAcceptedStep = 50`, and the ceiling case clamps `windowEnd` to `9007199254740991` and accepts `candidateStep = 9007199254740991`.
+```text
+Given zero = { stepSec: 0, windowSteps: 1, lastAcceptedStep: 50 } with { nowSec: 3000, candidateStep: 100 }
+And   ceil = { stepSec: 1, windowSteps: 5, lastAcceptedStep: 9007199254740989 } with { nowSec: 9007199254740990, candidateStep: 9007199254740991 }
+Then  zero rejects with "invalidConfig" keeping lastAcceptedStep = 50
+And   ceil clamps windowEnd to 9007199254740991 and accepts candidateStep = 9007199254740991
+```

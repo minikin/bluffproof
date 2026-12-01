@@ -1,5 +1,3 @@
-//! Differential tests comparing `bluffproof_specs` (`01-token-bucket`) against the compiled Lean 4 oracle.
-
 use bluffproof_specs::{
     Config, MAX_SAFE_INT, OracleRequest, OracleResponse, Request, evaluate, evaluate_wire,
 };

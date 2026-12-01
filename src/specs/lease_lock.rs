@@ -4,125 +4,86 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification slug for the fenced distributed lease lock.
 pub const SPEC_SLUG: &str = "lease-lock";
 
-/// Operation kind applied to the lease lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LeaseOpKind {
-    /// Acquire the lock when free or expired, advancing `fence_token`.
     Acquire,
-    /// Extend an active lease held by `client_id` without advancing `fence_token`.
     Renew,
-    /// Release an active lease held by `client_id` without decrementing `fence_token`.
     Release,
 }
 
-/// Single lease operation input record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LeaseOp {
-    /// Operation variant.
     pub op: LeaseOpKind,
-    /// Caller client identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub client_id: u64,
-    /// Candidate monotonic timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub now_ms: u64,
-    /// Requested lease duration in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ttl_ms: u64,
 }
 
-/// Evaluation outcome for one lease operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LeaseOutcome {
-    /// Lease acquired with a strictly incremented `fence_token`.
     Acquired,
-    /// Active lease renewed by its owner.
     Renewed,
-    /// Active lease released by its owner.
     Released,
-    /// Operation rejected due to active ownership, expiration, non-owner, or empty window.
     Rejected,
 }
 
-/// Mutable state snapshot of the lease lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LeaseState {
-    /// Whether an active lease is currently held.
     pub held: bool,
-    /// Current lease owner when `held` is `true`, otherwise `0`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub owner_id: u64,
-    /// Monotonic fencing token incremented on each successful acquisition.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub fence_token: u64,
-    /// Expiration timestamp in milliseconds when `held` is `true`, otherwise `0`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub expires_at_ms: u64,
-    /// Highest monotonic clock timestamp observed so far.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub last_time_ms: u64,
 }
 
-/// Per-operation evaluation trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LeaseDecision {
-    /// Input operation kind.
     pub op: LeaseOpKind,
-    /// Input caller client identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub client_id: u64,
-    /// Resulting outcome.
     pub outcome: LeaseOutcome,
-    /// Post-step `held` flag.
     pub held: bool,
-    /// Post-step `owner_id`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub owner_id: u64,
-    /// Post-step `fence_token`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub fence_token: u64,
-    /// Post-step `expires_at_ms`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub expires_at_ms: u64,
-    /// Effective monotonic clock timestamp after this step.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub effective_time_ms: u64,
 }
 
-/// Top-level input batch for the lease lock state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Ordered sequence of lease operations to evaluate.
     pub operations: Vec<LeaseOp>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final lock state after all operations.
     pub final_state: LeaseState,
-    /// Per-operation decisions in input order.
     pub decisions: Vec<LeaseDecision>,
-    /// Count of `LeaseOutcome::Acquired` decisions.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub acquired_count: u64,
-    /// Count of `LeaseOutcome::Renewed` decisions.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub renewed_count: u64,
-    /// Count of `LeaseOutcome::Released` decisions.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub released_count: u64,
-    /// Count of `LeaseOutcome::Rejected` decisions.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub rejected_count: u64,
 }
@@ -136,7 +97,6 @@ fn check_safe_field(field: &str, value: u64) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Creates the initial unheld [`LeaseState`].
 #[must_use]
 pub const fn init_state() -> LeaseState {
     LeaseState {
@@ -188,7 +148,6 @@ fn clamped_expiry(eff_now_ms: u64, ttl_ms: u64) -> u64 {
     u64::try_from(sum.min(cap)).unwrap_or(MAX_SAFE_INT)
 }
 
-/// Applies one [`LeaseOp`] to `state`, returning the updated state and decision.
 #[must_use]
 pub fn step(state: LeaseState, op: LeaseOp) -> (LeaseState, LeaseDecision) {
     let base = normalize_state(state, op.now_ms);
@@ -250,11 +209,6 @@ pub fn step(state: LeaseState, op: LeaseOp) -> (LeaseState, LeaseDecision) {
     }
 }
 
-/// Evaluates a [`SpecInput`] trace after validating all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if any operation field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     for (idx, op) in input.operations.iter().enumerate() {
         check_safe_field(&format!("operations[{idx}].clientId"), op.client_id)?;
@@ -291,12 +245,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if the raw JSON violates integer token rules, contains unknown or
-/// missing keys, or has values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

@@ -1,4 +1,4 @@
-//! Shared strict JSON wire validation helpers across all formal spec modules.
+//! Raw token scanning runs before `serde_json` because `serde_json` normalizes `-0`, `1.0`, `1e2`, and surrogate escapes before visitors see them.
 
 use std::fmt;
 
@@ -6,17 +6,13 @@ use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor, value::Borrowed
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-/// Maximum exact unsigned safe integer in IEEE-754 double (`2^53 - 1`).
+/// 2^53 - 1, the largest integer representable without loss in IEEE-754 float64.
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
-/// Error returned when decoding or range-validating a strict JSON wire payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
-    /// Non-canonical numeric token, unterminated string, or unpaired UTF-16 surrogate escape.
     Token(String),
-    /// JSON syntax error, duplicate object key, or schema/type mismatch (e.g. array-as-struct, object-as-enum).
     Json(String),
-    /// Numeric field outside `0 ..= MAX_SAFE_INT`.
     Range(String),
 }
 
@@ -36,11 +32,6 @@ impl From<crate::RangeError> for WireError {
     }
 }
 
-/// Deserializes a `u64` and rejects values greater than [`MAX_SAFE_INT`].
-///
-/// # Errors
-///
-/// Returns a Serde deserialization error if the value exceeds [`MAX_SAFE_INT`].
 pub fn deserialize_safe_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
@@ -54,11 +45,6 @@ where
     Ok(value)
 }
 
-/// Deserializes a `Vec<u64>` and ensures every element satisfies `<= MAX_SAFE_INT`.
-///
-/// # Errors
-///
-/// Returns a Serde deserialization error if any element exceeds [`MAX_SAFE_INT`].
 pub fn deserialize_safe_u64_vec<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
 where
     D: Deserializer<'de>,
@@ -145,12 +131,6 @@ fn validate_string_literal(bytes: &[u8], start: usize) -> Result<usize, WireErro
     )))
 }
 
-/// Rejects fractional, exponent, `-0`, unpaired UTF-16 surrogates, and `-` when `!allow_signed`.
-///
-/// # Errors
-///
-/// Returns [`WireError::Token`] if any numeric token uses non-canonical syntax or any string
-/// contains malformed or unpaired `\uXXXX` surrogate escapes.
 pub fn validate_strict_integer_json_tokens(raw: &str, allow_signed: bool) -> Result<(), WireError> {
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -209,11 +189,6 @@ pub fn validate_strict_integer_json_tokens(raw: &str, allow_signed: bool) -> Res
     Ok(())
 }
 
-/// Validates that raw JSON contains only strict unsigned integer number tokens and paired UTF-16 escapes.
-///
-/// # Errors
-///
-/// Returns [`WireError::Token`] on negative numbers, `-0`, floats, exponents, or unpaired surrogates.
 pub fn validate_strict_unsigned_json_tokens(raw: &str) -> Result<(), WireError> {
     validate_strict_integer_json_tokens(raw, false)
 }
@@ -651,12 +626,6 @@ impl<'de> Deserializer<'de> for StrictValueDeserializer<'de> {
     }
 }
 
-/// Strictly parses `raw` JSON into `T` with canonical integer, surrogate, key-uniqueness, object-struct, and string-enum enforcement.
-///
-/// # Errors
-///
-/// Returns [`WireError::Token`] for non-canonical numbers or unpaired UTF-16 surrogates, or
-/// [`WireError::Json`] for syntax, duplicate-key, unknown-field, or shape violations.
 pub fn from_json_strict<T: DeserializeOwned>(raw: &str) -> Result<T, WireError> {
     validate_strict_unsigned_json_tokens(raw)?;
     let mut de = serde_json::Deserializer::from_str(raw);

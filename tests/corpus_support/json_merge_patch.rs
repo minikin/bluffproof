@@ -4,7 +4,6 @@ use bluffproof_specs::specs::json_merge_patch::{
     MapEntry, PatchEntry, PatchOp, SpecInput, ValueKind,
 };
 
-/// Returns canonical boundary [`SpecInput`] JSON strings matching the Lean `decide` examples.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -21,7 +20,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Returns malformed or out-of-contract JSON wire strings that must be rejected.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -60,7 +58,6 @@ fn pick_uint(rng: &mut EntropyRng) -> u64 {
     }
 }
 
-/// Deterministically generates a valid [`SpecInput`] JSON string from arbitrary `u64` entropy.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let mut rng = EntropyRng::from_slice(entropy);

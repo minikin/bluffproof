@@ -2,7 +2,6 @@ use super::next_word;
 use bluffproof_specs::MAX_SAFE_INT;
 use bluffproof_specs::specs::or_set::{OrSetOp, OrSetOpKind, OrSetState, SpecInput, TagPair};
 
-/// Returns valid boundary JSON payloads matching the Lean examples and edge cases.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -19,7 +18,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Returns invalid JSON payloads that must be rejected across all wire validators.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -80,7 +78,6 @@ fn gen_pair_vec(entropy: &[u64], start_idx: usize, max_len: usize) -> Vec<TagPai
     out
 }
 
-/// Deterministically maps `u64` entropy words to a valid [`SpecInput`] JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let initial = OrSetState {

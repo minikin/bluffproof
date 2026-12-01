@@ -4,95 +4,67 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Specification slug for the LWW-Register CRDT.
 pub const SPEC_SLUG: &str = "lww-register";
 
-/// Operation kind applied to a Last-Writer-Wins register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LwwOpKind {
-    /// Local write candidate `(value, timestamp, nodeId)`.
     Write,
-    /// Remote replica state merge `(value, timestamp, nodeId)`.
     Merge,
 }
 
-/// Register snapshot carrying a value and `(timestamp, nodeId)` version tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterState {
-    /// Stored unsigned integer value.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
-    /// Logical or physical timestamp.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp: u64,
-    /// Tie-breaking replica node identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_id: u64,
 }
 
-/// Single LWW-Register operation input record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LwwOp {
-    /// Operation variant.
     pub op: LwwOpKind,
-    /// Candidate value.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
-    /// Candidate timestamp.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp: u64,
-    /// Candidate node identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_id: u64,
 }
 
-/// Evaluation outcome for a single LWW-Register operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepOutcome {
-    /// Candidate outranked current state and replaced it.
     Applied,
-    /// Existing state outranked or equaled the candidate.
     Ignored,
 }
 
-/// Per-operation evaluation trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LwwStep {
-    /// Input operation kind.
     pub op: LwwOpKind,
-    /// Resulting step outcome.
     pub outcome: StepOutcome,
-    /// Post-step register state.
     pub state: RegisterState,
 }
 
-/// Top-level input batch for the LWW-Register CRDT.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Initial register state.
     pub initial: RegisterState,
-    /// Ordered sequence of operations to evaluate.
     pub operations: Vec<LwwOp>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final register state after all operations.
     pub final_state: RegisterState,
-    /// Per-operation step records in input order.
     pub steps: Vec<LwwStep>,
-    /// Number of `StepOutcome::Applied` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Number of `StepOutcome::Ignored` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ignored_count: u64,
 }
@@ -113,7 +85,6 @@ fn check_safe_state(ctx: &str, state: RegisterState) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Returns `true` iff `a` strictly outranks `b` under `(timestamp, nodeId, value)`.
 #[must_use]
 pub const fn rank_gt(a: RegisterState, b: RegisterState) -> bool {
     a.timestamp > b.timestamp
@@ -121,13 +92,11 @@ pub const fn rank_gt(a: RegisterState, b: RegisterState) -> bool {
             && (a.node_id > b.node_id || (a.node_id == b.node_id && a.value > b.value)))
 }
 
-/// Join-semilattice merge picking the higher-ranked state under `(timestamp, nodeId, value)`.
 #[must_use]
 pub const fn merge(a: RegisterState, b: RegisterState) -> RegisterState {
     if rank_gt(b, a) { b } else { a }
 }
 
-/// Applies one [`LwwOp`] to `state`, returning the updated state and step trace.
 #[must_use]
 pub const fn step(state: RegisterState, op: LwwOp) -> (RegisterState, LwwStep) {
     let candidate = RegisterState {
@@ -156,11 +125,6 @@ pub const fn step(state: RegisterState, op: LwwOp) -> (RegisterState, LwwStep) {
     }
 }
 
-/// Evaluates a [`SpecInput`] trace after validating all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if any initial or operation integer exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     check_safe_state("initial", input.initial)?;
     for (idx, op) in input.operations.iter().enumerate() {
@@ -192,12 +156,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON violates integer token rules, contains unknown or missing
-/// keys, or has values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

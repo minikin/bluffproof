@@ -1,7 +1,6 @@
 use bluffproof_specs::MAX_SAFE_INT;
 use bluffproof_specs::specs::semver::{BumpKind, SpecInput, Version};
 
-/// Returns boundary and scenario JSON inputs matching the Lean `decide` traces.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -23,7 +22,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Returns invalid JSON inputs that must be rejected by strict wire validation.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -69,7 +67,6 @@ fn pick_component(word: u64) -> u64 {
     }
 }
 
-/// Deterministically maps arbitrary `u64` entropy words to a valid [`SpecInput`] JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let mut state = 0x5EED_085E_4E65_7200_u64 ^ (entropy.len() as u64);

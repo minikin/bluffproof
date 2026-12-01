@@ -4,7 +4,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Canonical specification slug.
 pub const SPEC_SLUG: &str = "raft-vote";
 
 fn deserialize_safe_option_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -22,100 +21,70 @@ where
     Ok(value)
 }
 
-/// Persistent voter state for Raft leader election.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VoterState {
-    /// Latest term seen by this voter.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub current_term: u64,
-    /// Candidate voted for in `current_term`, if any.
     #[serde(deserialize_with = "deserialize_safe_option_u64")]
     pub voted_for: Option<u64>,
-    /// Term of the voter's last log entry.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub last_log_term: u64,
-    /// Index of the voter's last log entry.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub last_log_index: u64,
 }
 
-/// Incoming `RequestVote` RPC arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestVote {
-    /// Candidate's election term.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub term: u64,
-    /// Candidate identifier requesting the vote.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub candidate_id: u64,
-    /// Term of the candidate's last log entry.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub last_log_term: u64,
-    /// Index of the candidate's last log entry.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub last_log_index: u64,
 }
 
-/// Reason a `RequestVote` RPC was denied, or `None` when granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DenialReason {
-    /// Vote was granted.
     None,
-    /// Request term was strictly less than voter's `current_term`.
     StaleTerm,
-    /// Voter already voted for a different candidate in this term.
     AlreadyVoted,
-    /// Candidate log was strictly older than voter's log.
     StaleLog,
 }
 
-/// Decision emitted for one `RequestVote` RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VoteDecision {
-    /// Term from the incoming request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub request_term: u64,
-    /// Candidate ID from the incoming request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub candidate_id: u64,
-    /// Voter's `current_term` after processing the request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub response_term: u64,
-    /// Whether the vote was granted.
     pub vote_granted: bool,
-    /// Denial reason or `DenialReason::None`.
     pub reason: DenialReason,
-    /// Voter's `voted_for` immediately after processing the request.
     #[serde(deserialize_with = "deserialize_safe_option_u64")]
     pub voted_for_after: Option<u64>,
 }
 
-/// Top-level input for Raft leader election safety.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Starting voter state.
     pub initial_state: VoterState,
-    /// Ordered sequence of `RequestVote` RPCs.
     pub requests: Vec<RequestVote>,
 }
 
-/// Output produced by evaluating a `RequestVote` sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final voter state after all requests.
     pub final_state: VoterState,
-    /// Per-request vote decisions in input order.
     pub decisions: Vec<VoteDecision>,
-    /// Number of granted votes.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub granted_count: u64,
-    /// Number of denied votes.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub denied_count: u64,
 }
@@ -220,11 +189,6 @@ const fn step(mut state: VoterState, req: RequestVote) -> (VoterState, VoteDecis
     step_in_term(state, req)
 }
 
-/// Evaluates a [`SpecInput`] sequence of `RequestVote` RPCs after validating safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an explanatory message if any numeric field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let mut state = input.initial_state;
@@ -251,12 +215,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Validates strict unsigned JSON tokens, parses [`SpecInput`], and evaluates it to JSON.
-///
-/// # Errors
-///
-/// Returns an explanatory message on non-canonical numbers, unknown or missing keys, type
-/// mismatches, or integers exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

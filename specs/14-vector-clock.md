@@ -1,16 +1,15 @@
 # Spec 14: Vector Clock
 
-- **Status:** Draft
-- **Target Languages:** Lean 4, Rust, TypeScript, Python
-- **Wire Contract:** Unsigned safe integers (`0 .. 9007199254740991`) and `camelCase` JSON keys
+**Status:** Implemented
+**Module:** `formal/Specs/VectorClock.lean`, `src/specs/vector_clock.rs`, `ts/specs/vectorClock.ts`, `py/bluffproof_specs/specs/vector_clock.py`.
 
 ## Context
 
-Distributed nodes track partial causal order without synchronized physical clocks by maintaining an array of logical counters indexed by node ID. All four implementations must agree on row normalization, bounded counter increments, pointwise merge, and four-way causal comparison.
+Vector clocks capture partial causal order (`before`, `after`, `equal`, `concurrent`) across nodes by maintaining one logical counter vector per node. Ragged initial matrices normalize to square shape before simulating ticks, pointwise merges, and comparisons.
 
-## Wire Contract
+## Wire contract
 
-All numeric wire values are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). Keys use `camelCase`:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys.
 
 - `OpKind`: `"tick" | "merge" | "compare"`
 - `CausalOrder`: `"before" | "after" | "equal" | "concurrent"`
@@ -21,43 +20,37 @@ All numeric wire values are unsigned integers in `0 .. 9007199254740991` (`2^53 
 
 ## Rules
 
-- **Rule 1:** Set `nodeCount` to `initialClocks.length` and normalize every row in `initialClocks` to length `nodeCount` by truncating extra trailing entries or padding missing entries on the right with `0`.
-- **Rule 2:** On `tick` with `nodeA < nodeCount`, increment entry `nodeA` of node `nodeA`'s clock by `1` when below `9007199254740991` (saturating at `9007199254740991`). Emit `applied = true` with `order = null` and the updated row in `clock`. If `nodeA >= nodeCount`, leave all clocks unchanged and emit `applied = false` with `order = null` and `clock = []`.
-- **Rule 3:** On `merge` with `nodeA < nodeCount` and `nodeB < nodeCount`, replace node `nodeA`'s clock with `max(clocks[nodeA][i], clocks[nodeB][i])` across `0 <= i < nodeCount`. Emit `applied = true` with `order = null` and the merged row in `clock`. Out-of-bounds indices leave clocks unchanged with `applied = false` and `order = null` and `clock = []`.
-- **Rule 4:** On `compare` with `nodeA < nodeCount` and `nodeB < nodeCount`, compare `clocks[nodeA]` (`a`) against `clocks[nodeB]` (`b`) without mutating state. Let `aLeB` hold when `a[i] <= b[i]` for every `i`, and `bLeA` hold when `b[i] <= a[i]` for every `i`. Return `"equal"` if `aLeB && bLeA`, `"before"` if `aLeB && !bLeA`, `"after"` if `!aLeB && bLeA`, and `"concurrent"` otherwise. Emit `applied = true`, `order` as that result, and `clock = a`. Out-of-bounds indices emit `applied = false`, `order = null`, and `clock = []`.
-- **Rule 5:** Pointwise `merge` is commutative, associative, and idempotent, and `compare` is reflexive (`compare(a, a) == "equal"`).
-- **Rule 6:** `steps.length == operations.length`, `finalClocks` has `nodeCount` rows each of length `nodeCount`, and `beforeCount + afterCount + equalCount + concurrentCount <= appliedCount <= operations.length`.
+- **Rule 1 (Matrix normalization):** `nodeCount = initialClocks.length`. Each row in `initialClocks` truncates extra trailing items or right-pads with `0` to length `nodeCount`.
+- **Rule 2 (Tick):** When `nodeA < nodeCount`, increment `clocks[nodeA][nodeA]` by `1` saturating at `9007199254740991`. That emits `applied = true`, `order = null`, and the updated row in `clock`. If `nodeA >= nodeCount`, state stays fixed with `applied = false`, `order = null`, and `clock = []`.
+- **Rule 3 (Merge):** When `nodeA < nodeCount` and `nodeB < nodeCount`, set `clocks[nodeA][i] = max(clocks[nodeA][i], clocks[nodeB][i])` for all `i < nodeCount`. That emits `applied = true`, `order = null`, and `clock = clocks[nodeA]`. Out-of-bounds indices emit `applied = false`, `order = null`, and `clock = []`.
+- **Rule 4 (Compare):** When `nodeA < nodeCount` and `nodeB < nodeCount`, leave state unchanged and compare `a = clocks[nodeA]` against `b = clocks[nodeB]`. Let `aLeB` hold iff `a[i] <= b[i]` for all `i`, and `bLeA` hold iff `b[i] <= a[i]` for all `i`. Emit `"equal"` for `aLeB && bLeA`, `"before"` for `aLeB && !bLeA`, `"after"` for `!aLeB && bLeA`, and `"concurrent"` otherwise, with `applied = true` and `clock = a`.
+- **Rule 5 (Semilattice and counts):** Pointwise `merge` is commutative, associative, and idempotent. `compare(a, a)` is `"equal"`. `steps.length == operations.length`, `finalClocks` stays `nodeCount` by `nodeCount`, and `beforeCount + afterCount + equalCount + concurrentCount <= appliedCount <= operations.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Concurrent branches merge into causal descendant
+### Scenario: Concurrent branches merge into a causal descendant
 
-- **Given** `initialClocks = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]`
-- **When** running:
-  1. `tick(nodeA=0)`
-  2. `tick(nodeA=1)`
-  3. `compare(nodeA=0, nodeB=1)`
-  4. `merge(nodeA=2, nodeB=0)`
-  5. `compare(nodeA=2, nodeB=0)`
-  6. `compare(nodeA=2, nodeB=2)`
-  7. `merge(nodeA=2, nodeB=1)`
-  8. `tick(nodeA=2)`
-  9. `compare(nodeA=0, nodeB=2)`
-  10. `compare(nodeA=1, nodeB=2)`
-  11. `tick(nodeA=2)`
-  12. `compare(nodeA=0, nodeB=2)`
-- **Then**:
-  - Step 3 emits `"concurrent"` (`[1, 0, 0]` vs `[0, 1, 0]`).
-  - Steps 5 and 6 emit `"equal"`.
-  - Step 8 yields `[1, 1, 1]` at node `2`, and step 11 yields `[1, 1, 2]`.
-  - Steps 9, 10, and 12 emit `"before"`.
-  - `appliedCount = 12`, `beforeCount = 3`, `afterCount = 0`, `equalCount = 2`, `concurrentCount = 1`.
+```text
+Given initialClocks = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+When  running tick(0), tick(1), compare(0, 1), merge(2, 0), compare(2, 0),
+      compare(2, 2), merge(2, 1), tick(2), compare(0, 2), compare(1, 2),
+      tick(2), compare(0, 2)
+Then  compare(0, 1) emits "concurrent"
+And   compare(2, 0) and compare(2, 2) emit "equal"
+And   node 2 reaches [1, 1, 1] then [1, 1, 2]
+And   compare(0, 2) and compare(1, 2) emit "before"
+And   appliedCount = 12, beforeCount = 3, afterCount = 0, equalCount = 2, concurrentCount = 1
+```
 
-### Scenario 2: Ragged initialization, out-of-bounds operation, and safe-int saturation
+### Scenario: Ragged normalization, bounds check, and saturation
 
-- **Given** `initialClocks = [[9007199254740991, 2, 99], [1]]`
-- **When** running `tick(nodeA=0)`, `tick(nodeA=5)`, `merge(nodeA=1, nodeB=0)`, `tick(nodeA=1)`, and `compare(nodeA=1, nodeB=0)`
-- **Then**:
-  - `nodeCount = 2` normalizes the rows to `[[9007199254740991, 2], [1, 0]]`.
-  - `tick(0)` saturates index `0` at `9007199254740991`, `tick(5)` emits `applied = false`, `merge(1, 0)` sets node `1` to `[9007199254740991, 2]`, `tick(1)` advances node `1` to `[9007199254740991, 3]`, and `compare(1, 0)` emits `"after"`.
-  - `appliedCount = 4`, `beforeCount = 0`, `afterCount = 1`, `equalCount = 0`, `concurrentCount = 0`.
+```text
+Given initialClocks = [[9007199254740991, 2, 99], [1]]
+When  running tick(0), tick(5), merge(1, 0), tick(1), compare(1, 0)
+Then  nodeCount = 2 normalizes rows to [[9007199254740991, 2], [1, 0]]
+And   tick(0) saturates index 0 at 9007199254740991
+And   tick(5) returns applied = false
+And   merge(1, 0) sets node 1 to [9007199254740991, 2], tick(1) yields [9007199254740991, 3]
+And   compare(1, 0) emits "after"
+And   appliedCount = 4, beforeCount = 0, afterCount = 1, equalCount = 0, concurrentCount = 0
+```

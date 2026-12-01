@@ -1,6 +1,5 @@
 //! Rust implementations and strict wire validators for the Bluffproof 36-spec catalog, with Spec 01 (`01-token-bucket`) at the crate root.
 
-/// Canonical RFC and open-source algorithm specifications (`02` through `36`).
 pub mod specs;
 pub mod wire;
 
@@ -10,7 +9,6 @@ use serde::{Deserialize, Serialize};
 pub use wire::{MAX_SAFE_INT, WireError};
 use wire::{deserialize_safe_u64, deserialize_safe_u64_vec};
 
-/// Error returned when a numeric input field exceeds [`MAX_SAFE_INT`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RangeError {
     field: &'static str,
@@ -18,13 +16,11 @@ pub struct RangeError {
 }
 
 impl RangeError {
-    /// Name of the offending field in dotted `config.<name>` or `request.<name>` form.
     #[must_use]
     pub const fn field(&self) -> &'static str {
         self.field
     }
 
-    /// Out-of-range integer value received.
     #[must_use]
     pub const fn value(&self) -> u64 {
         self.value
@@ -50,117 +46,81 @@ const fn check_safe_u64(field: &'static str, value: u64) -> Result<(), RangeErro
     Ok(())
 }
 
-/// Bucket configuration parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    /// Maximum token balance after initialization or refill.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub capacity: u64,
-    /// Starting balance before capacity clamping.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub initial_tokens: u64,
-    /// Tokens accrued per millisecond elapsed after `last_refill_ms`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub refill_per_ms: u64,
-    /// Initial monotonic clock timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub initial_time_ms: u64,
 }
 
-/// Incoming quota request to evaluate against the bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    /// Caller-supplied idempotency identifier.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub request_id: u64,
-    /// Monotonic candidate timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub timestamp_ms: u64,
-    /// Number of tokens requested.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cost: u64,
 }
 
-/// Decision status emitted for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
-    /// Request was fresh and had enough tokens after refill.
     Allowed,
-    /// Request was fresh but exceeded available tokens after refill.
     Denied,
-    /// Request ID was already admitted in an earlier allowed step.
     Duplicate,
 }
 
-/// Per-request evaluation trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Decision {
-    /// Request identifier echoed from the input request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub request_id: u64,
-    /// Evaluation outcome.
     pub outcome: Outcome,
-    /// Token balance immediately after evaluating this request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub remaining_tokens: u64,
-    /// Bucket monotonic clock timestamp after evaluating this request.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub effective_time_ms: u64,
 }
 
-/// Mutable state snapshot of the token bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BucketState {
-    /// Current token balance.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub tokens: u64,
-    /// Highest monotonic clock timestamp applied by a non-duplicate step.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub last_refill_ms: u64,
-    /// Ordered log of request IDs previously admitted with `Outcome::Allowed`.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub seen_ids: Vec<u64>,
 }
 
-/// Batch input accepted by the verifier and NDJSON oracle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OracleRequest {
-    /// Bucket configuration for the run.
     pub config: Config,
-    /// Ordered sequence of incoming requests.
     pub requests: Vec<Request>,
 }
 
-/// Batch output emitted by [`evaluate`] and the NDJSON oracle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OracleResponse {
-    /// Final bucket state after processing all requests.
     pub final_state: BucketState,
-    /// Per-request decisions in input order.
     pub decisions: Vec<Decision>,
-    /// Number of requests resulting in `Outcome::Allowed`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub allowed_count: u64,
-    /// Number of requests resulting in `Outcome::Denied`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub denied_count: u64,
-    /// Number of requests resulting in `Outcome::Duplicate`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub duplicate_count: u64,
 }
 
-/// Validates that every integer field in `input` satisfies `0 ..= MAX_SAFE_INT`.
-///
-/// # Errors
-///
-/// Returns [`RangeError`] for the first config or request field exceeding [`MAX_SAFE_INT`].
 pub fn validate_request(input: &OracleRequest) -> Result<(), RangeError> {
     check_safe_u64("config.capacity", input.config.capacity)?;
     check_safe_u64("config.initialTokens", input.config.initial_tokens)?;
@@ -174,7 +134,6 @@ pub fn validate_request(input: &OracleRequest) -> Result<(), RangeError> {
     Ok(())
 }
 
-/// Creates the initial bucket state with `tokens` clamped to `config.capacity`.
 #[must_use]
 pub fn init_state(config: Config) -> BucketState {
     BucketState {
@@ -184,7 +143,6 @@ pub fn init_state(config: Config) -> BucketState {
     }
 }
 
-/// Computes post-refill available tokens and effective monotonic timestamp.
 #[must_use]
 pub fn refill(config: Config, state: &BucketState, now_ms: u64) -> (u64, u64) {
     if now_ms <= state.last_refill_ms {
@@ -198,7 +156,6 @@ pub fn refill(config: Config, state: &BucketState, now_ms: u64) -> (u64, u64) {
     (avail, now_ms)
 }
 
-/// Applies one request to `state`, returning the updated state and decision.
 #[must_use]
 pub fn step(config: Config, mut state: BucketState, request: Request) -> (BucketState, Decision) {
     // Check replay before refill so duplicate requests cannot advance the clock or refill tokens.
@@ -238,38 +195,6 @@ pub fn step(config: Config, mut state: BucketState, request: Request) -> (Bucket
     }
 }
 
-/// Evaluates an [`OracleRequest`] batch after validating [`MAX_SAFE_INT`] bounds.
-///
-/// # Examples
-///
-/// ```
-/// use bluffproof_specs::{Config, OracleRequest, Outcome, Request, evaluate};
-///
-/// # fn main() -> Result<(), bluffproof_specs::RangeError> {
-/// let input = OracleRequest {
-///     config: Config {
-///         capacity: 10,
-///         initial_tokens: 4,
-///         refill_per_ms: 2,
-///         initial_time_ms: 100,
-///     },
-///     requests: vec![Request {
-///         request_id: 1,
-///         timestamp_ms: 102,
-///         cost: 6,
-///     }],
-/// };
-/// let resp = evaluate(&input)?;
-/// assert_eq!(resp.allowed_count, 1);
-/// assert_eq!(resp.decisions[0].outcome, Outcome::Allowed);
-/// assert_eq!(resp.final_state.tokens, 2);
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns [`RangeError`] when any field in `input` exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &OracleRequest) -> Result<OracleResponse, RangeError> {
     validate_request(input)?;
     let mut state = init_state(input.config);
@@ -298,13 +223,6 @@ pub fn evaluate(input: &OracleRequest) -> Result<OracleResponse, RangeError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, UTF-16 surrogates, unique keys, exact object/enum shapes) and evaluates it.
-///
-/// # Errors
-///
-/// Returns [`WireError`] if the raw JSON uses non-canonical tokens, unpaired surrogates,
-/// duplicate/unknown/missing keys, invalid JSON shapes, or out-of-range values above
-/// [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_json: &str) -> Result<OracleResponse, WireError> {
     let req: OracleRequest = wire::from_json_strict(raw_json)?;
     evaluate(&req).map_err(WireError::from)

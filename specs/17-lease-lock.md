@@ -1,16 +1,15 @@
 # Spec 17: Fenced Distributed Lease Lock
 
-**Status:** Draft
-**Target Languages:** Rust, TypeScript, Python
-**Wire Contract:** NDJSON over UTF-8 with JSON safe integers (`0 .. 9007199254740991`)
+**Status:** Implemented
+**Module:** `formal/Specs/LeaseLock.lean`, `src/specs/lease_lock.rs`, `ts/specs/leaseLock.ts`, `py/bluffproof_specs/specs/lease_lock.py`.
 
 ## Context
 
-Distributed coordinators serialize access to shared resources using timed leases paired with monotonically increasing fencing tokens. Downstream storage nodes reject stale writers by comparing the presented token against the highest token observed. Every language implementation must execute the same deterministic state machine under clock skew, lease expiration, non-owner contention, and safe-integer TTL clamping.
+Lease managers serialize ownership with timed TTLs and monotonically increasing fencing tokens so storage servers can reject delayed writes from expired holders. Before evaluating `acquire`, `renew`, or `release`, the lock expires stale leases at `effNowMs >= expiresAtMs` and clamps `effNowMs + ttlMs` to `9007199254740991` so near-ceiling expiries do not overflow or grant zero-length active leases.
 
-## Wire Contract
+## Wire contract
 
-All numeric fields are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). Implementations must use `u128` (Rust), `BigInt` (TypeScript), `int` (Python), or `Nat` (Lean) when computing `effNowMs + ttlMs` before clamping to `MAX_SAFE_INT`. Field names use `camelCase` in JSON:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys. `effNowMs + ttlMs` computes in `Nat`, `u128`, `BigInt`, or Python `int` before clamping to `9007199254740991`.
 
 - `LeaseOpKind`: `"acquire" | "renew" | "release"`
 - `LeaseOp`: `{ "op": LeaseOpKind, "clientId": uint, "nowMs": uint, "ttlMs": uint }`
@@ -22,42 +21,53 @@ All numeric fields are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`)
 
 ## Rules
 
-- **Rule 1 (Initial state):** `initState` sets `held = false` and `ownerId = 0`. It also sets `fenceToken = 0`, `expiresAtMs = 0`, and `lastTimeMs = 0`.
-- **Rule 2 (Monotonic clock and expiry normalization):** For every operation, `effNowMs = max(state.lastTimeMs, op.nowMs)`. If `state.held` is true and `effNowMs >= state.expiresAtMs`, the lease expires before the operation runs: `held` becomes `false`, `ownerId` resets to `0`, and `expiresAtMs` resets to `0` while `fenceToken` stays unchanged.
-- **Rule 3 (Acquire with strictly increasing fence token):** On `"acquire"`, compute `nextExpires = min(9007199254740991, effNowMs + op.ttlMs)`. If the normalized lease is free (`held == false`) and `effNowMs < nextExpires` (which holds when `op.ttlMs > 0` and `effNowMs < 9007199254740991`), the lock becomes held by `op.clientId`, `fenceToken` increments by `1`, `expiresAtMs = nextExpires`, and `outcome = "acquired"`. If the lock is actively held or `nextExpires <= effNowMs`, `outcome = "rejected"` and the normalized state stays unchanged.
-- **Rule 4 (Owner-only active renewal):** On `"renew"`, compute `nextExpires = min(9007199254740991, effNowMs + op.ttlMs)`. If the normalized lease is actively held (`held == true`), `state.ownerId == op.clientId`, and `effNowMs < nextExpires`, `expiresAtMs` updates to `nextExpires`, `fenceToken` stays unchanged, and `outcome = "renewed"`. Expired, unheld, non-owner, or zero-window renewals return `outcome = "rejected"`.
-- **Rule 5 (Owner-only active release):** On `"release"`, if the normalized lease is actively held (`held == true`) and `state.ownerId == op.clientId`, the operation succeeds with `outcome = "released"`. In that case `held` resets to `false` and `ownerId` and `expiresAtMs` reset to `0`, while `fenceToken` stays unchanged. Otherwise `outcome = "rejected"`.
-- **Rule 6 (Decision-state parity):** Every emitted `LeaseDecision` copies `held` and `ownerId` from the post-step `LeaseState`. It also copies `fenceToken`, `expiresAtMs`, and `lastTimeMs` (as `effectiveTimeMs`).
-- **Rule 7 (Monotonicity and token accounting):** Across every step, `lastTimeMs` and `fenceToken` never decrease. For any input batch, `decisions.length == operations.length` and `finalState.fenceToken == acquiredCount`. The four outcome counts also sum to `operations.length`.
-- **Rule 8 (Canonical free state and active window):** Every reachable state with `held == false` satisfies `ownerId == 0` and `expiresAtMs == 0`, and every reachable state with `held == true` satisfies `lastTimeMs < expiresAtMs`.
+- **Rule 1 (Initial state):** `initState` sets `held = false`, `ownerId = 0`, `fenceToken = 0`, `expiresAtMs = 0`, and `lastTimeMs = 0`.
+- **Rule 2 (Clock and expiration):** Each step sets `effNowMs = max(state.lastTimeMs, op.nowMs)`. If `state.held` and `effNowMs >= state.expiresAtMs`, the lease clears before dispatch (`held = false`, `ownerId = 0`, `expiresAtMs = 0`, `fenceToken` unchanged).
+- **Rule 3 (Acquire):** Compute `nextExpires = min(9007199254740991, effNowMs + op.ttlMs)`. If `!held` and `effNowMs < nextExpires`, set `held = true`, `ownerId = op.clientId`, `fenceToken = fenceToken + 1`, `expiresAtMs = nextExpires`, and emit `"acquired"`. Otherwise leave normalized state intact and emit `"rejected"`.
+- **Rule 4 (Renew):** Compute `nextExpires = min(9007199254740991, effNowMs + op.ttlMs)`. If `held`, `ownerId == op.clientId`, and `effNowMs < nextExpires`, set `expiresAtMs = nextExpires` keeping `fenceToken` fixed and emit `"renewed"`. Otherwise emit `"rejected"`.
+- **Rule 5 (Release):** If `held` and `ownerId == op.clientId`, reset `held = false`, `ownerId = 0`, and `expiresAtMs = 0`. Keep `fenceToken` fixed and emit `"released"`. Otherwise emit `"rejected"`.
+- **Rule 6 (Decision parity and invariants):** Each `LeaseDecision` mirrors the post-step state (`effectiveTimeMs = state.lastTimeMs`). `lastTimeMs` and `fenceToken` never decrease, `finalState.fenceToken == acquiredCount`, `held == false` implies `ownerId == 0 && expiresAtMs == 0`, `held == true` implies `lastTimeMs < expiresAtMs`, and the four outcome counts sum to `operations.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Contention, renewal, expiration, and fencing token increment
+### Scenario: Contention, renewal, and lease expiration
 
-- **Given** `operations`:
-  1. `{ op: "acquire", clientId: 1, nowMs: 100, ttlMs: 15 }`
-  2. `{ op: "renew", clientId: 2, nowMs: 105, ttlMs: 10 }`
-  3. `{ op: "renew", clientId: 1, nowMs: 108, ttlMs: 12 }`
-  4. `{ op: "acquire", clientId: 3, nowMs: 119, ttlMs: 5 }`
-  5. `{ op: "renew", clientId: 1, nowMs: 120, ttlMs: 10 }`
-  6. `{ op: "acquire", clientId: 3, nowMs: 120, ttlMs: 7 }`
-  7. `{ op: "release", clientId: 3, nowMs: 123, ttlMs: 0 }`
-- **Then** step 1 yields `"acquired"` (`fenceToken = 1`, `expiresAtMs = 115`), step 2 rejects non-owner client `2`, step 3 returns `"renewed"` keeping `fenceToken = 1` and moving `expiresAtMs` to `120`, step 4 rejects while still active, step 5 rejects because `120 >= 120` expires the lease, step 6 acquires for client `3` with `fenceToken = 2`, and step 7 releases with `fenceToken = 2`. Final counts are `acquiredCount = 2`, `renewedCount = 1`, `releasedCount = 1`, and `rejectedCount = 3`.
+```text
+Given operations:
+      1. { op: "acquire", clientId: 1, nowMs: 100, ttlMs: 15 }
+      2. { op: "renew", clientId: 2, nowMs: 105, ttlMs: 10 }
+      3. { op: "renew", clientId: 1, nowMs: 108, ttlMs: 12 }
+      4. { op: "acquire", clientId: 3, nowMs: 119, ttlMs: 5 }
+      5. { op: "renew", clientId: 1, nowMs: 120, ttlMs: 10 }
+      6. { op: "acquire", clientId: 3, nowMs: 120, ttlMs: 7 }
+      7. { op: "release", clientId: 3, nowMs: 123, ttlMs: 0 }
+Then  step 1 acquires (fenceToken = 1, expiresAtMs = 115)
+And   step 2 rejects client 2, step 3 renews to expiresAtMs = 120 (fenceToken = 1)
+And   step 4 rejects at 119, step 5 expires at 120 >= 120 and rejects renew
+And   step 6 acquires for client 3 with fenceToken = 2, step 7 releases with fenceToken = 2
+And   acquiredCount = 2, renewedCount = 1, releasedCount = 1, rejectedCount = 3
+```
 
-### Scenario 2: Clock skew, client zero, and zero-TTL rejection
+### Scenario: Clock skew and zero TTL
 
-- **Given** `operations`:
-  1. `{ op: "acquire", clientId: 0, nowMs: 50, ttlMs: 0 }`
-  2. `{ op: "acquire", clientId: 0, nowMs: 50, ttlMs: 20 }`
-  3. `{ op: "release", clientId: 1, nowMs: 40, ttlMs: 0 }`
-  4. `{ op: "renew", clientId: 0, nowMs: 30, ttlMs: 25 }`
-  5. `{ op: "release", clientId: 0, nowMs: 75, ttlMs: 0 }`
-- **Then** step 1 rejects `ttlMs = 0`, step 2 acquires for `clientId = 0` (`expiresAtMs = 70`), step 3 keeps `effectiveTimeMs = 50` and rejects client `1`, step 4 keeps `effectiveTimeMs = 50` and extends `expiresAtMs` to `75`, and step 5 rejects release at `75 >= 75` while clearing `held` to `false`.
+```text
+Given operations:
+      1. { op: "acquire", clientId: 0, nowMs: 50, ttlMs: 0 }
+      2. { op: "acquire", clientId: 0, nowMs: 50, ttlMs: 20 }
+      3. { op: "release", clientId: 1, nowMs: 40, ttlMs: 0 }
+      4. { op: "renew", clientId: 0, nowMs: 30, ttlMs: 25 }
+      5. { op: "release", clientId: 0, nowMs: 75, ttlMs: 0 }
+Then  step 1 rejects ttlMs = 0, step 2 acquires for client 0 (expiresAtMs = 70)
+And   steps 3 and 4 hold effectiveTimeMs = 50, extending expiresAtMs to 75
+And   step 5 expires at 75 >= 75 and emits "rejected" with held = false
+```
 
-### Scenario 3: Safe-integer clamping at clock ceiling
+### Scenario: Clamping at MAX_SAFE_INT
 
-- **Given** `operations`:
-  1. `{ op: "acquire", clientId: 9007199254740991, nowMs: 9007199254740990, ttlMs: 9007199254740991 }`
-  2. `{ op: "acquire", clientId: 2, nowMs: 9007199254740991, ttlMs: 10 }`
-- **Then** step 1 acquires with `expiresAtMs = 9007199254740991` and `fenceToken = 1`, and step 2 expires that lease at `9007199254740991` and rejects new acquisition because `nextExpires <= effNowMs`.
+```text
+Given operations:
+      1. { op: "acquire", clientId: 9007199254740991, nowMs: 9007199254740990, ttlMs: 9007199254740991 }
+      2. { op: "acquire", clientId: 2, nowMs: 9007199254740991, ttlMs: 10 }
+Then  step 1 acquires with expiresAtMs = 9007199254740991, fenceToken = 1
+And   step 2 expires at 9007199254740991 and rejects because nextExpires <= effNowMs
+```

@@ -4,108 +4,77 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Canonical specification slug for the AIMD backoff spec.
 pub const SPEC_SLUG: &str = "aimd-backoff";
 
-/// Congestion event kind processed by the AIMD controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EventKind {
-    /// Positive acknowledgment advancing congestion window and clearing backoff.
     Ack,
-    /// Loss notification triggering multiplicative decrease and exponential backoff.
     Loss,
 }
 
-/// Configuration parameters for AIMD window control and retry backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    /// Minimum congestion window (clamped to `max_cwnd` if larger).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub min_cwnd: u64,
-    /// Maximum congestion window upper bound.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub max_cwnd: u64,
-    /// Initial slow-start threshold.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub init_ssthresh: u64,
-    /// Initial backoff delay on the first consecutive loss (clamped to `max_backoff_ms`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub base_backoff_ms: u64,
-    /// Maximum capped backoff delay in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub max_backoff_ms: u64,
 }
 
-/// Single AIMD event in the input trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AimdEvent {
-    /// Event kind (`ack` or `loss`).
     pub kind: EventKind,
 }
 
-/// Top-level input accepted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// AIMD and backoff configuration.
     pub config: Config,
-    /// Ordered sequence of `ack` and `loss` events.
     pub events: Vec<AimdEvent>,
 }
 
-/// Mutable state of the AIMD controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AimdState {
-    /// Current congestion window.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cwnd: u64,
-    /// Current slow-start threshold.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ssthresh: u64,
-    /// Consecutive loss count since the last `ack`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub retry_count: u64,
-    /// Current retry backoff duration in milliseconds.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub backoff_ms: u64,
 }
 
-/// Per-event trace snapshot recorded after processing one event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StepSnapshot {
-    /// Echoed event kind.
     pub kind: EventKind,
-    /// Congestion window after the event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub cwnd: u64,
-    /// Slow-start threshold after the event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ssthresh: u64,
-    /// Consecutive retry count after the event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub retry_count: u64,
-    /// Retry backoff delay in milliseconds after the event.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub backoff_ms: u64,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Final controller state after all events.
     pub final_state: AimdState,
-    /// Per-event snapshots in input order.
     pub steps: Vec<StepSnapshot>,
-    /// Total `ack` events processed.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub ack_count: u64,
-    /// Total `loss` events processed.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub loss_count: u64,
 }
@@ -128,7 +97,6 @@ fn validate_input(input: &SpecInput) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Normalized minimum congestion window `min(config.min_cwnd, config.max_cwnd)`.
 #[must_use]
 pub const fn lo_cwnd(config: Config) -> u64 {
     if config.min_cwnd < config.max_cwnd {
@@ -138,7 +106,6 @@ pub const fn lo_cwnd(config: Config) -> u64 {
     }
 }
 
-/// Normalized base backoff `min(config.base_backoff_ms, config.max_backoff_ms)`.
 #[must_use]
 pub const fn lo_backoff(config: Config) -> u64 {
     if config.base_backoff_ms < config.max_backoff_ms {
@@ -148,7 +115,6 @@ pub const fn lo_backoff(config: Config) -> u64 {
     }
 }
 
-/// Initializes the AIMD state from `config`.
 #[must_use]
 pub const fn init_state(config: Config) -> AimdState {
     AimdState {
@@ -159,7 +125,6 @@ pub const fn init_state(config: Config) -> AimdState {
     }
 }
 
-/// Applies one [`AimdEvent`] to `state`, returning the updated [`AimdState`].
 #[must_use]
 pub fn step_state(config: Config, state: AimdState, event: AimdEvent) -> AimdState {
     match event.kind {
@@ -205,11 +170,6 @@ pub fn step_state(config: Config, state: AimdState, event: AimdEvent) -> AimdSta
     }
 }
 
-/// Evaluates an AIMD event sequence after verifying `MAX_SAFE_INT` bounds.
-///
-/// # Errors
-///
-/// Returns an error string when any integer field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let mut state = init_state(input.config);
@@ -240,12 +200,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Strictly parses raw JSON and evaluates the AIMD backoff specification.
-///
-/// # Errors
-///
-/// Returns an error string if the raw JSON has non-canonical number tokens, unknown/missing keys,
-/// invalid enum strings, or values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

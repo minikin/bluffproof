@@ -6,7 +6,6 @@ fn all_digits(digits: &[u64]) -> bool {
     digits.iter().all(|&d| d <= 9)
 }
 
-/// Returns representative valid boundary JSON payloads matching the Lean `decide` examples.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -17,7 +16,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Returns invalid JSON payloads that must be rejected across all wire validators.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -42,7 +40,6 @@ fn pick_digit_or_oob(word: u64) -> u64 {
     }
 }
 
-/// Deterministically maps arbitrary `u64` entropy words to a valid [`SpecInput`] JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let payload_len = usize::try_from(next_word(entropy, 0, 5) % 18).unwrap_or(0);

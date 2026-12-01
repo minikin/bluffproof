@@ -1,22 +1,23 @@
 # Spec 18: Monotonic 53-Bit Safe Snowflake ID Allocator
 
-**Status:** Draft
-**Target Languages:** Rust, TypeScript, Python
-**Wire Contract:** NDJSON over UTF-8 with JSON safe integers (`0 .. 9007199254740991`)
+**Status:** Implemented
+**Module:** `formal/Specs/SnowflakeId.lean`, `src/specs/snowflake_id.rs`, `ts/specs/snowflakeId.ts`, `py/bluffproof_specs/specs/snowflake_id.py`.
 
 ## Context
 
-Distributed ID generators assign time-ordered unique identifiers without centralized coordination per ID. To remain exact across JSON, TypeScript `number`, Rust `u64`, Python `int`, and Lean `Nat`, every generated ID fits within 53 unsigned bits (`0 .. 9007199254740991`). All implementations must share the exact bit layout, config clamping, clock-skew recovery, sequence rollover, and overflow behavior.
+This generator packs Snowflake IDs into 53 unsigned bits so IDs stay lossless across JSON, JavaScript numbers, Rust `u64`, Python `int`, and Lean `Nat`. Backward clock drift and sequence wraparound advance `nextMs` rather than stalling or emitting duplicates, stopping at `exhausted = true` once relative timestamps hit the 35-bit limit.
 
-## Wire Contract
+## Wire contract
 
-All numeric fields are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). The 53-bit ID layout packs three bit fields:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys. Shifts and multiplications widen to `Nat`, `u128`, `BigInt`, or Python `int`.
 
-- `35` timestamp bits (`relTs` in `0 .. 34359738367`, `TS_SHIFT = 262144`)
-- `8` worker bits (`workerId` in `0 .. 255`, `WORKER_SHIFT = 1024`)
-- `10` sequence bits (`seq` in `0 .. 1023`, `MAX_SEQ_CAP = 1023`)
+Bit layout:
 
-Field names use `camelCase` in JSON:
+- `35` timestamp bits: `relTs` in `0 .. 34359738367`, shift `262144`
+- `8` worker bits: `workerId` in `0 .. 255`, shift `1024`
+- `10` sequence bits: `seq` in `0 .. 1023`, `MAX_SEQ_CAP = 1023`
+
+Types:
 
 - `Config`: `{ "epochMs": uint, "workerId": uint, "initialTimeMs": uint, "maxSeq": uint }`
 - `AllocRequest`: `{ "requestId": uint, "timestampMs": uint }`
@@ -29,35 +30,42 @@ Field names use `camelCase` in JSON:
 ## Rules
 
 - **Rule 1 (Initial clamping):** `initState(config)` clamps `workerId = min(config.workerId, 255)` and `maxSeq = min(config.maxSeq, 1023)`. It sets `nextMs = max(config.initialTimeMs, config.epochMs)`, `nextSeq = 0`, and `exhausted = false`.
-- **Rule 2 (Exhaustion short-circuit):** If `state.exhausted` is true, `step` leaves `state` unchanged and emits `outcome = "overflow"` with `id = 0`, `timestampMs = state.nextMs`, and `seq = state.nextSeq`.
-- **Rule 3 (Clock-skew clamping and forward reset):** For a non-exhausted state, `candMs = max(max(state.nextMs, config.epochMs), request.timestampMs)`. When `candMs == state.nextMs` (same millisecond or backward skew), `candSeq = state.nextSeq`. When `candMs > state.nextMs` (forward clock jump), `candSeq = 0`.
-- **Rule 4 (35-bit relative timestamp bound):** Let `relTs = candMs - config.epochMs`. If `relTs > 34359738367` or `candSeq > state.maxSeq`, `step` leaves `state` unchanged and emits `outcome = "overflow"` with `id = 0`, `timestampMs = candMs`, and `seq = candSeq`.
-- **Rule 5 (53-bit ID packing):** When `relTs <= 34359738367` and `candSeq <= state.maxSeq`, the allocated ID is `relTs * 262144 + state.workerId * 1024 + candSeq`, which never exceeds `9007199254740991`. Implementations must use `u128` (Rust), `BigInt` (TypeScript), `int` (Python), or `Nat` (Lean) for shifts and products.
-- **Rule 6 (Sequence increment and nextMs rollover):** After allocation, if `candSeq < state.maxSeq`, `nextMs` stays `candMs` and `nextSeq` becomes `candSeq + 1`. Otherwise (`candSeq == state.maxSeq`), if `candMs < 9007199254740991` and `relTs < 34359738367`, rollover sets `nextMs = candMs + 1` and `nextSeq = 0`. If rollover cannot advance within bounds, `exhausted` becomes `true`.
-- **Rule 7 (Strict monotonicity and uniqueness):** Across every input trace, the sequence of `id` values from `"allocated"` decisions is strictly increasing and pairwise distinct.
-- **Rule 8 (Trace accounting):** `evaluate(input)` preserves input `requestId` order in `decisions` and satisfies `allocatedCount + overflowCount == requests.length`.
+- **Rule 2 (Exhaustion short-circuit):** When `state.exhausted` is true, state stays unchanged and every request emits `"overflow"` with `id = 0`, `timestampMs = state.nextMs`, and `seq = state.nextSeq`.
+- **Rule 3 (Clock skew and reset):** Set `candMs = max(max(state.nextMs, config.epochMs), request.timestampMs)`. If `candMs == state.nextMs`, set `candSeq = state.nextSeq`, else set `candSeq = 0`.
+- **Rule 4 (Overflow guard):** Set `relTs = candMs - config.epochMs`. If `relTs > 34359738367` or `candSeq > state.maxSeq`, keep state fixed and emit `"overflow"` with `id = 0`, `timestampMs = candMs`, and `seq = candSeq`.
+- **Rule 5 (ID packing):** Otherwise `id = relTs * 262144 + state.workerId * 1024 + candSeq`, which fits in `0 .. 9007199254740991`.
+- **Rule 6 (Sequence rollover):** After allocation, if `candSeq < state.maxSeq`, set `nextMs = candMs` and `nextSeq = candSeq + 1`. Otherwise (`candSeq == state.maxSeq`), if `candMs < 9007199254740991` and `relTs < 34359738367`, advance to `nextMs = candMs + 1` and `nextSeq = 0`, else set `exhausted = true`.
+- **Rule 7 (Monotonicity and accounting):** All `"allocated"` IDs in a run are strictly increasing and unique, `decisions` matches input order, and `allocatedCount + overflowCount == requests.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Forward jump, sequence rollover, and clock skew
+### Scenario: Sequence rollover and clock skew
 
-- **Given** `config = { epochMs: 1000, workerId: 5, initialTimeMs: 1010, maxSeq: 2 }`
-- **When** evaluating:
-  1. `{ requestId: 1, timestampMs: 1010 }`
-  2. `{ requestId: 2, timestampMs: 1010 }`
-  3. `{ requestId: 3, timestampMs: 1010 }`
-  4. `{ requestId: 4, timestampMs: 1005 }`
-  5. `{ requestId: 5, timestampMs: 1015 }`
-- **Then** request 1 yields `relTs = 10, seq = 0`, request 2 yields `relTs = 10, seq = 1`, request 3 hits `maxSeq = 2` and rolls `nextMs` to `1011`, request 4 recovers from skew (`1005 <= 1011`) at `relTs = 11, seq = 0`, and request 5 jumps to `relTs = 15, seq = 0`. Final state has `nextMs = 1015`, `nextSeq = 1`, `allocatedCount = 5`, and `overflowCount = 0`.
+```text
+Given config = { epochMs: 1000, workerId: 5, initialTimeMs: 1010, maxSeq: 2 }
+When  evaluating requests at [1010, 1010, 1010, 1005, 1015]
+Then  requests 1..3 emit relTs = 10 with seq = 0, 1, 2 and roll nextMs to 1011
+And   skewed request 4 at 1005 allocates at relTs = 11, seq = 0
+And   request 5 jumps to relTs = 15, seq = 0
+And   finalState has nextMs = 1015, nextSeq = 1, allocatedCount = 5, overflowCount = 0
+```
 
-### Scenario 2: Config clamping, pre-epoch input, and zero maxSeq
+### Scenario: Pre-epoch start with worker clamp and maxSeq zero
 
-- **Given** `config = { epochMs: 500, workerId: 300, initialTimeMs: 400, maxSeq: 0 }`
-- **When** evaluating `[{ requestId: 10, timestampMs: 450 }, { requestId: 11, timestampMs: 450 }]`
-- **Then** `workerId` clamps to `255` and `nextMs` initializes to `500`. Request 10 gets `relTs = 0, seq = 0` (`id = 261120`) and rolls `nextMs` to `501`, and request 11 gets `relTs = 1, seq = 0` (`id = 523264`) and rolls `nextMs` to `502`.
+```text
+Given config = { epochMs: 500, workerId: 300, initialTimeMs: 400, maxSeq: 0 }
+When  evaluating [{ requestId: 10, timestampMs: 450 }, { requestId: 11, timestampMs: 450 }]
+Then  workerId clamps to 255 and nextMs starts at 500
+And   request 10 yields relTs = 0, seq = 0, id = 261120 and rolls nextMs to 501
+And   request 11 yields relTs = 1, seq = 0, id = 523264 and rolls nextMs to 502
+```
 
-### Scenario 3: Window overflow and exhaustion at timestamp ceiling
+### Scenario: Exhaustion at 35-bit ceiling
 
-- **Given** `config = { epochMs: 0, workerId: 1, initialTimeMs: 34359738367, maxSeq: 1 }`
-- **When** evaluating three requests at `timestampMs = 34359738367`
-- **Then** request 1 gets `seq = 0`, request 2 gets `seq = 1` and sets `exhausted = true` because `relTs == 34359738367` cannot roll over, and request 3 returns `outcome = "overflow"` with `id = 0`.
+```text
+Given config = { epochMs: 0, workerId: 1, initialTimeMs: 34359738367, maxSeq: 1 }
+When  evaluating three requests at timestampMs = 34359738367
+Then  request 1 gets seq = 0
+And   request 2 gets seq = 1 and sets exhausted = true
+And   request 3 emits "overflow" with id = 0
+```

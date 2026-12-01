@@ -2,7 +2,6 @@ use super::EntropyRng;
 use bluffproof_specs::MAX_SAFE_INT;
 use bluffproof_specs::specs::totp_window::{Config, SpecInput, TotpAttempt};
 
-/// Returns boundary and scenario JSON inputs matching the Lean `decide` examples.
 #[must_use]
 pub(crate) fn boundary_inputs() -> Vec<String> {
     vec![
@@ -24,7 +23,6 @@ pub(crate) fn boundary_inputs() -> Vec<String> {
     ]
 }
 
-/// Returns invalid wire JSON payloads that must be rejected.
 #[must_use]
 pub(crate) fn invalid_inputs() -> Vec<String> {
     vec![
@@ -50,7 +48,6 @@ pub(crate) fn invalid_inputs() -> Vec<String> {
     ]
 }
 
-/// Deterministically maps arbitrary entropy words to a valid [`SpecInput`] JSON string.
 #[must_use]
 pub(crate) fn gen_input_json(entropy: &[u64]) -> String {
     let mut rng = EntropyRng::from_entropy(entropy);

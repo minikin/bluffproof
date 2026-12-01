@@ -1,5 +1,3 @@
-//! Differential tests across specs 02..36 against the multiplexed Lean `bluffproof-oracle` binary.
-
 use std::path::Path;
 
 use bluffproof_specs::specs;

@@ -1,16 +1,15 @@
 # Spec 19: State-Based Grow-Only Counter CRDT
 
-**Status:** Draft
-**Target Languages:** Rust, TypeScript, Python
-**Wire Contract:** NDJSON over UTF-8 with JSON safe integers (`0 .. 9007199254740991`)
+**Status:** Implemented
+**Module:** `formal/Specs/GCounter.lean`, `src/specs/g_counter.rs`, `ts/specs/gCounter.ts`, `py/bluffproof_specs/specs/g_counter.py`.
 
 ## Context
 
-State-based Grow-Only Counters (G-Counters) let distributed replicas accept local increments independently and converge via pairwise merges. Each replica maintains a vector of non-negative per-replica counts, merging remote states by pointwise maximum and computing the logical counter total as the vector sum. Every implementation must share identical vector padding, safe-integer clamping, and step accounting across languages.
+Grow-Only Counters (G-Counters) store one slot per replica in an unsigned count vector. Replicas increment only their own index and merge remote vectors by pointwise `max` (zero-padding shorter vectors) so vector totals stay commutative, associative, and idempotent.
 
-## Wire Contract
+## Wire contract
 
-All numeric fields and vector elements are unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). Implementations must compute vector element additions and vector sums in `u128` (Rust), `BigInt` (TypeScript), `int` (Python), or `Nat` (Lean) before clamping to `9007199254740991`. Field names use `camelCase` in JSON:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys. Element additions and vector sums widen to `Nat`, `u128`, `BigInt`, or Python `int` before clamping to `9007199254740991`.
 
 - `CounterOpKind`: `"increment" | "merge"`
 - `CounterOp`: `{ "op": CounterOpKind, "replica": uint, "delta": uint, "peer": uint[] }`
@@ -21,36 +20,45 @@ All numeric fields and vector elements are unsigned integers in `0 .. 9007199254
 
 ## Rules
 
-- **Rule 1 (Pointwise merge semilattice):** `merge(a, b)` combines two replica vectors element-wise using `max(a[i], b[i])`, treating missing positions in a shorter vector as `0`. For all vectors `a`, `b`, and `c`, `merge` satisfies `merge(a, a) == a`, `merge(a, b) == merge(b, a)`, and `merge(merge(a, b), c) == merge(a, merge(b, c))`.
-- **Rule 2 (Counter sum and safe clamping):** `rawValue(s)` sums all entries of `s`, and wire `value(s)` clamps the total to `min(9007199254740991, rawValue(s))`.
-- **Rule 3 (In-bounds replica increment):** On `"increment"`, if `op.replica < state.length`, entry `op.replica` becomes `min(9007199254740991, state[op.replica] + op.delta)` and `outcome = "applied"`. Otherwise `state` stays unchanged and `outcome = "rejected"`.
-- **Rule 4 (Peer state merge):** On `"merge"`, `state` becomes `merge(state, op.peer)` and `outcome = "applied"`. Merging a longer `peer` vector extends `state` to `peer.length`.
-- **Rule 5 (Pointwise and total monotonicity):** Whenever all entries in `state` and `op.peer` are within `0 .. 9007199254740991`, every step preserves that safe bound, preserves `state[i] <= nextState[i]` at every index `i`, and preserves `value(state) <= value(nextState)`.
-- **Rule 6 (Step-state parity and accounting):** Each emitted `CounterStep` mirrors the post-step `state` and `value(state)`. For every input, `steps.length == operations.length` and `appliedCount + rejectedCount == operations.length`.
+- **Rule 1 (Pointwise merge):** `merge(a, b)` takes `max(a[i], b[i])` across every index, treating missing entries past a shorter vector's end as `0`. `merge` is commutative, associative, and idempotent.
+- **Rule 2 (Counter sum):** `rawValue(s)` sums all entries of `s`, and `value(s)` clamps to `min(9007199254740991, rawValue(s))`.
+- **Rule 3 (Increment):** When `op == "increment"` and `op.replica < state.length`, slot `op.replica` updates to `min(9007199254740991, state[op.replica] + op.delta)` with `outcome = "applied"`. Out-of-bounds replicas leave state unchanged with `outcome = "rejected"`.
+- **Rule 4 (Peer merge):** When `op == "merge"`, state becomes `merge(state, op.peer)` with `outcome = "applied"`, growing to `peer.length` if `peer` is longer.
+- **Rule 5 (Monotonicity and accounting):** Each step preserves element bounds (`<= 9007199254740991`), keeps `state[i] <= nextState[i]` and `value(state) <= value(nextState)`, emits post-step `state` and `value`, and keeps `appliedCount + rejectedCount == operations.length`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Local increments, out-of-range replica rejection, and peer merges
+### Scenario: Increments, out-of-bounds rejection, and vector extension merge
 
-- **Given** `initial = [1, 0, 2]` and `operations`:
-  1. `{ op: "increment", replica: 1, delta: 4, peer: [] }`
-  2. `{ op: "increment", replica: 5, delta: 3, peer: [] }`
-  3. `{ op: "merge", replica: 0, delta: 0, peer: [0, 7, 1] }`
-  4. `{ op: "merge", replica: 0, delta: 0, peer: [3, 2, 2, 5] }`
-  5. `{ op: "increment", replica: 3, delta: 2, peer: [] }`
-- **Then** step 1 yields `[1, 4, 2]` (`value = 7`), step 2 rejects replica `5 >= 3`, step 3 merges to `[1, 7, 2]` (`value = 10`), step 4 extends and merges to `[3, 7, 2, 5]` (`value = 17`), and step 5 increments replica `3` to `[3, 7, 2, 7]` (`value = 19`). Final counts are `appliedCount = 4` and `rejectedCount = 1`.
+```text
+Given initial = [1, 0, 2]
+When  evaluating:
+      1. { op: "increment", replica: 1, delta: 4, peer: [] }
+      2. { op: "increment", replica: 5, delta: 3, peer: [] }
+      3. { op: "merge", replica: 0, delta: 0, peer: [0, 7, 1] }
+      4. { op: "merge", replica: 0, delta: 0, peer: [3, 2, 2, 5] }
+      5. { op: "increment", replica: 3, delta: 2, peer: [] }
+Then  step 1 yields [1, 4, 2] (value = 7)
+And   step 2 rejects replica 5 >= 3
+And   step 3 yields [1, 7, 2] (value = 10), step 4 grows to [3, 7, 2, 5] (value = 17)
+And   step 5 yields [3, 7, 2, 7] (value = 19), appliedCount = 4, rejectedCount = 1
+```
 
-### Scenario 2: Empty initial vector extended via merge and zero-delta increment
+### Scenario: Empty vector extended via merge and zero-delta increment
 
-- **Given** `initial = []` and `operations`:
-  1. `{ op: "increment", replica: 0, delta: 2, peer: [] }`
-  2. `{ op: "merge", replica: 0, delta: 0, peer: [4, 1] }`
-  3. `{ op: "increment", replica: 0, delta: 0, peer: [] }`
-- **Then** step 1 rejects because `0 >= 0`, step 2 expands state to `[4, 1]` (`value = 5`), and step 3 applies zero-delta increment keeping `[4, 1]`.
+```text
+Given initial = []
+When  evaluating increment(0, 2), merge([4, 1]), increment(0, 0)
+Then  step 1 emits "rejected"
+And   step 2 extends state to [4, 1] (value = 5)
+And   step 3 emits "applied" keeping [4, 1]
+```
 
-### Scenario 3: Safe-integer saturation on increment and sum
+### Scenario: Saturation on slot and sum
 
-- **Given** `initial = [9007199254740990, 5]` and `operations`:
-  1. `{ op: "increment", replica: 0, delta: 10, peer: [] }`
-  2. `{ op: "merge", replica: 0, delta: 0, peer: [1, 100] }`
-- **Then** step 1 saturates entry `0` at `9007199254740991` and clamps `value` to `9007199254740991`, and step 2 merges to `[9007199254740991, 100]` with `finalValue = 9007199254740991`.
+```text
+Given initial = [9007199254740990, 5]
+When  evaluating increment(0, 10) then merge([1, 100])
+Then  step 1 saturates entry 0 and value at 9007199254740991
+And   step 2 reaches [9007199254740991, 100] with finalValue = 9007199254740991
+```

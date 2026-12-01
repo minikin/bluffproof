@@ -6,74 +6,50 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Canonical kebab-case specification identifier.
 pub const SPEC_SLUG: &str = "leb128";
 
-/// Classification of canonical ULEB128 decoding outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DecodeStatus {
-    /// Canonical encoding decoded within `0 ..= MAX_SAFE_INT`.
     Ok,
-    /// Input byte array was empty.
     EmptyInput,
-    /// At least one element exceeded `255`.
     ByteOutOfRange,
-    /// Sequence ended while the continuation bit was set.
     Truncated,
-    /// Extra elements appeared after the first terminating octet.
     TrailingBytes,
-    /// Multi-byte sequence ended with a zero payload terminator.
     OverlongEncoding,
-    /// Canonical sequence decoded to a value above [`MAX_SAFE_INT`].
     ValueOverflow,
 }
 
-/// Wire input payload containing an integer to encode and a byte array to decode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Safe unsigned integer to encode and round-trip.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
-    /// Candidate octet list to validate and decode.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub bytes: Vec<u64>,
 }
 
-/// Wire output payload returned by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Canonical unsigned LEB128 octets for `input.value`.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub encoded_bytes: Vec<u64>,
-    /// Whether `input.bytes` formed a canonical safe-integer ULEB128 sequence.
     pub decoded_valid: bool,
-    /// Decoded value when `decoded_valid` is `true`, otherwise `0`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub decoded_value: u64,
-    /// Exact decode classification for `input.bytes`.
     pub decode_status: DecodeStatus,
-    /// Value decoded back from `encoded_bytes`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub round_trip_value: u64,
-    /// Whether `decode(encode(input.value))` succeeded and matched `input.value`.
     pub round_trip_ok: bool,
 }
 
-/// Internal result returned by [`decode_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeResult {
-    /// Whether decoding succeeded.
     pub valid: bool,
-    /// Decoded safe integer on success, or `0` on failure.
     pub value: u64,
-    /// Detailed decode status.
     pub status: DecodeStatus,
 }
 
-/// Encodes a safe unsigned integer into canonical ULEB128 octets (`0 ..= 255`).
 #[must_use]
 pub fn encode_u64(mut value: u64) -> Vec<u64> {
     let mut out = Vec::with_capacity(8);
@@ -105,7 +81,6 @@ fn check_structure(bytes: &[u64]) -> DecodeStatus {
     DecodeStatus::Truncated
 }
 
-/// Validates and decodes a canonical ULEB128 octet sequence bounded by [`MAX_SAFE_INT`].
 #[must_use]
 pub fn decode_bytes(bytes: &[u64]) -> DecodeResult {
     if bytes.is_empty() {
@@ -158,12 +133,6 @@ pub fn decode_bytes(bytes: &[u64]) -> DecodeResult {
     }
 }
 
-/// Evaluates a [`SpecInput`] after checking all integers satisfy [`MAX_SAFE_INT`].
-///
-/// # Errors
-///
-/// Returns an explanatory string if `input.value` or any element of `input.bytes` exceeds
-/// [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     if input.value > MAX_SAFE_INT {
         return Err(WireError::Range(format!(
@@ -192,12 +161,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw strict unsigned JSON, evaluates [`SpecInput`], and returns serialized JSON output.
-///
-/// # Errors
-///
-/// Returns an error string if the raw JSON violates strict unsigned integer syntax, uses
-/// unknown or missing keys, or contains values exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

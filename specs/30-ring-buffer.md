@@ -1,16 +1,15 @@
 # Spec 30: Bounded FIFO Ring Buffer
 
-**Status:** Draft
-**Target Languages:** Rust, TypeScript, Python
-**Wire Contract:** NDJSON over UTF-8 with JSON safe integers (`0 .. 9007199254740991`)
+**Status:** Implemented
+**Module:** `formal/Specs/RingBuffer.lean`, `src/specs/ring_buffer.rs`, `ts/specs/ringBuffer.ts`, `py/bluffproof_specs/specs/ring_buffer.py`.
 
 ## Context
 
-A bounded FIFO ring buffer holds up to `capacity` elements in insertion order. Callers submit `push`, `pushOverwrite`, and `pop` operations. Standard `push` rejects when the buffer is full, `pushOverwrite` drops the oldest element to admit the newest element when full (provided `capacity > 0`), and `pop` removes and returns the oldest element in FIFO order. Every language implementation must enforce `len <= capacity` at every step and track popped and dropped values identically.
+A bounded FIFO ring buffer holds up to `capacity` unsigned integers and supports blocking writes (`push`), overwriting writes (`pushOverwrite`), and FIFO reads (`pop`). Zero-capacity buffers reject both write modes rather than recording overwrites.
 
-## Wire Contract
+## Wire contract
 
-All numeric fields and element arrays use unsigned integers in `0 .. 9007199254740991` (`2^53 - 1`). Field names use `camelCase` in JSON:
+Unsigned integers in `0 .. 9007199254740991`, `camelCase` keys.
 
 - `OpKind`: `"push" | "pushOverwrite" | "pop"`
 - `RingOp`: `{ "kind": OpKind, "value": uint }`
@@ -21,39 +20,46 @@ All numeric fields and element arrays use unsigned integers in `0 .. 90071992547
 
 ## Rules
 
-- **Rule 1 (Bounded length invariant):** Starting from an empty queue (`len = 0`), every operation keeps `items.length <= capacity`, and each `StepRecord` records the post-step `len = items.length`.
-- **Rule 2 (Standard push):** On `"push"`, if `items.length < capacity`, append `op.value` to the back of the FIFO queue and emit `outcome = "pushed"` with `hasValue = false` and `value = 0`. Otherwise keep the queue unchanged and emit `outcome = "rejectedFull"`.
-- **Rule 3 (Overwrite push):** On `"pushOverwrite"`, if `capacity == 0`, keep the queue empty and emit `outcome = "rejectedFull"`. If `items.length < capacity`, append `op.value` and emit `outcome = "pushed"`. Otherwise (`capacity > 0` and full), drop the oldest element `oldest` from the front, append `op.value` to the back, emit `outcome = "overwritten"` with `hasValue = true` and `value = oldest`, and record `oldest` in `droppedValues`.
-- **Rule 4 (FIFO pop):** On `"pop"`, ignore `op.value`. If the queue is non-empty, remove the oldest element `oldest` from the front, emit `outcome = "popped"` with `hasValue = true` and `value = oldest`, and append `oldest` to `poppedValues`. If empty, emit `outcome = "rejectedEmpty"` with `hasValue = false` and `value = 0`.
-- **Rule 5 (Step and value accounting):** Output `steps.length == ops.length`, `pushedCount + overwrittenCount + poppedCount + rejectedCount == ops.length`, `poppedValues.length == poppedCount`, and `droppedValues.length == overwrittenCount`.
+- **Rule 1 (Length bound):** Starting empty, every step keeps `items.length <= capacity` and sets `len = items.length`.
+- **Rule 2 (Standard push):** If `items.length < capacity`, append `op.value` and emit `"pushed"` (`hasValue = false`, `value = 0`). Else keep state unchanged and emit `"rejectedFull"`.
+- **Rule 3 (Overwrite push):** If `capacity == 0`, keep empty and emit `"rejectedFull"`. If `items.length < capacity`, append `op.value` and emit `"pushed"`. Else drop front item `oldest`, append `op.value`, emit `"overwritten"` (`hasValue = true`, `value = oldest`), and append `oldest` to `droppedValues`.
+- **Rule 4 (Pop):** Ignore `op.value`. If non-empty, pop front item `oldest`, emit `"popped"` (`hasValue = true`, `value = oldest`), and append `oldest` to `poppedValues`. Else emit `"rejectedEmpty"` (`hasValue = false`, `value = 0`).
+- **Rule 5 (Accounting):** `steps.length == ops.length`, `pushedCount + overwrittenCount + poppedCount + rejectedCount == ops.length`, `poppedValues.length == poppedCount`, and `droppedValues.length == overwrittenCount`.
 
-## Acceptance Scenarios
+## Acceptance tests
 
-### Scenario 1: Push capacity rejection, overwrite eviction, and FIFO pop drain
+### Scenario: Push rejection, overwrite eviction, and FIFO drain
 
-- **Given** `capacity = 3` and `ops`:
-  1. `{ kind: "push", value: 10 }`
-  2. `{ kind: "push", value: 20 }`
-  3. `{ kind: "push", value: 30 }`
-  4. `{ kind: "push", value: 40 }`
-  5. `{ kind: "pushOverwrite", value: 50 }`
-  6. `{ kind: "pop", value: 0 }`
-  7. `{ kind: "pop", value: 0 }`
-  8. `{ kind: "pop", value: 0 }`
-  9. `{ kind: "pop", value: 0 }`
-- **Then** `push(40)` rejects as `rejectedFull`, `pushOverwrite(50)` drops oldest `10`, and the pops return `[20, 30, 50]` before hitting `rejectedEmpty`. Final counts are `pushedCount = 3`, `overwrittenCount = 1`, `poppedCount = 3`, and `rejectedCount = 2`.
+```text
+Given capacity = 3
+When  evaluating push(10), push(20), push(30), push(40), pushOverwrite(50), pop, pop, pop, pop
+Then  push(40) rejects as "rejectedFull"
+And   pushOverwrite(50) drops 10 as "overwritten"
+And   the four pops emit [20, 30, 50] then "rejectedEmpty"
+And   pushedCount = 3, overwrittenCount = 1, poppedCount = 3, rejectedCount = 2
+```
 
-### Scenario 2: Zero-capacity buffer rejects all writes and pops
+### Scenario: Zero capacity rejects all operations
 
-- **Given** `capacity = 0` and `ops = [{ kind: "push", value: 1 }, { kind: "pushOverwrite", value: 2 }, { kind: "pop", value: 0 }]`:
-- **Then** `finalItems = []`, `finalLen = 0`, `poppedValues = []`, `droppedValues = []`, and `rejectedCount = 3`.
+```text
+Given capacity = 0
+When  evaluating push(1), pushOverwrite(2), pop
+Then  finalItems = [], finalLen = 0, poppedValues = [], droppedValues = [], rejectedCount = 3
+```
 
-### Scenario 3: Overwrite push behaves like normal push when buffer is not full
+### Scenario: Overwrite below capacity acts as push
 
-- **Given** `capacity = 2` and `ops = [{ kind: "pushOverwrite", value: 7 }, { kind: "pushOverwrite", value: 8 }, { kind: "pushOverwrite", value: 9 }, { kind: "pop", value: 0 }]`:
-- **Then** the first two writes return `pushed`, the third overwrites `7`, and the pop returns `8`, leaving `finalItems = [9]`, `finalLen = 1`, `poppedValues = [8]`, and `droppedValues = [7]`.
+```text
+Given capacity = 2
+When  evaluating pushOverwrite(7), pushOverwrite(8), pushOverwrite(9), pop
+Then  first two emit "pushed", third overwrites 7, pop emits 8
+And   finalItems = [9], finalLen = 1, poppedValues = [8], droppedValues = [7]
+```
 
-### Scenario 4: Large safe-integer capacity and payload values
+### Scenario: Large safe-integer capacity and payload
 
-- **Given** `capacity = 9007199254740991` and `ops = [{ kind: "push", value: 9007199254740991 }, { kind: "pushOverwrite", value: 42 }, { kind: "pop", value: 0 }]`:
-- **Then** both writes succeed with `pushedCount = 2`, the pop yields `9007199254740991`, and `finalItems = [42]` with `finalLen = 1`.
+```text
+Given capacity = 9007199254740991
+When  evaluating push(9007199254740991), pushOverwrite(42), pop
+Then  pushedCount = 2, pop returns 9007199254740991, finalItems = [42], finalLen = 1
+```

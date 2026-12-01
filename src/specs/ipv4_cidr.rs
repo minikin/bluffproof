@@ -4,100 +4,68 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::{MAX_SAFE_INT, WireError, deserialize_safe_u64, from_json_strict};
 
-/// Canonical specification slug for the IPv4 CIDR spec.
 pub const SPEC_SLUG: &str = "ipv4-cidr";
 
-/// Validation outcome for a [`CidrBlock`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CidrStatus {
-    /// Octets are `<= 255`, `prefix <= 32`, and all host bits are zero.
     Valid,
-    /// At least one octet exceeds `255`.
     InvalidOctet,
-    /// Prefix length exceeds `32`.
     InvalidPrefix,
-    /// Address has non-zero bits below the prefix boundary.
     NonZeroHostBits,
 }
 
-/// Validation outcome for an [`Ipv4Addr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AddrStatus {
-    /// All four octets are in `0 ..= 255`.
     Valid,
-    /// At least one octet exceeds `255`.
     InvalidOctet,
 }
 
-/// IPv4 address represented as four wire octets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ipv4Addr {
-    /// Most significant octet.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub a: u64,
-    /// Second octet.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub b: u64,
-    /// Third octet.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub c: u64,
-    /// Least significant octet.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub d: u64,
 }
 
-/// IPv4 CIDR block pairing an address with a prefix length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CidrBlock {
-    /// Network address octets.
     pub addr: Ipv4Addr,
-    /// Prefix length (`0 ..= 32` when valid).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub prefix: u64,
 }
 
-/// Top-level input accepted by [`evaluate`] and [`evaluate_wire`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Primary CIDR block to validate and compute bounds for.
     pub primary: CidrBlock,
-    /// Secondary CIDR block tested for overlap with `primary`.
     pub other: CidrBlock,
-    /// Probe IPv4 address tested for membership in `primary`.
     pub probe_ip: Ipv4Addr,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Validation status of `primary`.
     pub primary_status: CidrStatus,
-    /// Validation status of `other`.
     pub other_status: CidrStatus,
-    /// Validation status of `probe_ip`.
     pub probe_status: AddrStatus,
-    /// Network address octets (`0.0.0.0` when `primary` is invalid).
     pub network: Ipv4Addr,
-    /// Packed 32-bit network address (`0` when `primary` is invalid).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub network_u32: u64,
-    /// Broadcast address octets (`0.0.0.0` when `primary` is invalid).
     pub broadcast: Ipv4Addr,
-    /// Packed 32-bit broadcast address (`0` when `primary` is invalid).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub broadcast_u32: u64,
-    /// Number of addresses in `primary` (`0` when `primary` is invalid).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub size: u64,
-    /// Whether `primary` and `probe_ip` are valid and `probe_ip` lies in `primary`.
     pub contains_probe: bool,
-    /// Whether `primary` and `other` are valid and their address ranges intersect.
     pub overlaps_other: bool,
 }
 
@@ -134,13 +102,11 @@ fn validate_input(input: &SpecInput) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Returns `true` when all four octets of `ip` are in `0 ..= 255`.
 #[must_use]
 pub const fn is_valid_addr(ip: Ipv4Addr) -> bool {
     ip.a <= 255 && ip.b <= 255 && ip.c <= 255 && ip.d <= 255
 }
 
-/// Validates an [`Ipv4Addr`].
 #[must_use]
 pub const fn validate_addr(ip: Ipv4Addr) -> AddrStatus {
     if is_valid_addr(ip) {
@@ -150,13 +116,11 @@ pub const fn validate_addr(ip: Ipv4Addr) -> AddrStatus {
     }
 }
 
-/// Packs a validated [`Ipv4Addr`] into a 32-bit unsigned value stored in `u64`.
 #[must_use]
 pub const fn to_u32(ip: Ipv4Addr) -> u64 {
     ip.a * 16_777_216 + ip.b * 65_536 + ip.c * 256 + ip.d
 }
 
-/// Unpacks a 32-bit unsigned value into an [`Ipv4Addr`].
 #[must_use]
 pub const fn from_u32(value: u64) -> Ipv4Addr {
     Ipv4Addr {
@@ -167,13 +131,11 @@ pub const fn from_u32(value: u64) -> Ipv4Addr {
     }
 }
 
-/// Number of IPv4 addresses in a block of prefix length `prefix <= 32`.
 #[must_use]
 pub const fn block_size(prefix: u64) -> u64 {
     1_u64 << (32 - prefix)
 }
 
-/// Validates a [`CidrBlock`] against octet bounds, prefix `<= 32`, and zero host bits.
 #[must_use]
 pub const fn validate_cidr(cidr: CidrBlock) -> CidrStatus {
     if !is_valid_addr(cidr.addr) {
@@ -187,11 +149,6 @@ pub const fn validate_cidr(cidr: CidrBlock) -> CidrStatus {
     }
 }
 
-/// Evaluates IPv4 CIDR validation, bounds, containment, and overlap after checking `MAX_SAFE_INT`.
-///
-/// # Errors
-///
-/// Returns an error string when any integer field exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let primary_status = validate_cidr(input.primary);
@@ -244,12 +201,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Strictly parses raw JSON and evaluates the IPv4 CIDR specification.
-///
-/// # Errors
-///
-/// Returns an error string if the raw JSON has non-canonical number tokens, unknown/missing keys,
-/// or values above [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

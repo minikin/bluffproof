@@ -6,95 +6,66 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Canonical specification slug.
 pub const SPEC_SLUG: &str = "double-entry-ledger";
 
-/// Outcome status for an individual ledger transfer attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TransferStatus {
-    /// Transfer debited `from_idx` and credited `to_idx` atomically.
     Applied,
-    /// Either `from_idx` or `to_idx` fell outside `0 .. account_count`.
     OutOfBounds,
-    /// Transfer targeted the same account for source and destination.
     SelfTransfer,
-    /// Source account balance was smaller than `amount`.
     InsufficientBalance,
-    /// Destination account balance plus `amount` exceeded [`MAX_SAFE_INT`].
     BalanceOverflow,
 }
 
-/// Single double-entry transfer instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Transfer {
-    /// Source account index.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub from_idx: u64,
-    /// Destination account index.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub to_idx: u64,
-    /// Unsigned amount to move from `from_idx` to `to_idx`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub amount: u64,
 }
 
-/// Post-step trace record for a single transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransferStep {
-    /// Source account index from the input transfer.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub from_idx: u64,
-    /// Destination account index from the input transfer.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub to_idx: u64,
-    /// Requested transfer amount.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub amount: u64,
-    /// Specific validation or execution status.
     pub status: TransferStatus,
-    /// Whether the transfer mutated account balances.
     pub applied: bool,
-    /// Full post-step account balance vector.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub balances: Vec<u64>,
 }
 
-/// Top-level input for the double-entry ledger specification.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Initial per-account balances.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub initial_balances: Vec<u64>,
-    /// Ordered sequence of transfers to execute atomically.
     pub transfers: Vec<Transfer>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Number of accounts (`initial_balances.len()`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub account_count: u64,
-    /// Final per-account balances after all transfers.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub final_balances: Vec<u64>,
-    /// Initial ledger sum clamped to [`MAX_SAFE_INT`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub initial_total: u64,
-    /// Final ledger sum clamped to [`MAX_SAFE_INT`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub final_total: u64,
-    /// Per-transfer trace records in input order.
     pub steps: Vec<TransferStep>,
-    /// Count of applied transfers.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Count of rejected transfers.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub rejected_count: u64,
 }
@@ -126,7 +97,6 @@ fn validate_input(input: &SpecInput) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Computes the sum of `balances` in `u128`, clamped to [`MAX_SAFE_INT`].
 #[must_use]
 pub fn clamped_total(balances: &[u64]) -> u64 {
     let cap = u128::from(MAX_SAFE_INT);
@@ -140,7 +110,6 @@ pub fn clamped_total(balances: &[u64]) -> u64 {
     u64::try_from(sum).unwrap_or(MAX_SAFE_INT)
 }
 
-/// Applies one [`Transfer`] atomically to `balances`, returning the step trace record.
 #[must_use]
 pub fn step_transfer(balances: &mut [u64], tx: Transfer) -> TransferStep {
     let from_opt = usize::try_from(tx.from_idx)
@@ -179,11 +148,6 @@ pub fn step_transfer(balances: &mut [u64], tx: Transfer) -> TransferStep {
     }
 }
 
-/// Evaluates a [`SpecInput`] transfer sequence after validating safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error message if any balance, index, or transfer amount exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     validate_input(input)?;
     let account_count = u64::try_from(input.initial_balances.len())
@@ -216,12 +180,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Validates strict unsigned JSON tokens, parses [`SpecInput`], and evaluates it to JSON.
-///
-/// # Errors
-///
-/// Returns an error message on non-canonical numeric tokens, unknown or missing keys, type
-/// mismatches, or integers exceeding [`MAX_SAFE_INT`].
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;

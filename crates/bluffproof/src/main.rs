@@ -1,5 +1,3 @@
-//! `bluffproof`: local and CI verification runner for formally proven Lean 4 specifications and differential fuzzing suites.
-
 mod lean_audit;
 mod report;
 mod verify;
@@ -10,7 +8,8 @@ use std::process::ExitCode;
 
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use verify::{
-    InstallScope, VerifyOptions, find_repo_root, run_doctor, run_init, run_toolchain, run_verify,
+    InstallScope, VerifyOptions, find_init_root, find_repo_root, run_doctor, run_init,
+    run_toolchain, run_verify,
 };
 
 fn print_usage() {
@@ -140,7 +139,10 @@ fn main() -> ExitCode {
                 print_usage();
                 0
             }
-            Ok(ParseOutcome::Ready(slug)) => run_init(&repo_root, slug),
+            Ok(ParseOutcome::Ready(slug)) => {
+                let init_root = find_init_root(&cwd);
+                run_init(&init_root, slug)
+            }
             Err(msg) => {
                 eprintln!("error: {msg}");
                 2

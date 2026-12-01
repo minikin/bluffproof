@@ -8,20 +8,15 @@ use crate::wire::{
     MAX_SAFE_INT, WireError, deserialize_safe_u64, deserialize_safe_u64_vec, from_json_strict,
 };
 
-/// Specification slug for the Multi-Value Register CRDT.
 pub const SPEC_SLUG: &str = "mv-register";
 
-/// Upper bound applied to `SpecInput::node_count` so clock vectors stay bounded.
 pub const MAX_REPLICAS: u64 = 32;
 
-/// Single `(value, versionClock)` sibling retained in a Multi-Value Register.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sibling {
-    /// Register payload value.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
-    /// Vector clock coordinates for this sibling.
     #[serde(deserialize_with = "deserialize_safe_u64_vec")]
     pub version_clock: Vec<u64>,
 }
@@ -40,89 +35,61 @@ impl PartialOrd for Sibling {
     }
 }
 
-/// Operation variant applied to the MV-Register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RegisterOpKind {
-    /// Locally overwrite all active siblings using a replica-bumped version clock.
     Write,
-    /// Merge remote peer siblings, pruning strictly dominated clocks.
     Merge,
 }
 
-/// Single MV-Register operation input record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterOp {
-    /// Operation kind.
     pub kind: RegisterOpKind,
-    /// Target replica index for `Write`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub replica: u64,
-    /// Value written by `Write`.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub value: u64,
-    /// Remote siblings merged on `Merge`.
     pub peer: Vec<Sibling>,
 }
 
-/// Step execution status for an MV-Register operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepOutcome {
-    /// Operation succeeded and updated or merged register siblings.
     Applied,
-    /// `Write` failed replica bounds or safe-integer clock increment ceiling.
     Rejected,
 }
 
-/// Per-operation trace record emitted during evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterStep {
-    /// Executed operation kind.
     pub kind: RegisterOpKind,
-    /// Step outcome.
     pub outcome: StepOutcome,
-    /// Post-step canonical list of active siblings.
     pub siblings: Vec<Sibling>,
-    /// Sorted unique values across `siblings`.
     pub values: Vec<u64>,
-    /// Number of active siblings after the step.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub sibling_count: u64,
 }
 
-/// Top-level input payload for [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecInput {
-    /// Requested replica count, clamped to [`MAX_REPLICAS`].
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub node_count: u64,
-    /// Starting sibling entries normalized at initialization.
     pub initial: Vec<Sibling>,
-    /// Ordered sequence of operations to evaluate.
     pub operations: Vec<RegisterOp>,
 }
 
-/// Top-level output emitted by [`evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpecOutput {
-    /// Effective replica vector length (`min(MAX_REPLICAS, node_count)`).
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub effective_node_count: u64,
-    /// Final pruned and canonically sorted siblings.
     pub final_siblings: Vec<Sibling>,
-    /// Sorted unique values across `final_siblings`.
     pub final_values: Vec<u64>,
-    /// Per-operation evaluation trace in input order.
     pub steps: Vec<RegisterStep>,
-    /// Number of `StepOutcome::Applied` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub applied_count: u64,
-    /// Number of `StepOutcome::Rejected` operations.
     #[serde(deserialize_with = "deserialize_safe_u64")]
     pub rejected_count: u64,
 }
@@ -146,7 +113,6 @@ fn check_safe_siblings(ctx: &str, siblings: &[Sibling]) -> Result<(), WireError>
     Ok(())
 }
 
-/// Normalizes a vector clock to `node_count` coordinates by truncating or zero-padding.
 #[must_use]
 pub fn normalize_clock(node_count: usize, clock: &[u64]) -> Vec<u64> {
     let mut out = vec![0_u64; node_count];
@@ -155,19 +121,16 @@ pub fn normalize_clock(node_count: usize, clock: &[u64]) -> Vec<u64> {
     out
 }
 
-/// Returns `true` when `a` and `b` have equal length and `a[i] <= b[i]` for every coordinate.
 #[must_use]
 pub fn clock_le(a: &[u64], b: &[u64]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x <= y)
 }
 
-/// Returns `true` when clock `b` strictly dominates `a` (`a <= b` and `!(b <= a)`).
 #[must_use]
 pub fn clock_lt(a: &[u64], b: &[u64]) -> bool {
     clock_le(a, b) && !clock_le(b, a)
 }
 
-/// Normalizes all clocks to `node_count`, prunes strictly dominated siblings, deduplicates, and sorts.
 #[must_use]
 pub fn prune_siblings(node_count: usize, siblings: &[Sibling]) -> Vec<Sibling> {
     let normalized: Vec<Sibling> = siblings
@@ -191,7 +154,6 @@ pub fn prune_siblings(node_count: usize, siblings: &[Sibling]) -> Vec<Sibling> {
     survivors
 }
 
-/// Merges two sibling collections, keeping mutually concurrent entries and pruning dominated ones.
 #[must_use]
 pub fn merge_siblings(node_count: usize, a: &[Sibling], b: &[Sibling]) -> Vec<Sibling> {
     let mut combined = Vec::with_capacity(a.len() + b.len());
@@ -200,7 +162,6 @@ pub fn merge_siblings(node_count: usize, a: &[Sibling], b: &[Sibling]) -> Vec<Si
     prune_siblings(node_count, &combined)
 }
 
-/// Extracts sorted unique values from a list of siblings.
 #[must_use]
 pub fn values_of(siblings: &[Sibling]) -> Vec<u64> {
     let mut out: Vec<u64> = siblings.iter().map(|s| s.value).collect();
@@ -224,7 +185,6 @@ fn len_as_u64(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(MAX_SAFE_INT)
 }
 
-/// Applies one [`RegisterOp`] to the current active siblings under `eff_nodes` coordinates.
 #[must_use]
 pub fn step(
     eff_nodes: usize,
@@ -280,12 +240,6 @@ pub fn step(
     }
 }
 
-/// Evaluates a [`SpecInput`] MV-Register trace after validating all safe-integer bounds.
-///
-/// # Errors
-///
-/// Returns an error string if `node_count`, any sibling value or clock entry, or any operation field
-/// exceeds [`MAX_SAFE_INT`].
 pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     check_safe_field("nodeCount", input.node_count)?;
     check_safe_siblings("initial", &input.initial)?;
@@ -323,12 +277,6 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
     })
 }
 
-/// Parses raw JSON strictly (canonical unsigned integers, exact keys) and evaluates it.
-///
-/// # Errors
-///
-/// Returns an error string if raw JSON fails token validation, has unknown or missing keys, or
-/// violates [`MAX_SAFE_INT`] bounds.
 pub fn evaluate_wire(raw_input_json: &str) -> Result<serde_json::Value, WireError> {
     let input: SpecInput = from_json_strict(raw_input_json)?;
     let output = evaluate(&input)?;
