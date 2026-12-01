@@ -40,9 +40,9 @@ inputs:
     description: "Write the report to this path, relative to working-directory or absolute"
     default: ""
   comment:
-    description: "Post or update a sticky pull request comment with verification results"
+    description: "When to post or update a sticky pull request comment (on-failure, always, never; true and false alias always and never)"
     required: false
-    default: "true"
+    default: "on-failure"
   comment-marker:
     description: "HTML comment marker used to find and update the sticky PR comment"
     required: false
@@ -93,6 +93,29 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Validate inputs
+      id: validate-inputs
+      shell: bash
+      env:
+        REQUIRE_SUITES: ${{ inputs.require-suites }}
+        PROOF_ONLY: ${{ inputs.proof-only }}
+        COMMENT_MODE: ${{ inputs.comment }}
+      run: |
+        case "$REQUIRE_SUITES/$PROOF_ONLY" in
+          true/true|false/true|true/false|false/false) ;;
+          *) echo "::error::require-suites and proof-only must be true or false"; exit 2 ;;
+        esac
+        mode_trimmed="${COMMENT_MODE#"${COMMENT_MODE%%[![:space:]]*}"}"
+        mode_trimmed="${mode_trimmed%"${mode_trimmed##*[![:space:]]}"}"
+        mode_lc=$(printf '%s' "$mode_trimmed" | tr '[:upper:]' '[:lower:]')
+        case "$mode_lc" in
+          ""|on-failure) canonical="on-failure" ;;
+          always|true) canonical="always" ;;
+          never|false) canonical="never" ;;
+          *) echo "::error::comment must be on-failure, always, never, true, or false"; exit 2 ;;
+        esac
+        printf 'comment-mode=%s\n' "$canonical" >> "$GITHUB_OUTPUT"
+
     - name: Read Lean toolchain
       id: lean-toolchain
       shell: bash
@@ -175,10 +198,6 @@ runs:
           BLUFFPROOF_COMMIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo "$FALLBACK_SHA")
           export BLUFFPROOF_COMMIT_SHA
         fi
-        case "$REQUIRE_SUITES/$PROOF_ONLY" in
-          true/true|false/true|true/false|false/false) ;;
-          *) echo "::error::require-suites and proof-only must be true or false"; exit 2 ;;
-        esac
         report=${REPORT_FILE:-$(mktemp -d "$RUNNER_TEMP/bluffproof-report.XXXXXX")/report}
         mkdir -p "$(dirname "$report")"
         report="$(cd "$(dirname "$report")" && pwd -P)/$(basename "$report")"
@@ -198,12 +217,12 @@ runs:
         code=0
         "$CLI" "${args[@]}" || code=$?
         if (( code != 0 )); then
-          grep -q '^status=' "$GITHUB_OUTPUT" 2>/dev/null || printf 'status=failed\nexit-code=%s\n' "$code" >> "$GITHUB_OUTPUT"
+          printf 'status=failed\nexit-code=%s\n' "$code" >> "$GITHUB_OUTPUT"
           exit "$code"
         fi
 
     - name: Append report to GitHub Job Summary
-      if: always()
+      if: ${{ !cancelled() }}
       shell: bash
       env:
         REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
@@ -213,13 +232,16 @@ runs:
         fi
 
     - name: Upsert sticky PR comment
-      if: always() && inputs.comment == 'true' && github.event_name == 'pull_request'
+      if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.validate-inputs.outcome == 'success' && steps.validate-inputs.outputs.comment-mode != 'never' }}
       uses: actions/github-script@v7
       env:
         ACTION_PATH: ${{ github.action_path }}
         DEFAULT_TOKEN: ${{ inputs.github-token == github.token }}
         COMMENT_MARKER: ${{ inputs.comment-marker }}
+        COMMENT_MODE: ${{ steps.validate-inputs.outputs.comment-mode }}
+        VERIFY_STATUS: ${{ steps.run-verify.outcome == 'cancelled' && 'cancelled' || (steps.run-verify.outcome == 'success' && (steps.run-verify.outputs.status || 'passed') || 'failed') }}
         REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
@@ -232,6 +254,9 @@ runs:
             context,
             defaultToken: process.env.DEFAULT_TOKEN === "true",
             marker: process.env.COMMENT_MARKER,
+            mode: process.env.COMMENT_MODE,
+            status: process.env.VERIFY_STATUS,
             bodyPath: process.env.REPORT_PATH,
+            runUrl: process.env.RUN_URL,
             core,
           });

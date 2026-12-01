@@ -494,7 +494,7 @@ and `--json-output` also write it to files, and `--github-output "$GITHUB_OUTPUT
 
 ## GitHub Action
 
-Two steps, in a job that grants `pull-requests: write`:
+Two steps run verification on every push and pull request:
 
 ```yaml
       - uses: actions/checkout@v4
@@ -502,8 +502,12 @@ Two steps, in a job that grants `pull-requests: write`:
 ```
 
 The Action installs the CLI and the Lean toolchain pinned in `formal/lean-toolchain`,
-caches `~/.elan` and `formal/.lake`, and runs `bluffproof verify`. The report goes to the
-job summary and, on a pull request, into one comment that later pushes update.
+caches `~/.elan` and `formal/.lake`, and runs `bluffproof verify`. Every verification run
+writes its report to the job summary. On pull requests, `comment` defaults to `on-failure`:
+clean passes stay quiet, failures post a sticky comment (including setup failures before
+`verify` produces a report), and a later passing push updates that existing comment to
+passed. Grant `pull-requests: write` on pull request jobs so failure comments can be
+posted.
 
 `require-suites` defaults to `"true"` on `@v1`, so a workflow whose suites are missing or
 misdetected fails without any `with:` block. The Action does not install your test runner.

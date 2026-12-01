@@ -149,7 +149,12 @@ The top-level key is `require_suites`, with an underscore. The Action input is
 
 ## GitHub Action
 
-**No PR comment on a pull request from a fork.** The `GITHUB_TOKEN` of a fork pull request
+**No PR comment on a passing pull request.** The default `comment: on-failure` stays silent on
+clean passes when no prior Bluffproof comment exists on the pull request. Every run where
+`verify` finishes still writes the full report to the GitHub Job Summary. Set `comment: always`
+if you want a sticky comment on every pull request run.
+
+**No PR comment on a failed pull request from a fork.** The `GITHUB_TOKEN` of a fork pull request
 is read-only. The Action logs a warning on HTTP 403 or 404 and keeps the step's result, so
 the check still passes or fails on the verification alone. The report is in the job
 summary either way.

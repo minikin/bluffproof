@@ -23,8 +23,9 @@ jobs:
       - uses: minikin/bluffproof@v1
 ```
 
-`pull-requests: write` lets the Action post its report as a pull request comment. Without
-it, the report still goes to the job summary.
+`pull-requests: write` lets the Action post a pull request comment on failure and update an
+existing Bluffproof comment on later pushes. Without that permission, `verify` still writes
+its report to the job summary.
 
 ## What it does
 
@@ -39,12 +40,18 @@ it, the report still goes to the job summary.
 4. Runs `bluffproof verify` with `--format`, `--output`, `--comment-marker` and
    `--github-output`, plus `--proof-only` or `--require-suites`, `--config`, `--spec` and
    one `--suite` per name, from the inputs below.
-5. Appends the report to the job summary.
-6. On `pull_request` events, posts the report as a comment, or updates the comment it
-   posted before. The comment is found by its first line, `comment-marker`.
+5. Appends the report to the job summary whenever `verify` produced one.
+6. On `pull_request` events, posts or updates a sticky comment according to `comment`. By
+   default (`on-failure`), a clean pass with no existing Bluffproof comment stays quiet, a
+   failed run posts a comment with the report (or a fallback link to the CI run if setup
+   failed before `verify`), and a later passing push updates that existing comment to
+   passed. Set `comment: always` (`true`) to comment on every PR run, or `never` (`false`)
+   to skip PR comments altogether. Values are case-insensitive, and an empty string defaults
+   to `on-failure`. The comment is matched by its first line, `comment-marker`.
 
-The step fails when `verify` exits non-zero. Steps 5 and 6 run either way, so a failing
-check still leaves its counterexample on the pull request.
+The Action step fails when `verify` exits non-zero. Steps 5 and 6 still run on both passing
+and failing runs (skipping cancelled workflows), so a failure still leaves its report on the
+pull request.
 
 The Action installs Lean and the CLI, not your test runner. `ubuntu-latest` runners ship
 `cargo`, so a Rust project needs only the two steps above. For other suites, add the setup
@@ -81,7 +88,7 @@ before the Bluffproof step:
 | `working-directory` | `.` | Directory that contains `formal/`. |
 | `format` | `"pr-comment"` | `human`, `json`, `markdown` or `pr-comment`. Applies to the job summary and the comment. |
 | `report-file` | `""` | Also keep the report at this path, relative to `working-directory`, or absolute. Empty means a temporary file. |
-| `comment` | `"true"` | Post or update the pull request comment. |
+| `comment` | `"on-failure"` | Case-insensitive: `"on-failure"` (or `""`) posts on failure and updates an existing comment when fixed, `"always"` (or `"true"`) posts on every run, `"never"` (or `"false"`) skips PR comments. |
 | `comment-marker` | `<!-- bluffproof-report -->` | First line of the comment, used to find it again. |
 | `github-token` | `${{ github.token }}` | Token used for the comment. |
 
