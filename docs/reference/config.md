@@ -9,22 +9,26 @@ A command-line flag overrides the file, and the file overrides the built-in defa
 Unknown keys are rejected, so a misspelt key fails the run with exit 2 instead of being
 ignored.
 
+A `[suites.<name>]` table runs any command array, so one file can drive a TypeScript front
+end, a Python service and a Rust crate in the same repository, each against the same
+`formal/`:
+
 ```toml
 # .bluffproof.toml
 require_suites = true
 
-[suites.core]
-command = ["cargo", "test", "--locked", "--test", "oracle_parity"]
-cwd = "crates/core"
-spec = "rate-limit"
-
 [suites.web]
-command = ["./node_modules/.bin/vitest", "run", "tests/oracle"]
+command = ["pnpm", "exec", "vitest", "run", "tests/oracle"]
 cwd = "web"
 
-[suites.worker]
-command = ["go", "test", "-run", "TestOracleParity", "./worker"]
-env = { RAPID_CHECKS = "5000" }
+[suites.api]
+command = ["uv", "run", "pytest", "tests/test_01_clamp_oracle.py"]
+cwd = "services/api"
+
+[suites.engine]
+command = ["cargo", "test", "--locked", "-p", "engine", "--test", "01_clamp_oracle"]
+spec = "clamp"
+env = { RUST_BACKTRACE = "1" }
 ```
 
 ## Keys
@@ -47,8 +51,8 @@ project root in front of the inherited `PATH`. Setting `PATH` in `env` replaces 
 value for the suite.
 
 `env` cannot change `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. `verify` always points
-them at its recording shim, which is how it checks that the suite called the oracle. See
-[Oracle Parity](../explanation/how-it-works.md#oracle-parity).
+them at its recording shim, which checks that the suite received at least one non-error
+reply from the oracle. See [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
 Suites run one at a time, in name order.
 
@@ -57,15 +61,17 @@ Suites run one at a time, in name order.
 Without a `[suites]` table, `verify` looks for these manifests in the project root and runs
 one suite for each it finds, in this order:
 
-| Manifest | Suite name | Command | Extra environment |
-|---|---|---|---|
-| `Cargo.toml` | `Rust` | `cargo test --locked --workspace` | |
-| `package.json` | `TypeScript` | `./node_modules/.bin/vitest run` | |
-| `go.mod` | `Go` | `go test -v ./...` | `RAPID_CHECKS=1000` |
-| `pyproject.toml` | `Python` | `pytest` | |
+| Manifest | Suite name | Command |
+|---|---|---|
+| `Cargo.toml` | `Rust` | `cargo test --locked --workspace` |
+| `package.json` | `TypeScript` | `./node_modules/.bin/vitest run` |
+| `pyproject.toml` | `Python` | `pytest` |
 
 Every suite runs in the project root. Manifests in subdirectories are not detected. A
-monorepo whose tests live below the root needs `[suites]` tables with `cwd`.
+monorepo whose tests live below the root needs `[suites]` tables with `cwd`. The
+[TypeScript](../guides/typescript.md#where-the-suite-runs),
+[Python](../guides/python.md#where-the-suite-runs) and
+[Rust](../guides/rust.md#workspaces-and-other-commands) guides show the usual cases.
 
 Any `[suites]` table replaces detection completely, including an empty one. A project with
 proofs and no harness yet can turn detection off:
@@ -87,7 +93,7 @@ All of these exit with 2 and report `Config` as the failed stage.
 | `invalid config <path>: suite "web" must have a non-empty command` | `command = []` or an empty first element |
 | `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |
 | `cannot read config <path>: No such file or directory (os error 2)` | `--config` names a missing file |
-| `unknown suite "rust"; configured suites: core, web, worker` | `--suite` names a table that does not exist |
+| `unknown suite "rust"; configured suites: api, engine, web` | `--suite` names a table that does not exist |
 
 A `cwd` that does not exist, or a program that cannot be found, fails only that suite at
 run time: `working directory does not exist: <path>` or `program <path> is missing`.

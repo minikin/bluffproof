@@ -3,16 +3,17 @@
 A spec has four parts that move together: a Markdown document with the rules, a Lean module
 with the model and its theorems, a check module that lists the theorems for the axiom audit,
 and a property test that compares your implementation with the compiled model. This guide
-builds all four for a spec named `01-rate-limit` in a Rust project. The steps are the same
-for `--lang ts`, `--lang python` and `--lang go`.
+builds all four for a spec named `01-rate-limit` in a Rust project. The Lean steps are the
+same for `--lang ts` and `--lang python`, and the [TypeScript](typescript.md),
+[Python](python.md) and [Rust](rust.md) guides cover the property test in each language.
 
 [examples/rust-semver](../../examples/rust-semver) is a finished spec of the same shape and
 is quoted below.
 
 ## 1. Scaffold
 
-Run `init` from the directory that holds your `Cargo.toml`, `package.json`,
-`pyproject.toml` or `go.mod`:
+Run `init` from the directory that holds your `Cargo.toml`, `package.json` or
+`pyproject.toml`:
 
 ```bash
 bluffproof init --name 01-rate-limit --lang rust
@@ -42,12 +43,11 @@ The slug must match `[0-9a-z][0-9a-z_-]*`, be at most 80 characters and not be
 
 The starter test file depends on `--lang`:
 
-| `--lang` | Starter test |
-|---|---|
-| `rust` (default) | `tests/01_rate_limit_oracle.rs` |
-| `ts` | `tests/01_rate_limit.oracle.test.ts` |
-| `python` | `tests/test_01_rate_limit_oracle.py` |
-| `go` | `01_rate_limit_oracle_test.go` in the project root, using the package name of an existing `.go` file there, else `main` |
+| `--lang` | Starter test | Runner |
+|---|---|---|
+| `rust` (default) | `tests/01_rate_limit_oracle.rs` | `cargo test` with `proptest` |
+| `ts` | `tests/01_rate_limit.oracle.test.ts` | vitest with fast-check |
+| `python` | `tests/test_01_rate_limit_oracle.py` | pytest with Hypothesis |
 
 When `formal/Specs.lean` or `formal/Main.lean` already exists, `init` leaves it alone and
 prints the lines to add under `Next steps`.
@@ -180,15 +180,16 @@ The starter test sends three fixed values and returns early, or skips, when
 - sends a few invalid inputs and asserts that both the oracle and the implementation reject
   them
 
-The three example harnesses follow this list. The Python one words its mismatch messages as
-`Value mismatch at <path>: got <actual>, expected <expected>`, so the report shows its
-falsifying example but not an expected and actual diff.
+Each language guide has a complete harness of this shape for the `01-clamp` spec, and the
+three example harnesses follow the same list for larger specs. The Python example words its
+mismatch messages as `Value mismatch at <path>: got <actual>, expected <expected>`, so the
+report shows its falsifying example but not an expected and actual diff.
 
-| Language | Harness | Property framework |
-|---|---|---|
-| Rust | [oracle_parity.rs](../../examples/rust-semver/tests/oracle_parity.rs) | `proptest`, 1,000 cases |
-| TypeScript | [lru_oracle.test.ts](../../examples/typescript-lru-cache/tests/lru_oracle.test.ts) | `fast-check`, `numRuns: 1000` |
-| Python | [test_cidr_acl_oracle.py](../../examples/python-cidr-acl/tests/test_cidr_acl_oracle.py) | `hypothesis`, `max_examples=1000` |
+| Language | Guide | Example harness | Property framework |
+|---|---|---|---|
+| TypeScript | [TypeScript](typescript.md) | [lru_oracle.test.ts](../../examples/typescript-lru-cache/tests/lru_oracle.test.ts) | `fast-check`, `numRuns: 1000` |
+| Python | [Python](python.md) | [test_cidr_acl_oracle.py](../../examples/python-cidr-acl/tests/test_cidr_acl_oracle.py) | `hypothesis`, `max_examples=1000` |
+| Rust | [Rust](rust.md) | [oracle_parity.rs](../../examples/rust-semver/tests/oracle_parity.rs) | `proptest`, 1,000 cases |
 
 ## 7. Run everything
 
@@ -197,7 +198,6 @@ bluffproof verify --require-suites
 ```
 
 `--require-suites` fails the run if no suite was found. Every suite that does run must
-start the oracle at least once, or Oracle Parity fails it. If your test command is not
-`cargo test --locked --workspace`, `./node_modules/.bin/vitest run`, `pytest` or
-`go test -v` over all packages, declare it in
-[`.bluffproof.toml`](../reference/config.md).
+receive at least one non-error reply from the oracle, or Oracle Parity fails it. If your test command is not
+`cargo test --locked --workspace`, `./node_modules/.bin/vitest run` or `pytest` in the
+project root, declare it in [`.bluffproof.toml`](../reference/config.md).

@@ -153,7 +153,7 @@ const WITNESS_KEYWORDS: [&str; 7] = [
     "seed:",
     "reproduce_failure",
 ];
-const NOTE_KEYWORDS: [&str; 8] = [
+const NOTE_KEYWORDS: [&str; 7] = [
     "error:",
     "forbidden '",
     "disallowed axiom",
@@ -161,7 +161,6 @@ const NOTE_KEYWORDS: [&str; 8] = [
     "missing #print axioms",
     "panicked at",
     "assertion",
-    "[rapid]",
 ];
 const JSON_EXPECTED_KEYS: [&str; 3] = ["expected", "oracle", "want"];
 const JSON_ACTUAL_KEYS: [&str; 4] = ["actual", "received", "got", "implementation"];
@@ -1456,7 +1455,6 @@ fn framework_of(language: &str) -> Option<&'static str> {
         "rust" => Some("proptest"),
         "typescript" | "javascript" => Some("fast-check"),
         "python" => Some("hypothesis"),
-        "go" | "golang" => Some("rapid"),
         _ => None,
     }
 }
@@ -2037,7 +2035,6 @@ mod tests {
                     "/home/runner/work/app/app/node_modules/.bin/vitest run",
                     2_180,
                 ),
-                suite("Go", "go test -v ./...", 420),
                 suite("Python", "pytest", 4_870),
             ],
             total_duration_ms: Some(48_230),
@@ -2134,9 +2131,8 @@ mod tests {
         assert!(comment.contains("0 `sorry` · 31 of 36 specs axiom-free · `propext` in 5"));
         assert!(comment.contains("✓ Rust `proptest` 3.4s"));
         assert!(comment.contains("✓ TypeScript `fast-check` 2.1s"));
-        assert!(comment.contains("✓ Go `rapid` 420ms"));
         assert!(comment.contains("✓ Python `hypothesis` 4.8s"));
-        assert!(comment.contains("| **Differential suites** | **4 / 4** |"));
+        assert!(comment.contains("| **Differential suites** | **3 / 3** |"));
         assert!(!comment.contains("[!CAUTION]"));
         assert!(!comment.contains("<details open>"));
         assert!(comment.ends_with(
@@ -2182,7 +2178,7 @@ mod tests {
             "<!-- bluffproof-report -->\n### ❌ Bluffproof verification failed · Oracle Parity\n"
         ));
         assert!(comment.contains(
-            "> [!CAUTION]\n> **Oracle Parity failed.**\n> 1 of 4 differential suites failed: **TypeScript**.\n> The Lean gates passed for all 36 specs.\n"
+            "> [!CAUTION]\n> **Oracle Parity failed.**\n> 1 of 3 differential suites failed: **TypeScript**.\n> The Lean gates passed for all 36 specs.\n"
         ));
         assert!(comment.contains("<kbd>✓ Axiom Audit</kbd> → <kbd><b>✗ Oracle Parity</b></kbd>\n"));
         assert!(!comment.contains('∎'));
@@ -2472,7 +2468,7 @@ mod tests {
         assert_well_formed(&comment);
         assert_eq!(count_of(&comment, "<details open>"), 1);
         assert!(
-            comment.contains("> 2 of 4 differential suites failed: **Rust**, **TypeScript**.\n")
+            comment.contains("> 2 of 3 differential suites failed: **Rust**, **TypeScript**.\n")
         );
     }
 
@@ -2674,7 +2670,7 @@ mod tests {
         let path = Path::new("reports/\nBLUFFPROOF_OUTPUT\ncomment.md");
         let text = render_github_output(&suite_failure_report(), 1, Some(path));
         assert!(text.starts_with(
-            "status=failed\nexit-code=1\nfailed-stage=Oracle Parity\nspecs=36\ntheorems=198\naxiom-free=31\noracle-suites=4\nfailed-suites=1\n"
+            "status=failed\nexit-code=1\nfailed-stage=Oracle Parity\nspecs=36\ntheorems=198\naxiom-free=31\noracle-suites=3\nfailed-suites=1\n"
         ));
         assert!(text.ends_with(
             "report-path<<BLUFFPROOF_OUTPUT_\nreports/\nBLUFFPROOF_OUTPUT\ncomment.md\nBLUFFPROOF_OUTPUT_\n"
@@ -2689,14 +2685,21 @@ mod tests {
     }
 
     #[test]
-    fn human_counterexample_omits_go_test_names_and_locations() {
+    fn human_counterexample_reads_bare_expected_and_actual_labels() {
         let mut report = suite_failure_report();
-        report.suites[1].detail = String::from(
-            "=== RUN   TestCounterexample\n    case_test.go:42: counterexample input: 0\n        expected: 0\n        actual: 1\n--- FAIL: TestCounterexample (0.18s)\n",
-        );
+        report.suites[1].detail = String::from("counterexample input: 0\nexpected: 0\nactual: 1\n");
+        report.failure_excerpt = None;
         let text = render_human(&report);
         assert!(text.contains("  Input: 0\n  Expected: 0\n  Actual: 1\n"));
         assert_eq!(text.matches("  Input: ").count(), 1);
+    }
+
+    #[test]
+    fn custom_suite_name_omits_framework_label() {
+        let mut report = passing_report();
+        report.suites.push(suite("Integration", "just parity", 420));
+        let comment = render_pr_comment(&report, MARKER);
+        assert!(comment.contains("✓ Integration 420ms"));
     }
 
     #[test]

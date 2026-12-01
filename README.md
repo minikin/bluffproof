@@ -5,8 +5,8 @@ kernel-checked theorems, to catch the bugs that AI-written unit tests miss.
 
 <p align="center">
   <a href="https://github.com/minikin/bluffproof/actions/workflows/ci.yml"><img src="docs/assets/badges/ci.svg" alt="CI"></a>
-  <a href="specs/README.md"><img src="docs/assets/badges/specs.svg" alt="verified specs"></a>
-  <a href="specs/README.md"><img src="docs/assets/badges/theorems.svg" alt="proved theorems"></a>
+  <a href="https://crates.io/crates/bluffproof"><img src="docs/assets/badges/crates.svg" alt="crates.io"></a>
+  <a href="#quick-start"><img src="docs/assets/badges/languages.svg" alt="languages"></a>
   <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="license"></a>
 </p>
 
@@ -21,8 +21,8 @@ A coding agent that writes an implementation and its unit tests from one prompt 
 same assumptions into both. When the code has a boundary bug, the tests usually skip that
 boundary too, and the suite passes. Bluffproof takes the expected value from somewhere
 else. A person reviews a short Lean 4 model and its theorems, Lean's kernel checks the
-proofs, Lake compiles the model into `bluffproof-oracle`, and your property tests in Rust,
-TypeScript, Python or Go compare the implementation with that binary on generated inputs.
+proofs, Lake compiles the model into `bluffproof-oracle`, and your property tests in
+TypeScript, Python or Rust compare the implementation with that binary on generated inputs.
 There is no runtime library to depend on: the oracle is a process that reads and writes
 JSON lines.
 
@@ -44,8 +44,8 @@ $ bluffproof verify --require-suites
 bluffproof verify FAILED: 1/1 specs, 4 theorems, 3 examples (leanprover/lean4:v4.36.0)
 Failed stage: Oracle Parity
   Proofs: passed | Corpus: passed | Parity: failed
-  [FAIL] Rust (855ms): cargo test --locked --workspace
-  Duration: 2.4s
+  [FAIL] Rust (901ms): cargo test --locked --workspace
+  Duration: 7.3s
 
 Counterexample (Rust suite)
   Input: CaretQuery { requirement: SemverTriple { major: 0, minor: 0, patch: 3 }, candidate: SemverTriple { major: 0, minor: 0, patch: 4 } }
@@ -69,54 +69,396 @@ cargo install --locked bluffproof  # from crates.io, Rust 1.88 or newer
 cargo install --locked --git https://github.com/minikin/bluffproof bluffproof
 ```
 
-Each [release](https://github.com/minikin/bluffproof/releases) carries archives for Linux
-and macOS with a `SHA256SUMS` file. On Windows, install and run inside WSL2.
-[Install](docs/install.md) has the download commands and what each test runner needs. Lean
-is installed per project by `bluffproof toolchain`, from the version that `init` pins in
+A TypeScript or Python project does not need Rust. Each
+[release](https://github.com/minikin/bluffproof/releases) carries archives for Linux and
+macOS with a `SHA256SUMS` file, and [Install](docs/install.md#the-cli) has the `curl`
+commands that fetch, check and unpack one. On Windows, install and run inside WSL2. Lean is
+installed per project by `bluffproof toolchain`, from the version that `init` pins in
 `formal/lean-toolchain`.
 
 ## Quick start
 
-From the directory that holds your `Cargo.toml`, `package.json`, `pyproject.toml` or
-`go.mod`:
+A spec lives in your repository beside the code it checks. You write the rules in
+`specs/01-clamp.md` and model them in `formal/Specs/Clamp.lean`. `bluffproof verify`
+checks the Lean proofs, compiles the model into `bluffproof-oracle` and runs your usual
+test command with `BLUFFPROOF_ORACLE_BIN` set. Your property test generates inputs, sends
+each one to the oracle as a JSON line and asserts that your code returns the same reply.
+The example below specifies `clamp(value, low, high)`.
+
+From the directory that holds your `package.json`, `pyproject.toml` or `Cargo.toml`:
 
 ```bash
-bluffproof init --name 01-rate-limit --lang rust   # scaffold formal/, the spec and a starter test
-bluffproof toolchain --local                       # Lean from formal/lean-toolchain, into .elan/
-bluffproof verify --proof-only                     # check the Lean side alone
+bluffproof init --name 01-clamp --lang ts   # or --lang python, or --lang rust
+bluffproof toolchain --local                # Lean from formal/lean-toolchain, into .elan/
+bluffproof verify --proof-only              # check the Lean side alone
 ```
 
-The general form is `bluffproof init --name <slug> [--lang rust|ts|python|go]`, and
-`--lang` defaults to `rust`. `init` never overwrites a file. Its starter model is an
-identity function with one `example` and one theorem, so `--proof-only` is green before
-any test exists and ends with `Lean proofs passed. Oracle parity skipped.` Replace the
-model with your rules and keep that run green. Then point the starter test at your
-implementation: start `BLUFFPROOF_ORACLE_BIN` once, send one JSON line per generated case,
-and assert with the oracle's reply on the expected side.
+`init` never overwrites a file. It creates the spec document, the Lean project and a
+starter test for the language you picked:
+
+```text
+specs/01-clamp.md               rules and wire contract, for people to review
+formal/Specs/Clamp.lean         the model, its examples and theorems
+formal/Specs/ClampCheck.lean    one #print axioms line per theorem
+formal/Main.lean                reads JSON lines and routes "01-clamp" to Clamp.evalWireJson
+formal/lakefile.toml            plus lean-toolchain, Specs.lean and Specs/OracleWire.lean
+tests/01_clamp.oracle.test.ts   with --lang ts
+tests/test_01_clamp_oracle.py   with --lang python
+tests/01_clamp_oracle.rs        with --lang rust
+```
+
+The starter model is an identity function, so the first `--proof-only` run passes. Turn
+it into a clamp in `formal/Specs/Clamp.lean`: add `low` and `high` to `SpecInput`, and
+replace `evaluate`, `evalWireJson`, the `example` and the theorem. `SpecOutput` stays as
+scaffolded.
+
+```lean
+structure SpecInput where
+  value : Nat
+  low : Nat
+  high : Nat
+  deriving Repr, DecidableEq, FromJson, ToJson
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { result := min (max input.value input.low) input.high }
+
+def evalWireJson (j : Json) : Except String Json := do
+  OracleWire.checkExactKeys "payload" ["value", "low", "high"] j
+  let input ← Lean.fromJson? (α := SpecInput) j
+  OracleWire.checkSafeNat "payload.value" input.value
+  OracleWire.checkSafeNat "payload.low" input.low
+  OracleWire.checkSafeNat "payload.high" input.high
+  pure (Lean.toJson (evaluate input))
+
+example : evaluate { value := 15, low := 2, high := 10 } = { result := 10 } := by
+  decide
+
+theorem result_within_bounds (x : SpecInput) (h : x.low ≤ x.high) :
+    x.low ≤ (evaluate x).result ∧ (evaluate x).result ≤ x.high := by
+  simp only [evaluate]
+  omega
+```
+
+`evalWireJson` is what the oracle runs for each `{"spec":"01-clamp","input":{...}}` line.
+It rejects missing or extra keys and numbers above 2^53 - 1 before `evaluate` sees the
+input. Point the last line of `formal/Specs/ClampCheck.lean` at the new theorem, so the
+Axiom Audit checks it:
+
+```lean
+#print axioms Specs.Clamp.result_within_bounds
+```
+
+`bluffproof verify --proof-only` passes again with 1 theorem and 1 example. Now write the
+implementation and the property test in your language.
+
+### TypeScript
+
+vitest runs the test and fast-check generates the inputs:
+
+```bash
+npm install -D vitest fast-check
+```
+
+The implementation, in `src/clamp.ts`:
+
+```ts
+export function clamp(value: number, low: number, high: number): number {
+  return Math.min(Math.max(value, low), high);
+}
+```
+
+Replace the starter `tests/01_clamp.oracle.test.ts`. Each fast-check run sends a batch of
+up to 100 inputs to one oracle process through `spawnSync` and compares every reply:
+
+```ts
+import { spawnSync } from "node:child_process";
+import fc from "fast-check";
+import { expect, test } from "vitest";
+import { clamp } from "../src/clamp";
+
+type ClampInput = { value: number; low: number; high: number };
+
+const uint = fc.oneof(fc.nat(20), fc.constant(Number.MAX_SAFE_INTEGER), fc.maxSafeNat());
+const clampInput = fc.record({ value: uint, low: uint, high: uint });
+
+function askOracle(bin: string, inputs: ClampInput[]): unknown[] {
+  const requests = inputs.map((input) => JSON.stringify({ spec: "01-clamp", input }) + "\n");
+  const oracle = spawnSync(bin, [], { input: requests.join(""), encoding: "utf8" });
+  expect(oracle.status, oracle.error?.message ?? oracle.stderr).toBe(0);
+  return oracle.stdout.trim().split("\n").map((line) => JSON.parse(line));
+}
+
+test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("clamp matches the Lean oracle", () => {
+  const bin = process.env.BLUFFPROOF_ORACLE_BIN!;
+  fc.assert(
+    fc.property(fc.array(clampInput, { minLength: 1, maxLength: 100 }), (inputs) => {
+      const replies = askOracle(bin, inputs);
+      expect(replies).toHaveLength(inputs.length);
+      inputs.forEach((input, i) => {
+        const actual = { result: clamp(input.value, input.low, input.high) };
+        // The trailing newline keeps vitest's "expected ... to deeply equal" text off the input.
+        expect(actual, `counterexample input: ${JSON.stringify(input)}\n`).toEqual(replies[i]);
+      });
+    }),
+    {
+      numRuns: 100,
+      // fast-check's own failure summary would add its seed and shrink count to the report
+      // as extra Input lines, so rethrow the shrunk case's assertion instead.
+      reporter: (run) => {
+        if (run.failed) throw run.errorInstance ?? new Error(fc.defaultReportMessage(run));
+      },
+    },
+  );
+});
+```
 
 ```bash
 bluffproof verify --require-suites
 ```
 
-For a brand-new Rust crate with no `Cargo.lock` yet, run `cargo generate-lockfile` once
-first because the default Rust command passes `--locked`. That command runs all five
-stages. Without a config file, `verify` runs one suite for each manifest it finds in the
-project root: `cargo test --locked --workspace`, `./node_modules/.bin/vitest run`,
-`go test -v ./...` and `pytest`. Tests that live below the root, or need another command,
-go in `.bluffproof.toml`:
+```text
+bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
+  Proofs: passed | Corpus: passed | Parity: passed
+  [ok] TypeScript (2.1s): ./node_modules/.bin/vitest run
+  Duration: 3.3s
+```
+
+`verify` found `package.json` at the project root and ran `./node_modules/.bin/vitest run`.
+The [TypeScript guide](docs/guides/typescript.md) keeps one oracle process open for 1,000
+runs, covers pnpm and tests in a `web/` folder, and shows the CI steps.
+
+### Python
+
+pytest runs the test and Hypothesis generates the inputs. With uv, or with pip in a
+virtual environment:
+
+```bash
+uv add --dev pytest hypothesis
+# or: python3 -m venv .venv && .venv/bin/pip install pytest hypothesis
+```
+
+`verify` detects the suite from `pyproject.toml` at the project root, so a pip project
+needs one too. Let pytest import from `src/` by adding this to it:
+
+```toml
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+```
+
+The implementation, in `src/clamp.py`:
+
+```python
+def clamp(value: int, low: int, high: int) -> int:
+    return min(max(value, low), high)
+```
+
+Replace the starter `tests/test_01_clamp_oracle.py`. Each Hypothesis example is a list of
+up to 100 inputs, sent to one oracle process through `subprocess.run`:
+
+```python
+import json
+import os
+import subprocess
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from clamp import clamp
+
+MAX_SAFE = 9_007_199_254_740_991
+ORACLE_BIN = os.environ.get("BLUFFPROOF_ORACLE_BIN")
+
+uint = st.one_of(st.integers(0, 20), st.just(MAX_SAFE), st.integers(0, MAX_SAFE))
+clamp_input = st.fixed_dictionaries({"value": uint, "low": uint, "high": uint})
+
+
+def ask_oracle(inputs):
+    requests = "".join(json.dumps({"spec": "01-clamp", "input": item}) + "\n" for item in inputs)
+    oracle = subprocess.run([ORACLE_BIN], input=requests, capture_output=True, text=True, check=True)
+    return [json.loads(line) for line in oracle.stdout.splitlines()]
+
+
+def _mismatch(value, expected, actual):
+    return f"counterexample input: {value}\nexpected: {expected}\nactual: {actual}"
+
+
+@pytest.mark.skipif(not ORACLE_BIN, reason="run bluffproof verify to supply the Lean oracle")
+@settings(max_examples=100, deadline=None)
+@given(st.lists(clamp_input, min_size=1, max_size=100))
+def test_clamp_matches_lean_oracle(inputs):
+    replies = ask_oracle(inputs)
+    assert len(replies) == len(inputs)
+    for item, expected in zip(inputs, replies):
+        actual = {"result": clamp(item["value"], item["low"], item["high"])}
+        assert expected == actual, _mismatch(item, expected, actual)
+        assert type(actual["result"]) is int, _mismatch(item, expected, actual)
+```
+
+`_mismatch` formats `counterexample input:`, `expected:` and `actual:` so pytest's failure output turns into a clean report block, and `type(...) is int` rejects `bool` and `float` values that Python's `==` would equate with integers.
+
+```bash
+bluffproof verify --require-suites
+```
+
+```text
+bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
+  Proofs: passed | Corpus: passed | Parity: passed
+  [ok] Python (2.2s): pytest
+  Duration: 3.4s
+```
+
+`verify` puts `.venv/bin` from the project root on `PATH`, so it finds the `pytest` that
+uv or pip installed there without activating anything. The
+[Python guide](docs/guides/python.md) keeps one oracle process open for a whole session,
+covers `uv run pytest` and a virtual environment below the root, and shows the CI steps.
+
+### Rust
+
+proptest generates the inputs and `serde_json` encodes the requests:
+
+```bash
+cargo add --dev proptest serde_json
+```
+
+`cargo add` writes `Cargo.lock`. A crate that has no lockfile yet needs
+`cargo generate-lockfile` once, because `verify` runs `cargo test --locked --workspace`.
+
+The implementation, in `src/lib.rs` of a crate named `app`:
+
+```rust
+pub fn clamp(value: u64, low: u64, high: u64) -> u64 {
+    value.max(low).min(high)
+}
+```
+
+Replace the starter `tests/01_clamp_oracle.rs`. Each proptest case sends a batch of up to
+99 inputs to one oracle process:
+
+```rust
+use std::ffi::OsStr;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use app::clamp;
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+const MAX_SAFE: u64 = 9_007_199_254_740_991;
+
+type ClampInput = (u64, u64, u64);
+
+fn uint() -> impl Strategy<Value = u64> {
+    prop_oneof![0..=20u64, Just(MAX_SAFE), 0..=MAX_SAFE]
+}
+
+fn wire(&(value, low, high): &ClampInput) -> Value {
+    json!({"value": value, "low": low, "high": high})
+}
+
+fn ask_oracle(bin: &OsStr, inputs: &[ClampInput]) -> Vec<Value> {
+    let mut oracle = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start Lean oracle");
+    let mut stdin = oracle.stdin.take().expect("oracle stdin");
+    for input in inputs {
+        let request = json!({"spec": "01-clamp", "input": wire(input)});
+        writeln!(stdin, "{request}").expect("write oracle request");
+    }
+    drop(stdin);
+    let output = oracle.wait_with_output().expect("read oracle replies");
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 replies");
+    stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON reply"))
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+
+    #[test]
+    fn clamp_matches_lean_oracle(inputs in prop::collection::vec((uint(), uint(), uint()), 1..100)) {
+        let Some(bin) = std::env::var_os("BLUFFPROOF_ORACLE_BIN") else {
+            return Ok(());
+        };
+        let replies = ask_oracle(&bin, &inputs);
+        prop_assert_eq!(replies.len(), inputs.len());
+        for (input, expected) in inputs.iter().zip(&replies) {
+            let (value, low, high) = *input;
+            let actual = json!({"result": clamp(value, low, high)});
+            // The trailing newline keeps proptest's " at file:line" suffix off the actual value.
+            prop_assert!(
+                expected == &actual,
+                "counterexample input: {}\nexpected: {expected}\nactual: {actual}\n",
+                wire(input)
+            );
+        }
+    }
+}
+```
+
+```bash
+bluffproof verify --require-suites
+```
+
+```text
+bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
+  Proofs: passed | Corpus: passed | Parity: passed
+  [ok] Rust (2.4s): cargo test --locked --workspace
+  Duration: 3.7s
+```
+
+The [Rust guide](docs/guides/rust.md) keeps one oracle process open across 1,000 cases and
+covers workspaces.
+
+### When the implementation is wrong
+
+`max(min(value, high), low)` reads like a clamp and agrees with the model whenever
+`low <= high`. With that line in `src/clamp.py`, the Python suite fails on a case where
+`low` is above `high`:
+
+```text
+bluffproof verify FAILED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
+Failed stage: Oracle Parity
+  Proofs: passed | Corpus: passed | Parity: failed
+  [FAIL] Python (1.3s): pytest
+  Duration: 2.5s
+
+Counterexample (Python suite)
+  Input: {'value': 9007199254740991, 'low': 9007199254740991, 'high': 0}
+  Expected: {'result': 0}
+  Actual: {'result': 9007199254740991}
+```
+
+The report takes `Input` from the `counterexample input:` line of the failure message.
+`Expected` and `Actual` come from the `expected:` and `actual:` lines in the Python and
+Rust tests, and from vitest's own diff in the TypeScript one. A suite that exits 0
+without receiving a non-error reply from `BLUFFPROOF_ORACLE_BIN` fails as well, which catches
+ordinary unit tests, wire-rejection-only runs and tests that skipped themselves.
+
+Without a config file, `verify` runs one suite for each manifest at the project root:
+`./node_modules/.bin/vitest run`, `pytest` and `cargo test --locked --workspace`. Tests in
+subfolders, or another command, need a `.bluffproof.toml`:
 
 ```toml
 require_suites = true
 
 [suites.web]
-command = ["./node_modules/.bin/vitest", "run", "tests/oracle"]
+command = ["pnpm", "exec", "vitest", "run"]
 cwd = "web"
+
+[suites.api]
+command = ["uv", "run", "pytest"]
+cwd = "api"
 ```
 
-Any `[suites]` table replaces detection, and `bluffproof verify --suite web` runs only the
-named one. [Getting started](docs/getting-started.md) walks through each step,
-[Writing a spec](docs/guides/writing-a-spec.md) covers the Lean files and the property
-test, and [Configuration file](docs/reference/config.md) lists every field.
+[Getting started](docs/getting-started.md) walks through each step with its output,
+[Writing a spec](docs/guides/writing-a-spec.md) covers the Lean files in depth, and
+[Configuration file](docs/reference/config.md) lists every field.
 
 ## Reading the report
 
@@ -133,11 +475,11 @@ the toolchain. The `Proofs | Corpus | Parity` line groups the five stages.
 failing suite adds a `Counterexample` section with the input, the oracle's value as
 `Expected` and your implementation's as `Actual`.
 
-Every suite that runs must start `BLUFFPROOF_ORACLE_BIN` at least once. `verify` points
-that variable at a shim that records the call, so a suite of ordinary unit tests that
-exits 0 without reaching the oracle fails Oracle Parity. `--require-suites` covers the
-other case: a run in which no suite is selected fails, where without the flag it passes on
-the Lean stages alone.
+Every suite that runs must receive at least one non-error reply from
+`BLUFFPROOF_ORACLE_BIN`. `verify` points that variable at a shim that records calls and
+replies, so ordinary unit tests or error-only runs that exit 0 fail Oracle Parity.
+`--require-suites` covers the other case: a run in which no suite is selected fails,
+where without the flag it passes on the Lean stages alone.
 
 | Exit code | Meaning |
 |---|---|
@@ -172,15 +514,7 @@ outputs and recipes.
 
 ## What is proven, and what is tested
 
-```text
-specs/NN-name.md          formal/Specs/Name.lean          your code
-(rules, wire contract) -> (model, theorems, examples)     (any language)
-                                    |                           |
-                          lake build --wfail                    |
-                                    v                           v
-                           bluffproof-oracle <--------------> tests/ (property tests)
-                           (JSON lines on stdin and stdout)
-```
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.webp"><img src="docs/assets/architecture-light.webp" alt="Architecture of Bluffproof: human-reviewed Markdown specs and Lean 4 models pass four kernel-checked proof gates to compile bluffproof-oracle, which communicates via newline-delimited JSON and the BLUFFPROOF_ORACLE_BIN shim with differential property tests in Rust, TypeScript and Python, leaving the trust boundary explicit."></picture></p>
 
 The Lean stages establish that each model's theorems hold under Lean's kernel and the
 three standard axioms (`propext`, `Classical.choice`, `Quot.sound`), with no `sorry`,
@@ -188,32 +522,40 @@ three standard axioms (`propext`, `Classical.choice`, `Quot.sound`), with no `so
 `formal/Specs/<Name>Check.lean` lists every theorem for the Axiom Audit.
 
 Your implementation is tested, not proven: Oracle Parity covers the inputs your generators
-produce. `formal/Main.lean` and `formal/Specs/OracleWire.lean` carry no theorems, so the
-JSON decoding in them is trusted, along with Lean's compiler and runtime and the
-`leanchecker` binary. So is the spec: a theorem proves what it states, and a person has to
-read the statement to know it states the right thing.
+produce, checked by the assertions in your test suite. `formal/Main.lean` and
+`formal/Specs/OracleWire.lean` carry no theorems, so the JSON decoding in them is trusted,
+along with Lean's compiler and runtime and the `leanchecker` binary. So is the spec: a
+theorem proves what it states, and a person has to read the statement to know it states
+the right thing.
 [How it works](docs/explanation/how-it-works.md) describes each stage and what it rejects.
 
 ## Examples and the reference corpus
 
-Each example is a standalone project that checks an open-source package against a spec.
+Each example is a standalone project that checks a published open-source package against
+its own spec. Start a real spec from the one in your language. Each keeps one oracle
+process open, shapes its generators around the spec's edge cases, and checks that the
+oracle and the implementation both reject invalid input.
 
-| Example | Package under test | Harness |
-|---|---|---|
-| [examples/rust-semver](examples/rust-semver) | Rust `semver` (`VersionReq`) | `proptest`, 1,000 cases |
-| [examples/typescript-lru-cache](examples/typescript-lru-cache) | npm `lru-cache` (`LRUCache`) | `fast-check`, 1,000 cases |
-| [examples/python-cidr-acl](examples/python-cidr-acl) | Python `netaddr` (`IPNetwork`) | `hypothesis`, 1,000 cases |
+| Example | Package under test | Spec | Harness |
+|---|---|---|---|
+| [examples/typescript-lru-cache](examples/typescript-lru-cache) | npm `lru-cache` (`LRUCache`) | Bounded LRU eviction over `set`, `get`, `peek` and `delete` | `fast-check` and vitest, 1,000 cases |
+| [examples/python-cidr-acl](examples/python-cidr-acl) | Python `netaddr` (`IPNetwork`) | IPv4 CIDR allow and deny rules | `hypothesis` and pytest, 1,000 cases |
+| [examples/rust-semver](examples/rust-semver) | Rust `semver` (`VersionReq`) | Cargo caret matching, `^M.m.p` | `proptest`, 1,000 cases |
 
-The repository root is the reference corpus of
-**36 specs, 316 theorems, and 139 examples**. It covers rate limiters, encoders, clocks,
-consensus steps, CRDTs, caches and schedulers. Each spec has Rust, TypeScript and Python
-implementations fuzzed against the compiled model, and
+The repository root is Bluffproof's own test corpus and a library of specs to copy. It
+holds **36 specs, 316 theorems and 139 examples** (`example` declarations) for rate
+limiters, encoders, clocks, consensus steps, CRDTs, caches and schedulers, and every spec
+has Rust, TypeScript and Python implementations fuzzed against its compiled model. CI runs
+all of it on every change. None of these specs ship inside the `bluffproof` binary:
+`verify` checks only the specs under your project's own `formal/`.
 [specs/README.md](specs/README.md) indexes them.
 
 ## Documentation
 
 - [Install](docs/install.md), [getting started](docs/getting-started.md) and
   [troubleshooting](docs/troubleshooting.md).
+- Language guides: [TypeScript](docs/guides/typescript.md),
+  [Python](docs/guides/python.md) and [Rust](docs/guides/rust.md).
 - Guides: [writing a spec](docs/guides/writing-a-spec.md),
   [the GitHub Action](docs/guides/github-action.md).
 - Reference: [command line](docs/reference/cli.md),

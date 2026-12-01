@@ -82,6 +82,11 @@ The suite passed without starting the oracle. Common causes:
 - The suite runs in the wrong directory. Check `cwd` in
   [`.bluffproof.toml`](reference/config.md).
 
+**`test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wire-rejection checks or idle oracle processes do not establish Oracle Parity`.**
+The suite started the oracle process, or received only `{"error":...}` replies, without
+evaluating a valid input against the model. Run at least one property or deterministic
+parity test against the spec before exiting.
+
 **`compiled Lean oracle binary not found at <repo>/formal/.lake/build/bin/bluffproof-oracle`.**
 `formal/lakefile.toml` must declare a `[[lean_exe]]` named `bluffproof-oracle` and list it
 in `defaultTargets`. `bluffproof doctor` reports `Oracle: no bluffproof-oracle or
@@ -104,8 +109,8 @@ the repository root to `PATH`, so a virtual environment there is found without
 activation.
 
 **`no differential test suites were selected (--require-suites or require_suites)`.** No
-`[suites]` table, and none of `Cargo.toml`, `package.json`, `go.mod` or `pyproject.toml`
-at the repository root. Add a `[suites.<name>]` table, or run with `--proof-only` while
+`[suites]` table, and none of `Cargo.toml`, `package.json` or `pyproject.toml` at the
+repository root. Add a `[suites.<name>]` table, or run with `--proof-only` while
 there is no harness yet.
 
 **The oracle replies `{"error":"unknown spec 'rate-limit'"}`.** `formal/Main.lean` has no

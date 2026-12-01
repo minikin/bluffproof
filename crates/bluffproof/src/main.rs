@@ -250,7 +250,7 @@ fn main() -> ExitCode {
             parse_init_args(args),
             || {
                 println!(
-                    "USAGE\n  bluffproof init <slug> [--lang rust|ts|python|go]\n  bluffproof init --name <slug> [--lang rust|ts|python|go]"
+                    "USAGE\n  bluffproof init <slug> [--lang rust|ts|python]\n  bluffproof init --name <slug> [--lang rust|ts|python]"
                 );
             },
             |(slug, language)| run_init(&find_init_root(&cwd), slug, language),

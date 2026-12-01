@@ -20,8 +20,7 @@ one and walking up, that contains `formal/lakefile.toml` or `.git`. `.bluffproof
 `formal/`, `.elan/` and `.venv/` are all looked up there.
 
 `init` uses the current directory when it holds `formal/lakefile.toml`, `Cargo.toml`,
-`package.json`, `pyproject.toml`, `go.mod` or `.git`, and otherwise falls back to the same
-walk.
+`package.json`, `pyproject.toml` or `.git`, and otherwise falls back to the same walk.
 
 ## verify
 
@@ -69,9 +68,10 @@ EXIT CODES
 `--proof-only conflicts with --require-suites`. `require_suites = true` in the config is
 ignored under `--proof-only`.
 
-Every suite that runs must start `BLUFFPROOF_ORACLE_BIN` at least once, or it fails Oracle
-Parity even when its tests pass. `--require-suites` governs only the case where no suite is
-selected at all: without it, such a run passes on the Lean stages alone.
+Every suite that runs must receive at least one non-error reply from
+`BLUFFPROOF_ORACLE_BIN`, or it fails Oracle Parity even when its tests pass.
+`--require-suites` governs only the case where no suite is selected at all: without it,
+such a run passes on the Lean stages alone.
 
 `--suite` needs a `[suites]` table. With automatic detection there is nothing to select,
 and `verify` stops with `--suite requires at least one configured suite`. An unknown name
@@ -147,23 +147,23 @@ the suite output contains one, and the stage or suite log. See
 
 | Variable | Value |
 |---|---|
-| `BLUFFPROOF_ORACLE_BIN` | A shim that records the call and runs the real oracle |
+| `BLUFFPROOF_ORACLE_BIN` | A shim that records calls and replies while running the real oracle |
 | `LEAN_ORACLE_BIN` | The same shim, for harnesses written against the old name |
 | `BLUFFPROOF_SPEC` | The suite's `spec` key, when set |
 | `PATH` | The suite's `env.PATH` when set. Otherwise the Lean `bin` directory and `.venv/bin` from the project root, then the inherited `PATH`. |
 | `ELAN_HOME` | The elan directory `verify` found, unless the suite's `env` sets it |
-| `RAPID_CHECKS` | `1000`, for the automatically detected Go suite only |
 
-Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_HITS` cannot be overridden.
+Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
 
 ## init
 
 ```text
-bluffproof init <slug> [--lang rust|ts|python|go]
-bluffproof init --name <slug> [--lang rust|ts|python|go]
+bluffproof init <slug> [--lang rust|ts|python]
+bluffproof init --name <slug> [--lang rust|ts|python]
 ```
 
-`--lang` defaults to `rust`. `init` writes the spec document, the Lean model and check
+`--lang` defaults to `rust`. `ts` writes the starter test for vitest, `python` for pytest
+and `rust` for `cargo test`. `init` writes the spec document, the Lean model and check
 modules, and a starter parity test, and creates `formal/` with its toolchain pin, lakefile,
 `OracleWire.lean`, `Specs.lean` and `Main.lean` when they are missing. It never overwrites
 a file. When `Specs.lean` or `Main.lean` already exists, it prints the lines to add under

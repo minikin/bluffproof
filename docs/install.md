@@ -12,7 +12,7 @@ installs both the CLI and Lean.
 cargo binstall bluffproof
 ```
 
-Or download an archive directly. Each `v*` release carries archives for four Unix
+Or download an archive directly, which needs no Rust toolchain. Each `v*` release carries archives for four Unix
 targets and a `SHA256SUMS` file.
 
 | Target | Archive |
@@ -31,12 +31,18 @@ x86_64 and release `v0.1.0`:
 ```bash
 tag=v0.1.0
 target=x86_64-unknown-linux-gnu
-base=https://github.com/minikin/bluffproof/releases/download/$tag
-curl --proto '=https' --tlsv1.2 -LsSfO "$base/bluffproof-$tag-$target.tar.gz"
+archive="bluffproof-$tag-$target.tar.gz"
+base="https://github.com/minikin/bluffproof/releases/download/$tag"
+curl --proto '=https' --tlsv1.2 -LsSfO "$base/$archive"
 curl --proto '=https' --tlsv1.2 -LsSfO "$base/SHA256SUMS"
-sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
-tar xzf "bluffproof-$tag-$target.tar.gz" -C ~/.cargo/bin
+hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
+  && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c - \
+  && mkdir -p ~/.local/bin \
+  && tar xzf "$archive" -C ~/.local/bin bluffproof
 ```
+
+On macOS, replace `sha256sum -c -` with `shasum -a 256 -c -`, and make sure `~/.local/bin`
+is on `PATH`.
 
 **From source** (Rust 1.88 or later):
 
@@ -78,12 +84,11 @@ The command is idempotent. A second run prints
 `verify` runs your tests with the tools you already use. Install them as you normally
 would.
 
-| Suite | Needs |
-|---|---|
-| Rust | `cargo`, and `proptest` as a dev-dependency |
-| TypeScript | `npm ci`, so that `./node_modules/.bin/vitest` exists, with `fast-check` installed |
-| Python | `pytest` and `hypothesis` on `PATH` or in `.venv/bin` at the project root |
-| Go | `go`, and a property library such as `pgregory.net/rapid` |
+| Suite | Needs | Guide |
+|---|---|---|
+| TypeScript | `npm ci`, so that `./node_modules/.bin/vitest` exists, with `fast-check` installed | [TypeScript](guides/typescript.md) |
+| Python | `pytest` and `hypothesis` on `PATH` or in `.venv/bin` at the project root | [Python](guides/python.md) |
+| Rust | `cargo`, and `proptest` and `serde_json` as dev-dependencies | [Rust](guides/rust.md) |
 
 A virtual environment in `.venv/` works without activation.
 
