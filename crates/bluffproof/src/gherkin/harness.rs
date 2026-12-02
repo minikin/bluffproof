@@ -1,0 +1,595 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::compiler::{block_offsets, generated_markers, out_of_sync, read_optional};
+use super::{FeatureSpec, Fields, KnownWireType};
+use crate::verify::InitLanguage;
+
+const RUST: &str = include_str!("templates/parity.rs.txt");
+const PYTHON: &str = include_str!("templates/parity.py.txt");
+const TYPESCRIPT: &str = include_str!("templates/parity.ts.txt");
+
+const LANGUAGES: [InitLanguage; 3] = [
+    InitLanguage::Rust,
+    InitLanguage::TypeScript,
+    InitLanguage::Python,
+];
+
+pub(super) fn path(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> PathBuf {
+    let snake = feature.slug.replace('-', "_");
+    root.join(match language {
+        InitLanguage::Rust => format!("tests/{snake}_oracle.rs"),
+        InitLanguage::TypeScript => format!("tests/{snake}.oracle.test.ts"),
+        InitLanguage::Python => format!("tests/test_{snake}_oracle.py"),
+    })
+}
+
+fn required_languages(
+    root: &Path,
+    config_path: Option<&Path>,
+) -> Result<Vec<InitLanguage>, String> {
+    if crate::config::Config::load(root, config_path)?
+        .is_some_and(|(_, config)| config.suites.is_some())
+    {
+        return Ok(Vec::new());
+    }
+    Ok(["Cargo.toml", "package.json", "pyproject.toml"]
+        .into_iter()
+        .zip(LANGUAGES)
+        .filter_map(|(manifest, language)| root.join(manifest).is_file().then_some(language))
+        .collect())
+}
+
+pub(super) fn compile_languages(
+    root: &Path,
+    language: Option<InitLanguage>,
+) -> Result<Vec<InitLanguage>, String> {
+    let mut languages = required_languages(root, None)?;
+    if let Some(language) = language
+        && !languages.contains(&language)
+    {
+        languages.push(language);
+    }
+    if languages.is_empty() {
+        languages.push(crate::verify::bdd_language(root));
+    }
+    Ok(languages)
+}
+
+fn missing_markers(path: &Path) -> String {
+    format!(
+        "{} is missing valid Bluffproof parity markers. Run `bluffproof compile --force-tests`.",
+        path.display()
+    )
+}
+
+pub(super) fn plan(
+    root: &Path,
+    feature: &FeatureSpec,
+    language: InitLanguage,
+    force: bool,
+) -> Result<(PathBuf, String), String> {
+    let path = path(root, feature, language);
+    let existing = read_optional(&path)?;
+    let generated = || render(root, feature, language);
+    let updated = match existing.filter(|_| !force) {
+        Some(source) => {
+            let [header, footer] =
+                regions(&source, language).ok_or_else(|| missing_markers(&path))?;
+            if !blocks_are_live(&source, &[header.clone(), footer.clone()], language) {
+                return Err(missing_markers(&path));
+            }
+            let generated = generated();
+            let [new_header, new_footer] =
+                regions(&generated, language).ok_or("invalid generated parity template")?;
+            format!(
+                "{}{}{}{}{}",
+                &source[..header.start],
+                &generated[new_header],
+                &source[header.end..footer.start],
+                &generated[new_footer],
+                &source[footer.end..],
+            )
+        }
+        None => generated(),
+    };
+    Ok((path, updated))
+}
+
+pub(super) fn check(
+    root: &Path,
+    feature: &FeatureSpec,
+    config_path: Option<&Path>,
+) -> Result<(), String> {
+    let required = required_languages(root, config_path)?;
+    for language in LANGUAGES {
+        let path = path(root, feature, language);
+        let Some(source) = read_optional(&path)? else {
+            if required.contains(&language) {
+                return Err(out_of_sync(&path));
+            }
+            continue;
+        };
+        let current = regions(&source, language).ok_or_else(|| missing_markers(&path))?;
+        let generated = render(root, feature, language);
+        let matched = blocks_are_live(&source, &current, language)
+            && regions(&generated, language).is_some_and(|expected| {
+                current
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| source[a] == generated[b])
+            });
+        if !matched {
+            return Err(out_of_sync(&path));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_production_adapters(
+    root: &Path,
+    features: &[FeatureSpec],
+    config_path: Option<&Path>,
+) -> Result<(), String> {
+    let custom = crate::config::Config::load(root, config_path)?
+        .is_some_and(|(_, config)| config.suites.is_some());
+    let required = required_languages(root, config_path)?;
+    for feature in features {
+        for language in LANGUAGES {
+            let path = path(root, feature, language);
+            if !(custom && path.exists() || required.contains(&language)) {
+                continue;
+            }
+            let source = fs::read_to_string(&path)
+                .map_err(|err| format!("reading {}: {err}", path.display()))?;
+            let [header, footer] =
+                regions(&source, language).ok_or_else(|| missing_markers(&path))?;
+            let masked = erase_comments_and_literals(&source, language);
+            if masked[header.end..footer.start]
+                .split(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
+                .any(|token| token == b"SCENARIOS")
+            {
+                return Err(format!(
+                    "{} uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn min_distinct_bdd_inputs(feature: &FeatureSpec) -> usize {
+    fn object_size(fields: &Fields) -> usize {
+        fields.values().fold(1, |size, field| {
+            let field_size = match field {
+                KnownWireType::Bool => 2,
+                KnownWireType::Enum { variants, .. } => variants.len().min(16),
+                KnownWireType::Object { fields, .. } => object_size(fields),
+                KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => 16,
+            };
+            (size * field_size).min(16)
+        })
+    }
+    object_size(&feature.input)
+}
+
+fn blocks_are_live(source: &str, ranges: &[Range<usize>], language: InitLanguage) -> bool {
+    let live = erase_comments_and_literals(source, language);
+    ranges.iter().all(|range| {
+        live[range.clone()] == erase_comments_and_literals(&source[range.clone()], language)
+    })
+}
+
+fn erase_comments_and_literals(source: &str, language: InitLanguage) -> Vec<u8> {
+    let bytes = source.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        let rest = &bytes[index..];
+        let python = language == InitLanguage::Python;
+        if (python && rest.starts_with(b"#")) || (!python && rest.starts_with(b"//")) {
+            index += rest
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .unwrap_or(rest.len());
+        } else if !python && rest.starts_with(b"/*") {
+            index = block_comment_end(bytes, index, language == InitLanguage::Rust);
+        } else if let Some((opening, end, escapes)) = literal_delimiter(rest, language) {
+            index += opening;
+            while index < bytes.len() {
+                if bytes[index..].starts_with(&end) {
+                    index += end.len();
+                    break;
+                }
+                index += if escapes && bytes[index] == b'\\' && index + 1 < bytes.len() {
+                    2
+                } else {
+                    1
+                };
+            }
+        } else {
+            index += 1;
+            continue;
+        }
+        for byte in &mut masked[start..index] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    masked
+}
+
+fn block_comment_end(bytes: &[u8], mut index: usize, nested: bool) -> usize {
+    let mut depth = 1;
+    index += 2;
+    while index < bytes.len() && depth > 0 {
+        if bytes[index..].starts_with(b"*/") {
+            depth -= 1;
+            index += 2;
+        } else if nested && bytes[index..].starts_with(b"/*") {
+            depth += 1;
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    index
+}
+
+fn literal_delimiter(rest: &[u8], language: InitLanguage) -> Option<(usize, Vec<u8>, bool)> {
+    if language == InitLanguage::Rust && rest[0] == b'r' {
+        let hashes = rest[1..].iter().take_while(|byte| **byte == b'#').count();
+        if rest.get(1 + hashes) == Some(&b'"') {
+            let mut end = vec![b'#'; 1 + hashes];
+            end[0] = b'"';
+            return Some((2 + hashes, end, false));
+        }
+    }
+    let quote = rest[0];
+    if language == InitLanguage::Python
+        && matches!(quote, b'\'' | b'"')
+        && rest.starts_with(&[quote; 3])
+    {
+        return Some((3, vec![quote; 3], true));
+    }
+    let string = quote == b'"'
+        || (language != InitLanguage::Rust && quote == b'\'')
+        || (language == InitLanguage::TypeScript && quote == b'`');
+    let rust_char = language == InitLanguage::Rust
+        && quote == b'\''
+        && (rest.get(2) == Some(&b'\'') || rest.get(1) == Some(&b'\\'));
+    (string || rust_char).then(|| (1, vec![quote], true))
+}
+
+fn regions(source: &str, language: InitLanguage) -> Option<[Range<usize>; 2]> {
+    let comment = if matches!(language, InitLanguage::Python) {
+        "#"
+    } else {
+        "//"
+    };
+    let markers = generated_markers(source, comment);
+    let [
+        (super::compiler::Marker::Begin("PARITY HARNESS"), _),
+        (super::compiler::Marker::End("PARITY HARNESS"), _),
+        (super::compiler::Marker::Begin("PARITY TESTS"), _),
+        (super::compiler::Marker::End("PARITY TESTS"), _),
+    ] = markers.as_slice()
+    else {
+        return None;
+    };
+    block_offsets(&markers)?.try_into().ok()
+}
+
+fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String {
+    let template = match language {
+        InitLanguage::Rust => RUST,
+        InitLanguage::TypeScript => TYPESCRIPT,
+        InitLanguage::Python => PYTHON,
+    };
+    let scenarios: Vec<_> = feature
+        .scenarios
+        .iter()
+        .map(|case| json!([case.input, case.output]))
+        .collect();
+    let framework = match language {
+        InitLanguage::Rust => toml_has_dependency(root, "Cargo.toml", "proptest"),
+        InitLanguage::TypeScript => npm_has_dependency(root, "fast-check"),
+        InitLanguage::Python => python_has_hypothesis(root),
+    };
+    let (schema, scenarios, imports, random_test) = match language {
+        InitLanguage::Rust => (
+            rust_object(&feature.input),
+            rust_scenarios(&scenarios),
+            if framework {
+                "use proptest::prelude::any;\nuse proptest::test_runner::{Config, TestCaseError, TestRunner};\n"
+            } else {
+                ""
+            },
+            if framework { RUST_PROPTEST } else { RUST_PRNG },
+        ),
+        InitLanguage::TypeScript => (
+            shape_object(&feature.input).to_string(),
+            Value::Array(scenarios).to_string(),
+            match (npm_has_dependency(root, "vitest"), framework) {
+                (true, true) => "import { test } from 'vitest';\nimport fc from 'fast-check';",
+                (true, false) => "import { test } from 'vitest';",
+                (false, true) => "import { test } from 'node:test';\nimport fc from 'fast-check';",
+                (false, false) => "import { test } from 'node:test';",
+            },
+            if framework { TS_FAST_CHECK } else { TS_PRNG },
+        ),
+        InitLanguage::Python => (
+            json!(shape_object(&feature.input).to_string()).to_string(),
+            json!(Value::Array(scenarios).to_string()).to_string(),
+            if framework {
+                "from hypothesis import given, settings, strategies as st"
+            } else {
+                ""
+            },
+            if framework { PY_HYPOTHESIS } else { PY_PRNG },
+        ),
+    };
+    let invalid = invalid_inputs(feature);
+    let invalid = match language {
+        InitLanguage::Rust => {
+            let mut lines = String::new();
+            for raw in invalid {
+                let _ = writeln!(lines, "    {raw:?},");
+            }
+            lines
+        }
+        InitLanguage::TypeScript => json!(invalid).to_string(),
+        InitLanguage::Python => json!(json!(invalid).to_string()).to_string(),
+    };
+    let replacements = [
+        ("@slug@", feature.slug.as_str()),
+        ("@schema@", schema.as_str()),
+        ("@scenarios@", scenarios.as_str()),
+        ("@invalid@", invalid.as_str()),
+        ("@imports@", imports),
+        ("@random_test@", random_test),
+        (
+            "@generator@",
+            if framework { TS_ARBITRARY } else { TS_SAMPLE },
+        ),
+    ];
+    // Replace placeholders in the template only, since fixtures can contain the same text.
+    let mut rest = template;
+    let mut output = String::new();
+    while let Some((offset, key, value)) = replacements
+        .iter()
+        .filter_map(|(key, value)| rest.find(key).map(|offset| (offset, key, value)))
+        .min_by_key(|(offset, _, _)| *offset)
+    {
+        output.push_str(&rest[..offset]);
+        output.push_str(value);
+        rest = &rest[offset + key.len()..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn shape_object(fields: &Fields) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .map(|(key, ty)| (key.clone(), shape(ty)))
+            .collect(),
+    )
+}
+
+fn shape(ty: &KnownWireType) -> Value {
+    match ty {
+        KnownWireType::Nat => json!("Nat"),
+        KnownWireType::Bool => json!("Bool"),
+        KnownWireType::String => json!("String"),
+        KnownWireType::Enum { variants, .. } => json!({"$enum": variants}),
+        KnownWireType::Array(element) => json!([shape(element)]),
+        KnownWireType::Object { fields, .. } => shape_object(fields),
+    }
+}
+
+fn rust_object(fields: &Fields) -> String {
+    let mut out = String::from("Shape::Object(&[");
+    for (key, ty) in fields {
+        let _ = write!(out, "({key:?}, {}),", rust_shape(ty));
+    }
+    out.push_str("])");
+    out
+}
+
+fn rust_shape(ty: &KnownWireType) -> String {
+    match ty {
+        KnownWireType::Nat => "Shape::Nat".into(),
+        KnownWireType::Bool => "Shape::Bool".into(),
+        KnownWireType::String => "Shape::String".into(),
+        KnownWireType::Enum { variants, .. } => format!("Shape::Enum(&{variants:?})"),
+        KnownWireType::Array(element) => format!("Shape::Array(&{})", rust_shape(element)),
+        KnownWireType::Object { fields, .. } => rust_object(fields),
+    }
+}
+
+fn rust_scenarios(scenarios: &[Value]) -> String {
+    let mut lines = String::new();
+    for case in scenarios {
+        let input = case[0].to_string();
+        let output = case[1].to_string();
+        let _ = writeln!(lines, "    ({input:?}, {output:?}),");
+    }
+    lines
+}
+
+fn invalid_inputs(feature: &FeatureSpec) -> Vec<String> {
+    let input = &feature.scenarios[0].input;
+    let mut invalid = vec![String::from("[]")];
+    let mut extra = input.clone();
+    extra.insert("__unexpected".into(), Value::Null);
+    invalid.push(Value::Object(extra).to_string());
+    for (field, ty) in &feature.input {
+        let mut missing = input.clone();
+        missing.remove(field);
+        invalid.push(Value::Object(missing).to_string());
+        for value in wrong_values(ty) {
+            let mut wrong = input.clone();
+            wrong.insert(field.clone(), value);
+            invalid.push(Value::Object(wrong).to_string());
+        }
+    }
+    invalid
+}
+
+fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
+    match ty {
+        KnownWireType::Nat => vec![
+            json!(true),
+            json!(-1),
+            json!(1.5),
+            json!(9_007_199_254_740_992_u64),
+        ],
+        KnownWireType::Bool => vec![json!(1)],
+        KnownWireType::String => vec![json!(false)],
+        KnownWireType::Enum { variants, .. } => {
+            let mut candidate = "__invalid_enum__".to_owned();
+            while variants.contains(&candidate) {
+                candidate.push('_');
+            }
+            vec![json!({"tag": null}), json!(candidate)]
+        }
+        KnownWireType::Object { fields, .. } => {
+            let mut wrong = vec![json!([])];
+            if let Some((key, ty)) = fields.iter().next() {
+                let mut object: serde_json::Map<String, Value> = fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), sample_value(ty)))
+                    .collect();
+                for value in wrong_values(ty) {
+                    object.insert(key.clone(), value);
+                    wrong.push(Value::Object(object.clone()));
+                }
+            }
+            wrong
+        }
+        KnownWireType::Array(element) => std::iter::once(json!({}))
+            .chain(
+                wrong_values(element)
+                    .into_iter()
+                    .map(|value| json!([value])),
+            )
+            .collect(),
+    }
+}
+
+fn sample_value(ty: &KnownWireType) -> Value {
+    match ty {
+        KnownWireType::Nat => json!(0),
+        KnownWireType::Bool => json!(false),
+        KnownWireType::String => json!(""),
+        KnownWireType::Enum { variants, .. } => json!(variants[0]),
+        KnownWireType::Array(_) => json!([]),
+        KnownWireType::Object { fields, .. } => Value::Object(
+            fields
+                .iter()
+                .map(|(field, ty)| (field.clone(), sample_value(ty)))
+                .collect(),
+        ),
+    }
+}
+
+fn toml_has_dependency(root: &Path, manifest: &str, dependency: &str) -> bool {
+    let Some(value) = fs::read_to_string(root.join(manifest))
+        .ok()
+        .and_then(|source| source.parse::<toml::Value>().ok())
+    else {
+        return false;
+    };
+    ["dev-dependencies", "dependencies"].iter().any(|key| {
+        value
+            .get(key)
+            .and_then(|deps| deps.get(dependency))
+            .is_some()
+    })
+}
+
+pub(crate) fn npm_has_dependency(root: &Path, dependency: &str) -> bool {
+    let Some(value) = fs::read(root.join("package.json"))
+        .ok()
+        .and_then(|source| serde_json::from_slice::<Value>(&source).ok())
+    else {
+        return false;
+    };
+    ["devDependencies", "dependencies"]
+        .iter()
+        .any(|key| value[*key].get(dependency).is_some())
+}
+
+fn python_has_hypothesis(root: &Path) -> bool {
+    let Some(value) = fs::read_to_string(root.join("pyproject.toml"))
+        .ok()
+        .and_then(|source| source.parse::<toml::Value>().ok())
+    else {
+        return false;
+    };
+    let requirements = |value: &toml::Value| {
+        value.as_array().is_some_and(|requirements| {
+            requirements
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .any(|requirement| {
+                    requirement
+                        .trim()
+                        .split(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
+                        .next()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("hypothesis"))
+                })
+        })
+    };
+    let groups = |value: &toml::Value| {
+        value
+            .as_table()
+            .is_some_and(|groups| groups.values().any(requirements))
+    };
+    let project = value.get("project");
+    project
+        .and_then(|project| project.get("dependencies"))
+        .is_some_and(requirements)
+        || project
+            .and_then(|project| project.get("optional-dependencies"))
+            .is_some_and(groups)
+        || value.get("dependency-groups").is_some_and(groups)
+}
+
+const RUST_PRNG: &str = r#"    for seed in 0..1_000 {
+        compare(
+            &mut oracle,
+            &sample(&SCHEMA, &mut Rng(seed)),
+            report.as_mut(),
+        )
+        .unwrap_or_else(|message| panic!("{message}"));
+    }"#;
+const RUST_PROPTEST: &str = r#"    let mut runner = TestRunner::new(Config {
+        cases: 1_000,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let oracle_cell = std::cell::RefCell::new((&mut oracle, &mut report));
+    runner
+        .run(&any::<u64>(), |seed| {
+            let (oracle, report) = &mut *oracle_cell.borrow_mut();
+            compare(oracle, &sample(&SCHEMA, &mut Rng(seed)), report.as_mut())
+                .map_err(TestCaseError::fail)
+        })
+        .unwrap_or_else(|message| panic!("{message}"));"#;
+const TS_SAMPLE: &str = include_str!("templates/parity-sample.ts.txt");
+const TS_ARBITRARY: &str = include_str!("templates/parity-arbitrary.ts.txt");
+const TS_PRNG: &str = "    for (let seed = 0; seed < 1000; seed++) {\n      await compare(sample(SCHEMA, random(seed)));\n    }";
+const TS_FAST_CHECK: &str =
+    "    await fc.assert(fc.asyncProperty(arbitrary(SCHEMA), compare), { numRuns: 1000 });";
+const PY_PRNG: &str = "        for seed in range(1000):\n            self.compare(sample(SCHEMA, random.Random(seed)))";
+const PY_HYPOTHESIS: &str = "        @settings(max_examples=1000, deadline=None)\n        @given(st.integers(min_value=0, max_value=MAX_SAFE_INT))\n        def check(seed):\n            self.compare(sample(SCHEMA, random.Random(seed)))\n\n        check()";

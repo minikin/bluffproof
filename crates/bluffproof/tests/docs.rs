@@ -63,7 +63,15 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
         .collect::<BTreeSet<_>>();
-    for command in ["verify", "doctor", "toolchain", "init"] {
+    for command in [
+        "verify",
+        "doctor",
+        "toolchain",
+        "init",
+        "compile",
+        "agents",
+        "hook",
+    ] {
         assert!(commands.contains(command), "missing {command} in --help");
         assert!(
             words(&markdown).any(|word| word == command),
@@ -76,6 +84,9 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         help(&["doctor"]),
         help(&["init"]),
         help(&["toolchain"]),
+        help(&["compile"]),
+        help(&["agents"]),
+        help(&["hook"]),
     ]
     .join("\n");
     let known_flags = long_flags(&full_help).collect::<BTreeSet<_>>();
@@ -87,21 +98,63 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         );
     }
 
-    for line in markdown.lines() {
-        if let Some(command) = line
-            .trim()
-            .trim_start_matches(['$', ' '])
-            .strip_prefix("bluffproof ")
-            .and_then(|invocation| invocation.split_whitespace().next())
-        {
+    let subcommand_flags = commands
+        .iter()
+        .map(|command| {
+            let usage = help(&[command]);
+            let mut flags = long_flags(&usage)
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            flags.insert("--help".into());
+            (command.as_str(), flags)
+        })
+        .collect::<BTreeMap<_, _>>();
+    for invocation in invocations(&markdown) {
+        let Some(command) = invocation.split_whitespace().next() else {
+            continue;
+        };
+        assert!(
+            commands.contains(command)
+                || matches!(command, "-h" | "--help" | "-V" | "--version" | "help"),
+            "unknown subcommand {command} in {}",
+            path.display()
+        );
+        let Some(allowed) = subcommand_flags.get(command) else {
+            continue;
+        };
+        for flag in long_flags(&invocation) {
             assert!(
-                commands.contains(command)
-                    || matches!(command, "-h" | "--help" | "-V" | "--version" | "help"),
-                "unknown subcommand {command} in {}",
+                allowed.contains(flag),
+                "`bluffproof {invocation}` in {} uses {flag}, which `bluffproof {command} --help` does not list",
                 path.display()
             );
         }
     }
+}
+
+fn invocations(markdown: &str) -> Vec<String> {
+    let mut candidates: Vec<String> = markdown.lines().map(str::to_owned).collect();
+    let mut in_code_block = false;
+    for event in Parser::new_ext(markdown, Options::ENABLE_GFM) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Text(text) if in_code_block => {
+                candidates.extend(text.lines().map(str::to_owned));
+            }
+            Event::Code(code) => candidates.push(code.into_string()),
+            _ => {}
+        }
+    }
+    candidates
+        .iter()
+        .filter_map(|line| {
+            line.trim()
+                .trim_start_matches(['$', ' '])
+                .strip_prefix("bluffproof ")
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 fn toml_examples(markdown: &str) -> Vec<String> {
@@ -283,25 +336,136 @@ fn documentation_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn heading_slug(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|ch| match ch {
+            ' ' => Some('-'),
+            ch if ch.is_alphanumeric() || ch == '-' || ch == '_' => Some(ch),
+            _ => None,
+        })
+        .collect()
+}
+
+fn attribute_values<'a>(html: &'a str, name: &str) -> Vec<&'a str> {
+    let pattern = format!("{name}=\"");
+    let mut values = Vec::new();
+    let mut rest = html;
+    while let Some(index) = rest.find(&pattern) {
+        let standalone = rest[..index]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
+        rest = &rest[index + pattern.len()..];
+        let Some(end) = rest.find('"') else { break };
+        if standalone {
+            values.push(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    values
+}
+
+// GitHub numbers repeated heading slugs as `slug`, `slug-1`, `slug-2` in document order.
+fn anchors(markdown: &str) -> BTreeSet<String> {
+    let mut anchors = BTreeSet::new();
+    let mut seen = BTreeMap::<String, usize>::new();
+    let mut heading = None::<String>;
+    for event in Parser::new_ext(markdown, Options::ENABLE_GFM) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => heading = Some(String::new()),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(heading) = &mut heading {
+                    heading.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(text) = heading.take() {
+                    let slug = heading_slug(&text);
+                    let count = seen.entry(slug.clone()).or_default();
+                    anchors.insert(if *count == 0 {
+                        slug
+                    } else {
+                        format!("{slug}-{count}")
+                    });
+                    *count += 1;
+                }
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                for name in ["id", "name"] {
+                    anchors.extend(attribute_values(&html, name).into_iter().map(str::to_owned));
+                }
+            }
+            _ => {}
+        }
+    }
+    anchors
+}
+
+fn link_targets(markdown: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for event in Parser::new_ext(markdown, Options::ENABLE_GFM) {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                targets.push(dest_url.into_string());
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                targets.extend(
+                    attribute_values(&html, "href")
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
 #[test]
 fn relative_markdown_links_resolve() {
     let Some(root) = workspace() else { return };
+    let mut known_anchors = BTreeMap::<PathBuf, BTreeSet<String>>::new();
     let mut broken = Vec::new();
     for file in documentation_files(root) {
-        let markdown = read(&file);
-        for event in Parser::new_ext(&markdown, Options::ENABLE_GFM) {
-            let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event
-            else {
-                continue;
-            };
-            let target = dest_url.split(['#', '?']).next().unwrap();
+        for destination in link_targets(&read(&file)) {
+            let (target, fragment) = destination
+                .split_once('#')
+                .map_or((destination.as_str(), None), |(target, fragment)| {
+                    (target, Some(fragment))
+                });
+            let target = target.split('?').next().unwrap();
             let scheme = target.split('/').next().unwrap();
-            if target.is_empty() || scheme.contains(':') || target.starts_with('/') {
+            if scheme.contains(':') || target.starts_with('/') {
                 continue;
             }
-            let target = target.replace("%20", " ");
-            if !file.parent().unwrap().join(&target).exists() {
-                broken.push(format!("{} -> {dest_url}", file.display()));
+            let resolved = if target.is_empty() {
+                file.clone()
+            } else {
+                file.parent().unwrap().join(target.replace("%20", " "))
+            };
+            if !resolved.exists() {
+                broken.push(format!("{} -> {destination}", file.display()));
+                continue;
+            }
+            let Some(fragment) = fragment.filter(|fragment| !fragment.is_empty()) else {
+                continue;
+            };
+            if resolved
+                .extension()
+                .is_none_or(|extension| extension != "md")
+            {
+                continue;
+            }
+            let anchors = known_anchors
+                .entry(resolved.clone())
+                .or_insert_with(|| anchors(&read(&resolved)));
+            if !anchors.contains(&fragment.replace("%20", " ")) {
+                broken.push(format!(
+                    "{} -> {destination} (no heading or id for #{fragment})",
+                    file.display()
+                ));
             }
         }
     }

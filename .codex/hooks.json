@@ -1,0 +1,46 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'd=$PWD; while [ \"$d\" != / ] && [ ! -f \"$d/.agents/hooks/bluffproof-hook.sh\" ]; do d=$(dirname \"$d\"); done; if [ -x \"$d/.agents/hooks/bluffproof-hook.sh\" ]; then exec \"$d/.agents/hooks/bluffproof-hook.sh\" codex PostToolUse; else cat >/dev/null 2>&1 || true; printf \"{}\\n\"; fi'",
+            "type": "command"
+          }
+        ],
+        "matcher": "^(Bash|apply_patch)$"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'd=$PWD; while [ \"$d\" != / ] && [ ! -f \"$d/.agents/hooks/bluffproof-hook.sh\" ]; do d=$(dirname \"$d\"); done; if [ -x \"$d/.agents/hooks/bluffproof-hook.sh\" ]; then exec \"$d/.agents/hooks/bluffproof-hook.sh\" codex PreToolUse; else cat >/dev/null 2>&1 || true; printf \"{}\\n\"; fi'",
+            "type": "command"
+          }
+        ],
+        "matcher": "^(Bash|apply_patch)$"
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'd=$PWD; while [ \"$d\" != / ] && [ ! -f \"$d/.agents/hooks/bluffproof-hook.sh\" ]; do d=$(dirname \"$d\"); done; if [ -x \"$d/.agents/hooks/bluffproof-hook.sh\" ]; then exec \"$d/.agents/hooks/bluffproof-hook.sh\" codex SessionStart; else cat >/dev/null 2>&1 || true; printf \"{}\\n\"; fi'",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'd=$PWD; while [ \"$d\" != / ] && [ ! -f \"$d/.agents/hooks/bluffproof-hook.sh\" ]; do d=$(dirname \"$d\"); done; if [ -x \"$d/.agents/hooks/bluffproof-hook.sh\" ]; then exec \"$d/.agents/hooks/bluffproof-hook.sh\" codex Stop; else cat >/dev/null 2>&1 || true; printf \"{}\\n\"; fi'",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

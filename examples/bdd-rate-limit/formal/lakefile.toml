@@ -1,0 +1,9 @@
+name = "formal"
+defaultTargets = ["Specs", "bluffproof-oracle"]
+
+[[lean_lib]]
+name = "Specs"
+
+[[lean_exe]]
+name = "bluffproof-oracle"
+root = "Main"

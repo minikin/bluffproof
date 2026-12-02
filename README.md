@@ -63,27 +63,227 @@ Counterexample (Rust suite)
 
 ## Install
 
+The first release, `v0.1.0`, is not published yet, so crates.io, the release archives and
+the `@v1` Action tag do not exist. GitHub's `main` branch also lacks `compile`, `agents`,
+`hook` and `init --bdd`, which the Quick start uses, until they are merged. Until then,
+build the CLI with Rust 1.88 or newer from a local checkout of the branch that has them:
+
 ```bash
-cargo binstall bluffproof          # pre-built binary from the GitHub release
-cargo install --locked bluffproof  # from crates.io, Rust 1.88 or newer
-cargo install --locked --git https://github.com/minikin/bluffproof bluffproof
+git clone https://github.com/minikin/bluffproof
+cd bluffproof
+git checkout <branch-or-commit>    # a revision with `bluffproof compile`
+cargo install --locked --path crates/bluffproof
 ```
 
-A TypeScript or Python project does not need Rust. Each
+Once that revision is on GitHub, and before the release tag, install it by commit with
+`cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit> bluffproof`,
+and pin the Action to the same commit. [Install](docs/install.md#before-the-first-release)
+has the details.
+
+After the release, a pre-built binary or the crates.io package works as well:
+
+```bash
+cargo binstall bluffproof          # pre-built binary from the GitHub release
+cargo install --locked bluffproof  # from crates.io
+```
+
+A TypeScript or Python project then needs no Rust. Each
 [release](https://github.com/minikin/bluffproof/releases) carries archives for Linux and
-macOS with a `SHA256SUMS` file, and [Install](docs/install.md#the-cli) has the `curl`
-commands that fetch, check and unpack one. On Windows, install and run inside WSL2. Lean is
-installed per project by `bluffproof toolchain`, from the version that `init` pins in
-`formal/lean-toolchain`.
+macOS with a `SHA256SUMS` file. These lines fetch the Linux x86_64 archive and the
+checksums, check one against the other and unpack `bluffproof` into `~/.local/bin`. Every
+step runs only when the one before it succeeded, so a failed download never gets checked
+against files left over from an earlier attempt.
+
+```bash
+tag=v0.1.0
+target=x86_64-unknown-linux-gnu
+archive="bluffproof-$tag-$target.tar.gz"
+base="https://github.com/minikin/bluffproof/releases/download/$tag"
+curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
+  && curl --proto '=https' --tlsv1.2 -fsSLO "$base/SHA256SUMS" \
+  && hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
+  && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c - \
+  && mkdir -p ~/.local/bin \
+  && tar xzf "$archive" -C ~/.local/bin bluffproof
+```
+
+[Install](docs/install.md#after-the-first-release) lists the other targets. On macOS,
+replace `sha256sum -c -` with `shasum -a 256 -c -`. On Windows, install and run inside
+WSL2.
+
+Lean is installed per project, not globally. Once `init` has pinned the version in
+`formal/lean-toolchain`, this puts elan and that toolchain in `.elan/` at the project root,
+where `verify` finds them without a `PATH` change:
+
+```bash
+bluffproof toolchain --local
+```
 
 ## Quick start
 
-A spec lives in your repository beside the code it checks. You write the rules in
-`specs/01-clamp.md` and model them in `formal/Specs/Clamp.lean`. `bluffproof verify`
-checks the Lean proofs, compiles the model into `bluffproof-oracle` and runs your usual
-test command with `BLUFFPROOF_ORACLE_BIN` set. Your property test generates inputs, sends
-each one to the oracle as a JSON line and asserts that your code returns the same reply.
-The example below specifies `clamp(value, low, high)`.
+Write the behavior as a Gherkin feature. `bluffproof compile` turns it into a Lean model
+with a strict JSON decoder, one example per scenario that Lean checks as it builds, one theorem stub per
+`Rule:` and a parity test that runs 1,000 generated inputs against the compiled oracle. You
+or your coding agent then write the model, prove the rules and connect the test to the
+production code. This is the whole feature from
+[examples/bdd-rate-limit](examples/bdd-rate-limit):
+
+```gherkin
+@slug(01-rate-limit)
+Feature: Fixed-window rate limit
+  Charge each accepted request against the current window.
+  The caller supplies the limit, previous usage, and request cost.
+
+  Rule: Allow requests within the limit
+
+    Scenario: A request consumes the final token
+      Given limit is 10 and used is 8 and cost is 2
+      When the request is charged
+      Then allowed is true and rejected is false and remaining is 0
+
+    Scenario Outline: Decide requests at the capacity boundary
+      Given limit is <limit>, used is <used>, cost is <cost>
+      When the request is charged
+      Then allowed is <allowed>, rejected is <rejected>, remaining is <remaining>
+
+      Examples:
+        | limit            | used             | cost | allowed | rejected | remaining |
+        | 0                | 0                | 0    | true    | false    | 0         |
+        | 0                | 0                | 1    | false   | true     | 0         |
+        | 9007199254740991 | 9007199254740990 | 1    | true    | false    | 0         |
+        | 9007199254740991 | 9007199254740990 | 2    | false   | true     | 1         |
+
+  Rule: Charge the cost of accepted requests
+
+    Scenario: An accepted request leaves unused tokens
+      Given limit is 10 and used is 3 and cost is 2
+      When the request is charged
+      Then allowed is true and rejected is false and remaining is 5
+
+  Rule: Preserve available capacity when a request is rejected
+
+    Scenario: A rejected request leaves the previous capacity intact
+      Given limit is 10 and used is 8 and cost is 3
+      When the request is charged
+      Then allowed is false and rejected is true and remaining is 2
+
+    Scenario: Usage above the limit has no available capacity
+      Given limit is 1 and used is 2 and cost is 0
+      When the request is charged
+      Then allowed is false and rejected is true and remaining is 0
+```
+
+`Given` sets fields of `SpecInput`, `Then` sets fields of `SpecOutput`, and `When` is free
+text. Save the file as `specs/01-rate-limit.feature` and, from the directory that holds your
+`Cargo.toml`, `package.json` or `pyproject.toml`, run:
+
+```bash
+bluffproof init --from specs/01-rate-limit.feature --lang rust   # or --lang ts, --lang python
+bluffproof toolchain --local
+```
+
+`bluffproof init 01-rate-limit --bdd` starts from a one-scenario feature instead. Either
+way, `init` runs `compile`, which writes these files.
+
+| Path | Contents |
+|---|---|
+| `formal/Specs/RateLimit.lean` | A stub `evaluate` that is yours, after a generated block with `SpecInput` and `SpecOutput` and before a generated `evalWireJson` block. A third generated block holds one `example` per scenario row, proved by `first \| decide \| (simp [evaluate]; done) \| rfl`. A `rule_<n>_<title>` theorem stub proved by `sorry` follows for each `Rule:`. |
+| `formal/Specs/RateLimitCheck.lean` | A `#print axioms` line per theorem, for the Axiom Audit |
+| `formal/Main.lean`, `formal/Specs.lean`, `formal/lakefile.toml` | The oracle's dispatch, the imports and the Lake project, kept in their generated form: `compile` rewrites them and `compile --check` rejects extra definitions or routes |
+| `tests/01_rate_limit_oracle.rs` | The parity test. It replays every scenario, checks that malformed inputs are rejected, compares 1,000 generated inputs over one oracle process and records each comparison in `BLUFFPROOF_PARITY_REPORT` for `verify` to check against the oracle's replies. Every `compile` refreshes its two generated blocks and keeps the `evaluate` adapter between them. |
+| `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/`, `.codex/`, `.agents/` | Rules, skills and lifecycle hooks for Claude Code, Codex and Antigravity. `--no-agents` skips them. |
+
+The stubs fail `verify` until the work is done. The Forbidden Scan rejects `sorry`. Spec
+Discovery needs a distinct theorem for every `Rule:` and rejects a conclusion such as
+`evaluate input = evaluate input`. The Axiom Audit inspects each elaborated theorem and
+rejects one that never applies `Specs.RateLimit.evaluate` itself to a universally bound
+input, rests on contradictory hypotheses, or still holds with the model's output replaced
+by an arbitrary value, helper definitions unfolded. `verify` also builds the oracle and replays every scenario through it. Three edits
+remain. The model goes between the types block and the wire block.
+
+```lean
+  def evaluate (input : SpecInput) : SpecOutput :=
+    let charged := input.used + input.cost
+    if charged ≤ input.limit then
+      { allowed := true, rejected := false, remaining := input.limit - charged }
+    else
+      { allowed := false, rejected := true, remaining := input.limit - input.used }
+```
+
+Each stub becomes a property of that model.
+
+```lean
+-- Rule 1: Allow requests within the limit
+theorem rule_1_allow_requests_within_the_limit (input : SpecInput) :
+    (evaluate input).allowed = true ↔ input.used + input.cost ≤ input.limit := by
+  by_cases h : input.used + input.cost ≤ input.limit
+  · simp [evaluate, h]
+  · simp [evaluate, h]
+```
+
+The last edit replaces the scenario lookup in the test's `evaluate` adapter with a call to
+your implementation. In a crate that `init` created that is
+`bdd_01_rate_limit::evaluate(limit, used, cost)`, and in the example, whose crate is
+`bluffproof-bdd-rate-limit`, it is `bluffproof_bdd_rate_limit::evaluate`. Until then,
+`verify` refuses to run the suite with `uses the scaffolded SCENARIOS lookup`. Then the
+whole check passes. The test writes one `{"spec","input","actual"}` JSON line per
+comparison to `BLUFFPROOF_PARITY_REPORT`, and `verify` checks each `actual` against the
+oracle reply it recorded, requiring at least 1,008 matching comparisons, 1,000 plus one
+per scenario row, that cover every scenario and at least 16 distinct inputs.
+
+```text
+$ bluffproof verify --require-suites
+bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
+  Proofs: passed | Corpus: passed | Parity: passed
+  [ok] Rust (430ms, 1008 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  Duration: 1.6s
+```
+
+### With a coding agent
+
+`init` and `compile` install rules, a `bluffproof` skill and lifecycle hooks for Claude
+Code, Codex and Antigravity. With them, an agent takes the three edits above from one
+prompt.
+
+```text
+Implement specs/01-rate-limit.feature. Write evaluate in formal/Specs/RateLimit.lean,
+prove every rule without sorry, implement the limiter in src/lib.rs, connect
+tests/01_rate_limit_oracle.rs to it, and finish with bluffproof verify --require-suites.
+```
+
+The feature stays yours. Before an agent edits an existing `specs/*.feature` file, the
+hooks ask for your approval in Claude Code and Antigravity and refuse the edit in Codex.
+They deny edits inside the generated Lean blocks, to `OracleWire.lean`, to the hook files
+and to the verification stamp, and, while `specs/` holds a feature, to `formal/Main.lean`,
+`formal/Specs.lean` and `formal/lakefile.toml`, which `compile` owns. Codex's hooks use the matcher `^(Bash|apply_patch)$`, so they
+see both its shell and its native `apply_patch` tool, and they replay a patch's hunks on the
+Lean module to tell a proof edit from a generated one. When the agent stops before a passing `bluffproof verify` covers its edits, they send
+it back once with the command to run. A `SessionStart` hook records a baseline for each
+session in `formal/.lake/bluffproof-sessions.json`, so edits the agent commits before
+stopping still count, and a session without one stops only after a passing `verify`. That
+baseline and the verification stamp hash the content, symbolic link targets and execute
+bits of the project's files.
+Antigravity's prompt for a feature edit appears even for an action you allowed before.
+Codex asks you to review and trust the hooks in `.codex/hooks.json` when you first open
+the project and again whenever a hook definition changes.
+[Coding agents](docs/guides/agents.md) has the installed files, the hook behavior per agent
+and prompts for new features, new rules and counterexamples.
+
+[Getting started](docs/getting-started.md) builds a clamp the same way in TypeScript,
+Python or Rust and plants a bug for Oracle Parity to catch.
+[Writing a spec](docs/guides/writing-a-spec.md) lists every Gherkin construct that
+`compile` accepts.
+
+## Quick start by hand
+
+Without `--bdd` or `--from`, `init` scaffolds a Markdown spec and a starter Lean model that
+you write yourself, which suits a model with recursive state or types that Gherkin bindings
+cannot express. You write the rules in `specs/01-clamp.md` and model them in
+`formal/Specs/Clamp.lean`. `bluffproof verify` checks the Lean proofs, compiles the model
+into `bluffproof-oracle` and runs your usual test command with `BLUFFPROOF_ORACLE_BIN`
+set. Your property test generates inputs, sends each one to the oracle as a JSON line and
+asserts that your code returns the same reply. The example below specifies
+`clamp(value, low, high)`.
 
 From the directory that holds your `package.json`, `pyproject.toml` or `Cargo.toml`:
 
@@ -93,8 +293,8 @@ bluffproof toolchain --local                # Lean from formal/lean-toolchain, i
 bluffproof verify --proof-only              # check the Lean side alone
 ```
 
-`init` never overwrites a file. It creates the spec document, the Lean project and a
-starter test for the language you picked:
+`init` never overwrites a file. It creates the spec document, the Lean project, a starter
+test for the language you picked and, unless you pass `--no-agents`, the agent files:
 
 ```text
 specs/01-clamp.md               rules and wire contract, for people to review
@@ -105,6 +305,7 @@ formal/lakefile.toml            plus lean-toolchain, Specs.lean and Specs/Oracle
 tests/01_clamp.oracle.test.ts   with --lang ts
 tests/test_01_clamp_oracle.py   with --lang python
 tests/01_clamp_oracle.rs        with --lang rust
+AGENTS.md, CLAUDE.md, GEMINI.md plus .claude/, .codex/ and .agents/, unless --no-agents
 ```
 
 The starter model is an identity function, so the first `--proof-only` run passes. Turn
@@ -139,7 +340,7 @@ theorem result_within_bounds (x : SpecInput) (h : x.low ≤ x.high) :
   omega
 ```
 
-`evalWireJson` is what the oracle runs for each `{"spec":"01-clamp","input":{...}}` line.
+`evalWireJson` is what the oracle runs for each `{"spec":"01-clamp","input":<SpecInput>}` line.
 It rejects missing or extra keys and numbers above 2^53 - 1 before `evaluate` sees the
 input. Point the last line of `formal/Specs/ClampCheck.lean` at the new theorem, so the
 Axiom Audit checks it:
@@ -196,7 +397,7 @@ test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("clamp matches the Lean oracle",
       expect(replies).toHaveLength(inputs.length);
       inputs.forEach((input, i) => {
         const actual = { result: clamp(input.value, input.low, input.high) };
-        // The trailing newline keeps vitest's "expected ... to deeply equal" text off the input.
+        // The trailing newline keeps vitest's "expected X to deeply equal Y" text off the input.
         expect(actual, `counterexample input: ${JSON.stringify(input)}\n`).toEqual(replies[i]);
       });
     }),
@@ -219,7 +420,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (2.1s): ./node_modules/.bin/vitest run
+  [ok] TypeScript (2.1s, 566 oracle replies, suite-asserted): ./node_modules/.bin/vitest run
   Duration: 3.3s
 ```
 
@@ -295,7 +496,7 @@ def test_clamp_matches_lean_oracle(inputs):
         assert type(actual["result"]) is int, _mismatch(item, expected, actual)
 ```
 
-`_mismatch` formats `counterexample input:`, `expected:` and `actual:` so pytest's failure output turns into a clean report block, and `type(...) is int` rejects `bool` and `float` values that Python's `==` would equate with integers.
+`_mismatch` formats `counterexample input:`, `expected:` and `actual:` so pytest's failure output turns into a clean report block, and `type(actual["result"]) is int` rejects `bool` and `float` values that Python's `==` would equate with integers.
 
 ```bash
 bluffproof verify --require-suites
@@ -304,7 +505,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Python (2.2s): pytest
+  [ok] Python (2.2s, 861 oracle replies, suite-asserted): pytest
   Duration: 3.4s
 ```
 
@@ -408,7 +609,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (2.4s): cargo test --locked --workspace
+  [ok] Rust (2.4s, 4939 oracle replies, suite-asserted): cargo test --locked --workspace
   Duration: 3.7s
 ```
 
@@ -437,8 +638,9 @@ Counterexample (Python suite)
 The report takes `Input` from the `counterexample input:` line of the failure message.
 `Expected` and `Actual` come from the `expected:` and `actual:` lines in the Python and
 Rust tests, and from vitest's own diff in the TypeScript one. A suite that exits 0
-without receiving a non-error reply from `BLUFFPROOF_ORACLE_BIN` fails as well, which catches
-ordinary unit tests, wire-rejection-only runs and tests that skipped themselves.
+with fewer than 100 non-error replies from `BLUFFPROOF_ORACLE_BIN` fails as well, which
+catches ordinary unit tests, wire-rejection-only runs, smoke tests and tests that skipped
+themselves.
 
 Without a config file, `verify` runs one suite for each manifest at the project root:
 `./node_modules/.bin/vitest run`, `pytest` and `cargo test --locked --workspace`. Tests in
@@ -456,9 +658,9 @@ command = ["uv", "run", "pytest"]
 cwd = "api"
 ```
 
-[Getting started](docs/getting-started.md) walks through each step with its output,
-[Writing a spec](docs/guides/writing-a-spec.md) covers the Lean files in depth, and
-[Configuration file](docs/reference/config.md) lists every field.
+[Hand-written Lean modules](docs/guides/writing-a-spec.md#hand-written-lean-modules)
+covers these Lean files in depth, and [Configuration file](docs/reference/config.md) lists
+every field.
 
 ## Reading the report
 
@@ -468,16 +670,19 @@ the toolchain. The `Proofs | Corpus | Parity` line groups the five stages.
 | Field | Stages |
 |---|---|
 | `Proofs` | Forbidden Scan, Lake Build, Kernel Check, Axiom Audit |
-| `Corpus` | Lake Build, where every `example` is checked |
-| `Parity` | Oracle Parity, with each suite on its own `[ok]` or `[FAIL]` line |
+| `Corpus` | Lake Build, where every `example` is checked, and for Gherkin features the replay of every scenario through the built oracle |
+| `Parity` | Oracle Parity, with each suite on its own `[ok]` or `[FAIL]` line. A passing line counts the comparisons that matched the oracle for a Gherkin feature, or the oracle replies of a suite that asserts parity itself. |
 
 `verify` stops at the first stage that fails and names it on a `Failed stage:` line. A
 failing suite adds a `Counterexample` section with the input, the oracle's value as
 `Expected` and your implementation's as `Actual`.
 
-Every suite that runs must receive at least one non-error reply from
-`BLUFFPROOF_ORACLE_BIN`. `verify` points that variable at a shim that records calls and
-replies, so ordinary unit tests or error-only runs that exit 0 fail Oracle Parity.
+Every suite that runs must receive at least 100 non-error replies from
+`BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: 1,000 plus its
+scenario count of non-error replies, and as many comparisons that the generated test
+writes to `BLUFFPROOF_PARITY_REPORT` and `verify` matches against those replies. `verify` points the oracle variable at a shim
+that records calls and replies, so ordinary unit tests or error-only runs that exit 0 fail
+Oracle Parity.
 `--require-suites` covers the other case: a run in which no suite is selected fails,
 where without the flag it passes on the Lean stages alone.
 
@@ -485,7 +690,7 @@ where without the flag it passes on the Lean stages alone.
 |---|---|
 | `0` | Success |
 | `1` | A stage or suite failed, `--require-suites` found no suite, or a report file could not be written |
-| `2` | Invalid arguments, an invalid or unreadable config file, or `lake` not found |
+| `2` | Invalid arguments, an invalid or unreadable config file, a report path that is a verification input, or `lake` not found |
 
 `--format` renders the report as `human`, `json`, `markdown` or `pr-comment`. `--output`
 and `--json-output` also write it to files, and `--github-output "$GITHUB_OUTPUT"` appends
@@ -494,12 +699,27 @@ and `--json-output` also write it to files, and `--github-output "$GITHUB_OUTPUT
 
 ## GitHub Action
 
-Two steps run verification on every push and pull request:
+Once `v0.1.0` is released, two steps run verification on every push and pull request:
 
 ```yaml
       - uses: actions/checkout@v4
       - uses: minikin/bluffproof@v1
 ```
+
+Until then `@v1` does not exist, and the Action cannot download a release build. Pin the
+Action to a commit SHA of this repository and hand it a CLI built from the same commit in
+an earlier step. A project with Gherkin features needs a commit that carries `compile`:
+
+```yaml
+      - uses: actions/checkout@v4
+      - run: cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit-sha> --root .bluffproof-cli bluffproof
+      - uses: minikin/bluffproof@<commit-sha>
+        with:
+          binary: .bluffproof-cli/bin/bluffproof
+```
+
+After the release, pin `@v1` to follow compatible updates, or a release tag or commit SHA
+to stay on one build.
 
 The Action installs the CLI and the Lean toolchain pinned in `formal/lean-toolchain`,
 caches `~/.elan` and `formal/.lake`, and runs `bluffproof verify`. Every verification run
@@ -546,6 +766,11 @@ oracle and the implementation both reject invalid input.
 | [examples/python-cidr-acl](examples/python-cidr-acl) | Python `netaddr` (`IPNetwork`) | IPv4 CIDR allow and deny rules | `hypothesis` and pytest, 1,000 cases |
 | [examples/rust-semver](examples/rust-semver) | Rust `semver` (`VersionReq`) | Cargo caret matching, `^M.m.p` | `proptest`, 1,000 cases |
 
+[examples/bdd-rate-limit](examples/bdd-rate-limit) starts from the Gherkin feature in the
+Quick start and checks the fixed-window limiter in its `src/lib.rs`. It commits the
+compiled Lean module, the generated Rust parity test and the agent files that `compile`
+installs.
+
 The repository root is Bluffproof's own test corpus and a library of specs to copy. It
 holds **36 specs, 316 theorems and 139 examples** (`example` declarations) for rate
 limiters, encoders, clocks, consensus steps, CRDTs, caches and schedulers, and every spec
@@ -561,7 +786,7 @@ all of it on every change. None of these specs ship inside the `bluffproof` bina
 - Language guides: [TypeScript](docs/guides/typescript.md),
   [Python](docs/guides/python.md) and [Rust](docs/guides/rust.md).
 - Guides: [writing a spec](docs/guides/writing-a-spec.md),
-  [the GitHub Action](docs/guides/github-action.md).
+  [coding agents](docs/guides/agents.md), [the GitHub Action](docs/guides/github-action.md).
 - Reference: [command line](docs/reference/cli.md),
   [configuration file](docs/reference/config.md),
   [wire protocol](docs/reference/wire-protocol.md), [spec corpus](specs/README.md).

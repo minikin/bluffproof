@@ -1,0 +1,16 @@
+[package]
+name = "bluffproof-bdd-rate-limit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+description = "Fixed-window rate limiter verified against a Gherkin-derived Lean model"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

@@ -1,25 +1,566 @@
 # Writing a spec
 
-A spec has four parts that move together: a Markdown document with the rules, a Lean module
-with the model and its theorems, a check module that lists the theorems for the axiom audit,
-and a property test that compares your implementation with the compiled model. This guide
-builds all four for a spec named `01-rate-limit` in a Rust project. The Lean steps are the
-same for `--lang ts` and `--lang python`, and the [TypeScript](typescript.md),
-[Python](python.md) and [Rust](rust.md) guides cover the property test in each language.
+A spec starts as a Gherkin feature in `specs/`. `bluffproof compile` turns it into a Lean
+module with the wire types, a strict JSON decoder, one `example` per scenario and one
+theorem stub per rule, plus a parity test in your language. You write the model and the
+proofs, and connect the test to your code. This guide builds the rate limiter of
+[examples/bdd-rate-limit](../../examples/bdd-rate-limit) from an empty directory and
+quotes the example's model and proofs.
 
-[examples/rust-semver](../../examples/rust-semver) is a finished spec of the same shape and
-is quoted below.
+A model that needs recursive state or types that scenario bindings cannot express is
+written by hand instead. [Hand-written Lean modules](#hand-written-lean-modules) at the end
+covers that path.
 
-## 1. Scaffold
+## 1. Write the feature
 
-Run `init` from the directory that holds your `Cargo.toml`, `package.json` or
-`pyproject.toml`:
+`specs/01-rate-limit.feature`:
+
+```gherkin
+@slug(01-rate-limit)
+Feature: Fixed-window rate limit
+  Charge each accepted request against the current window.
+  The caller supplies the limit, previous usage, and request cost.
+
+  Rule: Allow requests within the limit
+
+    Scenario: A request consumes the final token
+      Given limit is 10 and used is 8 and cost is 2
+      When the request is charged
+      Then allowed is true and rejected is false and remaining is 0
+
+    Scenario Outline: Decide requests at the capacity boundary
+      Given limit is <limit>, used is <used>, cost is <cost>
+      When the request is charged
+      Then allowed is <allowed>, rejected is <rejected>, remaining is <remaining>
+
+      Examples:
+        | limit            | used             | cost | allowed | rejected | remaining |
+        | 0                | 0                | 0    | true    | false    | 0         |
+        | 0                | 0                | 1    | false   | true     | 0         |
+        | 9007199254740991 | 9007199254740990 | 1    | true    | false    | 0         |
+        | 9007199254740991 | 9007199254740990 | 2    | false   | true     | 1         |
+
+  Rule: Charge the cost of accepted requests
+
+    Scenario: An accepted request leaves unused tokens
+      Given limit is 10 and used is 3 and cost is 2
+      When the request is charged
+      Then allowed is true and rejected is false and remaining is 5
+
+  Rule: Preserve available capacity when a request is rejected
+
+    Scenario: A rejected request leaves the previous capacity intact
+      Given limit is 10 and used is 8 and cost is 3
+      When the request is charged
+      Then allowed is false and rejected is true and remaining is 2
+
+    Scenario: Usage above the limit has no available capacity
+      Given limit is 1 and used is 2 and cost is 0
+      When the request is charged
+      Then allowed is false and rejected is true and remaining is 0
+```
+
+`Given` binds fields of the input, `Then` binds fields of the output, and `When` is prose
+for the reader. Every scenario binds the same fields, and each `Rule:` is a statement you
+will prove about every input, not just the listed ones. Pick scenario values at the edges
+a rule names: zero, the exact capacity, and `9007199254740991`, the largest integer the
+wire accepts. [Gherkin reference](#gherkin-reference) lists every construct.
+
+## 2. Scaffold and compile
+
+Save the feature as `specs/01-rate-limit.feature` in an empty directory, or in the root of
+a Rust project, and run:
+
+```bash
+bluffproof init 01-rate-limit --bdd --lang rust
+bluffproof toolchain --local
+```
+
+`init` keeps the feature you wrote, because it never overwrites a file, and compiles it.
+In a directory with no `Cargo.toml`, `package.json` or `pyproject.toml`, it first writes a
+minimal manifest for `--lang`. For Rust that is a package named `bdd-01-rate-limit`, with a
+`Cargo.lock` and an empty `src/lib.rs`. `toolchain --local` installs the Lean version
+pinned in `formal/lean-toolchain` into `.elan/`. A feature kept outside `specs/` comes in
+with `bluffproof init --from <path>` instead, and
+[Command line](../reference/cli.md#slug-of-a-copied-feature) shows how its slug is chosen.
+After every later change to a feature, run:
+
+```bash
+bluffproof compile
+```
+
+`compile` reads every `specs/*.feature`, or only the files you name, and writes these
+files.
+
+| File | Contents |
+|---|---|
+| `formal/Specs/RateLimit.lean` | Three generated blocks for the types, the decoder and the examples, around the model and theorems you write |
+| `formal/Specs/RateLimitCheck.lean` | A `#print axioms` line for every theorem in the module, rewritten on each run |
+| `formal/Specs.lean` | Imports of `Specs.OracleWire`, `Specs.RateLimit` and `Specs.RateLimitCheck`, and nothing else |
+| `formal/Main.lean` | The oracle's stdin loop and one dispatch arm per feature, rendered from the shipped template |
+| `formal/lean-toolchain`, `formal/lake-manifest.json` | Created when missing |
+| `formal/lakefile.toml`, `formal/Specs/OracleWire.lean` | The Lake project and the shared wire validators, reset to the shipped copy whenever they differ |
+| `tests/01_rate_limit_oracle.rs` | The parity test. Its two generated blocks are refreshed on every run. |
+| Agent files | Rules, skills and hooks, unless `--no-agents`. See [Coding agents](agents.md). |
+
+`formal/lakefile.toml`, `formal/Specs.lean` and `formal/Main.lean` are the formal
+entrypoints. While `specs/` holds a feature, `compile --check` and Spec Discovery accept
+them only in that generated form: the shipped lakefile, a `Specs.lean` of
+`import Specs.<Module>` lines, and a `Main.lean` with no definition or route beyond the
+generated ones. Anything else fails with
+``formal/Main.lean is out of sync. Run `bluffproof compile`.``, or the same for the other
+two files. `compile` rewrites all three, except a `Main.lean` dispatch arm that it cannot
+parse, which it reports with the same message for you to remove.
+
+The slug comes from `@slug(<slug>)`, or from the file name without `.feature`. It must match
+`[0-9a-z][0-9a-z_-]*` and be at most 80 characters. A leading number and separator are
+dropped for the Lean name, so `01-rate-limit` becomes `Specs.RateLimit`. A slug whose
+module name would be `OracleWire` or end in `Check` is reserved. The dispatch arm accepts
+both forms:
+
+```lean
+| "rate-limit" | "01-rate-limit" => Specs.RateLimit.evalWireJson inputJson
+```
+
+Two features that map to the same module, parity test or route stop `compile` with an
+error.
+
+`compile` writes a parity test for every manifest at the project root: Rust for
+`Cargo.toml`, TypeScript for `package.json` and Python for `pyproject.toml`. `--lang` adds
+one more language. With no manifest and no `--lang` it writes the Rust test. A `[suites]`
+table in [`.bluffproof.toml`](../reference/config.md) replaces the per-manifest tests with
+one, for `--lang` or else the first manifest in that order. The name and generator follow
+the language:
+
+| Language | Parity test | Generator |
+|---|---|---|
+| Rust | `tests/01_rate_limit_oracle.rs` | `proptest` when it is a dependency, else a built-in PRNG |
+| TypeScript | `tests/01_rate_limit.oracle.test.ts` | `fast-check` when it is a dependency, else a built-in PRNG, in a vitest test when vitest is declared and a `node:test` test otherwise |
+| Python | `tests/test_01_rate_limit_oracle.py` | Hypothesis when the project depends on it, else `random`, in a `unittest` test case that pytest also runs |
+
+Without a `.bluffproof.toml`, `verify` runs the test with these commands:
+
+- **Rust:** `cargo test --locked --workspace`.
+- **TypeScript:** `./node_modules/.bin/vitest run` when vitest is installed in
+  `node_modules/.bin` or declared in `package.json`. A declared but uninstalled vitest
+  stops `doctor` and `verify` with a request to run `npm ci`. Only when vitest is neither
+  installed nor declared and at least one `tests/*.oracle.test.ts` file exists does it fall
+  back to `node --test` on those files.
+- **Python:** `pytest`, from `.venv/bin` or `PATH`. It falls back to
+  `python3 -m unittest discover -s tests -p "test_*_oracle.py"` only when
+  `.venv/bin/pytest` is absent, `specs/` holds a `.feature` file, and at least one
+  `tests/*_oracle.py` file exists.
+
+`compile --check` writes nothing. It exits 1 with
+``formal/Specs/RateLimit.lean is out of sync. Run `bluffproof compile`.`` when anything
+`compile` would write is stale, including a parity test that is missing for one of the
+manifests above, and with a missing-theorem message when a rule has no theorem, which
+makes it a cheap CI step. [Command line](../reference/cli.md#checks) lists every check.
+
+## 3. Write the model and prove the rules
+
+`compile` owns three marked blocks in the Lean module and leaves everything else alone:
+
+```text
+imports, namespace Specs.RateLimit, open Lean       written once, then yours
+-- BEGIN GENERATED TYPES                            rewritten by every compile
+  SpecInput, SpecOutput
+-- END GENERATED TYPES
+  def evaluate                                      yours
+-- BEGIN GENERATED WIRE                             rewritten by every compile
+  evalWireJson, which calls evaluate
+-- END GENERATED WIRE
+-- BEGIN GENERATED EXAMPLES                         rewritten by every compile
+  one example per scenario row
+-- END GENERATED EXAMPLES
+-- Rule 1: Allow requests within the limit          yours, compile adds stubs
+theorem rule_1_allow_requests_within_the_limit      yours
+end Specs.RateLimit
+```
+
+The types block declares `SpecInput` and `SpecOutput` as structures deriving `Repr`,
+`DecidableEq`, `FromJson` and `ToJson`. `evaluate` comes next, outside every generated
+block, and the wire block after it defines `evalWireJson`. The oracle runs `evalWireJson`
+for each request. It rejects missing and extra keys at every level, numbers outside
+`0 .. 9007199254740991`, and wrong value types, before `evaluate` sees the input. It runs
+the same checks on the encoded output, so the oracle never replies with a value your test
+cannot represent.
+
+The wire block calls the model as `_root_.Specs.RateLimit.evaluate`, so a local definition
+or notation named `evaluate` cannot take its place. The Axiom Audit also walks every
+constant that the compiled `Specs.RateLimit.evalWireJson` uses. It prints
+`INVALID_WIRE:Specs.RateLimit:<reason>` when `evalWireJson` does not reference
+`Specs.RateLimit.evaluate`, or reaches a declaration of the module from outside the
+`GENERATED TYPES` block, such as a handwritten `FromJson` or `ToJson` instance or a helper
+that a `local notation` brought in. Declarations from Lean, `Std` and `Specs.OracleWire`
+are allowed, and one from any other module fails as an external declaration.
+
+The six marker lines stay directly in `namespace Specs.RateLimit`, in this order, as live
+code. Inside a nested `namespace`, `section` or `mutual`, or a comment, `compile` stops
+with `formal/Specs/RateLimit.lean has generated regions inside a Lean comment, literal, or unexpected scope`.
+A module from an earlier release, with one `TYPES AND WIRE` block and `evaluate` inside a
+`mutual` block, moves to this layout on the next `compile`, which keeps your model and
+proofs.
+
+Right after the first compile, the proofs fail on purpose:
+
+```bash
+bluffproof verify --proof-only
+```
+
+```text
+bluffproof verify FAILED: 0/0 specs, 0 theorems, 0 examples (leanprover/lean4:v4.36.0)
+Failed stage: Forbidden Scan
+  Proofs: failed | Corpus: skipped | Parity: skipped
+  Duration: 2ms
+
+Forbidden Scan details:
+Forbidden Lean construct scan failed:
+/home/dev/limiter/formal/Specs/RateLimit.lean:91: forbidden 'sorry'
+/home/dev/limiter/formal/Specs/RateLimit.lean:96: forbidden 'sorry'
+/home/dev/limiter/formal/Specs/RateLimit.lean:101: forbidden 'sorry'
+```
+
+**The model.** Replace the stub `evaluate` between the types block and the wire block.
+The first compile writes a stub that returns each scenario's output for its exact input, so
+the examples pass from the start. A real model is a total function that a reviewer can read
+against the rules:
+
+```lean
+  def evaluate (input : SpecInput) : SpecOutput :=
+    let charged := input.used + input.cost
+    if charged ≤ input.limit then
+      { allowed := true, rejected := false, remaining := input.limit - charged }
+    else
+      { allowed := false, rejected := true, remaining := input.limit - input.used }
+```
+
+**The examples.** Each scenario row becomes an `example` that Lake checks when it builds:
+
+```lean
+-- Scenario: A request consumes the final token
+example : evaluate ({ cost := 2, limit := 10, used := 8 : SpecInput }) = { allowed := true, rejected := false, remaining := 0 : SpecOutput } := by
+  first | decide | (simp [evaluate]; done) | rfl
+```
+
+A model that disagrees with a scenario fails Lake Build at that line.
+
+**The built oracle.** With a compiled feature, every `verify` run, `--proof-only`
+included, also builds `bluffproof-oracle` and sends it each scenario input, once under
+`01-rate-limit` and once under the `rate-limit` route, and compares each reply with the
+scenario's output. It then sends `{"__bluffproof_probe__": null}` on both routes and
+expects a string error back. A wrong reply fails the `Corpus` stage, as in
+`Built-oracle scenario audit failed:` followed by
+`spec "01-rate-limit", route "01-rate-limit", scenario "A request consumes the final token": expected {"allowed":true,"rejected":false,"remaining":0}, got {"allowed":true}`.
+It tests the compiled binary end to end, so a crash, a reply after more than 5 seconds or
+an extra reply line fails here even when the `example` proofs pass.
+
+**The theorems.** Each `Rule:` gets a stub that states nothing and proves it with `sorry`:
+
+```lean
+-- Rule 2: Charge the cost of accepted requests
+theorem rule_2_charge_the_cost_of_accepted_requests (input : SpecInput) :
+    evaluate input = evaluate input := by
+  sorry
+```
+
+Replace the statement with the rule as a property of `evaluate` for every input, and
+replace `sorry` with a proof:
+
+```lean
+-- Rule 2: Charge the cost of accepted requests
+theorem rule_2_charge_the_cost_of_accepted_requests (input : SpecInput)
+    (h : input.used + input.cost ≤ input.limit) :
+    (evaluate input).rejected = false ∧
+      (evaluate input).remaining + input.used + input.cost = input.limit := by
+  simp [evaluate, h]
+  omega
+```
+
+The other two rules follow the same pattern, as in
+[RateLimit.lean](../../examples/bdd-rate-limit/formal/Specs/RateLimit.lean). With all three
+proved, `bluffproof verify --proof-only` passes.
+
+```text
+bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
+  Proofs: passed | Corpus: passed | Parity: skipped
+  Duration: 7.5s
+Lean proofs passed. Oracle parity skipped.
+```
+
+The Forbidden Scan also rejects `partial`, `native_decide`, `set_option`, `axiom`, macros
+and the rest of [its list](../explanation/how-it-works.md#forbidden-scan). Prove with
+`decide`, `rfl`, `simp` and `omega`, and keep recursion structural or bounded by
+`termination_by`.
+
+### How verify checks the theorems
+
+`verify` holds a compiled feature to three checks. Spec Discovery runs the first two
+before Lean builds anything, and the Axiom Audit runs the third on the elaborated
+theorems.
+
+1. **Sync.** The generated blocks of the module and of every parity test match the
+   feature, as live code rather than inside a comment or string, with the Lean blocks
+   directly in `namespace Specs.RateLimit`. This is what `compile --check` tests.
+2. **One theorem per rule.** Every `Rule:` has its own public theorem in the module's
+   namespace. A theorem counts for rule `k` when it is named `rule_<k>_<title in snake_case>`
+   or when the line right above it is the comment `-- Rule <k>: <Title>`, so you can rename
+   a theorem as long as the comment stays. Two rules cannot share one theorem. A missing
+   theorem fails with
+   `missing a distinct public theorem for Rule 2: Charge the cost of accepted requests (expected rule_2_charge_the_cost_of_accepted_requests or an immediately preceding rule annotation)`,
+   and a stub such as `evaluate input = evaluate input` fails with
+   `public theorem Specs.RateLimit.rule_2_charge_the_cost_of_accepted_requests has a tautological conclusion`.
+3. **No vacuous statement.** The Axiom Audit runs a `MetaM` check on every public theorem
+   of the module after Lean elaborates it. It keeps `Specs.RateLimit.evaluate` and
+   `evalWireJson` opaque, so no tactic in the check can unfold the model, and reports the
+   first of these that applies:
+
+   | Reason | The statement |
+   |---|---|
+   | `missing model reference` | Applies `Specs.RateLimit.evaluate` (or `evalWireJson`) in no hypothesis and not in the conclusion. A decoy definition of the module with the same body as `evaluate` does not count. |
+   | `missing universal input parameter` | Never applies `evaluate` to a term built from one of the theorem's universally bound, non-`Prop` parameters, such as `input`. A call on closed literals, as in `(evaluate { cost := 2, limit := 10, used := 8 }).allowed = true`, fails. Scenarios belong in the feature. |
+   | `contradictory hypothesis` | Has hypotheses that `contradiction`, `trivial`, `omega` or `simp_all` turn into `False` together, such as `input.cost < 0` for a `Nat`, or `input.used < input.limit` next to `input.limit < input.used` |
+   | `tautological conclusion` | Still holds when every model call is replaced by a fresh opaque variable, by `rfl`, `trivial`, `decide`, `omega` or `simp_all`, after case splits on up to three `Bool` values. `(evaluate input).remaining ≤ (evaluate input).remaining + input.cost` fails this way. The module's non-recursive helper definitions are unfolded first, so a helper such as `def bounded (out : SpecOutput) : Prop := out.remaining ≤ out.remaining + 1` cannot hide the tautology in `bounded (evaluate input)`. |
+
+   A failure names the theorem and the reason, as in
+   `VACUOUS_THM:Specs.RateLimit.rule_3_preserve_available_capacity_when_a_request_is_rejected:contradictory hypothesis`.
+
+Helper lemmas marked `private` are exempt from the last two checks. Run
+`bluffproof compile` after adding or renaming a public theorem, which regenerates the check
+module, then iterate on the proofs with `bluffproof verify --proof-only`.
+
+These checks reject statements that say nothing. They cannot tell whether a statement says
+everything the rule means. A theorem about `rejected` alone would pass for rule 2, which
+also promises the remaining capacity. Read each theorem against its rule's prose before
+you trust it, the way you would review any test.
+
+## 4. Connect the parity test
+
+The generated test starts `BLUFFPROOF_ORACLE_BIN` once and keeps it open. It sends every
+scenario and checks both the oracle and your implementation against the feature's output,
+then compares the two on 1,000 generated inputs, then sends malformed inputs and expects an
+error reply for each. The file has two generated blocks and your adapter between them:
+
+```text
+// BEGIN GENERATED PARITY HARNESS             rewritten by every compile
+  imports, SLUG, SCHEMA, SCENARIOS, INVALID_INPUTS, the oracle client
+// END GENERATED PARITY HARNESS
+fn evaluate(input: &Json) -> Json             yours, kept by compile
+// BEGIN GENERATED PARITY TESTS               rewritten by every compile
+  scenario replay, generated inputs, wire-rejection checks
+// END GENERATED PARITY TESTS
+```
+
+TypeScript uses the same `//` markers and Python uses `#`. For every comparison that
+passes, the test appends one JSON line,
+`{"spec":"01-rate-limit","input":<input>,"actual":<your output>}`, to the file that `verify`
+names in `BLUFFPROOF_PARITY_REPORT`. The `actual` value is whatever your `evaluate` adapter
+returned, so the adapter is part of the trusted test harness. `verify` pairs each line with
+a non-error reply that its oracle shim recorded for the same input, one reply per line,
+and checks `actual` against that reply itself. The suite fails unless `verify` finds:
+
+- at least 1,008 suite-reported comparisons that match the oracle, 1,000 generated inputs
+  plus one per scenario row
+- a comparison for every scenario row of the feature
+- at least 16 distinct inputs, or as many as the input schema allows when it has fewer
+  possible values, such as two for a single `Bool` field
+- at least 1,008 non-error oracle replies to requests naming `01-rate-limit`. Replies on
+  the `rate-limit` alias can back a comparison but do not count here.
+
+The adapter starts as a lookup of the scenario outputs. A `verify` run that runs the suites
+refuses to start them while live code between the two generated blocks still names
+`SCENARIOS`, with
+`tests/01_rate_limit_oracle.rs uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.`
+`compile --check` and `verify --proof-only` do not run this check. Write the implementation in `src/lib.rs`, as in the example's
+[lib.rs](../../examples/bdd-rate-limit/src/lib.rs), and replace the adapter with a call to
+it. The package that `init` created is `bdd-01-rate-limit`, so the library is
+`bdd_01_rate_limit`:
+
+```rust
+fn evaluate(input: &Json) -> Json {
+    let Json::Object(fields) = input else {
+        panic!("rate limit input is an object");
+    };
+    let number = |name| match &fields[name] {
+        Json::Nat(value) => *value,
+        value => panic!("expected {name} to be an integer, got {value:?}"),
+    };
+    let decision = bdd_01_rate_limit::evaluate(number("limit"), number("used"), number("cost"));
+    Json::Object(BTreeMap::from([
+        ("allowed".into(), Json::Bool(decision.allowed)),
+        ("rejected".into(), Json::Bool(decision.rejected)),
+        ("remaining".into(), Json::Nat(decision.remaining)),
+    ]))
+}
+```
+
+In a project with its own `Cargo.toml`, use that package's name instead. The example's
+package is `bluffproof-bdd-rate-limit`, so its test calls
+`bluffproof_bdd_rate_limit::evaluate`.
+[Getting started](../getting-started.md#6-connect-the-parity-test) shows the adapter in
+TypeScript and Python. Then run everything.
+
+```bash
+bluffproof verify --require-suites
+```
+
+```text
+bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
+  Proofs: passed | Corpus: passed | Parity: passed
+  [ok] Rust (1.8s, 1008 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  Duration: 4.1s
+```
+
+An off-by-one in the implementation, `cost < remaining` where the example has
+`cost <= remaining`, rejects a request that would use the last tokens:
+
+```text
+bluffproof verify FAILED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
+Failed stage: Oracle Parity
+  Proofs: passed | Corpus: passed | Parity: failed
+  [FAIL] Rust (757ms): cargo test --locked --workspace
+  Duration: 2.0s
+
+Counterexample (Rust suite)
+  Input: {"cost":2,"limit":10,"used":8}
+  Expected: {"allowed":true,"rejected":false,"remaining":0}
+  Actual: {"allowed":false,"rejected":true,"remaining":2}
+```
+
+The generated tests in all three languages fail with `counterexample input:`,
+`expected:` and `actual:` lines, which the report shows as `Input`, `Expected` from the
+oracle and `Actual` from your code.
+
+## 5. Change a feature
+
+Edit the feature and run `bluffproof compile` again. It rewrites the three generated Lean
+blocks and the check module, appends a `sorry` stub for every `Rule:` that has no theorem
+yet, and keeps your model and proofs. A rule you delete from the feature leaves its theorem
+behind for you to remove.
+
+`compile` also rewrites the two generated blocks of the parity test, so new scenarios,
+renamed fields and new invalid-wire inputs reach the test while your adapter stays. A new
+or renamed field still needs the same change in the adapter. An existing test at the
+generated path must keep all four markers as live code. With a marker missing, reordered or
+commented out, `compile` stops with
+``tests/01_rate_limit_oracle.rs is missing valid Bluffproof parity markers. Run `bluffproof compile --force-tests`.``
+`bluffproof compile --force-tests` replaces the whole test, adapter included, with a fresh
+copy.
+
+Until `compile` runs, `verify` stops in Spec Discovery with the same `is out of sync`
+message as `compile --check`. A renamed rule is the exception, because no generated block
+holds a rule title. The old theorem no longer matches the new title, so `compile --check`
+and Spec Discovery fail with
+`missing a distinct public theorem for Rule 2: Charge the full cost of accepted requests (expected rule_2_charge_the_full_cost_of_accepted_requests or an immediately preceding rule annotation)`.
+Rename the theorem or its `-- Rule 2:` comment to match, or run `compile`, which appends a
+new stub, then move the proof into it and delete the old theorem.
+
+## Gherkin reference
+
+`compile` accepts this subset of Gherkin. Every error names the file and line, for
+example `error: specs/01-rate-limit.feature: line 18: Examples require a Scenario Outline`
+when `Examples:` follows a plain `Scenario:`.
+
+| Construct | Meaning |
+|---|---|
+| `# text` | A comment line, ignored |
+| `@slug(<slug>)` | Before `Feature:`, at most once. Sets the slug, the module name and the oracle routes. |
+| `@enum(<field>: <a>, <b>)` | Before `Feature:`. Values of `<field>` must be one of the variants, which become a Lean `inductive`. A variant uses letters, digits, `-` and `_`. Every declared field must be bound somewhere. |
+| `Feature: <title>` | Required. Lines up to the first keyword are a description. |
+| `Background:` | Steps added to every scenario in its scope. One before the first scenario of the feature, and one at the top of each `Rule:`. |
+| `Rule: <title>` | A rule to prove. Its theorem stub is `rule_<n>_<title in snake_case>`. Lines up to the first keyword are a description. |
+| `Scenario: <title>` | One `example` and one replayed parity case. |
+| `Scenario Outline:`, `Scenario Template:` | Expanded once per row of each `Examples:` or `Scenarios:` table. `<column>` placeholders work in the title, steps, table cells and DocStrings. |
+| `Given` | Input bindings |
+| `When` | Prose, checked only for unknown placeholders |
+| `Then` | Output bindings. Every scenario needs at least one. |
+| `And`, `But`, `*` | Continue the previous `Given`, `When` or `Then` of the same scenario or background, so none of them can come first |
+
+A step binds values in one of three ways. When a step has a DataTable or a DocString, its
+own text is prose.
+
+| Form | Syntax |
+|---|---|
+| Inline | `key is value` or `key = value`, separated by `,` or ` and ` |
+| DataTable | Two columns, key then value. A first row of `field` and `value` is a header. `\|`, `\\` and `\n` escape a pipe, a backslash and a newline. |
+| JSON DocString | A JSON object between `"""` or `"""json` and `"""`. Each member is a binding. Nested objects and arrays need this form. |
+
+| Value | Lean type |
+|---|---|
+| `true`, `false` | `Bool` |
+| An integer from `0` to `9007199254740991` | `Nat` |
+| `"quoted text"`, with JSON escapes | `String` |
+| Any other bare text, such as `standard` | `String`, or the variant of an `@enum` field |
+| A JSON object | A generated `structure`, such as `SpecInput_Parcel` for the `parcel` field |
+| A JSON array | `List` of its element type |
+
+`null`, negative numbers, fractions and integers above `9007199254740991` are rejected.
+A key starts with a lowercase letter and continues with letters and digits, so `camelCase`
+works and `snake_case` does not. Lean keywords such as `match`, `from`, `at` and `end` are
+rejected. Every scenario binds the same input keys and the same output keys, with the same
+types at every depth. Two scenarios with the same input and different outputs are
+rejected, and so is an array that is empty in every scenario, which has no element type.
+
+This feature uses every construct:
+
+```gherkin
+# Prices follow the 2026 carrier contract.
+@slug(02-shipping-quote) @enum(speed: standard, express)
+Feature: Shipping quote
+  Price a parcel by its started kilograms and its delivery speed.
+
+  Background:
+    Given country is "DE"
+
+  Rule: Standard delivery costs 450 cents per started kilogram
+
+    Scenario: A parcel of exactly two kilograms
+      Given speed is standard
+      And the parcel
+        """json
+        {"parcel": {"grams": 2000}}
+        """
+      When the parcel is quoted
+      Then cents is 900 and label = "standard, tracked"
+
+  Rule: Express delivery doubles the standard price
+
+    Background:
+      Given speed is express
+
+    Scenario Outline: An express parcel of <grams> grams
+      Given the parcel
+        """
+        {"parcel": {"grams": <grams>}}
+        """
+      When the parcel is quoted
+      Then cents is <cents>
+      * the label
+        | field | value            |
+        | label | express, tracked |
+
+      Examples:
+        | grams | cents |
+        | 1     | 900   |
+        | 1001  | 1800  |
+```
+
+`SpecInput` gets `country : String`, `parcel : SpecInput_Parcel` and
+`speed : SpecInput_Speed_Enum`, and `SpecOutput` gets `cents : Nat` and
+`label : String`. The quoted label keeps its comma inside an inline binding, and the table
+cell needs no quotes.
+
+## Hand-written Lean modules
+
+Without `--bdd` or `--from`, `init` scaffolds a Markdown spec and a starter Lean module
+that `compile` never touches:
 
 ```bash
 bluffproof init --name 01-rate-limit --lang rust
 ```
 
-`init` never overwrites a file. It creates whichever of these do not exist yet.
+`init` never overwrites a file. It creates whichever of these do not exist yet, plus the
+agent files unless you pass `--no-agents`.
 
 | File | Contents |
 |---|---|
@@ -33,28 +574,13 @@ bluffproof init --name 01-rate-limit --lang rust
 | `formal/Specs/RateLimitCheck.lean` | `#print axioms Specs.RateLimit.evaluate_identity` |
 | `tests/01_rate_limit_oracle.rs` | A starter parity test |
 
-The slug must match `[0-9a-z][0-9a-z_-]*`, be at most 80 characters and not be
-`oracle-wire`. A leading number and separator are dropped for the Lean name, so
-`01-rate-limit` becomes the module `Specs.RateLimit`. The dispatch arm accepts both forms:
-
-```lean
-| "rate-limit" | "01-rate-limit" => Specs.RateLimit.evalWireJson inputJson
-```
-
-The starter test file depends on `--lang`:
-
-| `--lang` | Starter test | Runner |
-|---|---|---|
-| `rust` (default) | `tests/01_rate_limit_oracle.rs` | `cargo test` with `proptest` |
-| `ts` | `tests/01_rate_limit.oracle.test.ts` | vitest with fast-check |
-| `python` | `tests/test_01_rate_limit_oracle.py` | pytest with Hypothesis |
-
 When `formal/Specs.lean` or `formal/Main.lean` already exists, `init` leaves it alone and
 prints the lines to add under `Next steps`.
 
-## 2. Write the rules
+[examples/rust-semver](../../examples/rust-semver) is a finished spec of this shape and is
+quoted below.
 
-Edit `specs/01-rate-limit.md` before any Lean. The corpus specs under
+**The rules.** `specs/01-rate-limit.md` is what a reviewer reads. The corpus specs under
 [specs/](../../specs/README.md) all use the same sections.
 
 | Section | Holds |
@@ -64,13 +590,6 @@ Edit `specs/01-rate-limit.md` before any Lean. The corpus specs under
 | Rules | Numbered, testable statements, each opening with a label such as `**Rule 3 (Clock monotonicity):**` |
 | Proofs | Optional table mapping each theorem and `example` to what it shows |
 | Acceptance tests | Given, When, Then scenarios with concrete values |
-
-Write each rule so that it can become a theorem, an `example`, or both. A rule that cannot
-be stated in Lean will not be checked by anything except your tests.
-
-## 3. Model the spec in Lean
-
-`formal/Specs/RateLimit.lean` holds four things.
 
 **Types.** Each wire type is a `structure` or `inductive` deriving `FromJson` and
 `ToJson`, so Lean's JSON layer encodes them, and `DecidableEq`, so `decide` can check
@@ -83,9 +602,7 @@ structure SpecInput where
   deriving Repr, DecidableEq, FromJson, ToJson
 ```
 
-**The model.** A total function from `SpecInput` to `SpecOutput`. Keep it close to the
-rules: it is the reference every implementation is compared against, and a reviewer has to
-be able to read it.
+**The model.** A total function from `SpecInput` to `SpecOutput`, close to the rules:
 
 ```lean
 def evaluate (input : SpecInput) : SpecOutput :=
@@ -93,8 +610,9 @@ def evaluate (input : SpecInput) : SpecOutput :=
     ordering := compareVersions input.requirement input.candidate }
 ```
 
-**The wire decoder.** `evalWireJson` checks exact keys at every level, decodes the input,
-bounds every number with `checkSafeNat`, and returns the encoded output:
+**The wire decoder.** You write `evalWireJson` yourself. It checks exact keys at every
+level, decodes the input, bounds every number with `checkSafeNat`, and returns the encoded
+output:
 
 ```lean
 def evalWireJson (j : Json) : Except String Json := do
@@ -127,20 +645,8 @@ theorem caret_pins_major (candidate req : Version) :
     simp [hm, hn, Bool.and_eq_true] <;> omega
 ```
 
-The scaffolded `lakefile.toml` has no dependencies, and every spec in this repository uses
-only Lean core. The [Forbidden Scan](../explanation/how-it-works.md#forbidden-scan) rejects
-`sorry`, `partial`, `native_decide`, `set_option`, macros and the rest of its list anywhere
-under `formal/`, so:
-
-- Write recursion that Lean can prove terminates: structural recursion, or an explicit fuel
-  or `termination_by` measure.
-- Prove `example` cases with `decide`, `rfl` or `simp`, never `native_decide`.
-- Keep numbers as `Nat` in the model. `checkSafeNat` enforces the wire range at the edge,
-  so the model never overflows.
-
-## 4. List the theorems for the audit
-
-Every public theorem in `RateLimit.lean` needs a line in `RateLimitCheck.lean`:
+**The check module.** Every public theorem in `RateLimit.lean` needs a line in
+`RateLimitCheck.lean`, which you maintain by hand on this path:
 
 ```lean
 import Specs.RateLimit
@@ -152,21 +658,11 @@ A theorem without its line fails spec discovery with
 ``missing `#print axioms Specs.RateLimit.<name>` ``. Theorems marked `private` are exempt
 and do not count toward the report's theorem total.
 
-## 5. Check the proofs alone
-
-```bash
-bluffproof verify --proof-only
-```
-
-This runs the Forbidden Scan, Lake Build, Kernel Check and Axiom Audit, skips every test
-suite, and ends with `Lean proofs passed. Oracle parity skipped.` when the Lean side is
-sound. Iterate here until it passes, then build the parity test against a model that is
-known to hold.
-
-## 6. Replace the starter test
-
-The starter test sends three fixed values and returns early, or skips, when
-`BLUFFPROOF_ORACLE_BIN` is unset. Replace it with a property test that:
+**The parity test.** The starter test sends 100 fixed values, 0 to 98 and
+`9007199254740991`, through one oracle process, and returns early, or skips, when
+`BLUFFPROOF_ORACLE_BIN` is unset. That meets the minimum of 100 non-error replies that
+`verify` sets for a suite, but it checks only the starter identity model. Replace it with
+a property test that:
 
 - starts `BLUFFPROOF_ORACLE_BIN` once and keeps it running, sending one
   `{"spec":"rate-limit","input":<SpecInput>}` line per case and reading one reply line
@@ -180,24 +676,17 @@ The starter test sends three fixed values and returns early, or skips, when
 - sends a few invalid inputs and asserts that both the oracle and the implementation reject
   them
 
-Each language guide has a complete harness of this shape for the `01-clamp` spec, and the
-three example harnesses follow the same list for larger specs. The Python example words its
-mismatch messages as `Value mismatch at <path>: got <actual>, expected <expected>`, so the
-report shows its falsifying example but not an expected and actual diff.
-
 | Language | Guide | Example harness | Property framework |
 |---|---|---|---|
 | TypeScript | [TypeScript](typescript.md) | [lru_oracle.test.ts](../../examples/typescript-lru-cache/tests/lru_oracle.test.ts) | `fast-check`, `numRuns: 1000` |
 | Python | [Python](python.md) | [test_cidr_acl_oracle.py](../../examples/python-cidr-acl/tests/test_cidr_acl_oracle.py) | `hypothesis`, `max_examples=1000` |
 | Rust | [Rust](rust.md) | [oracle_parity.rs](../../examples/rust-semver/tests/oracle_parity.rs) | `proptest`, 1,000 cases |
 
-## 7. Run everything
+The Python example words its mismatch messages as
+`Value mismatch at <path>: got <actual>, expected <expected>`, so the report shows its
+falsifying example but not an expected and actual diff.
 
-```bash
-bluffproof verify --require-suites
-```
-
-`--require-suites` fails the run if no suite was found. Every suite that does run must
-receive at least one non-error reply from the oracle, or Oracle Parity fails it. If your test command is not
+Check the Lean side with `bluffproof verify --proof-only`, then the whole spec with
+`bluffproof verify --require-suites`. If your test command is not
 `cargo test --locked --workspace`, `./node_modules/.bin/vitest run` or `pytest` in the
 project root, declare it in [`.bluffproof.toml`](../reference/config.md).

@@ -1,7 +1,8 @@
 # Rust
 
 This guide checks a Rust function against a Lean spec with `cargo test` and `proptest`. It
-uses the `01-clamp` spec from [Getting started](../getting-started.md): `clamp(value, low,
+uses the `01-clamp` spec from the README's
+[Quick start by hand](../../README.md#quick-start-by-hand): `clamp(value, low,
 high)` modelled in `formal/Specs/Clamp.lean`, implemented in a library crate named `app`.
 
 ## Set up
@@ -18,8 +19,8 @@ cargo add --dev proptest serde_json
 `Cargo.lock`. `cargo add` writes one. A crate that has never resolved its dependencies needs
 `cargo generate-lockfile` once.
 
-`init` writes `tests/01_clamp_oracle.rs`, a starter test that pipes three fixed values
-through one oracle process. A file name that starts with a digit is a valid test target.
+`init` writes `tests/01_clamp_oracle.rs`, a starter test that pipes 100 fixed values, 0 to
+98 and `9007199254740991`, through one oracle process. A file name that starts with a digit is a valid test target.
 Add `.elan/` and `formal/.lake/` to `.gitignore`.
 
 | Path | Holds |
@@ -32,7 +33,7 @@ Add `.elan/` and `formal/.lake/` to `.gitignore`.
 ## How the test talks to the oracle
 
 `bluffproof verify` sets `BLUFFPROOF_ORACLE_BIN` before it runs `cargo test`. The variable
-points at a shim that checks for a non-error reply and runs
+points at a shim that counts the non-error replies, at least 100 per suite, and runs
 `formal/.lake/build/bin/bluffproof-oracle`. The oracle reads one request per line on stdin
 and writes one reply per line on stdout:
 
@@ -47,7 +48,7 @@ every rule.
 
 ## A persistent oracle client
 
-The [Quick start](../../README.md#rust) test starts one oracle process per proptest case.
+The [Quick start by hand](../../README.md#rust) test starts one oracle process per proptest case.
 Starting the process costs more than answering a request, so a test that runs 1,000 cases
 should keep one process open. Cargo runs the tests in one binary on parallel threads, so the
 client sits behind a `Mutex` that keeps each request next to its reply.
@@ -145,7 +146,7 @@ fn oracle_rejects_input_outside_the_wire_contract() {
 `ChildStdin` is unbuffered, so each `writeln!` reaches the oracle without a flush. Without
 `BLUFFPROOF_ORACLE_BIN`, the client falls back to the Lake build output beside
 `Cargo.toml`, so `cargo test` works on its own once a `bluffproof verify` run has built the
-oracle. `--proof-only` does not build it.
+oracle. `--proof-only` builds it only in a project with Gherkin features in `specs/`.
 
 Three choices in this test decide what the report can show:
 
@@ -176,7 +177,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (1.1s): cargo test --locked --workspace
+  [ok] Rust (1.1s, 1000 oracle replies, suite-asserted): cargo test --locked --workspace
   Duration: 2.5s
 ```
 

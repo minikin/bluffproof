@@ -1,0 +1,38 @@
+{
+  "bluffproof": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "./hooks/bluffproof-hook.sh antigravity PostToolUse",
+            "type": "command"
+          }
+        ],
+        "matcher": "edit_file|write_file"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "./hooks/bluffproof-hook.sh antigravity PreToolUse",
+            "type": "command"
+          }
+        ],
+        "matcher": "edit_file|write_file|run_command"
+      }
+    ],
+    "SessionStart": [
+      {
+        "command": "./hooks/bluffproof-hook.sh antigravity SessionStart",
+        "type": "command"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "./hooks/bluffproof-hook.sh antigravity Stop",
+        "type": "command"
+      }
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+function arbitrary(shape: Shape): fc.Arbitrary<Json> {
+  if (shape === 'Nat') {
+    return fc.oneof(fc.constantFrom(0, MAX_SAFE_INT), fc.integer({ min: 0, max: MAX_SAFE_INT }));
+  }
+  if (shape === 'Bool') return fc.boolean();
+  if (shape === 'String') return fc.oneof(fc.constantFrom('', 'a"b\\é\n😀'), fc.string());
+  if (Array.isArray(shape)) return fc.array(arbitrary(shape[0]), { maxLength: 15, size: 'max' });
+  if (Array.isArray(shape.$enum)) return fc.constantFrom(...shape.$enum);
+  return fc.record(Object.fromEntries(
+    Object.entries(shape).map(([key, field]) => [key, arbitrary(field as Shape)]),
+  ), { noNullPrototype: true });
+}
