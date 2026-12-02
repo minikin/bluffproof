@@ -24,13 +24,14 @@ longer counts: the expected value comes from a definition with proofs attached.
 | Axiom Audit | One generated Lean script through `lake env lean --stdin` | A disallowed axiom or a forbidden elaborated declaration |
 | Oracle Parity | Your test suites, with `BLUFFPROOF_ORACLE_BIN` set | A failing suite, or a suite below its minimum of oracle replies and reported comparisons |
 
-A project with Gherkin features in `specs/` gets one more check between the Axiom Audit and
+A project with Gherkin features in `specs/`, Cucumber Markdown `*.feature.md` files or
+classic `*.feature` files, gets one more check between the Axiom Audit and
 Oracle Parity, the [scenario replay](#scenario-replay), which the report counts under
 `Corpus`.
 
-`--proof-only` runs the first four stages and skips suite discovery and execution. Without
-compiled features, its Lake Build covers only the `Specs` library, so `Main.lean` and the
-oracle executable are not compiled. With them, it also builds `bluffproof-oracle` and runs
+`--proof-only` runs the first four stages and skips suite discovery and execution. Its Lake
+Build covers the package's default targets and every declared library and executable, so
+`Main.lean` and the oracle executable are compiled too. With compiled features, it also runs
 the scenario replay. A passing run then reports
 `Lean proofs passed. Oracle parity skipped.` Use it while the Lean model is still changing
 and no harness exists yet.
@@ -64,10 +65,12 @@ holding one `#print axioms` line per public theorem. A theorem marked `private`,
 `scoped` is exempt. Discovery counts the theorems and `example` declarations it finds, which
 are the numbers in the report header.
 
-For each compiled `.feature`, discovery also checks that the generated Lean and parity test
+For each compiled `.feature.md` or `.feature` file, discovery also checks that the
+generated Lean and parity test
 blocks match the feature, that `formal/lakefile.toml`, `formal/Specs.lean` and
 `formal/Main.lean` keep their generated form without extra definitions or routes, that
-every `Rule:` has its own public theorem, and that no public
+every `Rule:` has its own public theorem, that no two features resolve to the same Lean
+module or oracle route, and that no public
 theorem's conclusion is textually trivial, such as `evaluate input = evaluate input`.
 [Writing a spec](../guides/writing-a-spec.md#how-verify-checks-the-theorems) lists the
 messages.
@@ -129,8 +132,24 @@ JSON values on the wire, within the time limit. A failure stops the run under `C
 
 ### Oracle Parity
 
-`verify` resolves the oracle binary from `BLUFFPROOF_ORACLE_BIN`, then `LEAN_ORACLE_BIN`,
-then `formal/.lake/build/bin/bluffproof-oracle`. It then runs each test suite with
+`verify` reads the Lake configuration that Lake itself uses, `formal/lakefile.lean` before
+`formal/lakefile.toml`, and resolves the oracle executable from it: `bluffproof-oracle`, or
+the older `spec-oracle`, with its entry file from the package `srcDir`, the executable's
+`srcDir` and its `root`. Lake Build builds every declared library and executable, so the
+oracle binary at `<buildDir>/<binDir>/<exeName>` is always the one built from the current
+sources. `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`, when set, replaces that binary. Any
+part of the target that `verify` cannot resolve fails Oracle Parity.
+
+Replies count for a classic spec only on routes proven to evaluate it. `verify` reads the
+single route table reachable from `main` in the entry file, checks that the request's
+`spec` string reaches its `match` through the generated binding, and credits a route to a
+module only when its arm is the generated call `Specs.<Module>.evalWireJson inputJson`.
+Custom helper dispatch is not credited. A suite that targets an unproven route fails instead
+of counting replies another spec produced. A suite without a `spec` key counts only replies
+on proven routes. Under `--spec`, it needs 100 of them for each selected classic module, and
+every selected classic module needs a suite.
+
+`verify` then runs each test suite with
 `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` pointing at a small shell shim in a temporary
 directory. The shim records every request and reply, so `verify` can count the non-error
 JSON replies per spec. It also sets `BLUFFPROOF_PARITY_REPORT` to a file where generated

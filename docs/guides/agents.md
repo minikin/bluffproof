@@ -8,7 +8,7 @@ tries to stop before a passing `bluffproof verify` covers its edits is sent back
 the command to run.
 
 The workflow is the one in [Writing a spec](writing-a-spec.md). You own the
-`specs/*.feature` files. The agent runs `bluffproof compile`, writes `evaluate`, proves
+`specs/*.feature.md` and `specs/*.feature` files. The agent runs `bluffproof compile`, writes `evaluate`, proves
 each `Rule:` as a theorem about it, connects the generated parity test to the production
 code and runs `bluffproof verify --require-suites` until it passes.
 
@@ -129,9 +129,12 @@ candidate answers, the wrapper discards the payload and returns the allow respon
 event.
 
 `hook` finds the project from the payload's `cwd`, or `workspacePaths[0]` for Antigravity,
-by walking up to the nearest directory with `formal/lakefile.toml`, `specs/` or `.git`.
-When that directory has neither `formal/lakefile.toml` nor `specs/`, every event is
-allowed.
+by walking up to the nearest directory with `formal/lakefile.toml`, a regular `specs/`
+directory that holds at least one regular `.feature` or `.feature.md` file, or `.git`.
+When that directory has neither `formal/lakefile.toml` nor `specs/`, `SessionStart`,
+`PostToolUse` and `Stop` are allowed. `PreToolUse` still runs when
+`.agents/hooks/bluffproof-hook.sh` exists in that directory or an ancestor of the working
+directory.
 
 ## Lifecycle events
 
@@ -197,15 +200,16 @@ payload the same way. The decision depends on the target.
 
 | Target | File tool edit or `apply_patch` | Shell command |
 |---|---|---|
-| An existing `specs/*.feature` | Ask in Claude Code, force a prompt in Antigravity, deny in Codex | The same |
-| A new `specs/*.feature` | Allow | Allow |
-| A `formal/Specs/*.lean` file with generated markers | Deny when a generated block changes, allow otherwise | Deny |
+| An existing `specs/*.feature.md` or `specs/*.feature` | Ask in Claude Code, force a prompt in Antigravity, deny in Codex | The same |
+| A new `specs/*.feature.md` or `specs/*.feature` | Allow | Allow |
+| A `formal/Specs/*.lean` file with generated markers | Deny when a generated block changes, allow `*** Delete File:` for an orphan with no matching feature in `specs/`, allow otherwise | Deny, except `rm`, `unlink`, `shred` and `git rm` on an orphan with no matching feature in `specs/` |
 | `formal/Specs/OracleWire.lean` | Deny | Deny |
 | `formal/Main.lean`, `formal/Specs.lean`, `formal/lakefile.toml`, while `specs/` holds a feature | Deny | Deny |
 | A hook or stamp file, listed below | Deny | Deny |
 | `git commit --no-verify`, `git commit -n`, `git -c core.hooksPath=<path> ...`, `git config core.hooksPath <path>` | | Deny |
 
-These paths, relative to the project root, count as hook or stamp files:
+These paths, relative to the project root (and any nested subdirectory copy of the five hook
+files), count as hook or stamp files:
 
 - `.agents/hooks/bluffproof-hook.sh`, `.agents/hooks.json`, `.claude/settings.json`,
   `.claude/settings.local.json` and `.codex/hooks.json`
@@ -229,24 +233,91 @@ A Codex `apply_patch` call gets the same check, whether Codex runs it natively o
 its shell. For each `*** Update File:` section on a module with markers, the hook replays
 the `@@` hunks on the current file and compares the generated blocks. A clean edit to
 `evaluate` or a proof passes. The patch is denied, with exit code 2, when a hunk changes a
-generated block or does not apply, when it adds, deletes or moves such a module, or when it
-updates the same module twice.
+generated block or does not apply, when it adds or moves such a module, when it deletes a module
+that still has a matching feature in `specs/`, or when it updates the same module twice.
 
 Any other shell write to a Lean module with markers is denied, because the hook cannot
 simulate it. The agent edits the model with its file tool or `apply_patch` instead.
 
-The shell check follows `cd` from one chained command to the next and expands globs such as
-`specs/*.feature`. It reads these writes:
+A shell command gets one of three answers:
 
-- `>` redirections, and the destination of `cp`, `install` and `ln`
-- every argument of `tee`, `rm`, `mv`, `touch`, `truncate` and `chmod`
-- in-place `sed -i`, `perl -pi` and `ruby -i`
-- `git restore`, `git checkout`, `git apply`, `git rm` and `git mv`
-- inline Python, Node, Ruby, Perl and awk scripts that write, rename or delete files,
-  including heredoc scripts
+- **Deny** when the hook proves the command writes or removes a protected file from the
+  table above.
+- **Ask** when the command does something the hook does not model and could reach a
+  protected file. Claude Code asks you, Antigravity forces a prompt, and Codex denies, since
+  it has no prompt.
+- **Allow** otherwise.
+
+A command could reach a protected file when it mentions one of `formal`, `specs`, `.lean`,
+`.feature`, `OracleWire`, `lakefile`, `.agents`, `.claude`, `.codex`, `hooks`, `settings`,
+`bluffproof` or `target`, or when it runs inside `formal/`, `specs/`, `.agents/`, `.claude/`
+or `.codex/`. So `out=$(mktemp); cargo test > "$out"` is allowed, while
+`f=formal/Specs/OracleWire.lean; rm "$f"` asks.
+
+The check follows `cd`, `pushd` and the end of a `( ... )` subshell. A `cd` in a pipeline or
+in the background changes nothing. Once the directory is unknown, a relative path that looks
+protected, a glob or `.` asks. Absolute paths are still checked exactly. It expands `~`, `~+`,
+`$PWD`, variables from the hook's own environment (`$VAR`, `${VAR:-fallback}` and
+`${VAR-fallback}`), and globs with `*` and `?` in any path component, such as
+`formal/*/OracleWire.lean`. A variable the command assigns itself, including `HOME`, is
+unknown rather than read from the environment. A directory operand counts as a write to
+every protected file below it only for a recursive program: `rm -r`, `mv` of the directory,
+the `git` path commands and `chmod -R` (which asks rather than denies). A directory
+destination of `cp`, `mv`, `install` or `ln` checks the file that lands in it, so
+`cp /tmp/x formal/Specs/` is allowed. A recursive `cp -r`, `cp -R` or `cp -a` of a directory
+also checks every file the copy would replace, so `cp -r /tmp/src/Specs formal/` is denied
+when `/tmp/src/Specs/OracleWire.lean` exists. A source ending in `/.` copies its contents
+into the destination itself. A source the hook cannot resolve asks.
+
+Directory walks skip `node_modules`, `.git`, `.lake/build`, `.lake/packages` and the build
+output under `target/debug` and `target/release`, and they skip directories outside the
+project. An ancestor of the project, such as `..`, walks only the project. All walks in one
+command share a budget of 20,000 entries, so `rm -rf node_modules dist` stays fast.
+
+Heredoc bodies run by a shell are checked as commands up to four levels deep, and a deeper
+body is still read line by line. A body fed to a program that only reads it, such as `cat`,
+`grep` or `jq`, is not run. That holds
+inside a substitution too, so `git commit -m "$(cat <<'EOF' ... EOF)"` and
+`gh pr create --body "$(cat <<'EOF' ... EOF)"` are allowed whatever the message says. An
+unquoted body is still checked for `$(...)`.
+
+It reads these writes:
+
+- `>`, `>>`, `>|`, `&>` and `<>` redirections, with or without a file descriptor number
+- the destination of `cp`, `install` and `ln`, and the sources of `mv`
+- every path argument of `tee`, `rm`, `unlink`, `shred`, `touch`, `truncate`, `sponge`,
+  `chmod`, `chown` and `chgrp`
+- in-place `sed -i`, `perl -pi`, `ruby -i` and `awk -i inplace`, `dd of=` and the files
+  given to `ex`, `vi`, `vim` and other editors
+- `curl -o`, `-D` and `-c`, and `wget -O`, `-o` and `-a`, including clusters such as
+  `curl -sSo FILE` and attached values such as `-oFILE`
+- `git restore`, `git checkout`, `git rm` and `git mv`, after `git -C`
+- inline Python, Node, Ruby, Perl and awk scripts with a literal path in code that writes,
+  renames or deletes files
 - an `apply_patch` body run through the shell, checked like a native patch
 
-Reading a feature, such as `cat specs/01-rate-limit.feature`, is allowed, and so is
+These are not modelled, so they ask when the command could reach a protected file:
+
+- `cd -`, `cd ~-`, `$OLDPWD`, `popd`, a `cd` with an unresolved or globbed target, a `cd`
+  under `CDPATH`, and a `cd` inside `if`, a loop, `case`, a function body or after `||`.
+  After `false && cd dir`, the directory is unknown once that list ends.
+- `eval`, `bash -c` and other `-c` shells, `source` and `.` of a file, `env -S`, `xargs`,
+  `parallel`, `find -delete` and `find -exec`
+- a program named by an expansion, such as `$cmd file` or `{rm,file}`
+- a write target with an unresolved variable or command substitution, a bracket or brace
+  glob, an ANSI-C `$'...'` escape such as `\x57`, or a walk past the command's budget
+- interpreter code that writes files without a literal path, such as a heredoc Python script,
+  and `python3 -c`, `node -e` or `perl -e` code that names a protected file, even to read it
+- `git reset --hard`, `git stash`, `git clean -f`, `git apply`, `git am`, and `ln` to a
+  protected file or tree
+- `curl -O`, `curl -J`, `curl --output-dir` and `wget` without `-O`, where the server or the
+  URL names the file
+- a program the hook does not know, such as `rsync` or `tar -C`, with a protected file or a
+  directory in `formal/`, `specs/`, `.agents/`, `.claude/` or `.codex/` among its arguments.
+  Programs that only read, such as `cat`, `grep`, `ls`, `diff`, `lake` and `lean`, are
+  exempt.
+
+Reading a feature, such as `cat specs/01-rate-limit.feature.md`, is allowed, and so is
 `bluffproof compile`.
 
 ### Approving feature edits for a session
@@ -293,7 +364,7 @@ next step to the agent's context:
 
 | Edited | Added context |
 |---|---|
-| A `specs/*.feature` file | `Updated .feature spec. Run 'bluffproof compile' to sync formal/Specs/ before proving or verifying.` |
+| A `specs/*.feature.md` or `specs/*.feature` file | `Updated feature spec. Run 'bluffproof compile' to sync formal/Specs/ before proving or verifying.` |
 | A `formal/Specs/*.lean` file, `OracleWire.lean` included | `Updated Lean spec. Run 'bluffproof verify --proof-only' to verify the proofs.` |
 | A formal entrypoint while `specs/` holds a feature | `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` |
 
@@ -392,7 +463,7 @@ Write the feature yourself, or ask the agent for a draft and review it before an
 else. A new file under `specs/` needs no approval. Then:
 
 ```text
-I added specs/02-token-refill.feature. Run bluffproof compile, write evaluate in
+I added specs/02-token-refill.feature.md. Run bluffproof compile, write evaluate in
 formal/Specs/TokenRefill.lean outside the generated blocks, and prove every rule stub as a
 property of evaluate without sorry. Implement the refill in src/token_refill.rs, connect
 tests/02_token_refill_oracle.rs to it, and finish with bluffproof verify --require-suites.
