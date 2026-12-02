@@ -1,7 +1,8 @@
 # Python
 
 This guide checks a Python function against a Lean spec with pytest and Hypothesis. It uses
-the `01-clamp` spec from [Getting started](../getting-started.md): `clamp(value, low, high)`
+the `01-clamp` spec from the README's
+[Quick start by hand](../../README.md#quick-start-by-hand): `clamp(value, low, high)`
 modelled in `formal/Specs/Clamp.lean`. You need Python, uv or pip, and `bluffproof` on
 `PATH`. Rust is not involved.
 
@@ -35,8 +36,8 @@ version = "0.1.0"
 pythonpath = ["src"]
 ```
 
-`init` writes `tests/test_01_clamp_oracle.py`, a starter test that sends three fixed values
-to the oracle in one `subprocess.run` call. Add `.elan/` and `formal/.lake/` to
+`init` writes `tests/test_01_clamp_oracle.py`, a starter test that sends 100 fixed values,
+0 to 98 and `9007199254740991`, to the oracle in one `subprocess.run` call. Add `.elan/` and `formal/.lake/` to
 `.gitignore`.
 
 | Path | Holds |
@@ -50,7 +51,7 @@ to the oracle in one `subprocess.run` call. Add `.elan/` and `formal/.lake/` to
 ## How the test talks to the oracle
 
 `bluffproof verify` sets `BLUFFPROOF_ORACLE_BIN` before it runs pytest. The variable points
-at a shim that checks for a non-error reply and runs `formal/.lake/build/bin/bluffproof-oracle`. The
+at a shim that counts the non-error replies, at least 100 per suite, and runs `formal/.lake/build/bin/bluffproof-oracle`. The
 oracle reads one request per line on stdin and writes one reply per line on stdout:
 
 ```text
@@ -64,7 +65,7 @@ integer, but `json.dumps` writes it as `true`, and the oracle replies
 
 ## A persistent oracle fixture
 
-The [Quick start](../../README.md#python) test starts one oracle process per Hypothesis
+The [Quick start by hand](../../README.md#python) test starts one oracle process per Hypothesis
 example. Starting the process costs more than answering a request, so a test that runs
 1,000 examples should keep one process open for the whole session. Put the fixture in
 `tests/conftest.py`:
@@ -121,7 +122,7 @@ The oracle flushes one reply per request, so a blocking `readline` after each wr
 enough. The fixture is session-scoped because Hypothesis fails a `@given` test that uses a
 function-scoped fixture. Without `BLUFFPROOF_ORACLE_BIN`, the fixture falls back to the
 Lake build output, so `pytest` works on its own once a `bluffproof verify` run has built
-the oracle. `--proof-only` does not build it.
+the oracle. `--proof-only` builds it only in a project with Gherkin features in `specs/`.
 
 ## The property test
 
@@ -195,7 +196,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Python (774ms): pytest
+  [ok] Python (774ms, 1000 oracle replies, suite-asserted): pytest
   Duration: 2.1s
 ```
 

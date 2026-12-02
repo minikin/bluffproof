@@ -50,9 +50,14 @@ resolved against `cwd`. `verify` puts the Lean `bin` directory and `.venv/bin` f
 project root in front of the inherited `PATH`. Setting `PATH` in `env` replaces that whole
 value for the suite.
 
-`env` cannot change `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. `verify` always points
-them at its recording shim, which checks that the suite received at least one non-error
-reply from the oracle. See [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
+`env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN` or
+`BLUFFPROOF_PARITY_REPORT`. `verify` always points the first two at its recording shim,
+which counts the suite's non-error replies from the oracle: at least 100, or 1,000 plus
+the scenario count for each compiled feature the suite covers. For a compiled feature,
+`verify` also reads the JSON comparison lines that generated tests append to
+`BLUFFPROOF_PARITY_REPORT` and checks each one against a recorded oracle reply. A suite
+with `spec` set to a feature's slug covers only that feature. See
+[Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
 Suites run one at a time, in name order.
 

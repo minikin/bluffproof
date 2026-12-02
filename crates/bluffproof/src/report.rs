@@ -221,7 +221,7 @@ pub(crate) enum GateStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SpecReportEntry {
     pub(crate) module_name: String,
     pub(crate) rel_path: String,
@@ -231,18 +231,46 @@ pub(crate) struct SpecReportEntry {
     pub(crate) passed: bool,
 }
 
+// These labels are interned by the deserializer rather than borrowed from the report.
+type ComparisonMode = &'static str;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SuiteReportEntry {
     pub(crate) language: String,
     pub(crate) command: String,
     pub(crate) passed: bool,
     pub(crate) duration_ms: u64,
     pub(crate) detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) oracle_replies: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) suite_reported_comparisons: Option<usize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_comparison_mode"
+    )]
+    pub(crate) comparison_mode: Option<ComparisonMode>,
+}
+
+fn deserialize_comparison_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'static str>, D::Error> {
+    let mode = Option::<String>::deserialize(deserializer)?;
+    match mode.as_deref() {
+        None => Ok(None),
+        Some("suite_reported") => Ok(Some("suite_reported")),
+        Some("suite_assertions") => Ok(Some("suite_assertions")),
+        Some(other) => Err(serde::de::Error::unknown_variant(
+            other,
+            &["suite_reported", "suite_assertions"],
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct VerifyReport {
     pub(crate) passed: bool,
     pub(crate) toolchain: String,
@@ -255,6 +283,8 @@ pub(crate) struct VerifyReport {
     #[serde(default)]
     pub(crate) kernel_check: GateStatus,
     pub(crate) axiom_audit: GateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bdd_scenarios: Option<GateStatus>,
     #[serde(default)]
     pub(crate) oracle_parity: GateStatus,
     pub(crate) failure_excerpt: Option<String>,
@@ -282,6 +312,9 @@ fn failed_stage(report: &VerifyReport, stages: [Stage; 5]) -> Option<&'static st
         .is_some_and(|text| text.starts_with("Spec discovery failed:"))
     {
         return Some("Spec Discovery");
+    }
+    if report.bdd_scenarios == Some(GateStatus::Failed) {
+        return Some("Corpus");
     }
     stage_names(stages, Stage::broke).into_iter().next()
 }
@@ -349,12 +382,11 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         Stage::NotRun => "skipped",
     };
     let proofs = match &stages[..4] {
-        _ if report.preflight_failure.is_some() => Stage::NotRun,
         proof_stages if proof_stages.iter().any(|stage| stage.broke()) => Stage::Failed,
         proof_stages if proof_stages.iter().all(|stage| *stage == Stage::Passed) => Stage::Passed,
         _ => Stage::NotRun,
     };
-    let corpus = Stage::from_gate(report.lake_build);
+    let corpus = Stage::from_gate(report.bdd_scenarios.unwrap_or(report.lake_build));
     let _ = writeln!(
         out,
         "  Proofs: {} | Corpus: {} | Parity: {}",
@@ -364,7 +396,17 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     );
     for suite in &report.suites {
         let icon = if suite.passed { "ok" } else { "FAIL" };
-        let duration = format_duration(suite.duration_ms);
+        let mut duration = format_duration(suite.duration_ms);
+        if suite.passed {
+            if let Some(count) = suite.suite_reported_comparisons {
+                let _ = write!(
+                    duration,
+                    ", {count} suite-reported comparisons matched oracle"
+                );
+            } else if let Some(count) = suite.oracle_replies {
+                let _ = write!(duration, ", {count} oracle replies, suite-asserted");
+            }
+        }
         let _ = writeln!(
             out,
             "  [{icon}] {} ({duration}): {}",
@@ -566,6 +608,7 @@ fn pipeline(report: &VerifyReport) -> [Stage; 5] {
     ];
     if !report.passed
         && report.preflight_failure.is_none()
+        && report.bdd_scenarios != Some(GateStatus::Failed)
         && !stages.contains(&Stage::Failed)
         && let Some(first) = stages.iter_mut().find(|stage| **stage != Stage::Passed)
     {
@@ -587,6 +630,9 @@ fn render_heading(report: &VerifyReport, stages: [Stage; 5]) -> String {
     }
     let mut broken = stage_names(stages, Stage::broke);
     broken.extend(report.preflight_failure);
+    if report.bdd_scenarios == Some(GateStatus::Failed) {
+        broken.push("Corpus");
+    }
     if broken.is_empty() {
         String::from("### ❌ Bluffproof verification failed\n")
     } else {
@@ -607,7 +653,7 @@ fn stage_names(stages: [Stage; 5], pick: fn(Stage) -> bool) -> Vec<&'static str>
 }
 
 fn render_strip(report: &VerifyReport, stages: [Stage; 5]) -> String {
-    let chips: Vec<String> = STAGE_NAMES
+    let mut chips: Vec<String> = STAGE_NAMES
         .iter()
         .zip(stages)
         .map(|(name, stage)| match stage {
@@ -616,6 +662,11 @@ fn render_strip(report: &VerifyReport, stages: [Stage; 5]) -> String {
             Stage::NotRun => format!("<kbd>○ {name}</kbd>"),
         })
         .collect();
+    match report.bdd_scenarios {
+        Some(GateStatus::Passed) => chips.insert(4, "<kbd>✓ Corpus</kbd>".into()),
+        Some(GateStatus::Failed) => chips.insert(4, "<kbd><b>✗ Corpus</b></kbd>".into()),
+        _ => {}
+    }
     let mut line = chips.join(" → ");
     if report.passed && stages.iter().all(|stage| *stage == Stage::Passed) {
         line.push_str(" ∎");
@@ -733,7 +784,10 @@ fn render_failure_alert(
     excerpt: Option<&str>,
 ) -> String {
     let mut out = String::from("> [!CAUTION]\n");
-    let failed = stage_names(stages, |stage| stage == Stage::Failed);
+    let mut failed = stage_names(stages, |stage| stage == Stage::Failed);
+    if report.bdd_scenarios == Some(GateStatus::Failed) {
+        failed.push("Corpus");
+    }
     let halted = stage_names(stages, |stage| stage == Stage::Halted);
     if !failed.is_empty() {
         let _ = writeln!(out, "> **{} failed.**", join_words(&failed));
@@ -924,9 +978,13 @@ fn diagnostic_sources(report: &VerifyReport, stages: [Stage; 5]) -> Vec<Diagnost
             .first()
             .is_some_and(|suite| excerpt.starts_with(&suite_failure_header(suite)));
         if !joined_from_suites {
-            let title = stage_names(stages, Stage::broke)
-                .first()
-                .map_or_else(|| String::from("bluffproof"), |name| (*name).to_owned());
+            let title = if report.bdd_scenarios == Some(GateStatus::Failed) {
+                String::from("Corpus")
+            } else {
+                stage_names(stages, Stage::broke)
+                    .first()
+                    .map_or_else(|| String::from("bluffproof"), |name| (*name).to_owned())
+            };
             sources.push(DiagnosticSource {
                 title,
                 text: excerpt,
@@ -2005,6 +2063,9 @@ mod tests {
             passed: true,
             duration_ms,
             detail: String::new(),
+            oracle_replies: None,
+            suite_reported_comparisons: None,
+            comparison_mode: None,
         }
     }
 

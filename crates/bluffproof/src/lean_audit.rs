@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const ALLOWED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
-const FORBIDDEN_KEYWORDS: [&str; 20] = [
+const FORBIDDEN_KEYWORDS: [&str; 21] = [
     "sorry",
     "admit",
     "axiom",
@@ -26,6 +27,7 @@ const FORBIDDEN_KEYWORDS: [&str; 20] = [
     "macro_rules",
     "syntax",
     "initialize",
+    "builtin_initialize",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +94,7 @@ struct StripState<'a> {
     i: usize,
     block_depth: usize,
     frames: Vec<LiteralFrame>,
+    unterminated_ident: bool,
     out: String,
 }
 
@@ -102,6 +105,7 @@ impl<'a> StripState<'a> {
             i: 0,
             block_depth: 0,
             frames: Vec::new(),
+            unterminated_ident: false,
             out: String::with_capacity(src.len()),
         }
     }
@@ -114,7 +118,7 @@ impl<'a> StripState<'a> {
         self.src[..self.i]
             .chars()
             .next_back()
-            .is_some_and(is_ident_char)
+            .is_some_and(|ch| is_ident_char(ch) || ch == '»')
     }
 
     fn next_char(&self) -> Option<char> {
@@ -125,7 +129,7 @@ impl<'a> StripState<'a> {
         if ch == '\n' {
             self.out.push('\n');
         } else {
-            self.out.push(' ');
+            self.out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
         }
     }
 
@@ -213,6 +217,29 @@ impl<'a> StripState<'a> {
         true
     }
 
+    fn step_escaped_ident(&mut self, rest: &str) {
+        let open_len = '«'.len_utf8();
+        let body = &rest[open_len..];
+        if let Some(end) = body.find('»') {
+            self.out.push('«');
+            for ch in body[..end].chars() {
+                if is_ident_char(ch) {
+                    self.out.push(ch);
+                } else {
+                    self.push_blank_char(ch);
+                }
+            }
+            self.out.push('»');
+            self.i += open_len + end + '»'.len_utf8();
+        } else {
+            self.unterminated_ident = true;
+            for ch in rest.chars() {
+                self.push_blank_char(ch);
+            }
+            self.i = self.src.len();
+        }
+    }
+
     fn step_code(&mut self) {
         let rest = self.rest();
         if rest.starts_with("--") {
@@ -220,7 +247,7 @@ impl<'a> StripState<'a> {
                 if ch == '\n' {
                     break;
                 }
-                self.out.push(' ');
+                self.push_blank_char(ch);
                 self.i += ch.len_utf8();
             }
             return;
@@ -229,6 +256,10 @@ impl<'a> StripState<'a> {
             self.block_depth = 1;
             self.out.push_str("  ");
             self.i += 2;
+            return;
+        }
+        if rest.starts_with('«') {
+            self.step_escaped_ident(rest);
             return;
         }
         if !self.prev_is_ident()
@@ -253,7 +284,7 @@ impl<'a> StripState<'a> {
             return;
         }
         if let Some(char_len) = match_char_literal(rest) {
-            self.out.extend(std::iter::repeat_n(' ', char_len.1));
+            self.out.extend(std::iter::repeat_n(' ', char_len.0));
             self.i += char_len.0;
             return;
         }
@@ -289,12 +320,50 @@ fn match_raw_string_open(rest: &str) -> Option<usize> {
 
 // Preserve code inside `s!"...{...}..."` interpolations because arbitrary Lean expressions run there.
 pub(crate) fn strip_lean_comments_and_literals(src: &str) -> Result<String, String> {
+    strip_lean(src, false, |_, _| {})
+}
+
+pub(crate) fn strip_lean_comments(src: &str) -> Result<String, String> {
+    strip_lean(src, true, |_, _| {})
+}
+
+fn strip_lean<'a>(
+    src: &'a str,
+    preserve_literals: bool,
+    mut rule_annotation: impl FnMut(usize, &'a str),
+) -> Result<String, String> {
     let mut state = StripState::new(src);
     while state.i < src.len() {
-        if state.step_block_comment() || state.step_non_code_literal() {
+        if state.step_block_comment() {
             continue;
         }
+        let start = state.i;
+        if state.step_non_code_literal() {
+            if preserve_literals {
+                state.out.replace_range(start.., &src[start..state.i]);
+            }
+            continue;
+        }
+        let comment = state.rest().starts_with("--") || state.rest().starts_with("/-");
+        if state.frames.is_empty()
+            && state.rest().starts_with("-- Rule ")
+            && src[..state.i]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|line| line.trim().is_empty())
+            && let Some((line, _)) = state.rest().split_once('\n')
+        {
+            rule_annotation(state.i + line.len() + 1, line.trim_end());
+        }
+        let escaped_ident = state.rest().starts_with('«');
         state.step_code();
+        if preserve_literals && !comment && !escaped_ident {
+            state.out.replace_range(start.., &src[start..state.i]);
+        }
+    }
+    debug_assert_eq!(state.out.len(), state.src.len());
+    if state.unterminated_ident {
+        return Err(String::from("unterminated Lean escaped identifier"));
     }
     if state.block_depth > 0 {
         return Err(String::from("unterminated Lean block comment"));
@@ -372,6 +441,12 @@ pub(crate) fn scan_forbidden_tokens(formal_dir: &Path) -> Result<(), String> {
                 violations.push(format!("{}:{line_no}: forbidden '#eval'", path.display()));
             }
         }
+        for (line_no, name) in forbidden_attributes(&stripped) {
+            violations.push(format!(
+                "{}:{line_no}: forbidden '{name}' attribute",
+                path.display()
+            ));
+        }
     }
 
     if violations.is_empty() {
@@ -379,6 +454,60 @@ pub(crate) fn scan_forbidden_tokens(formal_dir: &Path) -> Result<(), String> {
     } else {
         Err(violations.join("\n"))
     }
+}
+
+pub(crate) fn square_bracket_end(source: &str) -> Option<usize> {
+    let source = source.strip_prefix('[')?;
+    let mut depth = 1;
+    for (offset, byte) in source.bytes().enumerate() {
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(offset + 2);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn forbidden_attributes(source: &str) -> Vec<(usize, &str)> {
+    let mut result = Vec::new();
+    let mut prev_offset = 0;
+    let mut current_line = 1;
+    let mut block_end = 0;
+    for (offset, _) in source.match_indices('[') {
+        current_line += source[prev_offset..offset]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        prev_offset = offset;
+        if offset < block_end {
+            continue;
+        }
+        let prefix = &source[..offset];
+        let attribute_command = prefix
+            .trim_end()
+            .strip_suffix("attribute")
+            .is_some_and(|before| !before.chars().next_back().is_some_and(is_ident_char));
+        if !(prefix.ends_with('@') || attribute_command) {
+            continue;
+        }
+        let block = &source[offset..];
+        let end = square_bracket_end(block).unwrap_or(block.len());
+        block_end = offset + end;
+        for (line, row) in (current_line..).zip(block[..end].lines()) {
+            for name in split_ident_tokens(row) {
+                if matches!(name, "init" | "builtin_init" | "export" | "csimp") {
+                    result.push((line, name));
+                }
+            }
+        }
+    }
+    result
 }
 
 fn split_ident_tokens(line: &str) -> Vec<&str> {
@@ -511,42 +640,55 @@ enum DeclExpect {
     Ready,
     Modifiers { hidden: bool, attr_depth: usize },
     NamespaceName,
-    TheoremName { hidden: bool },
+    TheoremName { hidden: bool, head_line: usize },
 }
 
 #[must_use]
 pub(crate) fn extract_theorems_and_examples(stripped: &str) -> (Vec<String>, usize) {
-    let mut scopes: Vec<Scope> = Vec::new();
+    let (theorems, examples) = scan_declarations(stripped);
+    (
+        theorems.into_iter().map(|decl| decl.name).collect(),
+        examples,
+    )
+}
+
+struct TheoremDecl {
+    name: String,
+    head_line: usize,
+    name_offset: usize,
+}
+
+fn scan_declarations(stripped: &str) -> (Vec<TheoremDecl>, usize) {
+    let mut scopes = Vec::new();
     let mut state = DeclExpect::Ready;
     let mut theorems = Vec::new();
-    let mut example_count = 0_usize;
-
-    for raw_line in stripped.lines() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.is_empty() {
-            continue;
-        }
-        for (word_idx, raw_word) in trimmed.split_whitespace().enumerate() {
+    let mut example_count = 0;
+    for (line_offset, line) in line_offsets(stripped) {
+        let mut cursor = 0;
+        for (word_idx, raw_word) in line.split_whitespace().enumerate() {
+            cursor += line[cursor..].len() - line[cursor..].trim_start().len();
             state = step_decl_token(
                 raw_word,
                 word_idx,
+                (line_offset, line_offset + cursor),
                 state,
                 &mut scopes,
                 &mut theorems,
                 &mut example_count,
             );
+            cursor += raw_word.len();
         }
     }
-
     (theorems, example_count)
 }
 
 fn step_decl_token(
     raw_word: &str,
     word_idx: usize,
+    (line_offset, word_offset): (usize, usize),
     state: DeclExpect,
     scopes: &mut Vec<Scope>,
-    theorems: &mut Vec<String>,
+    theorems: &mut Vec<TheoremDecl>,
     example_count: &mut usize,
 ) -> DeclExpect {
     match state {
@@ -561,11 +703,15 @@ fn step_decl_token(
             }
             DeclExpect::Ready
         }
-        DeclExpect::TheoremName { hidden } => {
+        DeclExpect::TheoremName { hidden, head_line } => {
             let base = raw_word.split(".{").next().unwrap_or(raw_word);
             let clean = base.split([':', '(', '{', '[']).next().unwrap_or("");
             if !hidden && !clean.is_empty() {
-                theorems.push(qualify_name(scopes, clean));
+                theorems.push(TheoremDecl {
+                    name: qualify_name(scopes, clean),
+                    head_line,
+                    name_offset: word_offset,
+                });
             }
             DeclExpect::Ready
         }
@@ -577,13 +723,13 @@ fn step_decl_token(
                 attr_depth = update_bracket_depth(attr_depth, raw_word);
                 return DeclExpect::Modifiers { hidden, attr_depth };
             }
-            handle_decl_keyword(raw_word, hidden, scopes, example_count)
+            handle_decl_keyword(raw_word, hidden, line_offset, scopes, example_count)
         }
         DeclExpect::Ready => {
             if word_idx != 0 {
                 return DeclExpect::Ready;
             }
-            handle_decl_keyword(raw_word, false, scopes, example_count)
+            handle_decl_keyword(raw_word, false, line_offset, scopes, example_count)
         }
     }
 }
@@ -591,6 +737,7 @@ fn step_decl_token(
 fn handle_decl_keyword(
     word: &str,
     hidden: bool,
+    head_line: usize,
     scopes: &mut Vec<Scope>,
     example_count: &mut usize,
 ) -> DeclExpect {
@@ -606,13 +753,13 @@ fn handle_decl_keyword(
             hidden: true,
             attr_depth: 0,
         },
-        "protected" | "noncomputable" => DeclExpect::Modifiers {
+        "protected" | "noncomputable" | "public" => DeclExpect::Modifiers {
             hidden,
             attr_depth: 0,
         },
-        "theorem" => DeclExpect::TheoremName { hidden },
+        "theorem" => DeclExpect::TheoremName { hidden, head_line },
         "namespace" => DeclExpect::NamespaceName,
-        "section" => {
+        "section" | "mutual" => {
             scopes.push(Scope::Section);
             DeclExpect::Ready
         }
@@ -674,43 +821,52 @@ fn extract_print_axioms_targets(stripped: &str) -> BTreeSet<String> {
 
 // Cross-check compiled `.olean` headers because macros can elaborate attributes or theorems hidden from syntactic scanning.
 #[must_use]
-pub(crate) fn build_combined_axiom_check_script(specs: &[DiscoveredSpec]) -> String {
+pub(crate) fn build_combined_axiom_check_script(
+    specs: &[DiscoveredSpec],
+    bdd_modules: &BTreeMap<String, (usize, usize)>,
+) -> String {
     let mut out = String::from("import Lean\n");
     for spec in specs {
         out.push_str("import ");
         out.push_str(&spec.module_name);
         out.push('\n');
     }
+    if !bdd_modules.is_empty() {
+        out.push('\n');
+        out.push_str(include_str!("lean_audit/bdd.lean"));
+    }
+    out.push_str(include_str!("lean_audit/forbidden.lean"));
     out.push_str("\n#eval show Lean.Meta.MetaM Unit from do\n");
     out.push_str("  let env ← Lean.getEnv\n");
+    out.push_str("  auditForbiddenModules env\n");
     for spec in specs {
+        let wire_range = bdd_modules.get(&spec.module_name);
+        if let Some((start, end)) = wire_range {
+            let _ = writeln!(out, "  auditBddWire `{} {start} {end}", spec.module_name);
+        }
         out.push_str("  if let some modIdx := env.getModuleIdx? `");
         out.push_str(&spec.module_name);
         out.push_str(" then\n");
         out.push_str("    for name in env.header.moduleData[modIdx.toNat]!.constNames do\n");
-        out.push_str("      if !name.isInternalDetail then\n");
-        out.push_str("        let isInductAux := match env.find? name.getPrefix with\n");
-        out.push_str("          | some (.inductInfo _) | some (.ctorInfo _) => true\n");
-        out.push_str("          | _ => false\n");
-        out.push_str("        if !isInductAux then\n");
-        out.push_str("          if (Lean.Compiler.getImplementedBy? env name).isSome || Lean.isExtern env name then\n");
-        out.push_str("            IO.println s!\"FORBIDDEN_ATTR:{name}\"\n");
-        out.push_str("          match env.find? name with\n");
-        out.push_str(
-            "          | some (.axiomInfo _) => IO.println s!\"FORBIDDEN_AXIOM:{name}\"\n",
-        );
-        out.push_str(
-            "          | some (.opaqueInfo _) => IO.println s!\"FORBIDDEN_OPAQUE:{name}\"\n",
-        );
-        out.push_str("          | some info => if info.isUnsafe then IO.println s!\"FORBIDDEN_UNSAFE:{name}\"\n");
-        out.push_str("          | none => pure ()\n");
         out.push_str("      if !Lean.isPrivateName name && !name.isInternalDetail then\n");
-        out.push_str("        if let some (.thmInfo _) := env.find? name then\n");
+        let bdd = wire_range.is_some();
+        let info = if bdd { "info" } else { "_" };
+        let _ = writeln!(
+            out,
+            "        if let some (.thmInfo {info}) := env.find? name then"
+        );
         out.push_str("          let isAuto := match env.find? name.getPrefix with\n");
         out.push_str("            | some (.inductInfo _) | some (.ctorInfo _) => true\n");
         out.push_str("            | _ => let leaf := name.getString!; leaf.startsWith \"eq_\" || leaf.startsWith \"_\"\n");
         out.push_str("          if !isAuto then\n");
         out.push_str("            IO.println s!\"ELAB_THM:{name}\"\n");
+        if bdd {
+            let _ = writeln!(
+                out,
+                "            auditBddTheorem `{} name info.type",
+                spec.module_name
+            );
+        }
     }
     out.push('\n');
     for spec in specs {
@@ -737,7 +893,7 @@ pub(crate) fn verify_axiom_output(
         for (prefix, label) in [
             (
                 "FORBIDDEN_ATTR:",
-                "forbidden @[implemented_by] or @[extern] attribute",
+                "forbidden runtime initializer, export, @[implemented_by], or @[extern] attribute",
             ),
             ("FORBIDDEN_AXIOM:", "forbidden elaborated axiom"),
             (
@@ -752,6 +908,9 @@ pub(crate) fn verify_axiom_output(
             if let Some(decl_name) = trimmed_line.strip_prefix(prefix) {
                 return Err(format!("{label} on '{}'", decl_name.trim()));
             }
+        }
+        if trimmed_line.starts_with("VACUOUS_THM:") || trimmed_line.starts_with("INVALID_WIRE:") {
+            return Err(trimmed_line.into());
         }
         if let Some(thm_name) = trimmed_line.strip_prefix("ELAB_THM:") {
             let trimmed = thm_name.trim();
@@ -858,6 +1017,234 @@ fn split_quoted_theorem_header(after_first_quote: &str) -> Option<(&str, &str)> 
     None
 }
 
+pub(crate) fn bdd_rules(rules: &[String]) -> impl Iterator<Item = (usize, &str, String)> {
+    let fallback = rules.is_empty().then_some("Spec invariant");
+    rules
+        .iter()
+        .map(String::as_str)
+        .chain(fallback)
+        .enumerate()
+        .map(|(index, title)| {
+            let slug = crate::gherkin::slugify(title, '_');
+            let slug = if slug.is_empty() { "invariant" } else { &slug };
+            (index + 1, title, format!("rule_{}_{slug}", index + 1))
+        })
+}
+
+fn strip_bdd(source: &str) -> Result<(String, BTreeMap<usize, &str>), String> {
+    let mut annotations = BTreeMap::new();
+    let stripped = strip_lean(source, false, |next_line, annotation| {
+        annotations.insert(next_line, annotation);
+    })?;
+    Ok((stripped, annotations))
+}
+
+pub(crate) fn bdd_theorem_rules(
+    source: &str,
+    module: &str,
+    rules: &[String],
+) -> Result<BTreeSet<usize>, String> {
+    let (stripped, annotations) = strip_bdd(source)?;
+    let (theorems, _) = scan_declarations(&stripped);
+    Ok(matched_rules(&annotations, module, rules, &theorems))
+}
+
+fn matched_rules(
+    annotations: &BTreeMap<usize, &str>,
+    module: &str,
+    rules: &[String],
+    theorems: &[TheoremDecl],
+) -> BTreeSet<usize> {
+    let prefix = format!("Specs.{module}.");
+    let mut candidates = BTreeMap::<usize, BTreeSet<&str>>::new();
+    for (index, title, name) in bdd_rules(rules) {
+        let expected = format!("{prefix}{name}");
+        let annotation = format!("-- Rule {index}: {title}");
+        let matches = theorems
+            .iter()
+            .filter_map(|decl| {
+                let previous = annotations.get(&decl.head_line).copied();
+                (decl.name.starts_with(&prefix)
+                    && (decl.name == expected || previous == Some(annotation.as_str())))
+                .then_some(decl.name.as_str())
+            })
+            .collect();
+        candidates.insert(index, matches);
+    }
+    let mut assigned = BTreeMap::new();
+    for index in candidates.keys().copied() {
+        assign_rule(index, &candidates, &mut assigned, &mut BTreeSet::new());
+    }
+    assigned.into_values().collect()
+}
+
+fn assign_rule<'a>(
+    index: usize,
+    candidates: &BTreeMap<usize, BTreeSet<&'a str>>,
+    assigned: &mut BTreeMap<&'a str, usize>,
+    seen: &mut BTreeSet<&'a str>,
+) -> bool {
+    for &name in &candidates[&index] {
+        if seen.insert(name)
+            && assigned
+                .get(name)
+                .copied()
+                .is_none_or(|other| assign_rule(other, candidates, assigned, seen))
+        {
+            assigned.insert(name, index);
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn require_bdd_rule_coverage(
+    rules: &[String],
+    matched: &BTreeSet<usize>,
+) -> Result<(), String> {
+    for (index, title, name) in bdd_rules(rules) {
+        if !matched.contains(&index) {
+            return Err(format!(
+                "missing a distinct public theorem for Rule {index}: {title} (expected {name} or an immediately preceding rule annotation)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_bdd_theorems(
+    source: &str,
+    module: &str,
+    rules: &[String],
+) -> Result<(), String> {
+    let (stripped, annotations) = strip_bdd(source)?;
+    let (theorems, _) = scan_declarations(&stripped);
+    require_bdd_rule_coverage(
+        rules,
+        &matched_rules(&annotations, module, rules, &theorems),
+    )?;
+    for theorem in theorems {
+        let name = &theorem.name;
+        let offset = theorem.name_offset;
+        let range = theorem_conclusion(&stripped[offset..])
+            .ok_or_else(|| format!("cannot identify the conclusion of public theorem {name}"))?;
+        let range = offset + range.start..offset + range.end;
+        if is_trivial_conclusion(&stripped[range.clone()], &source[range]) {
+            return Err(format!(
+                "public theorem {name} has a tautological conclusion"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn line_offsets(source: &str) -> impl Iterator<Item = (usize, &str)> {
+    source.split_inclusive('\n').scan(0, |offset, line| {
+        let start = *offset;
+        *offset += line.len();
+        Some((start, line))
+    })
+}
+
+fn top_level_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut depth = 0_usize;
+    text.char_indices().filter(move |&(_, ch)| match ch {
+        '(' | '[' | '{' => {
+            depth += 1;
+            false
+        }
+        ')' | ']' | '}' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        _ => depth == 0,
+    })
+}
+
+fn theorem_conclusion(tail: &str) -> Option<std::ops::Range<usize>> {
+    let mut start = None;
+    for (offset, ch) in top_level_chars(tail) {
+        if ch == ':' {
+            if tail[offset..].starts_with(":=") {
+                return Some(start?..offset);
+            }
+            start.get_or_insert(offset + 1);
+        }
+    }
+    None
+}
+
+fn trim_parens(text: &str) -> &str {
+    &text[trim_parens_range(text)]
+}
+
+fn trim_parens_range(mut text: &str) -> std::ops::Range<usize> {
+    let mut start = text.len() - text.trim_start().len();
+    text = text.trim();
+    while let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let mut depth = 0_usize;
+        if inner.chars().any(|ch| match ch {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                if let Some(next) = depth.checked_sub(1) {
+                    depth = next;
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }) {
+            break;
+        }
+        start += 1 + inner.len() - inner.trim_start().len();
+        text = inner.trim();
+    }
+    start..start + text.len()
+}
+
+fn is_trivial_conclusion(stripped: &str, original: &str) -> bool {
+    let range = trim_parens_range(stripped);
+    let body = &stripped[range.clone()];
+    let original = &original[range];
+    if matches!(body, "True" | "Bool.true") {
+        return true;
+    }
+    if (body.starts_with('∀') || body.starts_with("forall "))
+        && let Some((comma, _)) = top_level_chars(body).find(|&(_, ch)| ch == ',')
+    {
+        return is_trivial_conclusion(&body[comma + 1..], &original[comma + 1..]);
+    }
+    if let Some((i, op)) = top_level_chars(body).find(|&(_, ch)| matches!(ch, '∧' | '∨')) {
+        let end = i + op.len_utf8();
+        let other = trim_parens(&body[end..]);
+        return matches!((op, other), ('∧', "True") | ('∨', "False"))
+            && is_trivial_conclusion(&body[..i], &original[..i]);
+    }
+    for op in ["↔", "≤", "≥", "==", "="] {
+        if let Some((i, _)) = top_level_chars(body).find(|&(i, _)| body[i..].starts_with(op)) {
+            let end = i + op.len();
+            let left = trim_parens(&body[..i]);
+            let right = trim_parens(&body[end..]);
+            let same_code = left
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .eq(right.chars().filter(|ch| !ch.is_whitespace()));
+            let has_masked_literal = original.contains('"')
+                || original.char_indices().any(|(i, ch)| {
+                    ch == '\'' && !original[..i].chars().next_back().is_some_and(is_ident_char)
+                });
+            return same_code
+                && (!has_masked_literal
+                    || trim_parens(&original[..i]) == trim_parens(&original[end..]));
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -872,6 +1259,230 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Specs")).expect("create temp Specs dir");
         dir
+    }
+
+    #[test]
+    fn runtime_attributes_are_forbidden_without_banning_init_identifiers() {
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let module_dir = project.path().join("Specs");
+        fs::create_dir(&module_dir).expect("create spec directory");
+        let spec = module_dir.join("Demo.lean");
+        let allowed = r#"inductive Phase where | init
+def saved (init : Nat) := (Phase.init, init)
+def text := "@[init] @[csimp]"
+/- attribute [export c_sym] saved -/
+"#;
+        fs::write(&spec, allowed).expect("write allowed identifiers");
+        assert_eq!(scan_forbidden_tokens(project.path()), Ok(()));
+        for (code, expected) in [
+            (
+                "@[init] def fixture : IO Unit := pure ()",
+                "forbidden 'init' attribute",
+            ),
+            (
+                "@[builtin_init] def fixture : IO Unit := pure ()",
+                "forbidden 'builtin_init' attribute",
+            ),
+            (
+                "@[local init fixture] def value := 0",
+                "forbidden 'init' attribute",
+            ),
+            (
+                "@[scoped Lean.init] def fixture : IO Unit := pure ()",
+                "forbidden 'init' attribute",
+            ),
+            ("attribute\n [init] fixture", "forbidden 'init' attribute"),
+            (
+                "@[export c_sym] def fixture := 0",
+                "forbidden 'export' attribute",
+            ),
+            (
+                "@[csimp] theorem fixture : f = g := rfl",
+                "forbidden 'csimp' attribute",
+            ),
+            (
+                "builtin_initialize pure ()",
+                "forbidden 'builtin_initialize'",
+            ),
+        ] {
+            fs::write(&spec, format!("{allowed}{code}\n")).expect("write forbidden case");
+            let err = scan_forbidden_tokens(project.path()).expect_err("reject runtime attribute");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn escaped_identifiers_cannot_hide_attributes_or_corrupt_offsets() {
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let specs = project.path().join("Specs");
+        fs::create_dir(&specs).expect("create spec directory");
+        let source = r#"def «mask"» := 0
+def «mask/-» := 0
+def «mask--» := 0
+def «mask
+"» := 0
+@[«a]b», init] def fixture : IO Unit := pure ()
+@[init] private def hiddenInit : IO Unit := pure ()
+@[«extern» "bluffproof_private_fixture"] private def hiddenExtern : Nat := 0
+"#;
+        let stripped =
+            strip_lean_comments_and_literals(source).expect("balanced escaped identifiers");
+        assert_eq!(stripped.len(), source.len());
+        assert_eq!(stripped.lines().count(), source.lines().count());
+        assert_eq!(forbidden_attributes(&stripped), [(6, "init"), (7, "init")]);
+        assert!(!strip_lean_comments(source).unwrap().contains("mask\""));
+        fs::write(specs.join("Escaped.lean"), source).expect("write fixture");
+        let err = scan_forbidden_tokens(project.path())
+            .expect_err("reject attribute after escaped identifier");
+        for expected in [
+            ":6: forbidden 'init'",
+            ":7: forbidden 'init'",
+            ":8: forbidden 'extern'",
+        ] {
+            assert!(err.contains(expected), "{err}");
+        }
+        let unterminated = "def «abc";
+        for result in [
+            strip_lean_comments_and_literals(unterminated),
+            strip_lean_comments(unterminated),
+        ] {
+            assert_eq!(result, Err("unterminated Lean escaped identifier".into()));
+        }
+    }
+
+    const NON_STDLIB_AUDIT_FIXTURE: &str = r#"import Lean
+
+initialize maskAttribute : Lean.TagAttribute ← Lean.registerTagAttribute `«a]b» "fixture"
+@[init] def importedInit : IO Unit := pure ()
+"#;
+
+    const SPEC_AUDIT_FIXTURE: &str = r#"import RoundSixSupport
+
+namespace Specs.RoundFive
+def «mask"» : Nat := 0
+def «mask/-» : Nat := 0
+def «mask--» : Nat := 0
+def «mask
+"» : Nat := 0
+@[«a]b», init] def regularInit : IO Unit := pure ()
+@[init] private def hiddenInit : IO Unit := pure ()
+@[builtin_init] def builtinInit : IO Unit := pure ()
+def registeredInit : IO Unit := pure ()
+attribute [init] registeredInit
+@[export bluffproof_audit_test_fixture] def exportFixture : Nat := 0
+def oldFixture : Nat := 0
+def newFixture : Nat := 0
+@[csimp] theorem simplifiedFixture : oldFixture = newFixture := rfl
+private def implementation : Nat := 0
+@[implemented_by implementation] private def hiddenReplacement : Nat := 0
+@[extern "bluffproof_private_fixture"] private def hiddenExtern : Nat := 0
+inductive Phase where | init | done
+@[init] def Phase.hijack : IO Unit := pure ()
+end Specs.RoundFive
+"#;
+
+    #[test]
+    fn combined_audit_checks_elaborated_runtime_attributes() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let local_elan = workspace.join(".elan");
+        let local_lean = local_elan.join("bin/lean");
+        let lean = || {
+            let mut command = if local_lean.is_file() {
+                let mut command = Command::new(&local_lean);
+                command.env("ELAN_HOME", &local_elan);
+                command
+            } else {
+                Command::new("lean")
+            };
+            command.current_dir(workspace.join("formal"));
+            command
+        };
+        if !lean()
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("skipping runtime attribute audit because Lean is unavailable");
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let module_dir = project.path().join("Specs");
+        fs::create_dir(&module_dir).expect("create module directory");
+        for (relative, contents) in [
+            ("RoundSixSupport.lean", NON_STDLIB_AUDIT_FIXTURE),
+            ("Specs/RoundFive.lean", SPEC_AUDIT_FIXTURE),
+        ] {
+            let source = project.path().join(relative);
+            fs::write(&source, contents).expect("write Lean fixture");
+            let compiled = lean()
+                .arg("-R")
+                .arg(project.path())
+                .arg("-o")
+                .arg(source.with_extension("olean"))
+                .env("LEAN_PATH", project.path())
+                .arg(source)
+                .output()
+                .expect("compile attribute fixture");
+            assert!(compiled.status.success(), "{compiled:?}");
+        }
+        let theorem = "Specs.RoundFive.simplifiedFixture".to_owned();
+        let script = build_combined_axiom_check_script(
+            &[DiscoveredSpec {
+                module_name: "Specs.RoundFive".into(),
+                rel_path: "Specs/RoundFive.lean".into(),
+                theorems: vec![theorem.clone()],
+                example_count: 0,
+            }],
+            &BTreeMap::new(),
+        );
+        let mut audit = lean()
+            .arg("--stdin")
+            .env("LEAN_PATH", project.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run actual combined audit");
+        audit
+            .stdin
+            .take()
+            .expect("audit stdin")
+            .write_all(script.as_bytes())
+            .expect("write audit script");
+        let output = audit.wait_with_output().expect("audit finishes");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for name in [
+            "regularInit",
+            "builtinInit",
+            "registeredInit",
+            "exportFixture",
+            "simplifiedFixture",
+            "Phase.hijack",
+        ] {
+            assert!(
+                stdout.contains(&format!("FORBIDDEN_ATTR:Specs.RoundFive.{name}")),
+                "{stdout}"
+            );
+        }
+        assert!(stdout.contains("FORBIDDEN_ATTR:importedInit"), "{stdout}");
+        for name in ["hiddenInit", "hiddenReplacement", "hiddenExtern"] {
+            let suffix = format!(".{name}");
+            assert!(
+                stdout.lines().any(|line| {
+                    line.starts_with("FORBIDDEN_ATTR:_private.") && line.ends_with(&suffix)
+                }),
+                "{stdout}"
+            );
+        }
+        assert!(
+            !stdout.contains("FORBIDDEN_UNSAFE:Specs.RoundFive.Phase.ctorIdx"),
+            "{stdout}"
+        );
+        assert!(verify_axiom_output(&[theorem], &stdout).is_err());
     }
 
     #[test]

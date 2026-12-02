@@ -22,12 +22,18 @@ longer counts: the expected value comes from a definition with proofs attached.
 | Lake Build | `lake build --wfail` in `formal/` | A type error, a failing `example`, any warning |
 | Kernel Check | `lake env leanchecker <Module>` for each spec module | The standalone kernel rejecting a compiled proof |
 | Axiom Audit | One generated Lean script through `lake env lean --stdin` | A disallowed axiom or a forbidden elaborated declaration |
-| Oracle Parity | Your test suites, with `BLUFFPROOF_ORACLE_BIN` set | A failing suite, or a suite that never called the oracle |
+| Oracle Parity | Your test suites, with `BLUFFPROOF_ORACLE_BIN` set | A failing suite, or a suite below its minimum of oracle replies and reported comparisons |
 
-`--proof-only` runs the first four stages and skips suite discovery and execution. Its Lake
-Build covers only the `Specs` library, so `Main.lean` and the oracle executable are not
-compiled. A passing run then reports `Lean proofs passed. Oracle parity skipped.` Use it while the Lean
-model is still changing and no harness exists yet.
+A project with Gherkin features in `specs/` gets one more check between the Axiom Audit and
+Oracle Parity, the [scenario replay](#scenario-replay), which the report counts under
+`Corpus`.
+
+`--proof-only` runs the first four stages and skips suite discovery and execution. Without
+compiled features, its Lake Build covers only the `Specs` library, so `Main.lean` and the
+oracle executable are not compiled. With them, it also builds `bluffproof-oracle` and runs
+the scenario replay. A passing run then reports
+`Lean proofs passed. Oracle parity skipped.` Use it while the Lean model is still changing
+and no harness exists yet.
 
 ### Forbidden Scan
 
@@ -38,8 +44,11 @@ count. It then splits each line into identifier tokens and rejects:
 - `sorry`, `admit`, `axiom`, `partial`, `unsafe`, `implemented_by`, `extern`, `opaque`
 - `native_decide`, `bv_decide`, `set_option`
 - `run_cmd`, `run_elab`, `run_meta`, `elab`, `elab_rules`, `macro`, `macro_rules`,
-  `syntax`, `initialize`
+  `syntax`, `initialize`, `builtin_initialize`
 - the substrings `+native` and `#eval`
+- the attributes `init`, `builtin_init`, `export` and `csimp` inside `@[...]` or an
+  `attribute [...]` command, reported as `forbidden 'csimp' attribute`. An identifier or
+  constructor named `init` elsewhere is allowed.
 
 `partial` has one exception. `formal/Main.lean` may declare exactly one
 `partial def loop` (optionally `private`), the stdin read loop, which cannot be proven to
@@ -54,6 +63,14 @@ than `OracleWire.lean` is a spec module and needs a paired `formal/Specs/<Name>C
 holding one `#print axioms` line per public theorem. A theorem marked `private`, `local` or
 `scoped` is exempt. Discovery counts the theorems and `example` declarations it finds, which
 are the numbers in the report header.
+
+For each compiled `.feature`, discovery also checks that the generated Lean and parity test
+blocks match the feature, that `formal/lakefile.toml`, `formal/Specs.lean` and
+`formal/Main.lean` keep their generated form without extra definitions or routes, that
+every `Rule:` has its own public theorem, and that no public
+theorem's conclusion is textually trivial, such as `evaluate input = evaluate input`.
+[Writing a spec](../guides/writing-a-spec.md#how-verify-checks-the-theorems) lists the
+messages.
 
 ### Lake Build
 
@@ -79,20 +96,69 @@ stage fails when:
   A `sorry` shows up here as `sorryAx`.
 - a theorem is missing from the `#print axioms` output.
 - the compiled module holds a public theorem that discovery did not find in the source.
-- a declaration carries `@[implemented_by]` or `@[extern]`, or is an `axiom`, an `opaque`
-  constant or `unsafe`. This catches declarations that a macro produced and the token scan
-  could not see.
+- a declaration carries `@[implemented_by]`, `@[extern]`, `@[export]` or `@[csimp]`, is a
+  regular or builtin initializer, or is an `axiom`, an `opaque` constant or `unsafe`. This
+  catches declarations that a macro produced and the token scan could not see.
+- a public theorem of a compiled feature's module is vacuous. With
+  `Specs.<Module>.evaluate` and `evalWireJson` opaque, the script prints
+  `VACUOUS_THM:<theorem>:<reason>` when no hypothesis and not the conclusion applies
+  `evaluate` itself, so a decoy definition does not count (`missing model reference`),
+  when no call takes a term built from a universally bound non-`Prop` parameter
+  (`missing universal input parameter`), when the hypotheses turn into `False` under
+  tactics (`contradictory hypothesis`), or when the statement still holds with every model
+  call replaced by a fresh variable and the module's non-recursive helpers unfolded
+  (`tautological conclusion`).
+- a compiled feature's decoder is not the generated one. The generated
+  `Specs.<Module>.evalWireJson` calls `_root_.Specs.<Module>.evaluate` by its full name. The
+  script walks the constants it uses and prints `INVALID_WIRE:<module>:<reason>` when it
+  does not reference `Specs.<Module>.evaluate`, when it reaches a declaration of the module
+  outside the `GENERATED TYPES` block, such as a handwritten `FromJson` or `ToJson`
+  instance or a `local notation` rebinding, or when it uses a declaration from a module
+  other than Lean, `Std` or `Specs.OracleWire`.
+
+### Scenario replay
+
+For each compiled feature, `verify` runs the built `bluffproof-oracle` once per scenario
+and route, with the input in a file and a 5 second limit. It sends every scenario under the
+full slug, such as `01-clamp`, and under the alias without its numeric prefix, `clamp`, and
+expects exactly the feature's output as one JSON line. It then sends
+`{"__bluffproof_probe__": null}` on each route and expects `{"error":"<message>"}`. The Lake
+Build `example` checks prove that `evaluate` returns each output. The replay checks that the
+compiled oracle, its generated dispatch in `formal/Main.lean` included, returns the same
+JSON values on the wire, within the time limit. A failure stops the run under `Corpus`, before any suite starts.
 
 ### Oracle Parity
 
 `verify` resolves the oracle binary from `BLUFFPROOF_ORACLE_BIN`, then `LEAN_ORACLE_BIN`,
 then `formal/.lake/build/bin/bluffproof-oracle`. It then runs each test suite with
 `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` pointing at a small shell shim in a temporary
-directory. The shim records each invocation and tees stdout so `verify` sees whether the
-real oracle returned at least one non-error JSON reply.
+directory. The shim records every request and reply, so `verify` can count the non-error
+JSON replies per spec. It also sets `BLUFFPROOF_PARITY_REPORT` to a file where generated
+parity tests append one JSON line per comparison,
+`{"spec":"<slug>","input":<input>,"actual":<actual>}`. The suite's `evaluate` adapter
+reports `actual`, so the adapter is part of the trusted test harness: `verify` can check
+that the reported value matches the oracle, not that it came from your production code.
 
-A suite passes only when it exits 0, invoked the shim and received at least one non-error
-JSON reply. Ordinary unit tests that never start the oracle fail with:
+`verify` checks those lines itself rather than trusting the test's assertions. It pairs
+each line with a non-error reply that the shim recorded for the same spec and input, using
+each recorded reply once, and compares `actual` with that reply. A line whose `actual`
+differs fails the suite with `counterexample input:`, `expected:` (the oracle) and
+`actual:` lines. A line without a matching reply fails with
+`BLUFFPROOF_PARITY_REPORT has no matching oracle reply`.
+
+A suite passes only when it exits 0, invoked the shim and reached its minimum:
+
+- for each compiled feature it covers, 1,000 plus the feature's scenario count of
+  non-error replies to requests naming the full slug, and at least as many suite-reported
+  comparisons that match the oracle. The comparisons must include every scenario row of the feature and at
+  least 16 distinct inputs, or every possible input when the schema has fewer.
+- otherwise, at least 100 non-error replies in total
+
+With compiled features, a generated parity test whose adapter still names `SCENARIOS`
+stops Oracle Parity before any suite runs, with
+`<path> uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.`
+
+Ordinary unit tests that never start the oracle fail with:
 
 ```text
 test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN; ordinary unit tests do not establish Oracle Parity
@@ -105,7 +171,11 @@ idle child or wire-rejection tests on their own) fail with:
 test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wire-rejection checks or idle oracle processes do not establish Oracle Parity
 ```
 
-Every suite that runs is held to this rule. `--require-suites` controls a different case:
+A suite under its minimum fails with a message such as
+`suite needs at least 100 non-error oracle replies, found 3` or
+`spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.
+
+Every suite that runs is held to these rules. `--require-suites` controls a different case:
 whether finding no suite at all fails the run. Without it, a run with no suite passes the
 Lean stages and leaves Oracle Parity unchecked.
 
@@ -181,6 +251,9 @@ generators.
 
 `formal/Main.lean` and `formal/Specs/OracleWire.lean` carry no theorems. The JSON decoding
 and dispatch in them, Lean's compiler and runtime, the `leanchecker` binary, and the test
-assertions calling your code and comparing replies are part of the trusted base. So is
+assertions calling your code and comparing replies are part of the trusted base. For a
+compiled feature, `verify` matches each `actual` value in `BLUFFPROOF_PARITY_REPORT`
+against a recorded oracle reply, but the suite's `evaluate` adapter produces that value,
+so the adapter stays in the trusted test harness. So is
 the spec itself: a theorem proves what it states, and a person has to read the statement
 to know it states the right thing.

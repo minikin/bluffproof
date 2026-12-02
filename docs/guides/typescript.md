@@ -1,7 +1,8 @@
 # TypeScript
 
 This guide checks a TypeScript function against a Lean spec with vitest and fast-check. It
-uses the `01-clamp` spec from [Getting started](../getting-started.md): `clamp(value, low,
+uses the `01-clamp` spec from the README's
+[Quick start by hand](../../README.md#quick-start-by-hand): `clamp(value, low,
 high)` modelled in `formal/Specs/Clamp.lean`. You need Node, npm or pnpm, and `bluffproof`
 on `PATH`. Rust is not involved.
 
@@ -15,8 +16,8 @@ bluffproof toolchain --local
 npm install -D vitest fast-check     # or: pnpm add -D vitest fast-check
 ```
 
-`init` writes `tests/01_clamp.oracle.test.ts`, a starter test that sends three fixed values
-to the oracle in one `spawnSync` call. Add `.elan/` and `formal/.lake/` to `.gitignore`.
+`init` writes `tests/01_clamp.oracle.test.ts`, a starter test that sends 100 fixed values,
+0 to 98 and `Number.MAX_SAFE_INTEGER`, to the oracle in one `spawnSync` call. Add `.elan/` and `formal/.lake/` to `.gitignore`.
 
 | Path | Holds |
 |---|---|
@@ -29,7 +30,7 @@ to the oracle in one `spawnSync` call. Add `.elan/` and `formal/.lake/` to `.git
 ## How the test talks to the oracle
 
 `bluffproof verify` sets `BLUFFPROOF_ORACLE_BIN` before it runs vitest. The variable points
-at a shim that checks for a non-error reply and runs `formal/.lake/build/bin/bluffproof-oracle`. The
+at a shim that counts the non-error replies, at least 100 per suite, and runs `formal/.lake/build/bin/bluffproof-oracle`. The
 oracle reads one request per line on stdin and writes one reply per line on stdout:
 
 ```text
@@ -42,7 +43,7 @@ Numbers must be unsigned integers up to `Number.MAX_SAFE_INTEGER`. The
 
 ## A persistent oracle client
 
-The [Quick start](../../README.md#typescript) test starts one oracle process per batch.
+The [Quick start by hand](../../README.md#typescript) test starts one oracle process per batch.
 Starting the process costs more than answering a request, so a test that runs 1,000 cases
 should keep one process open. `tests/oracle.ts` does that with `spawn` and `readline`. The
 oracle answers in request order, so a queue of pending promises matches replies to
@@ -102,7 +103,7 @@ export class OracleClient {
 
 Without `BLUFFPROOF_ORACLE_BIN`, `oracleBin` falls back to the Lake build output, so
 `npx vitest run` works on its own once a `bluffproof verify` run has built the oracle.
-`--proof-only` does not build it.
+`--proof-only` builds it only in a project with Gherkin features in `specs/`.
 
 ## The property test
 
@@ -181,7 +182,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (275ms): ./node_modules/.bin/vitest run
+  [ok] TypeScript (275ms, 1000 oracle replies, suite-asserted): ./node_modules/.bin/vitest run
   Duration: 1.6s
 ```
 

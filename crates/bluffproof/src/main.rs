@@ -1,4 +1,6 @@
+mod agents;
 mod config;
+mod gherkin;
 mod lean_audit;
 mod report;
 mod verify;
@@ -7,6 +9,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use gherkin::compiler::{CompileOptions, init_bdd, run_compile};
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use verify::{
     InitLanguage, InstallScope, SuiteOptions, VerifyOptions, find_init_root, find_repo_root,
@@ -32,6 +35,9 @@ COMMANDS
   doctor     Check this project's Lean toolchain, config, oracle, and suites
   toolchain  Install the pinned Lean toolchain (--local uses .elan/)
   init       Scaffold a Lean spec and a parity test
+  compile    Generate Lean models and tests from Gherkin features
+  agents     Install or check agent rules, skills, and hooks
+  hook       Handle an agent lifecycle event
 
 OPTIONS
   -h, --help     Print help
@@ -168,29 +174,129 @@ fn parse_toolchain_args(args: &[&str]) -> Result<ParseOutcome<InstallScope>, Str
     }
 }
 
-fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<(&'a str, InitLanguage)>, String> {
-    let mut slug = None;
-    let mut language = InitLanguage::Rust;
+#[derive(Default)]
+struct InitOptions<'a> {
+    slug: Option<&'a str>,
+    from: Option<PathBuf>,
+    bdd: bool,
+    compile: CompileOptions,
+}
+
+fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<InitOptions<'a>>, String> {
+    let mut options = InitOptions::default();
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
         let name = match arg {
             "--name" => next_value(&mut args, arg)?,
             "--lang" => {
-                language = next_value(&mut args, arg)?.parse()?;
+                options.compile.language = Some(next_value(&mut args, arg)?.parse()?);
+                continue;
+            }
+            "--bdd" => {
+                options.bdd = true;
+                continue;
+            }
+            "--from" => {
+                if options
+                    .from
+                    .replace(next_value(&mut args, arg)?.into())
+                    .is_some()
+                {
+                    return Err("init accepts one --from path".into());
+                }
+                continue;
+            }
+            "--no-agents" => {
+                options.compile.no_agents = true;
                 continue;
             }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             name if !name.starts_with('-') => name,
             other => return Err(format!("unknown argument '{other}' for init")),
         };
-        if slug.replace(name).is_some() {
+        if options.slug.replace(name).is_some() {
             return Err("init accepts one spec name".into());
         }
     }
-    slug.map(|name| ParseOutcome::Ready((name, language)))
-        .ok_or_else(|| "init requires a slug or --name <slug>".into())
+    if options.slug.is_none() && options.from.is_none() {
+        return Err("init requires a slug, --name <slug>, or --from <feature>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
 }
 
+fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, String> {
+    let mut options = CompileOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--lang" => options.language = Some(next_value(&mut args, arg)?.parse()?),
+            "--check" => options.check = true,
+            "--no-agents" => options.no_agents = true,
+            "--force-tests" => options.force_tests = true,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            feature if !feature.starts_with('-') => options.features.push(feature.into()),
+            other => return Err(format!("unknown argument '{other}' for compile")),
+        }
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
+fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<bool>, String> {
+    match args {
+        [] => Ok(ParseOutcome::Ready(false)),
+        ["--check"] => Ok(ParseOutcome::Ready(true)),
+        ["-h" | "--help"] => Ok(ParseOutcome::Help),
+        [other, ..] => Err(format!("unexpected argument {other:?} for agents")),
+    }
+}
+
+fn parse_hook_args(
+    args: &[&str],
+) -> Result<ParseOutcome<(agents::Agent, Option<agents::Event>)>, String> {
+    let mut agent = None;
+    let mut event = None;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--agent" if agent.is_none() => agent = Some(next_value(&mut args, arg)?.parse()?),
+            "--event" if event.is_none() => event = Some(next_value(&mut args, arg)?.parse()?),
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(format!("unexpected argument {other:?} for hook")),
+        }
+    }
+    Ok(ParseOutcome::Ready((
+        agent.ok_or("hook requires --agent")?,
+        event,
+    )))
+}
+
+fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
+    if options.bdd || options.from.is_some() {
+        if let Err(message) = init_bdd(
+            root,
+            options.slug,
+            options.from.as_deref(),
+            &options.compile,
+        ) {
+            eprintln!("error: {message}");
+            return 1;
+        }
+        return 0;
+    }
+    let Some(slug) = options.slug else {
+        eprintln!("error: init requires a specification slug");
+        return 2;
+    };
+    let code = run_init(
+        root,
+        slug,
+        options.compile.language.unwrap_or(InitLanguage::Rust),
+    );
+    if code == 0 && !options.compile.no_agents {
+        return agents::run_agents(root, false);
+    }
+    code
+}
 fn dispatch<T>(
     parsed: Result<ParseOutcome<T>, String>,
     help: impl FnOnce(),
@@ -250,10 +356,33 @@ fn main() -> ExitCode {
             parse_init_args(args),
             || {
                 println!(
-                    "USAGE\n  bluffproof init <slug> [--lang rust|ts|python]\n  bluffproof init --name <slug> [--lang rust|ts|python]"
+                    "USAGE\n  bluffproof init <slug> [--lang rust|ts|python] [--bdd] [--no-agents]\n  bluffproof init --name <slug> [--lang rust|ts|python] [--bdd] [--no-agents]\n  bluffproof init --from <feature> [--lang rust|ts|python] [--no-agents]"
                 );
             },
-            |(slug, language)| run_init(&find_init_root(&cwd), slug, language),
+            |opts| init(&find_init_root(&cwd), &opts),
+        ),
+        ["compile", args @ ..] => dispatch(
+            parse_compile_args(args),
+            || {
+                println!(
+                    "USAGE\n  bluffproof compile [--check] [<feature>...] [--lang rust|ts|python] [--no-agents] [--force-tests]"
+                );
+            },
+            |opts| run_compile(&find_init_root(&cwd), &opts),
+        ),
+        ["agents", args @ ..] => dispatch(
+            parse_agents_args(args),
+            || println!("USAGE\n  bluffproof agents [--check]"),
+            |check| agents::run_agents(&find_init_root(&cwd), check),
+        ),
+        ["hook", args @ ..] => dispatch(
+            parse_hook_args(args),
+            || {
+                println!(
+                    "USAGE\n  bluffproof hook --agent <claude|codex|antigravity> [--event <SessionStart|PreToolUse|PostToolUse|Stop>]"
+                );
+            },
+            |(agent, event)| agents::run_hook(&cwd, agent, event),
         ),
         ["verify", args @ ..] => dispatch(parse_verify_args(args), print_verify_usage, |opts| {
             run_verify(&repo_root, &opts)
@@ -291,7 +420,7 @@ mod tests {
         assert!(parse_init_args(&["--bogus"]).is_err());
         assert!(matches!(
             parse_init_args(&["--name", "37-rate-limit"]),
-            Ok(ParseOutcome::Ready(("37-rate-limit", InitLanguage::Rust)))
+            Ok(ParseOutcome::Ready(opts)) if opts.slug == Some("37-rate-limit") && opts.compile.language.is_none()
         ));
     }
 

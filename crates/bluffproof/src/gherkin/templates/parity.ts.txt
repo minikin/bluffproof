@@ -1,0 +1,158 @@
+// BEGIN GENERATED PARITY HARNESS
+import { appendFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+@imports@
+
+type Json = boolean | number | string | Json[] | { [key: string]: Json };
+type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+
+const SLUG = '@slug@';
+const SCHEMA: Shape = @schema@;
+const SCENARIOS: [Json, Json][] = @scenarios@;
+const INVALID_INPUTS: string[] = @invalid@;
+const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;
+const TIMEOUT_MS = 5000;
+
+@generator@
+function validate(value: Json): void {
+  if (typeof value === 'number') assert(Number.isSafeInteger(value) && value >= 0);
+  else if (typeof value === 'object') {
+    assert(value !== null);
+    for (const field of Object.values(value)) validate(field);
+  }
+}
+
+async function withDeadline<T>(operation: Promise<T>, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+class Oracle {
+  private readonly child;
+  private readonly reader;
+  private readonly replies;
+  private readonly exit;
+
+  constructor(binary: string) {
+    const child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+    this.child = child;
+    this.reader = createInterface({ input: child.stdout });
+    this.replies = this.reader[Symbol.asyncIterator]();
+    this.exit = new Promise<number | null>((resolve) => {
+      child.once('error', () => resolve(null));
+      child.once('close', (code) => resolve(code));
+    });
+    // The write callback reports EPIPE for a request whose oracle has exited.
+    child.stdin.on('error', () => {});
+  }
+
+  async query(input: string): Promise<Json> {
+    const write = new Promise<void>((resolve, reject) => {
+      this.child.stdin.write(`{"spec":"${SLUG}","input":${input}}\n`, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    const [result] = await withDeadline(
+      Promise.all([this.replies.next(), write]),
+      `oracle timed out for ${input}`,
+    );
+    assert(!result.done, `missing oracle reply for ${input}`);
+    const reply = JSON.parse(result.value) as Json;
+    validate(reply);
+    return reply;
+  }
+
+  async finish(): Promise<void> {
+    this.child.stdin.end();
+    const [eof, code] = await withDeadline(
+      Promise.all([this.replies.next(), this.exit]),
+      'oracle did not exit within 5 seconds of closing stdin',
+    );
+    assert(eof.done, 'unexpected oracle output after closing stdin');
+    assert.equal(code, 0, 'oracle exited unsuccessfully');
+  }
+
+  async abort(): Promise<void> {
+    this.child.stdin.destroy();
+    this.reader.close();
+    if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill('SIGKILL');
+    await withDeadline(this.exit, 'oracle did not terminate after cleanup').catch(() => {});
+  }
+}
+// END GENERATED PARITY HARNESS
+
+function evaluate(input: Json): Json {
+  // Replace the initial scenario model with a call to the production implementation.
+  const found = SCENARIOS.find(([candidate]) => JSON.stringify(candidate) === JSON.stringify(input));
+  return (found ?? SCENARIOS[SCENARIOS.length - 1]!)[1];
+}
+
+// BEGIN GENERATED PARITY TESTS
+function assertParity(input: string, actual: Json, expected: Json): void {
+  assert.deepEqual(actual, expected, [
+    `counterexample input: ${input}`,
+    `expected: ${JSON.stringify(expected)}`,
+    `actual: ${JSON.stringify(actual)}`,
+  ].join('\n'));
+}
+
+function canonicalize(value: Json): Json {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.keys(value).sort().map(key => [key, canonicalize(value[key]!)]),
+  );
+}
+
+test('matches Lean oracle', async () => {
+  const binary = process.env.BLUFFPROOF_ORACLE_BIN;
+  if (!binary) return;
+  const oracle = new Oracle(binary);
+  const report = process.env.BLUFFPROOF_PARITY_REPORT;
+  function recordComparison(raw: string, actual: Json): void {
+    if (report) {
+      const row = canonicalize({ spec: SLUG, input: JSON.parse(raw) as Json, actual });
+      appendFileSync(report, JSON.stringify(row) + '\n');
+    }
+  }
+  async function compare(input: Json): Promise<void> {
+    const raw = JSON.stringify(input);
+    const actual = evaluate(input);
+    assertParity(raw, actual, await oracle.query(raw));
+    recordComparison(raw, actual);
+  }
+  try {
+    for (const [input, expected] of SCENARIOS) {
+      const raw = JSON.stringify(input);
+      assertParity(raw, await oracle.query(raw), expected);
+      const actual = evaluate(input);
+      assertParity(raw, actual, expected);
+      recordComparison(raw, actual);
+    }
+@random_test@
+    for (const input of INVALID_INPUTS) {
+      const result = await oracle.query(input);
+      if (typeof result !== 'object' || !('error' in result) ||
+          typeof result.error !== 'string' || Object.keys(result).length !== 1) {
+        assertParity(input, result, { error: '<wire rejection>' });
+      }
+    }
+    await oracle.finish();
+  } catch (error) {
+    await oracle.abort();
+    throw error;
+  }
+});
+// END GENERATED PARITY TESTS

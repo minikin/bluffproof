@@ -4,16 +4,68 @@
 test runner for the parity suites. In CI, the [GitHub Action](guides/github-action.md)
 installs both the CLI and Lean.
 
+With the CLI installed as [the next section](#the-cli) describes, three commands from your
+project root take a TypeScript project from nothing to a checked setup:
+
+```bash
+bluffproof init 01-clamp --bdd --lang ts    # a feature, its Lean module, agent files
+bluffproof toolchain --local                # elan and the pinned Lean, into .elan/
+bluffproof doctor                           # Lean, Lake, config, oracle and suites
+```
+
+Use `--lang python` or `--lang rust` for those projects. [Getting started](getting-started.md)
+continues from here.
+
 ## The CLI
 
-**Pre-built binary.** With `cargo-binstall`:
+### Before the first release
+
+The first release, `v0.1.0`, is not published yet. Until it is, crates.io has no
+`bluffproof` package, `cargo binstall` and the archives below have nothing to download, and
+the `minikin/bluffproof@v1` Action tag does not exist.
+
+The `main` branch on GitHub does not carry `bluffproof compile`, `bluffproof agents`,
+`bluffproof hook` or `bluffproof init --bdd` yet. A CLI built from `main` does not know
+them, and the hook wrapper skips it. Until they are merged, build the
+CLI from a local checkout of the branch that has them, with Rust 1.88 or later:
+
+```bash
+git clone https://github.com/minikin/bluffproof
+cd bluffproof
+git checkout <branch-or-commit>    # a revision with `bluffproof compile`
+cargo install --locked --path crates/bluffproof
+bluffproof compile --help          # errors on a CLI built from main
+```
+
+Inside a checkout, `just install-cli` or `mise run install-cli` runs the same
+`cargo install`. Once that revision is on GitHub, and until `v0.1.0` is tagged, Cargo can
+build it without a checkout. Pin the commit, so that every machine and CI run gets the same
+CLI:
+
+```bash
+cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit> bluffproof
+```
+
+In CI, pin the Action to the same `<commit>` and pass the CLI built in an earlier step
+through its `binary` input, as the [README](../README.md#github-action) shows.
+
+### After the first release
+
+**Pre-built binary.** `cargo-binstall` downloads the release archive for your platform:
 
 ```bash
 cargo binstall bluffproof
 ```
 
-Or download an archive directly, which needs no Rust toolchain. Each `v*` release carries archives for four Unix
-targets and a `SHA256SUMS` file.
+**From source**, with Rust 1.88 or later:
+
+```bash
+cargo install --locked bluffproof
+cargo install --locked --git https://github.com/minikin/bluffproof --tag v0.1.0 bluffproof
+```
+
+**Release archive**, which needs no Rust toolchain. Each `v*` release carries archives for
+four Unix targets and a `SHA256SUMS` file.
 
 | Target | Archive |
 |---|---|
@@ -25,17 +77,19 @@ targets and a `SHA256SUMS` file.
 On Windows, run Bluffproof inside WSL2 using the Linux target. Native Windows shells are
 not supported.
 
-Download one, check it, and unpack the `bluffproof` binary onto your `PATH`. For Linux
-x86_64 and release `v0.1.0`:
+For Linux x86_64 and release `v0.1.0`, this downloads the archive and `SHA256SUMS`, checks
+the archive against its line in `SHA256SUMS` and unpacks the `bluffproof` binary. Each
+command runs only after the previous one succeeded, so a failed download stops the chain
+before stale files from an earlier attempt can be checked:
 
 ```bash
 tag=v0.1.0
 target=x86_64-unknown-linux-gnu
 archive="bluffproof-$tag-$target.tar.gz"
 base="https://github.com/minikin/bluffproof/releases/download/$tag"
-curl --proto '=https' --tlsv1.2 -LsSfO "$base/$archive"
-curl --proto '=https' --tlsv1.2 -LsSfO "$base/SHA256SUMS"
-hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
+curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
+  && curl --proto '=https' --tlsv1.2 -fsSLO "$base/SHA256SUMS" \
+  && hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
   && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c - \
   && mkdir -p ~/.local/bin \
   && tar xzf "$archive" -C ~/.local/bin bluffproof
@@ -43,17 +97,6 @@ hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } len
 
 On macOS, replace `sha256sum -c -` with `shasum -a 256 -c -`, and make sure `~/.local/bin`
 is on `PATH`.
-
-**From source** (Rust 1.88 or later):
-
-```bash
-cargo install --locked bluffproof
-cargo install --locked --git https://github.com/minikin/bluffproof --tag v0.1.0 bluffproof
-```
-
-Drop `--tag` to build the latest commit on `main`. From a checkout of this repository,
-`just install-cli` or `mise run install-cli` runs
-`cargo install --locked --path crates/bluffproof`.
 
 Check the install:
 
@@ -81,8 +124,26 @@ The command is idempotent. A second run prints
 
 ## Test runners
 
-`verify` runs your tests with the tools you already use. Install them as you normally
-would.
+`verify` runs your tests with the tools you already use. Without a `.bluffproof.toml`, it
+picks one suite per manifest at the project root.
+
+| Manifest | Command | Used when |
+|---|---|---|
+| `Cargo.toml` | `cargo test --locked --workspace` | Always |
+| `package.json` | `./node_modules/.bin/vitest run` | vitest is installed in `node_modules/.bin` or declared in `package.json`, or the fallback below does not apply |
+| `package.json` | `node --test tests/<name>.oracle.test.ts` for every generated TypeScript test | vitest is neither installed nor declared, and at least one `tests/*.oracle.test.ts` file exists |
+| `pyproject.toml` | `pytest`, from `.venv/bin` or `PATH` | `.venv/bin/pytest` exists, or the fallback below does not apply |
+| `pyproject.toml` | `python3 -m unittest discover -s tests -p test_*_oracle.py` | `.venv/bin/pytest` is absent, `specs/` holds a `.feature` file, and at least one `tests/*_oracle.py` file exists |
+
+When vitest is declared in `package.json` but `npm ci` has not run, `verify` and `doctor`
+report `./node_modules/.bin/vitest` as missing and tell you to run `npm ci`. The fallbacks let
+the parity tests that `bluffproof compile` generates run without extra packages. A
+TypeScript test under `node --test` needs a Node.js release that strips TypeScript types by
+default. The generated Rust test needs only `cargo`. When `proptest`, `fast-check`,
+`hypothesis` or vitest becomes a dependency, the next `bluffproof compile` switches the
+generated test to it.
+
+Hand-written property tests use the usual runners. Install them as you normally would.
 
 | Suite | Needs | Guide |
 |---|---|---|
@@ -96,6 +157,26 @@ A virtual environment in `.venv/` works without activation.
 uv venv .venv
 uv pip install --python .venv/bin/python pytest hypothesis
 ```
+
+## Coding agent hooks
+
+`bluffproof init` and `bluffproof compile` install rules, a skill and lifecycle hooks for
+Claude Code, Codex and Antigravity, unless you pass `--no-agents`. To install or refresh
+them on their own, and to check them in CI:
+
+```bash
+bluffproof agents
+bluffproof agents --check
+```
+
+The hooks call `.agents/hooks/bluffproof-hook.sh`, which runs `$BLUFFPROOF_BIN`, else
+`bluffproof` from `PATH`. It probes each with `hook --help` and falls through past a
+missing binary or a release without the `hook` subcommand. It never runs a build from your
+project's `target/` directory. Only inside Bluffproof's own Cargo workspace, which has
+`crates/bluffproof/Cargo.toml`, does it try `target/release/bluffproof` and then
+`target/debug/bluffproof` between those two. Without a usable binary the hooks allow
+everything, so install the CLI on every machine where an agent works on the project.
+[Coding agents](guides/agents.md#how-a-hook-runs) covers the lookup and what the hooks do.
 
 ## Check the setup
 
