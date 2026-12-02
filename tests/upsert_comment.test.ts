@@ -1,5 +1,10 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  normalizeCommentMode,
   upsertBluffproofComment,
   upsertLeanSpecComment,
 } from "../actions/bluffproof/upsert-comment.mjs";
@@ -25,7 +30,7 @@ function makeGithub(pages: Array<{ data: MockComment[] }>) {
       issues: {
         listComments: vi.fn(),
         createComment: vi.fn(async (_params: { body?: string }) => ({ data: { id: 99 } })),
-        updateComment: vi.fn(async () => ({ data: { id: 42 } })),
+        updateComment: vi.fn(async (_params: { body?: string }) => ({ data: { id: 42 } })),
       },
     },
   };
@@ -371,6 +376,250 @@ describe("upsertBluffproofComment", () => {
     });
     expect(skipped).toStrictEqual({ action: "skipped" });
     expect(warning).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips creating a new comment on clean pass under mode=on-failure", async () => {
+    for (const status of ["passed", "success", "PASSED"]) {
+      const github = makeGithub([
+        { data: [{ id: 1, user: { type: "User", login: "alice" }, body: "looks good" }] },
+      ]);
+      const info = vi.fn();
+      const res = await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        defaultToken: true,
+        marker: "<!-- bluffproof-report -->",
+        mode: "on-failure",
+        status,
+        body: "<!-- bluffproof-report -->\n### ✅ Passed",
+        core: { info, warning: vi.fn() },
+      });
+      expect(res).toStrictEqual({ action: "skipped" });
+      expect(github.rest.issues.createComment).not.toHaveBeenCalled();
+      expect(github.rest.issues.updateComment).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("updates an existing bot failure comment (including legacy marker) or returns unchanged on pass under mode=on-failure", async () => {
+    for (const oldMarker of ["<!-- bluffproof-report -->", "<!-- lean-spec-report -->"]) {
+      const github = makeGithub([
+        {
+          data: [
+            {
+              id: 55,
+              user: { type: "Bot", login: "github-actions[bot]" },
+              body: `${oldMarker}\n### ❌ Failed`,
+            },
+          ],
+        },
+      ]);
+      const res = await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        defaultToken: true,
+        marker: "<!-- bluffproof-report -->",
+        mode: "on-failure",
+        status: "passed",
+        body: "<!-- bluffproof-report -->\n### ✅ Passed",
+      });
+      expect(res).toStrictEqual({ action: "updated", commentId: 55 });
+      expect(github.rest.issues.updateComment).toHaveBeenCalledTimes(1);
+    }
+
+    const unchangedGithub = makeGithub([
+      {
+        data: [
+          {
+            id: 56,
+            user: { type: "Bot", login: "github-actions[bot]" },
+            body: "<!-- bluffproof-report -->\n### ✅ Passed",
+          },
+        ],
+      },
+    ]);
+    const unchanged = await upsertBluffproofComment({
+      github: unchangedGithub,
+      context: baseContext,
+      defaultToken: true,
+      marker: "<!-- bluffproof-report -->",
+      mode: "on-failure",
+      status: "passed",
+      body: "<!-- bluffproof-report -->\n### ✅ Passed",
+    });
+    expect(unchanged).toStrictEqual({ action: "unchanged", commentId: 56 });
+    expect(unchangedGithub.rest.issues.updateComment).not.toHaveBeenCalled();
+  });
+
+  it("creates a failure comment on failed, unknown, or undefined status under mode=on-failure", async () => {
+    for (const status of ["failed", "skipped", undefined]) {
+      const github = makeGithub([{ data: [] }]);
+      const res = await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        defaultToken: true,
+        marker: "<!-- bluffproof-report -->",
+        mode: "on-failure",
+        status,
+        body: "<!-- bluffproof-report -->\n### ❌ Failed",
+      });
+      expect(res).toStrictEqual({ action: "created", commentId: 99 });
+      expect(github.rest.issues.createComment).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("posts fallback failure notice and overwrites stale passed comment when verify is skipped without report", async () => {
+    const github = makeGithub([
+      {
+        data: [
+          {
+            id: 77,
+            user: { type: "Bot", login: "github-actions[bot]" },
+            body: "<!-- bluffproof-report -->\n### ✅ Bluffproof verified",
+          },
+        ],
+      },
+    ]);
+    const res = await upsertBluffproofComment({
+      github,
+      context: baseContext,
+      defaultToken: true,
+      marker: "<!-- bluffproof-report -->",
+      mode: "on-failure",
+      status: "failed",
+      bodyPath: "",
+      runUrl: "https://github.com/minikin/bluffproof/actions/runs/12345",
+    });
+    expect(res).toStrictEqual({ action: "updated", commentId: 77 });
+    const updateCall = github.rest.issues.updateComment.mock.calls[0]?.[0];
+    expect(updateCall?.body).toContain("Verification failed before generating a report");
+    expect(updateCall?.body).toContain("https://github.com/minikin/bluffproof/actions/runs/12345");
+  });
+
+  it("skips cancelled verification runs without modifying existing comments or calling GitHub APIs", async () => {
+    for (const cancelledStatus of ["cancelled", "canceled", " CANCELLED "]) {
+      const github = makeGithub([
+        {
+          data: [
+            {
+              id: 77,
+              user: { type: "Bot", login: "github-actions[bot]" },
+              body: "<!-- bluffproof-report -->\n### ✅ Bluffproof verified",
+            },
+          ],
+        },
+      ]);
+      const info = vi.fn();
+      const res = await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        defaultToken: true,
+        marker: "<!-- bluffproof-report -->",
+        mode: "on-failure",
+        status: cancelledStatus,
+        bodyPath: "",
+        runUrl: "https://github.com/minikin/bluffproof/actions/runs/12345",
+        core: { info, warning: vi.fn() },
+      });
+      expect(res).toStrictEqual({ action: "skipped" });
+      expect(github.paginate.iterator).not.toHaveBeenCalled();
+      expect(github.rest.issues.createComment).not.toHaveBeenCalled();
+      expect(github.rest.issues.updateComment).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("handles never, false, true, always, empty JS mode, skips never before marker check, and rejects invalid modes", async () => {
+    expect(normalizeCommentMode("")).toBe("always");
+    expect(normalizeCommentMode(undefined)).toBe("always");
+
+    for (const disabled of ["never", "false", " FALSE "]) {
+      const github = makeGithub([{ data: [] }]);
+      const res = await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        marker: "invalid-marker-ignored-when-never",
+        mode: disabled,
+        status: "failed",
+        body: "### ❌ Failed",
+      });
+      expect(res).toStrictEqual({ action: "skipped" });
+      expect(github.paginate.iterator).not.toHaveBeenCalled();
+    }
+
+    for (const enabled of ["true", "always", " ALWAYS ", ""]) {
+      const github = makeGithub([{ data: [] }]);
+      const res = await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        marker: "<!-- bluffproof-report -->",
+        mode: enabled,
+        status: "passed",
+        body: "<!-- bluffproof-report -->\n### ✅ Passed",
+      });
+      expect(res).toStrictEqual({ action: "created", commentId: 99 });
+      expect(github.rest.issues.createComment).toHaveBeenCalledTimes(1);
+    }
+
+    const badGithub = makeGithub([{ data: [] }]);
+    await expect(
+      upsertBluffproofComment({
+        github: badGithub,
+        context: baseContext,
+        marker: "<!-- bluffproof-report -->",
+        mode: "sometimes",
+        status: "passed",
+        body: "<!-- bluffproof-report -->\n### ✅ Passed",
+      }),
+    ).rejects.toThrow('Invalid comment mode "sometimes"');
+    expect(badGithub.paginate.iterator).not.toHaveBeenCalled();
+    expect(badGithub.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it("normalizes action.yml inputs via Validate inputs Bash step across empty, whitespace, and invalid modes", () => {
+    const actionYaml = fs.readFileSync(path.resolve("action.yml"), "utf8");
+    const match = actionYaml.match(
+      /- name: Validate inputs[\s\S]*?run: \|\n([\s\S]*?)\n\s+- name: Read Lean toolchain/,
+    );
+    expect(match?.[1]).toBeDefined();
+    const script = match![1]
+      .split("\n")
+      .map((line) => line.replace(/^ {8}/, ""))
+      .join("\n");
+
+    const runValidate = (commentMode: string) => {
+      const outFile = path.join(
+        os.tmpdir(),
+        `bluffproof-action-test-${process.pid}-${Math.random()}.txt`,
+      );
+      try {
+        const res = spawnSync("/bin/bash", ["-eu", "-c", script], {
+          env: {
+            ...process.env,
+            REQUIRE_SUITES: "true",
+            PROOF_ONLY: "false",
+            COMMENT_MODE: commentMode,
+            GITHUB_OUTPUT: outFile,
+          },
+          encoding: "utf8",
+        });
+        const output = fs.existsSync(outFile) ? fs.readFileSync(outFile, "utf8") : "";
+        return { status: res.status, stdout: res.stdout, output };
+      } finally {
+        fs.rmSync(outFile, { force: true });
+      }
+    };
+
+    expect(runValidate("")).toMatchObject({ status: 0, output: "comment-mode=on-failure\n" });
+    expect(runValidate("on-failure")).toMatchObject({
+      status: 0,
+      output: "comment-mode=on-failure\n",
+    });
+    expect(runValidate("\n FALSE \n")).toMatchObject({ status: 0, output: "comment-mode=never\n" });
+    expect(runValidate("  Always ")).toMatchObject({ status: 0, output: "comment-mode=always\n" });
+    const invalid = runValidate("sometimes");
+    expect(invalid.status).toBe(2);
+    expect(invalid.stdout).toContain("::error::comment must be on-failure, always, never, true, or false");
   });
 
   it("preserves upsertLeanSpecComment as a compatibility alias", () => {

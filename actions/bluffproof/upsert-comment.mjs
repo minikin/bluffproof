@@ -34,6 +34,32 @@ function normalizeCommentMarker(marker) {
 }
 
 /**
+ * @param {string | undefined | null} mode
+ * @returns {"on-failure" | "always" | "never"}
+ */
+export function normalizeCommentMode(mode) {
+  if (mode === undefined || mode === null) {
+    return "always";
+  }
+  const normalized = String(mode).trim().toLowerCase();
+  if (!normalized) {
+    return "always";
+  }
+  if (normalized === "always" || normalized === "true") {
+    return "always";
+  }
+  if (normalized === "on-failure") {
+    return "on-failure";
+  }
+  if (normalized === "never" || normalized === "false") {
+    return "never";
+  }
+  throw new Error(
+    `Invalid comment mode "${mode}": expected on-failure, always, never, true, or false`,
+  );
+}
+
+/**
  * @param {{
  *   github: {
  *     paginate: { iterator: (fn: unknown, params: Record<string, unknown>) => AsyncIterable<{ data: Array<{ id: number; body?: string; user?: { type?: string; login?: string }; performed_via_github_app?: { slug?: string } | null }> }> };
@@ -54,8 +80,11 @@ function normalizeCommentMarker(marker) {
  *   };
  *   defaultToken?: boolean;
  *   marker: string;
+ *   mode?: string;
+ *   status?: string;
  *   bodyPath?: string;
  *   body?: string;
+ *   runUrl?: string;
  *   core?: { info?: (msg: string) => void; warning?: (msg: string) => void };
  * }} params
  * @returns {Promise<{ action: "created" | "updated" | "unchanged" | "skipped"; commentId?: number }>}
@@ -65,11 +94,25 @@ export async function upsertBluffproofComment({
   context,
   defaultToken = false,
   marker,
+  mode,
+  status,
   bodyPath,
   body,
+  runUrl,
   core,
 }) {
+  const normalizedMode = normalizeCommentMode(mode);
+  if (normalizedMode === "never") {
+    core?.info?.("PR comments disabled (comment: never); skipping PR comment upsert.");
+    return { action: "skipped" };
+  }
   const normalizedMarker = normalizeCommentMarker(marker);
+  const statusStr = status === undefined || status === null ? "" : String(status).trim();
+  if (/^cancell?ed$/i.test(statusStr)) {
+    core?.info?.("Verification was cancelled; skipping PR comment upsert.");
+    return { action: "skipped" };
+  }
+  const passed = /^(passed|success)$/i.test(statusStr);
   const pullNumber =
     context?.payload?.pull_request?.number ?? context?.issue?.number;
   if (!pullNumber) {
@@ -77,11 +120,19 @@ export async function upsertBluffproofComment({
     return { action: "skipped" };
   }
 
-  const report =
+  let report =
     body ?? (bodyPath && fs.existsSync(bodyPath) ? fs.readFileSync(bodyPath, "utf8") : "");
   if (!report.trim()) {
-    core?.warning?.("Bluffproof report is missing or empty. Skipping the PR comment.");
-    return { action: "skipped" };
+    if (statusStr && !passed) {
+      const cleanUrl = String(runUrl ?? "").trim();
+      const runNotice = /^https?:\/\//.test(cleanUrl)
+        ? ` Check the [CI run](${cleanUrl}) for logs.`
+        : "";
+      report = `### ❌ Bluffproof verification failed\n\nVerification failed before generating a report.${runNotice}\n`;
+    } else {
+      core?.warning?.("Bluffproof report is missing or empty. Skipping the PR comment.");
+      return { action: "skipped" };
+    }
   }
   let commentBody = report.split(/\r?\n/, 1)[0].trim() === normalizedMarker
     ? report
@@ -166,6 +217,13 @@ export async function upsertBluffproofComment({
         body: commentBody,
       });
       return { action: "updated", commentId: target.id };
+    }
+
+    if (normalizedMode === "on-failure" && passed) {
+      core?.info?.(
+        "Verification passed with no prior Bluffproof PR comment; skipping comment creation.",
+      );
+      return { action: "skipped" };
     }
 
     const created = await github.rest.issues.createComment({
