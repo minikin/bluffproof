@@ -1,17 +1,55 @@
 pub(crate) mod compiler;
 pub(crate) mod harness;
+mod markdown;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde_json::{Map, Value};
 
 use crate::verify::{is_valid_slug, strip_numeric_prefix, to_pascal_case};
+use markdown::{Fence, FenceOrigin, MdItem};
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 type Fields = BTreeMap<String, KnownWireType>;
 type InferredFields = BTreeMap<String, WireType>;
 type Bindings = Map<String, Value>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    Classic,
+    Markdown,
+}
+
+pub(crate) fn feature_stem(path: &Path) -> Option<(&str, Dialect)> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, dialect) = if let Some(stem) = name.strip_suffix(".feature.md") {
+        (stem, Dialect::Markdown)
+    } else {
+        (name.strip_suffix(".feature")?, Dialect::Classic)
+    };
+    (!stem.is_empty()).then_some((stem, dialect))
+}
+
+pub(crate) fn dialect_and_stem(path: &Path) -> (Option<&str>, Dialect) {
+    if let Some((stem, dialect)) = feature_stem(path) {
+        return (Some(stem), dialect);
+    }
+    if let Some(stem) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".feature.markdown"))
+        .filter(|stem| !stem.is_empty())
+    {
+        return (Some(stem), Dialect::Markdown);
+    }
+    let dialect = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("md" | "markdown") => Dialect::Markdown,
+        _ => Dialect::Classic,
+    };
+    (path.file_stem().and_then(|stem| stem.to_str()), dialect)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WireType {
@@ -82,12 +120,28 @@ enum Attachment<'a> {
     Json(Vec<Line<'a>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableBoundary {
+    BlankLine,
+    ThematicBreak,
+}
+
+impl TableBoundary {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::BlankLine => "unexpected table row after blank line",
+            Self::ThematicBreak => "unexpected table row after thematic break",
+        }
+    }
+}
+
 struct Case<'a> {
     title: &'a str,
     line: usize,
     outline: bool,
     steps: Vec<Step<'a>>,
     examples: Vec<Vec<Row<'a>>>,
+    examples_closed: Option<TableBoundary>,
 }
 
 #[derive(Default)]
@@ -98,6 +152,7 @@ struct Feature<'a> {
     rules: Vec<String>,
     background: Vec<Step<'a>>,
     rule_background: Vec<Step<'a>>,
+    rule_background_line: Option<usize>,
     scenarios: Vec<Scenario>,
     rule_has_case: bool,
 }
@@ -108,7 +163,7 @@ enum Block<'a> {
     Scenario(Case<'a>),
 }
 
-fn error(line: usize, message: impl std::fmt::Display) -> String {
+pub(super) fn error(line: usize, message: impl std::fmt::Display) -> String {
     format!("line {line}: {message}")
 }
 
@@ -243,32 +298,104 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn parse_feature(slug_hint: Option<&str>, source: &str) -> Result<FeatureSpec, String> {
-    let mut feature = Feature::default();
-    let mut block = Block::Description;
-    let mut lines = source.lines().enumerate().map(|(i, s)| (i + 1, s.trim()));
-    while let Some((line, text)) = lines.next() {
-        if text.is_empty() || text.starts_with('#') {
-            continue;
-        }
-        if feature.title.is_none() {
-            if let Some(name) = text.strip_prefix("Feature:") {
-                feature.title = Some((line, title(line, name)?));
-            } else if text.starts_with('@') {
-                tag(&mut feature, (line, text))?;
-            } else {
-                return Err(error(line, "expected Feature:"));
-            }
-            continue;
-        }
-        if let Some(next) = start_block(&mut feature, &mut block, (line, text))? {
-            block = next;
-            continue;
-        }
-        parse_block_line(&mut block, (line, text), &mut lines)?;
+pub(crate) fn draft_slug(
+    slug_hint: Option<&str>,
+    source: &str,
+    dialect: Dialect,
+) -> Option<String> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if dialect == Dialect::Markdown {
+        return draft_markdown_slug(slug_hint, source);
     }
-    finish_block(&mut feature, block)?;
-    let (line, name) = feature.title.ok_or_else(|| error(1, "expected Feature:"))?;
+    let mut feature = Feature::default();
+    for raw in source.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("Feature:") {
+            return feature
+                .slug
+                .map(str::to_owned)
+                .or_else(|| slug_hint.map(str::to_owned));
+        }
+        if !trimmed.starts_with('@') || tag(&mut feature, (1, trimmed)).is_err() {
+            return slug_hint.map(str::to_owned);
+        }
+    }
+    feature
+        .slug
+        .map(str::to_owned)
+        .or_else(|| slug_hint.map(str::to_owned))
+}
+
+fn draft_markdown_slug(slug_hint: Option<&str>, source: &str) -> Option<String> {
+    let mut slug: Option<String> = None;
+    let mut seen_enums: BTreeSet<String> = BTreeSet::new();
+    for item in markdown::Scanner::new(source) {
+        match item {
+            Ok(MdItem::Blank) => {}
+            Ok(MdItem::Line {
+                top_block: true,
+                text,
+                ..
+            }) => {
+                if text.is_empty() {
+                    continue;
+                }
+                if atx_heading(&text).is_some_and(|heading| heading.starts_with("Feature:")) {
+                    return slug.or_else(|| slug_hint.map(str::to_owned));
+                }
+                let mut line_feature = Feature::default();
+                if !markdown_tag_line(&text)
+                    || parse_markdown_tags(&mut line_feature, (1, &text)).is_err()
+                {
+                    return slug_hint.map(str::to_owned);
+                }
+                for field in line_feature.enums.keys() {
+                    if !seen_enums.insert((*field).to_owned()) {
+                        return slug_hint.map(str::to_owned);
+                    }
+                }
+                if let Some(found) = line_feature.slug {
+                    if slug.is_some() {
+                        return slug_hint.map(str::to_owned);
+                    }
+                    slug = Some(found.to_owned());
+                }
+            }
+            _ => return slug_hint.map(str::to_owned),
+        }
+    }
+    slug.or_else(|| slug_hint.map(str::to_owned))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_feature(slug_hint: Option<&str>, source: &str) -> Result<FeatureSpec, String> {
+    parse_feature_with_dialect(slug_hint, source, Dialect::Classic)
+}
+
+pub(crate) fn parse_feature_with_dialect(
+    slug_hint: Option<&str>,
+    source: &str,
+    dialect: Dialect,
+) -> Result<FeatureSpec, String> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    match dialect {
+        Dialect::Classic => parse_classic_lines(slug_hint, source),
+        Dialect::Markdown => {
+            let (items, scanner_err) = markdown::scan_markdown_prefix(source);
+            parse_markdown_items(slug_hint, &items, scanner_err)
+        }
+    }
+}
+
+fn finish_feature(
+    feature: Feature<'_>,
+    slug_hint: Option<&str>,
+    expected_feature: &str,
+) -> Result<FeatureSpec, String> {
+    let (line, name) = feature.title.ok_or_else(|| error(1, expected_feature))?;
     let slug = feature.slug.map_or_else(
         || slug_hint.map_or_else(|| slugify(name, '-'), str::to_owned),
         str::to_owned,
@@ -298,6 +425,475 @@ pub(crate) fn parse_feature(slug_hint: Option<&str>, source: &str) -> Result<Fea
     })
 }
 
+fn close_tables_on_blank_line(
+    block: &mut Block<'_>,
+    attachment_closed: &mut Option<TableBoundary>,
+) {
+    let steps = match block {
+        Block::Description => return,
+        Block::Background(_, steps) => steps.as_slice(),
+        Block::Scenario(case) => {
+            if case.examples.last().is_some_and(|rows| rows.len() >= 2)
+                && case.examples_closed.is_none()
+            {
+                case.examples_closed = Some(TableBoundary::BlankLine);
+            }
+            if !case.examples.is_empty() {
+                return;
+            }
+            case.steps.as_slice()
+        }
+    };
+    if steps
+        .last()
+        .is_some_and(|step| matches!(&step.attachment, Attachment::Table(rows) if !rows.is_empty()))
+        && attachment_closed.is_none()
+    {
+        *attachment_closed = Some(TableBoundary::BlankLine);
+    }
+}
+
+fn parse_classic_lines(slug_hint: Option<&str>, source: &str) -> Result<FeatureSpec, String> {
+    let mut feature = Feature::default();
+    let mut block = Block::Description;
+    let mut attachment_closed = None;
+    let mut lines = source.lines().enumerate().map(|(i, s)| (i + 1, s));
+    while let Some((line, raw)) = lines.next() {
+        let text = raw.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if feature.title.is_none() {
+            if let Some(name) = text.strip_prefix("Feature:") {
+                feature.title = Some((line, title(line, name)?));
+            } else if text.starts_with('@') {
+                tag(&mut feature, (line, text))?;
+            } else {
+                return Err(error(line, "expected Feature:"));
+            }
+            continue;
+        }
+        if let Some(next) = start_block(&mut feature, &mut block, (line, text), Dialect::Classic)? {
+            block = next;
+            attachment_closed = None;
+            continue;
+        }
+        parse_block_line(&mut block, (line, text), &mut attachment_closed, &mut lines)?;
+    }
+    finish_block(&mut feature, block, Dialect::Classic)?;
+    check_unused_rule_background(&feature)?;
+    finish_feature(feature, slug_hint, "expected Feature:")
+}
+
+fn parse_markdown_items<'a>(
+    slug_hint: Option<&str>,
+    items: &'a [MdItem],
+    scanner_err: Option<String>,
+) -> Result<FeatureSpec, String> {
+    let mut feature = Feature::default();
+    let mut block = Block::Description;
+    let mut attachment_closed = None;
+    let mut empty = std::iter::empty::<Line<'a>>();
+    for item in items {
+        match item {
+            MdItem::Blank => close_tables_on_blank_line(&mut block, &mut attachment_closed),
+            MdItem::Indented { line, text } => {
+                parse_markdown_indented(&feature, &block, (*line, text))?;
+            }
+            MdItem::Fence {
+                line,
+                info,
+                body,
+                origin,
+            } => {
+                parse_markdown_fence(
+                    &feature,
+                    &mut block,
+                    attachment_closed,
+                    MdFence {
+                        line: *line,
+                        info: info.as_str(),
+                        origin: *origin,
+                        body,
+                    },
+                )?;
+            }
+            MdItem::Line {
+                line,
+                top_block,
+                bullet,
+                text,
+            } => {
+                if let Some(clause) = parse_markdown_line(
+                    &mut feature,
+                    &mut block,
+                    &mut attachment_closed,
+                    MdLine {
+                        line: *line,
+                        top_block: *top_block,
+                        bullet: bullet.as_deref(),
+                        text: text.as_str(),
+                    },
+                )? {
+                    if feature.title.is_none() {
+                        let Some(name) = clause.strip_prefix("Feature:") else {
+                            return Err(error(*line, "expected # Feature:"));
+                        };
+                        feature.title = Some((*line, title(*line, name)?));
+                    } else if let Some(next) =
+                        start_block(&mut feature, &mut block, (*line, clause), Dialect::Markdown)?
+                    {
+                        block = next;
+                        attachment_closed = None;
+                    } else {
+                        parse_block_line(
+                            &mut block,
+                            (*line, clause),
+                            &mut attachment_closed,
+                            &mut empty,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err) = scanner_err {
+        return Err(err);
+    }
+    finish_block(&mut feature, block, Dialect::Markdown)?;
+    check_unused_rule_background(&feature)?;
+    finish_feature(feature, slug_hint, "expected # Feature:")
+}
+
+fn parse_markdown_indented(
+    feature: &Feature<'_>,
+    block: &Block<'_>,
+    (line, text): Line<'_>,
+) -> Result<(), String> {
+    if feature.title.is_some() && matches!(block, Block::Description) {
+        return Ok(());
+    }
+    if section_heading(text) || step_keyword(text).is_some_and(|(keyword, _)| keyword != "*") {
+        return Err(error(line, MARKDOWN_SYNTAX));
+    }
+    if feature.title.is_none() {
+        return Err(error(line, "expected # Feature:"));
+    }
+    match block {
+        Block::Scenario(case) if !case.examples.is_empty() => {
+            Err(error(line, "expected a pipe-delimited table row"))
+        }
+        _ => Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MdFence<'a> {
+    line: usize,
+    info: &'a str,
+    origin: FenceOrigin,
+    body: &'a [(usize, String)],
+}
+
+#[derive(Clone, Copy)]
+struct MdLine<'a> {
+    line: usize,
+    top_block: bool,
+    bullet: Option<&'a str>,
+    text: &'a str,
+}
+
+fn parse_markdown_fence<'a>(
+    feature: &Feature<'a>,
+    block: &mut Block<'a>,
+    attachment_closed: Option<TableBoundary>,
+    fence: MdFence<'a>,
+) -> Result<(), String> {
+    let MdFence {
+        line,
+        info,
+        origin,
+        body,
+    } = fence;
+    if feature.title.is_none() {
+        return Err(error(line, "expected # Feature:"));
+    }
+    if matches!(block, Block::Description) {
+        return Ok(());
+    }
+    if origin == FenceOrigin::Standalone && attachment_closed == Some(TableBoundary::ThematicBreak)
+    {
+        return Err(error(line, "unexpected attachment after thematic break"));
+    }
+    if matches!(block, Block::Scenario(case) if !case.examples.is_empty()) {
+        return Err(error(line, "expected a pipe-delimited table row"));
+    }
+    match origin {
+        FenceOrigin::Standalone => {}
+        FenceOrigin::Bullet => {
+            return Err(error(
+                line,
+                "expected Given, When, Then, And, or But after list marker",
+            ));
+        }
+        FenceOrigin::ListItem => return Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
+    }
+    let steps = match block {
+        Block::Description => return Ok(()),
+        Block::Background(_, steps) => steps,
+        Block::Scenario(case) if case.examples.is_empty() => &mut case.steps,
+        Block::Scenario(_) => return Err(error(line, "expected a pipe-delimited table row")),
+    };
+    let step = steps
+        .last_mut()
+        .ok_or_else(|| error(line, "code fence has no step"))?;
+    if !matches!(info, "" | "json") {
+        return Err(error(line, "expected a json code fence"));
+    }
+    if !matches!(step.attachment, Attachment::None) {
+        return Err(error(line, "step already has an attachment"));
+    }
+    if body.iter().all(|(_, text)| text.is_empty()) {
+        return Err(error(line, "empty JSON code fence"));
+    }
+    let lines = body.iter().map(|(n, s)| (*n, s.as_str())).collect();
+    step.attachment = Attachment::Json(lines);
+    Ok(())
+}
+
+fn parse_markdown_line<'a>(
+    feature: &mut Feature<'a>,
+    block: &mut Block<'a>,
+    attachment_closed: &mut Option<TableBoundary>,
+    line_item: MdLine<'a>,
+) -> Result<Option<&'a str>, String> {
+    let MdLine {
+        line,
+        top_block,
+        bullet,
+        text,
+    } = line_item;
+    if matches!(block, Block::Description) && feature.title.is_some() {
+        if top_block && is_misplaced_markdown_tag(text) {
+            return Err(error(line, "tags must appear before the Feature heading"));
+        }
+        if top_block && let Some(heading) = atx_heading(text) {
+            return markdown_heading_clause(block, true, (line, heading));
+        }
+        if section_heading(text) || step_keyword(text).is_some_and(|(keyword, _)| keyword != "*") {
+            return Err(error(line, MARKDOWN_SYNTAX));
+        }
+        if let Some(item) = bullet {
+            return markdown_list_clause(block, (line, item));
+        }
+        return Ok(None);
+    }
+    let tag_line = if feature.title.is_some() {
+        top_block && is_misplaced_markdown_tag(text)
+    } else {
+        top_block && markdown_tag_line(text)
+    };
+    if tag_line {
+        if feature.title.is_some() {
+            return Err(error(line, "tags must appear before the Feature heading"));
+        }
+        parse_markdown_tags(feature, (line, text))?;
+        return Ok(None);
+    }
+    if top_block && let Some(heading) = atx_heading(text) {
+        return markdown_heading_clause(block, feature.title.is_some(), (line, heading));
+    }
+    if section_heading(text) || step_keyword(text).is_some_and(|(keyword, _)| keyword != "*") {
+        return Err(error(line, MARKDOWN_SYNTAX));
+    }
+    if feature.title.is_none() {
+        return Err(error(line, "expected # Feature:"));
+    }
+    if let Some((fence, info)) = Fence::opening(text)
+        && fence.marker == b'`'
+        && info.contains('`')
+    {
+        return Err(error(
+            line,
+            "backticks are not allowed in a backtick fence info string",
+        ));
+    }
+    if top_block
+        && is_thematic_break(text)
+        && !matches!(block, Block::Scenario(case) if case.examples.last().is_some_and(|rows| rows.len() < 2))
+    {
+        *attachment_closed = Some(TableBoundary::ThematicBreak);
+        if let Block::Scenario(case) = block
+            && !case.examples.is_empty()
+        {
+            case.examples_closed = Some(TableBoundary::ThematicBreak);
+        }
+        return Ok(None);
+    }
+    if let Some(item) = bullet {
+        *attachment_closed = None;
+        return markdown_list_clause(block, (line, item));
+    }
+    if text.starts_with('|') {
+        return Ok(Some(text));
+    }
+    match block {
+        Block::Scenario(case) if !case.examples.is_empty() => {
+            Err(error(line, "expected a pipe-delimited table row"))
+        }
+        _ => Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
+    }
+}
+
+pub(super) fn is_thematic_break(text: &str) -> bool {
+    let mut chars = text.bytes().filter(|byte| !matches!(byte, b' ' | b'\t'));
+    let Some(marker) = chars.next() else {
+        return false;
+    };
+    matches!(marker, b'-' | b'*' | b'_')
+        && chars.clone().all(|byte| byte == marker)
+        && chars.count() >= 2
+}
+
+fn starts_with_tag_call(text: &str) -> bool {
+    let name = text.split_once('(').map(|(name, _)| name.trim_end());
+    matches!(name, Some("@slug" | "@enum")) || matches!(text.trim(), "@slug" | "@enum")
+}
+
+fn is_named_tag_prefix(text: &str) -> bool {
+    let name = text.split(['(', '`']).next().unwrap_or(text).trim_end();
+    matches!(name, "@slug" | "@enum")
+}
+
+fn markdown_tag_line(text: &str) -> bool {
+    if let Some(span) = text.strip_prefix('`') {
+        return span.trim_start().starts_with('@');
+    }
+    is_named_tag_prefix(text)
+}
+
+fn is_misplaced_markdown_tag(text: &str) -> bool {
+    if let Some(span) = text.strip_prefix('`') {
+        let Some((body, rest)) = span.split_once('`') else {
+            return false;
+        };
+        let body = body.trim();
+        return starts_with_tag_call(body) && (body.contains('(') || rest.trim().is_empty());
+    }
+    starts_with_tag_call(text)
+}
+
+fn parse_markdown_tags<'a>(
+    feature: &mut Feature<'a>,
+    (line, mut text): Line<'a>,
+) -> Result<(), String> {
+    if !text.starts_with('`') {
+        return tag(feature, (line, text));
+    }
+    while !text.is_empty() {
+        let (body, rest) = text
+            .strip_prefix('`')
+            .and_then(|text| text.split_once('`'))
+            .ok_or_else(|| error(line, "expected a backtick-wrapped tag"))?;
+        let body = body.trim();
+        if !body.starts_with('@') {
+            return Err(error(line, "expected a backtick-wrapped tag"));
+        }
+        tag(feature, (line, body))?;
+        text = rest.trim_start();
+    }
+    Ok(())
+}
+
+pub(super) fn atx_heading(text: &str) -> Option<&str> {
+    let length = text.bytes().take_while(|&byte| byte == b'#').count();
+    let body = &text[length..];
+    if !(1..=6).contains(&length) || !body.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let title = body.trim();
+    let before_hashes = title.trim_end_matches('#');
+    if before_hashes.is_empty() || before_hashes.ends_with(char::is_whitespace) {
+        Some(before_hashes.trim_end())
+    } else {
+        Some(title)
+    }
+}
+
+pub(super) fn section_heading(text: &str) -> bool {
+    matches!(
+        text.split_once(':').map(|(key, _)| key),
+        Some(
+            "Feature"
+                | "Rule"
+                | "Background"
+                | "Scenario"
+                | "Scenario Outline"
+                | "Scenario Template"
+                | "Examples"
+                | "Scenarios"
+        )
+    )
+}
+
+const MARKDOWN_SYNTAX: &str = "in .feature.md, prefix headings with '#' and steps with '-' or '*'";
+const EXPECTED_MARKDOWN_CLAUSE: &str = "expected a step, attachment, or section heading";
+
+fn markdown_heading_clause<'a>(
+    block: &Block<'a>,
+    has_feature: bool,
+    (line, heading): Line<'a>,
+) -> Result<Option<&'a str>, String> {
+    if section_heading(heading) {
+        if has_feature && heading.starts_with("Feature:") {
+            return Err(error(line, "duplicate Feature heading"));
+        }
+        if has_feature
+            && !matches!(block, Block::Scenario(_))
+            && (heading.starts_with("Examples:") || heading.starts_with("Scenarios:"))
+        {
+            return Err(error(line, "Examples require a Scenario Outline"));
+        }
+        return Ok(Some(heading));
+    }
+    if matches!(
+        heading.split_whitespace().next(),
+        Some("Feature" | "Rule" | "Background" | "Scenario" | "Examples" | "Scenarios")
+    ) {
+        return Err(error(line, "Gherkin section headings require a colon"));
+    }
+    if !has_feature {
+        return Err(error(line, "expected # Feature:"));
+    }
+    match block {
+        Block::Description => Ok(None),
+        _ => Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
+    }
+}
+
+fn markdown_list_clause<'a>(
+    block: &Block<'a>,
+    (line, item): Line<'a>,
+) -> Result<Option<&'a str>, String> {
+    let item = item.trim_start();
+    let step = step_keyword(item).filter(|(_, body)| !body.is_empty());
+    match block {
+        Block::Description if step.is_some_and(|(keyword, _)| keyword != "*") => Err(error(
+            line,
+            "unexpected Gherkin step outside Scenario or Background",
+        )),
+        Block::Description => Ok(None),
+        Block::Scenario(case) if !case.examples.is_empty() => {
+            Err(error(line, "expected a pipe-delimited table row"))
+        }
+        _ if step.is_some() => Ok(Some(item)),
+        _ => Err(error(
+            line,
+            "expected Given, When, Then, And, or But after list marker",
+        )),
+    }
+}
+
 fn module_name(slug: &str) -> Result<String, String> {
     let module = to_pascal_case(strip_numeric_prefix(slug));
     if !is_valid_slug(slug)
@@ -321,16 +917,27 @@ fn start_block<'a>(
     feature: &mut Feature<'a>,
     block: &mut Block<'a>,
     (line, text): Line<'a>,
+    dialect: Dialect,
 ) -> Result<Option<Block<'a>>, String> {
     if let Some(name) = text.strip_prefix("Rule:") {
-        finish_block(feature, std::mem::replace(block, Block::Description))?;
+        finish_block(
+            feature,
+            std::mem::replace(block, Block::Description),
+            dialect,
+        )?;
+        check_unused_rule_background(feature)?;
         feature.rules.push(title(line, name)?.to_owned());
         feature.rule_background.clear();
+        feature.rule_background_line = None;
         feature.rule_has_case = false;
         return Ok(Some(Block::Description));
     }
     if text.starts_with("Background:") {
-        finish_block(feature, std::mem::replace(block, Block::Description))?;
+        finish_block(
+            feature,
+            std::mem::replace(block, Block::Description),
+            dialect,
+        )?;
         let has_background = if feature.rules.is_empty() {
             !feature.background.is_empty()
         } else {
@@ -350,7 +957,11 @@ fn start_block<'a>(
         ("Scenario Template:", true),
     ] {
         if let Some(name) = text.strip_prefix(prefix) {
-            finish_block(feature, std::mem::replace(block, Block::Description))?;
+            finish_block(
+                feature,
+                std::mem::replace(block, Block::Description),
+                dialect,
+            )?;
             feature.rule_has_case = true;
             return Ok(Some(Block::Scenario(Case {
                 title: title(line, name)?,
@@ -358,15 +969,43 @@ fn start_block<'a>(
                 outline,
                 steps: Vec::new(),
                 examples: Vec::new(),
+                examples_closed: None,
             })));
         }
     }
     Ok(None)
 }
 
+fn parse_json_docstring<'a>(
+    step: &mut Step<'a>,
+    line: usize,
+    lines: &mut impl Iterator<Item = Line<'a>>,
+) -> Result<(), String> {
+    if !matches!(step.attachment, Attachment::None) {
+        return Err(error(line, "step already has an attachment"));
+    }
+    let mut body = Vec::new();
+    loop {
+        let item = lines
+            .next()
+            .ok_or_else(|| error(line, "unterminated JSON DocString"))?;
+        let item = (item.0, item.1.trim());
+        if item.1 == "\"\"\"" {
+            break;
+        }
+        body.push(item);
+    }
+    if body.is_empty() {
+        return Err(error(line, "empty JSON DocString"));
+    }
+    step.attachment = Attachment::Json(body);
+    Ok(())
+}
+
 fn parse_block_line<'a>(
     block: &mut Block<'a>,
     (line, text): Line<'a>,
+    attachment_closed: &mut Option<TableBoundary>,
     lines: &mut impl Iterator<Item = Line<'a>>,
 ) -> Result<(), String> {
     let steps = match block {
@@ -376,9 +1015,17 @@ fn parse_block_line<'a>(
                     return Err(error(line, "Examples require a Scenario Outline"));
                 }
                 case.examples.push(Vec::new());
+                case.examples_closed = None;
+                *attachment_closed = None;
                 return Ok(());
             }
             if let Some(rows) = case.examples.last_mut() {
+                if let Some(boundary) = case.examples_closed {
+                    return Err(error(
+                        line,
+                        format!("{}, start another Examples: section", boundary.detail()),
+                    ));
+                }
                 rows.push(parse_row((line, text))?);
                 return Ok(());
             }
@@ -413,7 +1060,11 @@ fn parse_block_line<'a>(
             text: (line, body),
             attachment: Attachment::None,
         });
+        *attachment_closed = None;
     } else if text.starts_with('|') {
+        if let Some(boundary) = *attachment_closed {
+            return Err(error(line, boundary.detail()));
+        }
         let step = steps
             .last_mut()
             .ok_or_else(|| error(line, "DataTable has no step"))?;
@@ -428,23 +1079,7 @@ fn parse_block_line<'a>(
         let step = steps
             .last_mut()
             .ok_or_else(|| error(line, "DocString has no step"))?;
-        if !matches!(step.attachment, Attachment::None) {
-            return Err(error(line, "step already has an attachment"));
-        }
-        let mut body = Vec::new();
-        loop {
-            let item = lines
-                .next()
-                .ok_or_else(|| error(line, "unterminated JSON DocString"))?;
-            if item.1 == "\"\"\"" {
-                break;
-            }
-            body.push(item);
-        }
-        if body.is_empty() {
-            return Err(error(line, "empty JSON DocString"));
-        }
-        step.attachment = Attachment::Json(body);
+        parse_json_docstring(step, line, lines)?;
     } else if !steps.is_empty() {
         return Err(error(
             line,
@@ -504,25 +1139,103 @@ fn cell(text: &str) -> String {
     result
 }
 
-fn finish_block<'a>(feature: &mut Feature<'a>, block: Block<'a>) -> Result<(), String> {
+fn is_gfm_delimiter_row(cells: &[&str], expected_cols: usize) -> bool {
+    cells.len() == expected_cols
+        && expected_cols > 0
+        && cells.iter().all(|cell| {
+            let body = cell.strip_prefix(':').unwrap_or(cell);
+            let body = body.strip_suffix(':').unwrap_or(body);
+            !body.is_empty() && body.bytes().all(|byte| byte == b'-')
+        })
+}
+
+fn markdown_table_separator(rows: &[Row<'_>]) -> Option<usize> {
+    let [(header_line, header), (line, separator), ..] = rows else {
+        return None;
+    };
+    (*line == header_line + 1 && is_gfm_delimiter_row(separator, header.len())).then_some(*line)
+}
+
+fn check_unused_rule_background(feature: &Feature<'_>) -> Result<(), String> {
+    if !feature.rule_background.is_empty() && !feature.rule_has_case {
+        return Err(error(
+            feature.rule_background_line.unwrap_or(1),
+            "Rule Background requires at least one scenario in the Rule",
+        ));
+    }
+    Ok(())
+}
+
+fn remove_data_table_separators(steps: &mut [Step<'_>]) -> Result<(), String> {
+    for step in steps {
+        if let Attachment::Table(rows) = &mut step.attachment
+            && let Some(line) = markdown_table_separator(rows)
+        {
+            if !matches!(rows[0].1.as_slice(), [key, value]
+                if key.eq_ignore_ascii_case("field") && value.eq_ignore_ascii_case("value"))
+            {
+                return Err(error(
+                    line,
+                    "Markdown DataTable header before separator row must be '| field | value |'",
+                ));
+            }
+            rows.remove(1);
+        }
+    }
+    Ok(())
+}
+
+fn finish_block<'a>(
+    feature: &mut Feature<'a>,
+    block: Block<'a>,
+    dialect: Dialect,
+) -> Result<(), String> {
     match block {
         Block::Description => {}
-        Block::Background(line, steps) => {
+        Block::Background(line, mut steps) => {
             if steps.is_empty() {
                 return Err(error(line, "Background requires a step"));
+            }
+            if dialect == Dialect::Markdown {
+                remove_data_table_separators(&mut steps)?;
+            }
+            for step in &steps {
+                if step.clause == Clause::When && !matches!(step.attachment, Attachment::None) {
+                    return Err(error(
+                        step.text.0,
+                        "When steps do not take DataTable or JSON attachments",
+                    ));
+                }
             }
             if feature.rules.is_empty() {
                 feature.background = steps;
             } else {
                 feature.rule_background = steps;
+                feature.rule_background_line = Some(line);
             }
         }
-        Block::Scenario(case) => expand_case(feature, &case)?,
+        Block::Scenario(mut case) => {
+            if dialect == Dialect::Markdown {
+                remove_data_table_separators(&mut case.steps)?;
+                for rows in &mut case.examples {
+                    if let Some(line) = rows.first().map(|(line, _)| *line) {
+                        if markdown_table_separator(rows).is_none() {
+                            return Err(error(
+                                line,
+                                "Markdown Examples table requires a '| --- |' separator row",
+                            ));
+                        }
+                        rows.remove(1);
+                    }
+                }
+            }
+            expand_case(feature, &case, dialect)?;
+        }
     }
     Ok(())
 }
 
-fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>) -> Result<(), String> {
+fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>, dialect: Dialect) -> Result<(), String> {
     let steps = || {
         feature
             .background
@@ -533,7 +1246,7 @@ fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>) -> Result<(), String>
     if !case.outline {
         feature
             .scenarios
-            .push(scenario(case.line, case.title, steps(), None)?);
+            .push(scenario(case.line, case.title, steps(), None, dialect)?);
         return Ok(());
     }
     if case.examples.is_empty() {
@@ -567,7 +1280,7 @@ fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>) -> Result<(), String>
                 .copied()
                 .zip(row.iter().map(|value| cell(value)))
                 .collect();
-            let expanded = scenario(*line, case.title, steps(), Some(&values))?;
+            let expanded = scenario(*line, case.title, steps(), Some(&values), dialect)?;
             feature.scenarios.push(expanded);
         }
     }
@@ -579,6 +1292,7 @@ fn substitute<'a>(
     values: Option<&BTreeMap<&str, String>>,
     line: usize,
     json: bool,
+    dialect: Dialect,
 ) -> Result<Cow<'a, str>, String> {
     let Some(values) = values else {
         return Ok(Cow::Borrowed(text));
@@ -612,10 +1326,19 @@ fn substitute<'a>(
             if json && in_string {
                 let quoted = Value::String(value.clone()).to_string();
                 out.push_str(&quoted[1..quoted.len() - 1]);
+                rest = suffix;
+            } else if dialect == Dialect::Markdown
+                && !json
+                && prefix.ends_with('`')
+                && suffix.starts_with('`')
+            {
+                out.pop();
+                out.push_str(value);
+                rest = &suffix[1..];
             } else {
                 out.push_str(value);
+                rest = suffix;
             }
-            rest = suffix;
         } else {
             out.push('<');
             rest = after;
@@ -631,8 +1354,9 @@ fn scenario<'a>(
     name: &str,
     steps: impl Iterator<Item = &'a Step<'a>>,
     values: Option<&BTreeMap<&str, String>>,
+    dialect: Dialect,
 ) -> Result<Scenario, String> {
-    let title = substitute(name, values, line, false)?.into_owned();
+    let title = substitute(name, values, line, false, dialect)?.into_owned();
     if title.contains(['\n', '\r']) {
         return Err(error(line, "scenario title must fit on one line"));
     }
@@ -643,11 +1367,17 @@ fn scenario<'a>(
             Clause::Given => &mut input,
             Clause::Then => &mut output,
             Clause::When => {
-                substitute(step.text.1, values, step.text.0, false)?;
+                if !matches!(step.attachment, Attachment::None) {
+                    return Err(error(
+                        step.text.0,
+                        "When steps do not take DataTable or JSON attachments",
+                    ));
+                }
+                substitute(step.text.1, values, step.text.0, false, dialect)?;
                 continue;
             }
         };
-        read_bindings(step, values, dest)?;
+        read_bindings(step, values, dest, dialect)?;
     }
     if output.is_empty() {
         return Err(error(line, "scenario requires at least one Then binding"));
@@ -664,9 +1394,10 @@ fn read_bindings(
     step: &Step<'_>,
     values: Option<&BTreeMap<&str, String>>,
     dest: &mut Bindings,
+    dialect: Dialect,
 ) -> Result<(), String> {
     let (line, text) = step.text;
-    let text = substitute(text, values, line, false)?;
+    let text = substitute(text, values, line, false, dialect)?;
     match &step.attachment {
         Attachment::None => {
             for binding in split_bindings(&text) {
@@ -703,15 +1434,15 @@ fn read_bindings(
                 {
                     continue;
                 }
-                let key = substitute(&cell(key), values, *line, false)?.into_owned();
-                let value = substitute(&cell(value), values, *line, false)?.into_owned();
+                let key = substitute(&cell(key), values, *line, false, dialect)?.into_owned();
+                let value = substitute(&cell(value), values, *line, false, dialect)?.into_owned();
                 insert(dest, &key, scalar(&value, *line)?, *line)?;
             }
         }
         Attachment::Json(body) => {
             let source = body
                 .iter()
-                .map(|(line, s)| substitute(s, values, *line, true))
+                .map(|(line, s)| substitute(s, values, *line, true, dialect))
                 .collect::<Result<Vec<_>, _>>()?
                 .join("\n");
             let UniqueJson(Value::Object(object)) =
@@ -1030,6 +1761,208 @@ mod tests {
     use super::*;
 
     #[test]
+    fn feature_stems_distinguish_discovery_from_explicit_inputs() {
+        for (path, stem, dialect) in [
+            ("specs/01-clamp.feature", "01-clamp", Dialect::Classic),
+            ("specs/01-clamp.feature.md", "01-clamp", Dialect::Markdown),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(feature_stem(path), Some((stem, dialect)));
+            assert_eq!(dialect_and_stem(path), (Some(stem), dialect));
+        }
+        for path in [
+            "specs/01-token-bucket.md",
+            "specs/README.md",
+            "specs/.feature",
+            "specs/.feature.md",
+        ] {
+            assert_eq!(feature_stem(Path::new(path)), None, "{path}");
+        }
+        assert_eq!(
+            dialect_and_stem(Path::new("source.markdown")),
+            (Some("source"), Dialect::Markdown)
+        );
+        assert_eq!(
+            dialect_and_stem(Path::new("x.feature.markdown")),
+            (Some("x"), Dialect::Markdown)
+        );
+        assert_eq!(
+            dialect_and_stem(Path::new("source.txt")),
+            (Some("source"), Dialect::Classic)
+        );
+    }
+
+    #[test]
+    fn markdown_accepts_bare_tags_bom_and_section_aliases() {
+        let source = "\u{feff}<!--\n---\n-->@slug(01-feature) @enum(mode: safe, fast)\n\
+            ###### Feature: Input ####\n\
+            <!-- inline -->## Rule: Preserve the input\n\
+            ### Scenario Template: use <mode>\n\
+            + Given mode is <mode>\n\
+            - Then result is <mode>\n\
+            # Scenarios:\n\
+            | mode |\n\
+            | :--: |\n\
+            | fast |";
+        let feature = parse_feature_with_dialect(None, source, Dialect::Markdown)
+            .expect("parse Markdown aliases");
+        assert_eq!(feature.slug, "01-feature");
+        assert_eq!(feature.scenarios[0].title, "use fast");
+        assert_eq!(feature.scenarios[0].input["mode"], "fast");
+        assert_eq!(feature.scenarios[0].output["result"], "fast");
+        assert!(
+            parse_feature(
+                None,
+                "\u{feff}Feature: Input\nScenario: test\nThen result is 0"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn markdown_reports_bare_gherkin_and_malformed_headings() {
+        for clause in [
+            "Feature: Duplicate",
+            "Rule: Name",
+            "Background:",
+            "Scenario: Name",
+            "Scenario Outline: Name",
+            "Scenario Template: Name",
+            "Examples:",
+            "Scenarios:",
+            "Given value is 1",
+            "When evaluated",
+            "Then result is 1",
+            "And value is 1",
+            "But result is 1",
+        ] {
+            let source = format!("# Feature: Input\n{clause}");
+            assert_eq!(
+                parse_feature_with_dialect(None, &source, Dialect::Markdown).expect_err(clause),
+                error(2, MARKDOWN_SYNTAX)
+            );
+        }
+        for clause in [
+            "Feature Input",
+            "Rule Missing colon",
+            "Background value",
+            "Scenario Outline Name",
+            "Scenario Template Name",
+            "Examples missing punctuation",
+            "Scenarios name",
+        ] {
+            let source = format!("# Feature: Input\n## {clause}");
+            assert_eq!(
+                parse_feature_with_dialect(None, &source, Dialect::Markdown).expect_err(clause),
+                error(2, "Gherkin section headings require a colon")
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_reports_invalid_tags_steps_and_attachments_at_source_lines() {
+        for (suffix, line, detail) in [
+            ("## Feature: Second", 2, "duplicate Feature heading"),
+            (
+                "`@slug(another)`",
+                2,
+                "tags must appear before the Feature heading",
+            ),
+            (
+                "@enum(mode: safe)",
+                2,
+                "tags must appear before the Feature heading",
+            ),
+            (
+                "text <!-- open\n## Rule: hidden",
+                2,
+                "unterminated HTML comment",
+            ),
+            (
+                "- Given value is 1",
+                2,
+                "unexpected Gherkin step outside Scenario or Background",
+            ),
+            (
+                "### Background:\n- prose",
+                3,
+                "expected Given, When, Then, And, or But after list marker",
+            ),
+            (
+                "### Scenario: test\n- \n- Then result is 0",
+                3,
+                "expected Given, When, Then, And, or But after list marker",
+            ),
+            (
+                "### Scenario: test\n- Then result is 0\n## Notes",
+                4,
+                EXPECTED_MARKDOWN_CLAUSE,
+            ),
+            (
+                "### Scenario Outline: test\n#### Examples:\n## Notes",
+                4,
+                EXPECTED_MARKDOWN_CLAUSE,
+            ),
+            (
+                "~~~rust\n### Scenario: hidden\n```\n~~~ trailing",
+                2,
+                "unterminated code fence",
+            ),
+            (
+                "## Scenario: test\n- Then JSON\n```json\n{}\n~~~",
+                4,
+                "unterminated code fence",
+            ),
+            (
+                "## Scenario: test\n```json\n{}\n```",
+                3,
+                "code fence has no step",
+            ),
+            (
+                "## Scenario: test\n- Then JSON\n~~~yaml\n{}\n~~~",
+                4,
+                "expected a json code fence",
+            ),
+            (
+                "## Scenario: test\n- Then JSON\n```j`son\n{}\n```",
+                4,
+                "backticks are not allowed in a backtick fence info string",
+            ),
+            (
+                "## Scenario: test\n- Then JSON\n```\n  \n```",
+                4,
+                "empty JSON code fence",
+            ),
+            (
+                "## Scenario: test\n- Then results\n| result | 0 |\n| --- | --- |",
+                5,
+                "Markdown DataTable header before separator row must be '| field | value |'",
+            ),
+        ] {
+            let source = format!("# Feature: Input\n{suffix}");
+            assert_eq!(
+                parse_feature_with_dialect(None, &source, Dialect::Markdown).expect_err(suffix),
+                error(line, detail),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_skips_only_the_first_delimiter_row() {
+        let source = "# Feature: Input\n## Scenario Outline: <value>\n\
+            - Then result is <value>\n\
+            ### Examples:\n\
+            | value |\n\
+            | --- |\n\
+            | --- |";
+        let feature = parse_feature_with_dialect(None, source, Dialect::Markdown)
+            .expect("keep the last row as data");
+        assert_eq!(feature.scenarios.len(), 1);
+        assert_eq!(feature.scenarios[0].output["result"], "---");
+    }
+
+    #[test]
     fn expands_rule_backgrounds_outlines_tables_and_json() {
         let source = r#"
 @slug(01-nested) @enum(mode: safe, dry-run)
@@ -1120,5 +2053,918 @@ Feature: Nested request
             assert!(err.starts_with("line "), "{err}");
             assert!(err.contains(detail), "expected {detail:?} in {err}");
         }
+    }
+
+    #[test]
+    fn markdown_preserves_comments_in_quotes_and_code() {
+        let source = "# Feature: Literals\n\
+            <!--\n\
+            multi-line block comment\n\
+            -->\n\
+            ## Rule: Preserve comment markers inside strings and code spans\n\
+            Text with `<!-- inline -->`, ``unmatched `<!--` ``, ```foo``` and \"a <!-- quoted --> b\" <!-- stripped -->\n\
+            `@scope/pkg` is normalized before lookup.\n\
+            ### Scenario: Keep literal comments\n\
+            - Given label is \"x <!-- y --> z\" <!-- tail comment -->\n\
+            - Then out is \"a\\\"<!--\\\"b\" <!-- stripped -->";
+        let feature = parse_feature_with_dialect(Some("01-literals"), source, Dialect::Markdown)
+            .expect("preserve literals");
+        assert_eq!(feature.scenarios[0].input["label"], "x <!-- y --> z");
+        assert_eq!(feature.scenarios[0].output["out"], "a\"<!--\"b");
+
+        let unclosed_inline = "# Feature: Inline\n\
+            ### Scenario: First\n\
+            - Then out is 1 <!-- unclosed\n\
+            ### Scenario: Dropped\n\
+            - Then out is 2\n\
+            <!-- later comment -->";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-inline"), unclosed_inline, Dialect::Markdown)
+                .expect_err("reject unclosed inline comment"),
+            error(3, "unterminated HTML comment")
+        );
+
+        let fence_with_unclosed_comment = "# Feature: FenceComment\n\
+            ### Scenario: First\n\
+            - Then out\n\
+              ```json <!-- open\n\
+              {}\n\
+              ```\n\
+            <!-- end -->";
+        assert_eq!(
+            parse_feature_with_dialect(
+                Some("01-fence-comment"),
+                fence_with_unclosed_comment,
+                Dialect::Markdown
+            )
+            .expect_err("reject unclosed inline comment on fence"),
+            error(4, "unterminated HTML comment")
+        );
+    }
+
+    #[test]
+    fn markdown_handles_thematic_breaks_and_backtick_placeholders() {
+        let valid = "\
+# Feature: Outline
+```ignore
+# Feature: Indented prose ignored
+```
+    # Feature: Four spaces indented code ignored
+    - Given wrong is 1
+    <!-- ignored -->
+### Scenario Outline: Value `<val>`
+- Given count is `<val>`
+- When computed
+- Then results
+  | field | value |
+  | --- | --- |
+  | doubled | `<out>` |
+#### Examples:
+  | val | out |
+  | --- | --- |
+  | 2 | 4 |
+---
+***
+___
+## Rule: After separator
+### Scenario: Next
+- Given count is 3
+- When computed
+- Then doubled is 6";
+        let feature = parse_feature_with_dialect(Some("01-outline"), valid, Dialect::Markdown)
+            .expect("parse backtick placeholders and thematic breaks");
+        assert_eq!(feature.scenarios.len(), 2);
+        assert_eq!(feature.scenarios[0].title, "Value 2");
+        assert_eq!(feature.scenarios[0].input["count"], 2);
+        assert_eq!(feature.scenarios[0].output["doubled"], 4);
+
+        let classic_backticks = "Feature: Classic\n\
+            Scenario Outline: Keep `<val>`\n\
+              Given label is `<val>`\n\
+              Then out is \"`<val>`\"\n\
+              Examples:\n\
+                | val |\n\
+                | 2   |";
+        let classic = parse_feature(Some("01-classic"), classic_backticks)
+            .expect("preserve literal backticks in classic outlines");
+        assert_eq!(classic.scenarios[0].input["label"], "`2`");
+        assert_eq!(classic.scenarios[0].output["out"], "`2`");
+    }
+
+    #[test]
+    fn markdown_rejects_invalid_when_clauses_and_tables() {
+        let classic_when = "Feature: ClassicWhen\n\
+            Scenario: Bad\n\
+              When action\n\
+                | field | value |\n\
+                | x | 1 |\n\
+              Then out is 1";
+        assert_eq!(
+            parse_feature(Some("01-classic-when"), classic_when)
+                .expect_err("reject classic When attachment"),
+            error(3, "When steps do not take DataTable or JSON attachments")
+        );
+
+        for (source, line, detail) in [
+            (
+                "# Feature: Invalid\n### Scenario: Bad prose\nGivn value is 1\n- Then out is 1",
+                3,
+                EXPECTED_MARKDOWN_CLAUSE,
+            ),
+            (
+                "# Feature: Invalid\n### Background:\nprose line\n- Given x is 1",
+                3,
+                EXPECTED_MARKDOWN_CLAUSE,
+            ),
+            (
+                "# Feature: Invalid\n### Scenario Outline: <x>\n- Then out is <x>\n#### Examples:\n| x |\n| 1 |",
+                5,
+                "Markdown Examples table requires a '| --- |' separator row",
+            ),
+            (
+                "# Feature: Invalid\n### Scenario Outline: <x>\n- Then out is <x>\n#### Examples:\n| x |\n\n| --- |\n| 1 |",
+                5,
+                "Markdown Examples table requires a '| --- |' separator row",
+            ),
+            (
+                "# Feature: Invalid\n### Scenario Outline: <x>\n- Then out is <x>\n#### Examples:\n| x |\n| --- |\n| 1 |\n---\n| 2 |",
+                9,
+                "unexpected table row after thematic break, start another Examples: section",
+            ),
+            (
+                "# Feature: Invalid\n## Rule: Unused\n### Background:\n- Given broken\n## Rule: Active\n### Scenario: Ok\n- Then out is 1",
+                3,
+                "Rule Background requires at least one scenario in the Rule",
+            ),
+            (
+                "# Feature: Invalid\n### Scenario: Bad When\n- When action\n```json\n{}\n```\n- Then out is 1",
+                3,
+                "When steps do not take DataTable or JSON attachments",
+            ),
+        ] {
+            assert_eq!(
+                parse_feature_with_dialect(Some("01-bad"), source, Dialect::Markdown)
+                    .expect_err(source),
+                error(line, detail),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_preserves_fence_context_and_thematic_break_precedence() {
+        let nested_fence = "\
+`@slug(01-fence)`
+# Feature: Fences
+`@slug` sets the route for callers.
+`@enum` defines output variants.
+
+- A prose note
+
+```markdown
+Nested example:
+    ```
+    code
+    ```
+~~~
+tilde
+~~~
+```
+
+~~~markdown
+    ~~~
+    code
+    ~~~
+~~~
+
+## Rule: After fences
+`@slug` can appear in rule prose too.
+* * *
+
+    <!-- ignored after spaced thematic break -->
+    Given ignored is 1
+
+- Outer prose bullet
+
+      <!-- ignored 6-space code block inside bullet -->
+      Given ignored_bullet is 1
+
+### Scenario: Real
+-   Given payload
+
+    ```json
+    {\"x\": 1}
+    ```
+- Then x is 1
+";
+        let feature = parse_feature_with_dialect(Some("01-fence"), nested_fence, Dialect::Markdown)
+            .expect("parse nested fences, spaced breaks, and Prettier 4-space steps");
+        assert_eq!(feature.rules, ["After fences"]);
+        assert_eq!(feature.scenarios.len(), 1);
+        assert_eq!(feature.scenarios[0].input["x"], 1);
+
+        let dedented_list_fence = "\
+# Feature: Dedent
+- Note
+  ```text
+  unclosed
+
+### Scenario: Next
+- Then out is 1
+";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-dedent"), dedented_list_fence, Dialect::Markdown)
+                .expect_err("reject dedented list-item fence"),
+            error(3, "unterminated code fence")
+        );
+
+        let misplaced_tag =
+            "# Feature: Tagged\n`@slug(01-other)`\n### Scenario: S\n- Then x is 1\n";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-tagged"), misplaced_tag, Dialect::Markdown)
+                .expect_err("reject tag call after Feature heading"),
+            error(2, "tags must appear before the Feature heading")
+        );
+
+        assert_eq!(
+            draft_slug(
+                Some("01-draft"),
+                "<!-- note --> `@slug(01-real)`\n# Feature: Draft\n",
+                Dialect::Markdown
+            ),
+            Some("01-real".into())
+        );
+        assert_eq!(
+            draft_slug(
+                Some("01-draft"),
+                "```markdown\n`@slug(01-fake)`\n```\n",
+                Dialect::Markdown
+            ),
+            Some("01-draft".into())
+        );
+    }
+
+    #[test]
+    fn markdown_closes_tables_on_blank_lines_and_keeps_adjacent_backticks() {
+        let joined_examples = "\
+# Feature: SplitExamples
+### Scenario Outline: <x>
+- Then result is \"<x>\"
+#### Examples:
+| x |
+| --- |
+| one |
+
+| x |
+| --- |
+| two |
+";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-join"), joined_examples, Dialect::Markdown)
+                .expect_err("reject second table separated by blank line"),
+            error(
+                9,
+                "unexpected table row after blank line, start another Examples: section"
+            )
+        );
+
+        let blank_before_row = "\
+# Feature: GapExamples
+### Scenario Outline: <x>
+- Then result is <x>
+#### Examples:
+| x |
+| --- |
+
+| 1 |
+";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-gap"), blank_before_row, Dialect::Markdown)
+                .expect_err("reject blank line after Examples separator"),
+            error(
+                8,
+                "unexpected table row after blank line, start another Examples: section"
+            )
+        );
+
+        let blank_in_datatable = "\
+# Feature: GapTable
+### Scenario: Table
+- Then results
+  | field | value |
+
+  | out | 1 |
+";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-gap-dt"), blank_in_datatable, Dialect::Markdown)
+                .expect_err("reject blank line inside DataTable"),
+            error(6, "unexpected table row after blank line")
+        );
+
+        let fence_after_break = "\
+# Feature: FenceAfterBreak
+### Scenario: Broken
+- Given payload
+---
+```json
+{\"a\": 1}
+```
+- Then a is 1
+";
+        assert_eq!(
+            parse_feature_with_dialect(
+                Some("01-break-fence"),
+                fence_after_break,
+                Dialect::Markdown
+            )
+            .expect_err("reject JSON fence after thematic break"),
+            error(5, "unexpected attachment after thematic break")
+        );
+
+        let adjacent = "\
+# Feature: AdjacentBackticks
+### Scenario Outline: <a><b>
+- Given label is \"`<a><b>`\"
+- Then out is \"<a><b>\"
+#### Examples:
+| a | b |
+| --- | --- |
+| x` | y |
+";
+        let feature = parse_feature_with_dialect(Some("01-adj"), adjacent, Dialect::Markdown)
+            .expect("preserve literal backticks inside adjacent placeholder values");
+        assert_eq!(feature.scenarios[0].input["label"], "`x`y`");
+
+        for classic in [
+            "Feature: Doc\nScenario: S\n  When act\n    \"\"\"json\n    {\"a\":1}\n    \"\"\"\n  Then out is 1\n",
+            "Feature: Bg\nBackground:\n  When act\n    | field | value |\n    | a | 1 |\nScenario: S\n  Then out is 1\n",
+        ] {
+            assert_eq!(
+                parse_feature(Some("01-when"), classic).expect_err(classic),
+                error(3, "When steps do not take DataTable or JSON attachments")
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_list_stack_tabs_ordered_lists_comments_tags_and_examples_break_hold() {
+        let two_space_unclosed = "\
+# Feature: ListContinueUnclosed
+- Prose bullet
+  Continuation paragraph in bullet.
+  ```text
+  unclosed
+### Scenario: Next
+- Then out is 1
+";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-unclosed"), two_space_unclosed, Dialect::Markdown)
+                .expect_err("reject unclosed fence after 2-space list continuation"),
+            error(4, "unterminated code fence")
+        );
+
+        let nested_after_closed = "\
+# Feature: ListNestedFences
+- Bullet
+  Continuation paragraph keeps list indent.
+  ```text
+  first
+  ```
+
+    ```markdown
+  ## Rule: Injected
+    ```
+
+  ```text
+  second fence closed at 4 spaces
+    ```
+
+  ```text
+  third fence closed at 5 spaces
+     ```
+
+1. First ordered item
+   Continuation keeps indent 3.
+    ```markdown
+   ## Rule: OrderedInjected
+    ```
+
+- ```text
+  bullet line fence in description
+  ```
+
+-   A note
+    <!--
+    comment inside 4-space list item
+    -->
+    Still in list note.
+
+### Scenario: Real
+-   Given payload
+\t```json
+\t{\"x\": 1}
+\t```
+-\tWhen run
+-\tThen x is 1
+";
+        let feature =
+            parse_feature_with_dialect(Some("01-lists"), nested_after_closed, Dialect::Markdown)
+                .expect("parse list continuations, multi-fences, tabs, ordered list, and comments");
+        assert_eq!(feature.rules, Vec::<String>::new());
+        assert_eq!(feature.scenarios.len(), 1);
+        assert_eq!(feature.scenarios[0].input["x"], 1);
+    }
+
+    #[test]
+    fn markdown_bullet_fence_tags_and_examples_break_errors_hold() {
+        let bullet_fence_in_scenario = "\
+# Feature: BulletFenceStep
+### Scenario: Bad
+- ```json
+  {\"a\": 1}
+  ```
+- Then a is 1
+";
+        assert_eq!(
+            parse_feature_with_dialect(
+                Some("01-bullet-fence"),
+                bullet_fence_in_scenario,
+                Dialect::Markdown
+            )
+            .expect_err("reject fence on bullet line inside Scenario"),
+            error(
+                3,
+                "expected Given, When, Then, And, or But after list marker"
+            )
+        );
+
+        assert_eq!(
+            draft_slug(
+                Some("01-draft"),
+                "`@enum(speed: fast, slow) @slug(01-rate-limit)`\n# Feature: Later\n",
+                Dialect::Markdown,
+            ),
+            Some("01-rate-limit".into())
+        );
+
+        let spaced_tag = "\
+` @slug(01-spaced) `
+# Feature: Spaced
+### Scenario: Ok
+- Then x is 1
+";
+        let spaced = parse_feature_with_dialect(Some("01-other"), spaced_tag, Dialect::Markdown)
+            .expect("parse spaced inline-code tag");
+        assert_eq!(spaced.slug, "01-spaced");
+
+        let fence_after_examples_break = "\
+# Feature: ExamplesBreakFence
+### Scenario Outline: <x>
+- Given val is 1
+- Then result is <x>
+#### Examples:
+| x |
+| --- |
+| 1 |
+---
+```json
+{}
+```
+";
+        assert_eq!(
+            parse_feature_with_dialect(
+                Some("01-ex-break"),
+                fence_after_examples_break,
+                Dialect::Markdown
+            )
+            .expect_err("report thematic break on JSON fence after Examples"),
+            error(10, "unexpected attachment after thematic break")
+        );
+    }
+
+    #[test]
+    fn markdown_ordered_fences_examples_nested_lists_and_comment_pop_hold() {
+        for bad in [
+            "# Feature: OrdStep\n### Scenario: Bad\n- Given a is 1\n1. ```json\n   {}\n   ```\n- Then a is 1\n",
+            "# Feature: OrdParen\n### Scenario: Bad\n- Given a is 1\n1) ```json\n   {}\n   ```\n- Then a is 1\n",
+            "# Feature: OrdNoStep\n### Scenario: Bad\n1. ```json\n   {}\n   ```\n- Then a is 1\n",
+            "# Feature: OrdBg\n### Background:\n- Given a is 1\n1. ```json\n   {}\n   ```\n### Scenario: Ok\n- Then a is 1\n",
+            "# Feature: NestedListStep\n### Scenario: Bad\n- Given a is 1\n- - ```json\n    {}\n    ```\n- Then a is 1\n",
+        ] {
+            let err = parse_feature_with_dialect(Some("01-bad-list"), bad, Dialect::Markdown)
+                .expect_err("reject non-bullet list-item fence in step section");
+            assert!(err.contains(EXPECTED_MARKDOWN_CLAUSE), "{bad}\n{err}");
+        }
+
+        for bad in [
+            "# Feature: ExBulletFence\n### Scenario Outline: <x>\n- Given x is 1\n- Then x is <x>\n#### Examples:\n| x |\n| --- |\n| 1 |\n- ```json\n  {}\n  ```\n",
+            "# Feature: ExOrdFence\n### Scenario Outline: <x>\n- Given x is 1\n- Then x is <x>\n#### Examples:\n| x |\n| --- |\n| 1 |\n1. ```json\n   {}\n   ```\n",
+        ] {
+            let err = parse_feature_with_dialect(Some("01-ex-fence"), bad, Dialect::Markdown)
+                .expect_err("reject list-item fence inside Examples");
+            assert_eq!(
+                err,
+                error(9, "expected a pipe-delimited table row"),
+                "{bad}"
+            );
+        }
+
+        for good in [
+            "# Feature: SameLineNested\n- - ```markdown\n    ## Rule: Injected\n    ```\n### Scenario: Ok\n- Then a is 1\n",
+            "# Feature: SameLinePrettier\n-   - ```markdown\n      ## Rule: Injected\n      ```\n### Scenario: Ok\n- Then a is 1\n",
+            "# Feature: CommentPop\n-   Note\n    <!--\n    hidden\n-->\n    ```markdown\n    ## Rule: Injected\n    ```\n### Scenario: Ok\n- Then a is 1\n",
+        ] {
+            let parsed = parse_feature_with_dialect(Some("01-good"), good, Dialect::Markdown)
+                .expect("parse nested same-line list fence and comment-popped indented block");
+            assert_eq!(parsed.rules, Vec::<String>::new(), "{good}");
+        }
+    }
+
+    #[test]
+    fn markdown_list_containment_comments_wildcard_escape_and_tags_hold() {
+        for nested_prose in [
+            "# Feature: HeadingInList\n- Prose\n\n  ## Rule: Nested\n\n### Scenario: Real\n- Then a is 1\n",
+            "# Feature: OrdHeadingInList\n1. First\n\n   ## Rule: Nested\n\n### Scenario: Real\n- Then a is 1\n",
+            "# Feature: NestedProseBullet\n- Outer\n  - Given x is 1 is prose\n- \\* second note\n### Scenario: Real\n- Then a is 1\n",
+            "# Feature: CommentTrail\n- Note\n  <!--\n  comment\n  --> text\n     ```markdown\n  ## Rule: Injected\n     ```\n### Scenario: Real\n- Then a is 1\n",
+            "# Feature: CommentFence4\n-   Note\n    <!--\n    comment\n    --> ```markdown\n    ## Rule: Injected\n    ```\n### Scenario: Real\n- Then a is 1\n",
+            "# Feature: CommentReopen\n-   Note\n    <!--\n    one\n--> <!--\ntwo\n-->\n### Scenario: Real\n- Then a is 1\n",
+        ] {
+            let parsed =
+                parse_feature_with_dialect(Some("01-nested"), nested_prose, Dialect::Markdown)
+                    .expect("ignore headings and prose nested inside lists");
+            assert_eq!(parsed.rules, Vec::<String>::new(), "{nested_prose}");
+        }
+
+        let nested_step = "# Feature: NestedStep\n### Scenario: S\n- Given a is 1\n  - And b is 2\n- Then a is 1\n";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-ns"), nested_step, Dialect::Markdown)
+                .expect_err("reject nested step inside Scenario"),
+            error(4, EXPECTED_MARKDOWN_CLAUSE)
+        );
+
+        let comment_ex = "\
+# Feature: CommentTableClose
+### Scenario Outline: <x>
+- Given a is 1
+- Then x is <x>
+#### Examples:
+| x |
+| --- |
+| 1 |
+<!--
+closed
+--> | 2 |
+";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-cex"), comment_ex, Dialect::Markdown)
+                .expect_err("close Examples table on multi-line comment"),
+            error(
+                11,
+                "unexpected table row after blank line, start another Examples: section"
+            )
+        );
+
+        let empty_item = "\
+# Feature: EmptyItem
+-
+
+    ```markdown
+## Rule: Real
+    ```
+### Scenario: Ok
+- Then a is 1
+";
+        let empty_parsed =
+            parse_feature_with_dialect(Some("01-empty"), empty_item, Dialect::Markdown)
+                .expect("end empty list item after blank line");
+        assert_eq!(empty_parsed.rules, ["Real"]);
+
+        let escaped_star = "\
+# Feature: EscapedStar
+### Scenario: Wildcard
+- Given a is 1
+- \\* b is 2
+- Then b is 2
+";
+        let star = parse_feature_with_dialect(Some("01-star"), escaped_star, Dialect::Markdown)
+            .expect("accept escaped wildcard bullet step");
+        assert_eq!(star.scenarios[0].input["b"], 2);
+
+        assert_eq!(
+            draft_slug(
+                Some("01-file"),
+                "`@slug (01-rate-limit)`\n# Feature: SpaceBeforeParen\n",
+                Dialect::Markdown,
+            ),
+            Some("01-file".into())
+        );
+    }
+
+    #[test]
+    fn wave8_comment_blank_lines_and_draft_slug_header_rules_hold() {
+        let blank_in_list_comment = "\
+# Feature: BlankCommentInList
+- Note
+  <!--
+
+  -->
+  ## Rule: Injected
+### Scenario: Real
+- Then a is 1
+";
+        let list_parsed =
+            parse_feature_with_dialect(Some("01-blc"), blank_in_list_comment, Dialect::Markdown)
+                .expect("ignore blank lines inside list HTML comment");
+        assert_eq!(list_parsed.rules, Vec::<String>::new());
+
+        let step_comment_fence = "\
+# Feature: StepCommentFence
+### Scenario: Json
+- Given payload
+  <!--
+
+  -->
+  ```json
+  {\"a\": 1}
+  ```
+- Then a is 1
+";
+        let step_parsed =
+            parse_feature_with_dialect(Some("01-scf"), step_comment_fence, Dialect::Markdown)
+                .expect("preserve step fence across blank comment line");
+        assert_eq!(step_parsed.scenarios[0].input["a"], 1);
+
+        let indented_reopen = "\
+# Feature: IndentedReopen
+-   Note
+    <!--
+    one
+    --> <!--
+    two
+    -->
+### Scenario: Real
+- Then a is 1
+";
+        parse_feature_with_dialect(Some("01-ir"), indented_reopen, Dialect::Markdown)
+            .expect("accept indented comment close followed by reopen");
+
+        for bad in [
+            "@slug(01-real) is prose\nFeature: F\n",
+            "@bad\n@slug(01-real)\nFeature: F\n",
+            "@slug(01-a)\n@slug(01-b)\nFeature: F\n",
+        ] {
+            assert_eq!(
+                draft_slug(Some("01-file"), bad, Dialect::Classic),
+                Some("01-file".into()),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            draft_slug(
+                Some("01-file"),
+                "@enum(s: a, b) @slug(01-real)\nFeature: F\n",
+                Dialect::Classic,
+            ),
+            Some("01-real".into())
+        );
+        for bad in [
+            "`@foo` `@slug(01-real)`\n# Feature: F\n",
+            "`@slug(01-real)` is prose\n# Feature: F\n",
+            "`@bad`\n`@slug(01-real)`\n# Feature: F\n",
+            "`@slug(01-a)`\n`@slug(01-b)`\n# Feature: F\n",
+        ] {
+            assert_eq!(
+                draft_slug(Some("01-file"), bad, Dialect::Markdown),
+                Some("01-file".into()),
+                "{bad}"
+            );
+        }
+        for good in [
+            "`@enum(s: a, b)` `@slug(01-real)`\n# Feature: F\n",
+            "@enum(s: a, b) @slug(01-real)\n# Feature: F\n",
+        ] {
+            assert_eq!(
+                draft_slug(Some("01-file"), good, Dialect::Markdown),
+                Some("01-real".into()),
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave9_duplicate_enum_draft_slug_and_comment_list_items_hold() {
+        for dup in [
+            "`@enum(mode: a)`\n`@enum(mode: b)`\n`@slug(01-real)`\n# Feature: F\n",
+            "@enum(mode: a)\n@enum(mode: b)\n@slug(01-real)\n# Feature: F\n",
+        ] {
+            assert_eq!(
+                draft_slug(Some("09-hint"), dup, Dialect::Markdown),
+                Some("09-hint".into()),
+                "{dup}"
+            );
+        }
+
+        let desc_comments = "\
+# Feature: ListComments
+- <!-- inline comment -->
+
+  ## Rule: NestedRule
+
+  ### Scenario: NestedScenario
+
+  ```json
+  {}
+  ```
+
+- <!--
+  multiline comment
+  -->
+
+  ## Rule: MultiNestedRule
+
+### Scenario: Real
+- Then a is 1
+";
+        let parsed = parse_feature_with_dialect(Some("01-lc"), desc_comments, Dialect::Markdown)
+            .expect("keep indented blocks inside comment-only list items");
+        assert_eq!(parsed.scenarios.len(), 1);
+        assert_eq!(parsed.scenarios[0].title, "Real");
+
+        let bad_step_comment = "\
+# Feature: BadStep
+### Scenario: Reject comment bullet
+- <!--
+  multiline comment
+  -->
+";
+        assert!(
+            parse_feature_with_dialect(Some("01-bs"), bad_step_comment, Dialect::Markdown).is_err()
+        );
+    }
+
+    #[test]
+    fn markdown_list_padding_tab_and_five_space_code_hold() {
+        let four_space = "\
+# Feature: FourSpacePadding
+-   <!-- inline -->
+
+  ## Rule: Exits to top level
+
+### Scenario: Real
+- Then a is 1
+";
+        let f1 = parse_feature_with_dialect(Some("01-four"), four_space, Dialect::Markdown)
+            .expect("4-space comment bullet sets content_col=4 so 2-space heading exits list");
+        assert!(f1.rules.iter().any(|r| r == "Exits to top level"));
+
+        let tab_bullet = "\
+# Feature: TabBullet
+-\t<!-- inline -->
+
+  ## Rule: Exits after tab bullet
+
+### Scenario: Real
+- Then a is 1
+";
+        let f2 = parse_feature_with_dialect(Some("01-tab"), tab_bullet, Dialect::Markdown)
+            .expect("tab expands to tab stop 4 so 2-space heading exits list");
+        assert!(f2.rules.iter().any(|r| r == "Exits after tab bullet"));
+
+        let two_space_text = "\
+# Feature: CommentThenText
+- <!-- inline -->   text
+
+  ## Rule: Stays inside 2-space list item
+
+### Scenario: Real
+- Then a is 2
+";
+        let f3 = parse_feature_with_dialect(Some("01-txt"), two_space_text, Dialect::Markdown)
+            .expect("2-space bullet keeps 2-space heading inside list item");
+        assert_eq!(f3.rules, Vec::<String>::new());
+
+        let five_space_code = "\
+# Feature: FiveSpaceCode
+-     <!-- open comment inside indented code block in list item
+
+### Scenario: Real
+- Then a is 1
+";
+        let f4 = parse_feature_with_dialect(Some("01-code"), five_space_code, Dialect::Markdown)
+            .expect("5-space bullet starts indented code without opening HTML comment");
+        assert_eq!(f4.scenarios.len(), 1);
+    }
+
+    #[test]
+    fn markdown_nested_five_space_bullet_is_indented_code_not_step() {
+        let in_desc = "\
+# Feature: NestedFiveSpaceCode
+- *     <!-- open comment inside nested indented code block
+
+### Scenario: Real
+- Given a is 1
+- Then x is 1
+";
+        let feature = parse_feature_with_dialect(Some("01-nested"), in_desc, Dialect::Markdown)
+            .expect("nested 5-space bullet opens indented code without HTML comment");
+        assert_eq!(feature.scenarios.len(), 1);
+        assert_eq!(feature.scenarios[0].input["a"], 1);
+        assert_eq!(feature.scenarios[0].output["x"], 1);
+
+        let in_scenario = "\
+# Feature: NestedStepCode
+### Scenario: Reject code bullet
+- *     Given b is 2
+";
+        let err = parse_feature_with_dialect(Some("01-stepcode"), in_scenario, Dialect::Markdown)
+            .expect_err("nested 5-space bullet must emit bullet: None rather than step");
+        assert!(err.contains("expected a step"), "{err}");
+
+        let lines: Vec<_> = markdown::Scanner::new("- *     b is 2\n")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(lines.iter().any(|item| matches!(
+            item,
+            MdItem::Line {
+                bullet: None,
+                text,
+                ..
+            } if text == "- *     b is 2"
+        )));
+    }
+
+    #[test]
+    fn markdown_empty_html_comments_close_on_their_own_line() {
+        let source = "\
+# Feature: EmptyComments
+<!-->
+### Scenario: First
+- Given a is 1
+- Then x is 1
+<!--->
+### Scenario: Second
+- Given a is 2
+- Then x is 2
+<!-- later -->
+";
+        let feature = parse_feature_with_dialect(Some("01-empty"), source, Dialect::Markdown)
+            .expect("`<!-->` and `<!--->` are closed comments");
+        assert_eq!(feature.scenarios.len(), 2);
+        assert_eq!(feature.scenarios[0].input["a"], 1);
+        assert_eq!(feature.scenarios[1].input["a"], 2);
+    }
+
+    #[test]
+    fn markdown_list_markers_that_cannot_interrupt_a_paragraph_stay_text() {
+        let year_wrap = "\
+# Feature: YearWrap
+Updated in
+2024. See below:
+
+      Given x is 1
+
+### Scenario: Real
+- Then a is 1
+";
+        let feature = parse_feature_with_dialect(Some("01-year"), year_wrap, Dialect::Markdown)
+            .expect("`2024.` continues the paragraph, so the indented block stays code");
+        assert_eq!(feature.scenarios.len(), 1);
+
+        for underline in ["-", "*"] {
+            let source = format!(
+                "# Feature: Underline\nOverview\n{underline}\n  ## Rule: AfterParagraph\n### Scenario: Real\n- Then a is 1\n"
+            );
+            let feature = parse_feature_with_dialect(Some("01-under"), &source, Dialect::Markdown)
+                .expect("an empty list item cannot interrupt a paragraph");
+            assert_eq!(feature.rules, ["AfterParagraph"], "underline {underline}");
+        }
+    }
+
+    #[test]
+    fn markdown_lazy_continuation_keeps_the_list_item_open() {
+        let source = "\
+# Feature: Lazy
+- First line
+second line lazily continues
+  ## Rule: InsideTheItem
+### Scenario: Real
+- Then a is 1
+";
+        let feature = parse_feature_with_dialect(Some("01-lazy"), source, Dialect::Markdown)
+            .expect("lazy continuation");
+        assert!(feature.rules.is_empty(), "{:?}", feature.rules);
+
+        let siblings = "\
+# Feature: Siblings
+1. first
+2. second
+## Rule: Top
+### Scenario: Real
+- Then a is 1
+";
+        let feature = parse_feature_with_dialect(Some("01-sib"), siblings, Dialect::Markdown)
+            .expect("an ordered sibling is a new item, not a continuation");
+        assert_eq!(feature.rules, ["Top"]);
     }
 }

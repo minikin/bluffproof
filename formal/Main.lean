@@ -40,36 +40,9 @@ import Specs.IntervalMerge
 open Lean
 open Specs.OracleWire
 
-private def validateTokenBucketKeys (j : Json) : Except String Unit := do
-  checkExactKeys "payload" ["config", "requests"] j
-  let cfgJson ← getObjField "payload" "config" j
-  checkExactKeys "config" ["capacity", "initialTokens", "refillPerMs", "initialTimeMs"] cfgJson
-  let reqsJson ← getObjField "payload" "requests" j
-  let reqElems ← getArrElems "requests" reqsJson
-  for (item, idx) in reqElems.zipIdx do
-    checkExactKeys s!"requests[{idx}]" ["requestId", "timestampMs", "cost"] item
-
-private def validateTokenBucketRequest
-    (req : Specs.TokenBucket.OracleRequest) : Except String Specs.TokenBucket.OracleRequest := do
-  checkSafeNat "config.capacity" req.config.capacity
-  checkSafeNat "config.initialTokens" req.config.initialTokens
-  checkSafeNat "config.refillPerMs" req.config.refillPerMs
-  checkSafeNat "config.initialTimeMs" req.config.initialTimeMs
-  for r in req.requests do
-    checkSafeNat "request.requestId" r.requestId
-    checkSafeNat "request.timestampMs" r.timestampMs
-    checkSafeNat "request.cost" r.cost
-  pure req
-
-private def evalTokenBucketJson (j : Json) : Except String Json := do
-  validateTokenBucketKeys j
-  let req ← fromJson? (α := Specs.TokenBucket.OracleRequest) j
-  let validated ← validateTokenBucketRequest req
-  pure (toJson (Specs.TokenBucket.evaluate validated))
-
 private def dispatchSpec (slug : String) (inputJson : Json) : Except String Json :=
   match slug with
-  | "token-bucket" | "01-token-bucket" => evalTokenBucketJson inputJson
+  | "token-bucket" | "01-token-bucket" => Specs.TokenBucket.evalWireJson inputJson
   | "leaky-bucket" | "02-leaky-bucket" => Specs.LeakyBucket.evalWireJson inputJson
   | "gcra" | "03-gcra" => Specs.Gcra.evalWireJson inputJson
   | "sliding-window" | "04-sliding-window" => Specs.SlidingWindow.evalWireJson inputJson
@@ -117,7 +90,7 @@ private def processPayload (j : Json) : Except String Json := do
         let inputJson ← getObjField "envelope" "input" j
         dispatchSpec slug inputJson
       else
-        evalTokenBucketJson j
+        Specs.TokenBucket.evalWireJson j
   | _ => Except.error "payload must be a JSON object"
 
 private def processLine (line : String) : String :=

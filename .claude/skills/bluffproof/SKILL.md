@@ -10,13 +10,14 @@ Use this workflow when adding or changing verified behavior in a repository mana
 
 ### 1. Keep specifications human-owned
 
-- Ask for explicit approval before editing an existing `.feature` file under `specs/`. Creating a new file under `specs/` is allowed without extra approval.
-- Author specs in standard Gherkin (`Feature:`, `Rule:`, `Scenario:`, and `Scenario Outline:` with `Examples:`). Attach inputs and outputs with `Given`/`Then` clauses, DataTables, or JSON DocStrings (`"""json`), and use `@slug(<slug>)` or `@enum(<field>: a, b)` tags above `Feature:`.
+- Ask for explicit approval before editing an existing `.feature.md` or `.feature` file under `specs/`. Creating a new file under `specs/` is allowed without extra approval.
+- Use Markdown with Gherkin in `.feature.md` files. Write sections as headings, put steps in a bullet list, and wrap tags in backticks. Use tables or JSON code fences for attachments.
+- Use classic Gherkin in `.feature` files. Attach inputs and outputs with `Given` and `Then` clauses, DataTables, or JSON DocStrings (`"""json`). In both formats, put `@slug(<slug>)` or `@enum(<field>: a, b)` tags above the feature heading.
 - Keep integers non-negative within `0 .. 9007199254740991`, and use `camelCase` keys.
 
 ### 2. Compile Lean scaffolding and parity harnesses
 
-Run the compiler from the repository root after adding or updating a `.feature` file:
+Run the compiler from the repository root after adding or updating a feature file.
 
 ```bash
 bluffproof compile
@@ -29,7 +30,7 @@ Never edit `formal/Specs/OracleWire.lean` or lines inside `-- BEGIN GENERATED ..
 Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.lean`:
 
 1. Write a total `evaluate` function without `partial`, `sorry`, `admit`, `axiom`, `native_decide`, or `set_option`.
-2. Replace every `sorry` stub with a non-vacuous theorem referencing `evaluate` or module helpers for each `Rule:` in the feature file.
+2. Replace every `sorry` stub with a non-vacuous theorem about `evaluate` for each `Rule:` in the feature file.
 3. Re-run `bluffproof compile` if you add public theorems so `formal/Specs/<SpecName>Check.lean` includes them in `#print axioms`.
 4. Run `bluffproof verify --proof-only` until Forbidden Scan, Spec Discovery, Lake Build, Kernel Check, and Axiom Audit pass.
 

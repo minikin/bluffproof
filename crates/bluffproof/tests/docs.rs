@@ -266,11 +266,11 @@ fn corpus_counts_match_sources_and_documentation() {
     let spec_docs = files_with_extension(&root.join("specs"), "md")
         .into_iter()
         .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .split_once('-')
-                .is_some_and(|(prefix, _)| prefix.parse::<usize>().is_ok())
+            let name = path.file_name().unwrap().to_string_lossy();
+            !name.ends_with(".feature.md")
+                && name
+                    .split_once('-')
+                    .is_some_and(|(prefix, _)| prefix.parse::<usize>().is_ok())
         })
         .count();
     assert_eq!(spec_docs, specs);

@@ -1,22 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{FeatureSpec, Fields, KnownWireType, parse_feature};
+use super::{Dialect, FeatureSpec, Fields, KnownWireType};
 use crate::agents;
 use crate::lean_audit::{
-    bdd_rules, bdd_theorem_rules, check_bdd_theorems, extract_theorems_and_examples, line_offsets,
-    require_bdd_rule_coverage, strip_lean_comments, strip_lean_comments_and_literals,
+    bdd_rules, bdd_theorem_rules, canonical_lean_ident_segment, canonical_lean_name,
+    check_bdd_theorems, extract_theorems_and_examples, format_spec_module_name, is_lean_id_first,
+    is_lean_id_rest, is_lean_keyword, lean_code_tokens_with_offsets, line_offsets,
+    parse_lean_ident_segment, require_bdd_rule_coverage, restore_escaped_idents, split_lean_dots,
+    strip_lean_comments, strip_lean_comments_and_literals, strip_lean_decl_suffix,
 };
 use crate::verify::{
     DEFAULT_LEAN_TOOLCHAIN, EMPTY_LAKE_MANIFEST, InitLanguage, LAKEFILE_TEMPLATE,
     ORACLE_WIRE_TEMPLATE, canonical_target, create_dir_all_for, is_valid_slug, render_dispatch_arm,
-    render_main_lean_template, strip_numeric_prefix, write_new_file,
+    render_main_lean_template, strip_numeric_prefix,
 };
 
 const TYPES_BEGIN: &str =
@@ -46,21 +49,106 @@ pub(crate) fn run_compile(root: &Path, opts: &CompileOptions) -> i32 {
     0
 }
 
-fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
-    let paths = if opts.features.is_empty() {
-        discover_features(root)?
-    } else {
-        opts.features.clone()
+fn canonical_or_self(path: &Path) -> PathBuf {
+    canonical_target(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+fn ensure_regular_feature(path: &Path) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlinked feature {}", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "feature path {} is not a regular file",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct FeatureIdentity<'a> {
+    slug: &'a str,
+    module: &'a str,
+}
+
+struct SiblingIdentity {
+    slug: String,
+    module: String,
+}
+
+impl FeatureSpec {
+    fn identity(&self) -> FeatureIdentity<'_> {
+        FeatureIdentity {
+            slug: &self.slug,
+            module: &self.module,
+        }
+    }
+}
+
+impl SiblingIdentity {
+    fn identity(&self) -> FeatureIdentity<'_> {
+        FeatureIdentity {
+            slug: &self.slug,
+            module: &self.module,
+        }
+    }
+}
+
+fn read_feature_source(path: &Path) -> Result<String, String> {
+    let source = read(path)?;
+    if source.contains('\0') {
+        return Err(format!(
+            "reading {}: feature contains NUL bytes",
+            path.display()
+        ));
+    }
+    Ok(source)
+}
+
+fn load_sibling_identity(path: &Path) -> Result<Option<SiblingIdentity>, String> {
+    let (slug_hint, dialect) = super::dialect_and_stem(path);
+    let source = read_feature_source(path)?;
+    if let Ok(feature) = super::parse_feature_with_dialect(slug_hint, &source, dialect) {
+        return Ok(Some(SiblingIdentity {
+            slug: feature.slug,
+            module: feature.module,
+        }));
+    }
+    let Some(slug) = super::draft_slug(slug_hint, &source, dialect) else {
+        return Ok(None);
     };
-    let features = paths
-        .iter()
-        .map(|path| read_feature(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let languages = super::harness::compile_languages(root, opts.language)?;
+    let Ok(module) = super::module_name(&slug) else {
+        return Ok(None);
+    };
+    Ok(Some(SiblingIdentity { slug, module }))
+}
+
+fn load_siblings(root: &Path, paths: &[PathBuf]) -> Result<Vec<SiblingIdentity>, String> {
+    let selected: BTreeSet<PathBuf> = paths.iter().map(|path| canonical_or_self(path)).collect();
+    let mut siblings = Vec::new();
+    for path in discover_features(root)? {
+        let key = canonical_or_self(&path);
+        if !selected.contains(&key)
+            && let Some(sibling) = load_sibling_identity(&path)?
+        {
+            siblings.push(sibling);
+        }
+    }
+    Ok(siblings)
+}
+
+fn validate_feature_set<'a>(
+    root: &Path,
+    features: impl IntoIterator<Item = FeatureIdentity<'a>>,
+    languages: &[InitLanguage],
+) -> Result<(), String> {
+    let all: Vec<FeatureIdentity<'a>> = features.into_iter().collect();
     let mut outputs = BTreeSet::new();
-    let mut routes = BTreeMap::new();
-    for feature in &features {
-        let module = &feature.module;
+    for &feature in &all {
+        let module = feature.module;
         if module.to_ascii_lowercase().ends_with("check")
             || module.eq_ignore_ascii_case("OracleWire")
         {
@@ -68,12 +156,12 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
         }
         let tests = languages
             .iter()
-            .map(|language| super::harness::path(root, feature, *language));
-        for path in [spec_path(root, feature), check_path(root, feature)]
+            .map(|language| super::harness::path_for_slug(root, feature.slug, *language));
+        for path in [spec_path_for(root, module), check_path_for(root, module)]
             .into_iter()
             .chain(tests)
         {
-            let target = canonical_target(&path).unwrap_or_else(|| path.clone());
+            let target = canonical_or_self(&path);
             if !outputs.insert(target.to_string_lossy().to_ascii_lowercase()) {
                 return Err(format!(
                     "multiple feature files share output path {}",
@@ -81,54 +169,416 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
                 ));
             }
         }
-        for route in [feature.slug.as_str(), strip_numeric_prefix(&feature.slug)] {
-            if let Some(other) = routes.insert(route, &feature.module)
-                && other != &feature.module
-            {
-                return Err(format!("multiple features share oracle route {route:?}"));
+    }
+    check_oracle_routes(all)
+}
+
+struct PlannedCompile {
+    files: Vec<(PathBuf, String)>,
+    removals: Vec<PathBuf>,
+    installation: Option<agents::Installation>,
+    /// Retired harness a renumbered destination takes its mode, attributes and ACL from.
+    metadata_from: BTreeMap<PathBuf, PathBuf>,
+}
+
+struct RetiredPlan {
+    retired: Vec<super::harness::RetiredHarness>,
+    migrated: BTreeMap<(usize, InitLanguage), usize>,
+    removals: Vec<PathBuf>,
+}
+
+fn plan_retired_harnesses(
+    root: &Path,
+    features: &[FeatureSpec],
+    siblings: &[SiblingIdentity],
+    languages: &[InitLanguage],
+) -> Result<RetiredPlan, String> {
+    let active_slugs: BTreeSet<&str> = features
+        .iter()
+        .map(|feature| feature.slug.as_str())
+        .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
+        .collect();
+    let sibling_modules: BTreeSet<String> = siblings
+        .iter()
+        .map(|sibling| sibling.module.to_ascii_lowercase())
+        .collect();
+    let retired = super::harness::scan_retired_harnesses(root, &active_slugs)?;
+    let mut migrated = BTreeMap::new();
+    let mut used_retired = BTreeSet::new();
+    for (idx, feature) in features.iter().enumerate() {
+        let mod_lower = feature.module.to_ascii_lowercase();
+        if sibling_modules.contains(&mod_lower) {
+            continue;
+        }
+        let mut feature_langs: BTreeSet<InitLanguage> = languages.iter().copied().collect();
+        feature_langs.extend(
+            retired
+                .iter()
+                .filter(|r| r.module.eq_ignore_ascii_case(&mod_lower))
+                .map(|r| r.language),
+        );
+        for &language in &feature_langs {
+            let dest = super::harness::path(root, feature, language);
+            let matching: Vec<usize> = retired
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.language == language && r.module.eq_ignore_ascii_case(&mod_lower)
+                })
+                .map(|(r_idx, _)| r_idx)
+                .collect();
+            if let [only] = matching.as_slice() {
+                if canonical_or_self(&retired[*only].path) == canonical_or_self(&dest) {
+                    used_retired.insert(*only);
+                } else if !exists_or_symlink(&dest) {
+                    migrated.insert((idx, language), *only);
+                    used_retired.insert(*only);
+                }
             }
         }
     }
-
-    if opts.check {
-        for feature in &features {
-            let source = check_generated(root, feature, None)?;
-            let matched = bdd_theorem_rules(&source, &feature.module, &feature.rules)?;
-            require_bdd_rule_coverage(&feature.rules, &matched)
-                .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))?;
-        }
-        return Ok(());
+    if let Some((_, orphan)) = retired
+        .iter()
+        .enumerate()
+        .find(|(idx, _)| !used_retired.contains(idx))
+    {
+        return Err(super::harness::orphan_harness_error(root, orphan));
     }
+    let removals = used_retired
+        .into_iter()
+        .filter_map(|idx| {
+            let src = &retired[idx];
+            let unchanged_dest = features.iter().any(|feature| {
+                feature.module.eq_ignore_ascii_case(&src.module)
+                    && canonical_or_self(&super::harness::path(root, feature, src.language))
+                        == canonical_or_self(&src.path)
+            });
+            (!unchanged_dest).then(|| src.path.clone())
+        })
+        .collect();
+    Ok(RetiredPlan {
+        retired,
+        migrated,
+        removals,
+    })
+}
 
-    if features.is_empty() {
-        return if opts.no_agents {
-            Ok(())
-        } else {
-            agents::install(root, false)
-        };
-    }
-    let mut files = plan_wire_project(root, &features)?;
-    for feature in &features {
+fn plan_compile_outputs(
+    root: &Path,
+    features: &[FeatureSpec],
+    siblings: &[SiblingIdentity],
+    languages: &[InitLanguage],
+    opts: &CompileOptions,
+) -> Result<PlannedCompile, String> {
+    let mut files = plan_wire_project(root, features)?;
+    let sibling_modules: BTreeSet<String> = siblings
+        .iter()
+        .map(|sibling| sibling.module.to_ascii_lowercase())
+        .collect();
+    let retired_plan = plan_retired_harnesses(root, features, siblings, languages)?;
+    let mut metadata_from = BTreeMap::new();
+    for (idx, feature) in features.iter().enumerate() {
         files.extend(plan_spec(root, feature)?);
-        for language in &languages {
-            files.push(super::harness::plan(
+        let mod_lower = feature.module.to_ascii_lowercase();
+        let mut feature_langs: BTreeSet<InitLanguage> = languages.iter().copied().collect();
+        feature_langs.extend(super::harness::existing_active_languages(root, feature));
+        if !sibling_modules.contains(&mod_lower) {
+            feature_langs.extend(
+                retired_plan
+                    .retired
+                    .iter()
+                    .filter(|r| r.module.eq_ignore_ascii_case(&mod_lower))
+                    .map(|r| r.language),
+            );
+        }
+        for &language in &feature_langs {
+            let migrated = retired_plan
+                .migrated
+                .get(&(idx, language))
+                .map(|&r_idx| &retired_plan.retired[r_idx]);
+            let planned = super::harness::plan_with_fallback(
                 root,
                 feature,
-                *language,
+                language,
                 opts.force_tests,
-            )?);
+                migrated.map(|retired| retired.source.as_str()),
+            )?;
+            if let Some(retired) = migrated {
+                metadata_from.insert(planned.0.clone(), retired.path.clone());
+            }
+            files.push(planned);
         }
     }
     let installation = (!opts.no_agents)
         .then(|| agents::plan_install(root))
         .transpose()?;
-    for (path, content) in files {
-        write_if_changed(&path, &content)?;
+    Ok(PlannedCompile {
+        files,
+        removals: retired_plan.removals,
+        installation,
+        metadata_from,
+    })
+}
+
+fn apply_planned_compile(planned: &PlannedCompile) -> Result<(), String> {
+    ensure_writable_planned(planned)?;
+    preflight_file_size_limit(planned_write_size(planned, std::iter::empty()))?;
+    let mut tx = WriteTransaction::default();
+    let res = apply_planned_compile_with_tx(&mut tx, planned);
+    commit_or_rollback(tx, res)
+}
+
+/// Largest file a transaction writes: new contents, plus the staged copy or recovery backup of
+/// each file it replaces.
+fn planned_write_size<'a>(
+    planned: &'a PlannedCompile,
+    extra: impl Iterator<Item = (&'a Path, &'a str)>,
+) -> u64 {
+    let installation = planned
+        .installation
+        .iter()
+        .flat_map(agents::Installation::write_targets);
+    let writes = planned
+        .files
+        .iter()
+        .map(|(path, content)| (path.as_path(), content.as_str()));
+    writes
+        .chain(installation)
+        .chain(extra)
+        .filter(|(path, content)| fs::read(path).ok().as_deref() != Some(content.as_bytes()))
+        .map(|(path, content)| {
+            let existing = fs::metadata(path).map_or(0, |meta| meta.len());
+            existing.max(content.len() as u64)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Creates a directory under the system temp dir that did not exist before, so cleanup can never
+/// remove a file this run did not create.
+fn create_owned_temp_dir(label: &str) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for idx in 0..1000 {
+        let dir = base.join(format!("bluffproof-{label}-{}-{idx}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("creating {}: {err}", dir.display())),
+        }
     }
-    if let Some(installation) = installation {
-        installation.apply()?;
+    Err(format!(
+        "cannot create a private directory in {}",
+        base.display()
+    ))
+}
+
+// A write past RLIMIT_FSIZE raises SIGXFSZ, which kills the process before rollback can run.
+// Probing in a child that ignores the signal turns the limit into an ordinary error up front.
+#[cfg(unix)]
+fn preflight_file_size_limit(max_bytes: u64) -> Result<(), String> {
+    use std::process::Command;
+    if max_bytes == 0 {
+        return Ok(());
+    }
+    let Ok(limit) = Command::new("/bin/sh").args(["-c", "ulimit -f"]).output() else {
+        return Ok(());
+    };
+    if !limit.status.success() || String::from_utf8_lossy(&limit.stdout).trim() == "unlimited" {
+        return Ok(());
+    }
+    let dir = create_owned_temp_dir("fsize")?;
+    let probe = dir.join("probe");
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; dd if=/dev/zero bs=1 count=1 seek=\"$1\" of=\"$2\" 2>/dev/null",
+            "sh",
+        ])
+        .arg((max_bytes - 1).to_string())
+        .arg(&probe)
+        .status();
+    let _ = fs::remove_file(&probe);
+    let _ = fs::remove_dir(&dir);
+    match status {
+        Ok(status) if !status.success() => Err(format!(
+            "the file size limit (ulimit -f) is below the {max_bytes} bytes this command writes; raise it and retry"
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn preflight_file_size_limit(_max_bytes: u64) -> Result<(), String> {
+    Ok(())
+}
+
+fn apply_planned_compile_with_tx(
+    tx: &mut WriteTransaction,
+    planned: &PlannedCompile,
+) -> Result<(), String> {
+    for (path, content) in &planned.files {
+        match planned.metadata_from.get(path) {
+            Some(template) if !exists_or_symlink(path) => {
+                tx.create_dirs_for(path)?;
+                tx.write_new_staged_from(path, content, Some(template))?;
+            }
+            _ => tx.write_if_changed(path, content)?,
+        }
+    }
+    for path in &planned.removals {
+        tx.remove_file(path)?;
+    }
+    if let Some(installation) = &planned.installation {
+        tx.apply_installation(installation)?;
     }
     Ok(())
+}
+
+fn commit_or_rollback(mut tx: WriteTransaction, result: Result<(), String>) -> Result<(), String> {
+    match result {
+        Ok(()) => tx.commit(),
+        Err(err) => {
+            let rollback_errs = tx.rollback();
+            if rollback_errs.is_empty() {
+                Err(err)
+            } else {
+                Err(format!(
+                    "{err}\nrollback incomplete:\n{}",
+                    rollback_errs.join("\n")
+                ))
+            }
+        }
+    }
+}
+
+fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
+    let paths = if opts.features.is_empty() {
+        discover_features(root)?
+    } else {
+        for path in &opts.features {
+            ensure_regular_feature(path)?;
+        }
+        opts.features.clone()
+    };
+    let features = paths
+        .iter()
+        .map(|path| read_feature(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let siblings = if opts.features.is_empty() {
+        Vec::new()
+    } else {
+        load_siblings(root, &paths)?
+    };
+    let languages = super::harness::compile_languages(root, opts.language)?;
+    validate_feature_set(
+        root,
+        features
+            .iter()
+            .map(FeatureSpec::identity)
+            .chain(siblings.iter().map(SiblingIdentity::identity)),
+        &languages,
+    )?;
+
+    let all_modules: BTreeSet<String> = features
+        .iter()
+        .map(|feature| feature.module.to_ascii_lowercase())
+        .chain(
+            siblings
+                .iter()
+                .map(|sibling| sibling.module.to_ascii_lowercase()),
+        )
+        .collect();
+    let all_slugs: BTreeSet<&str> = features
+        .iter()
+        .map(|feature| feature.slug.as_str())
+        .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
+        .collect();
+    check_orphan_marker_files(root, &all_modules)?;
+
+    if opts.check {
+        check_entrypoint_imports(root, &all_modules)?;
+        for feature in &features {
+            let source = check_generated(root, feature, None, opts.language)?;
+            let matched = bdd_theorem_rules(&source, &feature.module, &feature.rules)?;
+            require_bdd_rule_coverage(&feature.rules, &matched)
+                .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))?;
+        }
+        super::harness::check_no_orphan_harnesses(root, &all_slugs)?;
+        return Ok(());
+    }
+
+    if features.is_empty() {
+        let planned = plan_empty_compile(root, &all_slugs, opts)?;
+        return apply_planned_compile(&planned);
+    }
+    let planned = plan_compile_outputs(root, &features, &siblings, &languages, opts)?;
+    apply_planned_compile(&planned)
+}
+
+fn resolve_init_target(
+    root: &Path,
+    slug: Option<&str>,
+    from: Option<&Path>,
+) -> Result<(PathBuf, FeatureSpec, Option<String>), String> {
+    let (path, created) = if let Some(path) = from {
+        let source = read_feature_source(path)?;
+        let (stem, dialect) = super::dialect_and_stem(path);
+        let feature = super::parse_feature_with_dialect(slug.or(stem), &source, dialect)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        if slug.is_some_and(|slug| slug != feature.slug) {
+            return Err(format!(
+                "the requested slug differs from @slug({})",
+                feature.slug
+            ));
+        }
+        let (classic, markdown) = feature_paths(root, &feature.slug);
+        let (destination, opposite) = match dialect {
+            Dialect::Classic => (classic, markdown),
+            Dialect::Markdown => (markdown, classic),
+        };
+        if exists_or_symlink(&opposite) {
+            return Err(feature_path_conflict(&destination, &opposite));
+        }
+        (destination, Some((feature, source)))
+    } else {
+        let slug = slug.ok_or("--bdd requires a slug or --name <slug>")?;
+        let module = super::module_name(slug)?;
+        let (classic, markdown) = feature_paths(root, slug);
+        if exists_or_symlink(&classic) && exists_or_symlink(&markdown) {
+            return Err(feature_path_conflict(&classic, &markdown));
+        }
+        if exists_or_symlink(&classic) {
+            (classic, None)
+        } else if exists_or_symlink(&markdown) {
+            (markdown, None)
+        } else {
+            let source = format!(
+                "`@slug({slug})`\n# Feature: {module}\n\n## Rule: The result equals the input value\n\n### Scenario: Identity round trip\n\n- Given value is 3\n- When the input is evaluated\n- Then result is 3\n"
+            );
+            let feature =
+                super::parse_feature_with_dialect(Some(slug), &source, Dialect::Markdown)?;
+            (markdown, Some((feature, source)))
+        }
+    };
+    let (feature, pending_write) = if let Some((feature, source)) = created {
+        let mut pending = Some(source);
+        if exists_or_symlink(&path) {
+            ensure_regular_feature(&path)?;
+            let existing = read_feature_source(&path)?;
+            if from.is_some() && pending.as_ref() != Some(&existing) {
+                return Err(format!(
+                    "refusing to overwrite existing feature {}.",
+                    path.display()
+                ));
+            }
+            pending = None;
+        }
+        (feature, pending)
+    } else {
+        ensure_regular_feature(&path)?;
+        (read_feature(&path)?, None)
+    };
+    Ok((path, feature, pending_write))
 }
 
 pub(crate) fn init_bdd(
@@ -137,102 +587,879 @@ pub(crate) fn init_bdd(
     from: Option<&Path>,
     opts: &CompileOptions,
 ) -> Result<(), String> {
-    let (feature, source) = if let Some(path) = from {
-        let source = read(path)?;
-        let feature = parse_feature(
-            slug.or_else(|| path.file_stem().and_then(|s| s.to_str())),
-            &source,
-        )
-        .map_err(|err| format!("{}: {err}", path.display()))?;
-        if slug.is_some_and(|slug| slug != feature.slug) {
-            return Err(format!(
-                "the requested slug differs from @slug({})",
-                feature.slug
-            ));
-        }
-        (feature, source)
-    } else {
-        let slug = slug.ok_or("--bdd requires a slug or --name <slug>")?;
-        let source = format!(
-            "@slug({slug})\nFeature: {}\n\n  Rule: The result equals the input value\n\n    Scenario: Identity round trip\n      Given value is 3\n      When the input is evaluated\n      Then result is 3\n",
-            super::module_name(slug)?
-        );
-        (parse_feature(Some(slug), &source)?, source)
-    };
-    let path = root.join(format!("specs/{}.feature", feature.slug));
-    create_dir_all_for(&path)?;
-    if !write_new_file(&path, &source)? && from.is_some() && read(&path)? != source {
-        return Err(format!(
-            "refusing to overwrite existing feature {}.",
-            path.display()
-        ));
-    }
-    if !["Cargo.toml", "package.json", "pyproject.toml"]
+    let manifest_missing = !["Cargo.toml", "package.json", "pyproject.toml"]
         .iter()
-        .any(|name| root.join(name).is_file())
-    {
-        init_test_project(
+        .any(|name| root.join(name).is_file());
+    let (path, feature, pending_write) = resolve_init_target(root, slug, from)?;
+    let siblings = load_siblings(root, std::slice::from_ref(&path))?;
+    let languages = super::harness::compile_languages(root, opts.language)?;
+    validate_feature_set(
+        root,
+        std::iter::once(feature.identity()).chain(siblings.iter().map(SiblingIdentity::identity)),
+        &languages,
+    )?;
+    let all_modules: BTreeSet<String> = std::iter::once(feature.module.to_ascii_lowercase())
+        .chain(siblings.iter().map(|s| s.module.to_ascii_lowercase()))
+        .collect();
+    check_orphan_marker_files(root, &all_modules)?;
+    let project_files = if manifest_missing {
+        plan_init_test_project(
             root,
             &feature.slug,
             opts.language.unwrap_or(InitLanguage::Rust),
-        )?;
-    }
-    let opts = CompileOptions {
-        features: vec![path],
-        ..*opts
+        )?
+    } else {
+        Vec::new()
     };
-    compile(root, &opts)
+    apply_init_write_plan(
+        &path,
+        pending_write,
+        project_files,
+        &plan_compile_outputs(
+            root,
+            std::slice::from_ref(&feature),
+            &siblings,
+            &languages,
+            opts,
+        )?,
+    )
 }
 
-fn init_test_project(root: &Path, slug: &str, language: InitLanguage) -> Result<(), String> {
-    let name = format!("bdd-{slug}");
-    match language {
-        InitLanguage::Rust => {
-            write_new_file(
-                &root.join("Cargo.toml"),
-                &format!(
-                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.88\"\npublish = false\n"
-                ),
-            )?;
-            write_new_file(
-                &root.join("Cargo.lock"),
-                &format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
-            )?;
-            let lib = root.join("src/lib.rs");
-            create_dir_all_for(&lib)?;
-            write_new_file(&lib, "")?;
+fn apply_init_write_plan(
+    path: &Path,
+    pending_write: Option<String>,
+    project_files: Vec<(PathBuf, String)>,
+    planned: &PlannedCompile,
+) -> Result<(), String> {
+    if pending_write.is_some() && !exists_or_symlink(path) {
+        ensure_writable_target(path)?;
+    }
+    for (file, _) in &project_files {
+        if !exists_or_symlink(file) {
+            ensure_writable_target(file)?;
         }
-        InitLanguage::TypeScript => {
-            write_new_file(
-                &root.join("package.json"),
-                &format!("{{\"name\":\"{name}\",\"private\":true,\"type\":\"module\"}}\n"),
-            )?;
+    }
+    ensure_writable_planned(planned)?;
+    let extra = pending_write
+        .as_deref()
+        .map(|source| (path, source))
+        .into_iter()
+        .chain(
+            project_files
+                .iter()
+                .map(|(file, content)| (file.as_path(), content.as_str())),
+        );
+    preflight_file_size_limit(planned_write_size(planned, extra))?;
+    let mut tx = WriteTransaction::default();
+    let result = (|| -> Result<(), String> {
+        if let Some(source) = pending_write {
+            tx.write_new(path, &source)?;
         }
-        InitLanguage::Python => {
-            write_new_file(
-                &root.join("pyproject.toml"),
-                &format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
-            )?;
+        for (file, content) in project_files {
+            tx.write_new(&file, &content)?;
+        }
+        apply_planned_compile_with_tx(&mut tx, planned)
+    })();
+    commit_or_rollback(tx, result)
+}
+
+fn ensure_writable_planned(planned: &PlannedCompile) -> Result<(), String> {
+    for (path, content) in &planned.files {
+        if read_optional(path)?.as_deref() != Some(content.as_str()) {
+            ensure_writable_target(path)?;
+        }
+    }
+    for path in &planned.removals {
+        if exists_or_symlink(path) {
+            ensure_writable_removable(path)?;
+        }
+    }
+    if let Some(installation) = &planned.installation {
+        for (path, content) in installation.write_targets() {
+            if read_optional(path)?.as_deref() != Some(content) {
+                ensure_writable_target(path)?;
+            }
+        }
+        if let Some(wrapper) = installation.wrapper_chmod_target()
+            && !exists_or_symlink(wrapper)
+        {
+            ensure_writable_parent(wrapper)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn has_features(root: &Path) -> bool {
-    discover_features(root).is_ok_and(|files| !files.is_empty())
+fn ensure_writable_removable(path: &Path) -> Result<(), String> {
+    ensure_writable_parent(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            Err(format!("{} is not a regular file", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("checking {}: {err}", path.display())),
+    }
+}
+
+fn ensure_writable_target(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map(|_| ())
+                .map_err(|err| format!("writing {}: {err}", path.display()))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => ensure_writable_parent(path),
+        Err(err) => Err(format!("checking {}: {err}", path.display())),
+    }
+}
+
+struct FileBackup {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    recovery: PathBuf,
+    #[cfg(unix)]
+    permissions: fs::Permissions,
+}
+
+enum RollbackOp {
+    Created(PathBuf),
+    InPlaceBackup(FileBackup),
+    StagedReplace {
+        target: PathBuf,
+        staged: PathBuf,
+    },
+    StagedRemoval {
+        original: PathBuf,
+        staged: PathBuf,
+    },
+    #[cfg(unix)]
+    Chmod {
+        path: PathBuf,
+        permissions: fs::Permissions,
+    },
+}
+
+#[derive(Default)]
+struct WriteTransaction {
+    seen: BTreeSet<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    ops: Vec<RollbackOp>,
+    stage_counter: usize,
+    committed: bool,
+}
+
+fn write_temp_file_raw(temp: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Refuses to replace a file that carries an access control list: the staged copy keeps mode
+/// and extended attributes, but not every platform carries the ACL over, and a silent loss of
+/// access rules is worse than an error.
+fn refuse_acl(path: &Path) -> Result<(), String> {
+    if has_acl(path) {
+        return Err(format!(
+            "{} has an access control list, which regenerating it could drop. Remove the ACL, run the command again, then restore it.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn has_acl(path: &Path) -> bool {
+    // `ls -lde` prints one line for the file and one more per ACL entry.
+    std::process::Command::new("/bin/ls")
+        .arg("-lde")
+        .arg(path)
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && out
+                    .stdout
+                    .split(|&b| b == b'\n')
+                    .filter(|l| !l.is_empty())
+                    .count()
+                    > 1
+        })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn has_acl(path: &Path) -> bool {
+    // GNU `ls -ld` marks a file with an ACL by a `+` after the mode bits.
+    std::process::Command::new("ls")
+        .arg("-ld")
+        .arg(path)
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.get(10) == Some(&b'+'))
+}
+
+#[cfg(not(unix))]
+fn has_acl(_path: &Path) -> bool {
+    false
+}
+
+// Copying the original first carries its extended attributes and ACLs (on macOS `fs::copy`
+// clones the file) to the replacement, which a fresh file would drop.
+fn stage_replacement(
+    original: &Path,
+    temp: &Path,
+    source: &str,
+    meta: &fs::Metadata,
+) -> Result<(), std::io::Error> {
+    let result = (|| {
+        fs::copy(original, temp)?;
+        let mut writable = meta.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            writable.set_mode(writable.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        writable.set_readonly(false);
+        fs::set_permissions(temp, writable)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(temp)?;
+        file.write_all(source.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        fs::set_permissions(temp, meta.permissions())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn rollback_single_op(op: RollbackOp) -> Result<(), String> {
+    match op {
+        RollbackOp::Created(path) => match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("removing {}: {err}", path.display())),
+        },
+        RollbackOp::StagedReplace { target, staged }
+        | RollbackOp::StagedRemoval {
+            original: target,
+            staged,
+        } => fs::rename(&staged, &target).map_err(|err| {
+            format!(
+                "restoring {} from retained backup {}: {err}",
+                target.display(),
+                staged.display()
+            )
+        }),
+        RollbackOp::InPlaceBackup(backup) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if backup.permissions.readonly() {
+                    let mut writable = backup.permissions.clone();
+                    writable.set_mode(writable.mode() | 0o200);
+                    if let Err(err) = fs::set_permissions(&backup.path, writable) {
+                        return Err(format!(
+                            "restoring {} (backup preserved at {}): {err}",
+                            backup.path.display(),
+                            backup.recovery.display()
+                        ));
+                    }
+                }
+            }
+            // Overwrite before truncating so a restore that fails on its first write leaves the
+            // file as it was rather than empty.
+            let restored = fs::OpenOptions::new()
+                .write(true)
+                .open(&backup.path)
+                .and_then(|mut file| {
+                    file.write_all(&backup.bytes)?;
+                    file.set_len(backup.bytes.len() as u64)?;
+                    file.flush()
+                });
+            if let Err(err) = restored {
+                return Err(format!(
+                    "restoring {} (backup preserved at {}): {err}",
+                    backup.path.display(),
+                    backup.recovery.display()
+                ));
+            }
+            #[cfg(unix)]
+            if let Err(err) = fs::set_permissions(&backup.path, backup.permissions) {
+                return Err(format!(
+                    "restoring permissions on {}: {err}",
+                    backup.path.display()
+                ));
+            }
+            let _ = fs::remove_file(&backup.recovery);
+            Ok(())
+        }
+        #[cfg(unix)]
+        RollbackOp::Chmod { path, permissions } => fs::set_permissions(&path, permissions)
+            .map_err(|err| format!("restoring permissions on {}: {err}", path.display())),
+    }
+}
+
+impl Drop for WriteTransaction {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for err in self.rollback() {
+            eprintln!("warning: rollback failed: {err}");
+        }
+    }
+}
+
+impl WriteTransaction {
+    fn rollback(&mut self) -> Vec<String> {
+        let mut errs = Vec::new();
+        for op in self.ops.drain(..).rev() {
+            if let Err(err) = rollback_single_op(op) {
+                errs.push(err);
+            }
+        }
+        for dir in self.created_dirs.drain(..).rev() {
+            let _ = fs::remove_dir(&dir);
+        }
+        errs
+    }
+
+    fn next_recovery_path(&mut self, label: &str) -> PathBuf {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let idx = self.stage_counter;
+            self.stage_counter += 1;
+            let candidate = dir.join(format!("bluffproof-{label}-{pid}-{idx}.bak"));
+            if !exists_or_symlink(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    fn create_dirs_for(&mut self, path: &Path) -> Result<(), String> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let mut missing = Vec::new();
+        let mut cur = parent;
+        while !cur.as_os_str().is_empty() && !cur.exists() {
+            missing.push(cur.to_path_buf());
+            let Some(next) = cur.parent() else {
+                break;
+            };
+            cur = next;
+        }
+        for dir in missing.into_iter().rev() {
+            fs::create_dir(&dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
+            self.created_dirs.push(dir);
+        }
+        Ok(())
+    }
+
+    fn write_new_staged(&mut self, path: &Path, source: &str) -> Result<(), String> {
+        self.write_new_staged_from(path, source, None)
+    }
+
+    fn write_new_staged_from(
+        &mut self,
+        path: &Path,
+        source: &str,
+        template: Option<&Path>,
+    ) -> Result<(), String> {
+        let temp_new = self.next_staged_path(path);
+        if let Some(template) = template {
+            refuse_acl(template)?;
+            let meta = fs::metadata(template)
+                .map_err(|err| format!("reading {}: {err}", template.display()))?;
+            stage_replacement(template, &temp_new, source, &meta)
+        } else {
+            write_temp_file_raw(&temp_new, source.as_bytes())
+        }
+        .map_err(|err| format!("writing {}: {err}", path.display()))?;
+        if let Err(err) = fs::rename(&temp_new, path) {
+            let _ = fs::remove_file(&temp_new);
+            return Err(format!("writing {}: {err}", path.display()));
+        }
+        if self.seen.insert(path.to_path_buf()) {
+            self.ops.push(RollbackOp::Created(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    fn write_new(&mut self, path: &Path, source: &str) -> Result<bool, String> {
+        if exists_or_symlink(path) {
+            return Ok(false);
+        }
+        self.create_dirs_for(path)?;
+        self.write_new_staged(path, source)?;
+        Ok(true)
+    }
+
+    fn write_in_place_fallback(
+        &mut self,
+        path: &Path,
+        source: &str,
+        meta: &fs::Metadata,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "{} has other hard links and its directory is not writable, so it cannot be replaced without changing them. Make the directory writable or remove the extra links.",
+                    path.display()
+                ));
+            }
+        }
+        let orig_bytes =
+            fs::read(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+        let recovery = self.next_recovery_path("recovery");
+        write_temp_file_raw(&recovery, &orig_bytes)
+            .map_err(|err| format!("writing {}: {err}", path.display()))?;
+        if source.len() > orig_bytes.len() {
+            let probe = self.next_recovery_path("probe");
+            let probe_res = write_temp_file_raw(&probe, source.as_bytes());
+            let _ = fs::remove_file(&probe);
+            if let Err(err) = probe_res {
+                let _ = fs::remove_file(&recovery);
+                return Err(format!("writing {}: {err}", path.display()));
+            }
+        }
+        let mut file = match fs::OpenOptions::new().write(true).open(path) {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = fs::remove_file(&recovery);
+                return Err(format!("writing {}: {err}", path.display()));
+            }
+        };
+        // Register the backup before the first byte changes so rollback restores the original,
+        // and keeps the recovery copy whenever that restore fails.
+        if self.seen.insert(path.to_path_buf()) {
+            self.ops.push(RollbackOp::InPlaceBackup(FileBackup {
+                path: path.to_path_buf(),
+                bytes: orig_bytes,
+                recovery,
+                #[cfg(unix)]
+                permissions: meta.permissions(),
+            }));
+        } else {
+            let _ = fs::remove_file(&recovery);
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        file.write_all(source.as_bytes())
+            .and_then(|()| file.set_len(source.len() as u64))
+            .and_then(|()| file.flush())
+            .map_err(|err| format!("writing {}: {err}", path.display()))
+    }
+
+    fn write_if_changed(&mut self, path: &Path, source: &str) -> Result<(), String> {
+        if read_optional(path)?.as_deref() == Some(source) {
+            return Ok(());
+        }
+        self.create_dirs_for(path)?;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return self.write_new_staged(path, source);
+            }
+            Err(err) => return Err(format!("checking {}: {err}", path.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        refuse_acl(path)?;
+        let temp_new = self.next_staged_path(path);
+        match stage_replacement(path, &temp_new, source, &meta) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                return self.write_in_place_fallback(path, source, &meta);
+            }
+            Err(err) => return Err(format!("writing {}: {err}", path.display())),
+        }
+        let staged_orig = if self.seen.insert(path.to_path_buf()) {
+            let staged_orig = self.next_staged_path(path);
+            let hardlinked = fs::hard_link(path, &staged_orig).is_ok();
+            if !hardlinked && let Err(err) = fs::rename(path, &staged_orig) {
+                let _ = fs::remove_file(&temp_new);
+                return Err(format!("backing up {}: {err}", path.display()));
+            }
+            Some((staged_orig, hardlinked))
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&temp_new, path) {
+            let _ = fs::remove_file(&temp_new);
+            if let Some((staged, hardlinked)) = staged_orig {
+                if hardlinked {
+                    let _ = fs::remove_file(&staged);
+                } else {
+                    let _ = fs::rename(&staged, path);
+                }
+                self.seen.remove(path);
+            }
+            return Err(format!("writing {}: {err}", path.display()));
+        }
+        if let Some((staged, _)) = staged_orig {
+            self.ops.push(RollbackOp::StagedReplace {
+                target: path.to_path_buf(),
+                staged,
+            });
+        }
+        Ok(())
+    }
+
+    fn next_staged_path(&mut self, path: &Path) -> PathBuf {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let pid = std::process::id();
+        loop {
+            let idx = self.stage_counter;
+            self.stage_counter += 1;
+            let candidate = parent.join(format!(".bluffproof-tx-{pid}-{idx}"));
+            if !exists_or_symlink(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    fn remove_file(&mut self, path: &Path) -> Result<(), String> {
+        if !exists_or_symlink(path) {
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| format!("checking {}: {err}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        // Stage retired files via same-directory rename so rollback preserves hard links and xattrs.
+        let staged = self.next_staged_path(path);
+        fs::rename(path, &staged).map_err(|err| format!("removing {}: {err}", path.display()))?;
+        self.ops.push(RollbackOp::StagedRemoval {
+            original: path.to_path_buf(),
+            staged,
+        });
+        Ok(())
+    }
+
+    fn apply_installation(&mut self, installation: &agents::Installation) -> Result<(), String> {
+        for (path, content) in installation.write_targets() {
+            self.write_if_changed(path, content)?;
+        }
+        #[cfg(unix)]
+        if let Some(wrapper) = installation.wrapper_chmod_target() {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(wrapper)
+                .map_err(|err| format!("checking {}: {err}", wrapper.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("{} is not a regular file", wrapper.display()));
+            }
+            self.ops.push(RollbackOp::Chmod {
+                path: wrapper.to_path_buf(),
+                permissions: meta.permissions(),
+            });
+            fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755))
+                .map_err(|err| format!("setting permissions on {}: {err}", wrapper.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Keeps every change. A staged backup that cannot be removed is reported as an error, with
+    /// its path, so the run does not exit 0 while leaving a stray copy behind.
+    fn commit(mut self) -> Result<(), String> {
+        self.committed = true;
+        let mut retained = Vec::new();
+        for op in self.ops.drain(..) {
+            let cleanup_path = match op {
+                RollbackOp::StagedRemoval { staged, .. }
+                | RollbackOp::StagedReplace { staged, .. } => Some(staged),
+                RollbackOp::InPlaceBackup(backup) => Some(backup.recovery),
+                RollbackOp::Created(_) => None,
+                #[cfg(unix)]
+                RollbackOp::Chmod { .. } => None,
+            };
+            if let Some(staged) = cleanup_path
+                && let Err(err) = fs::remove_file(&staged)
+            {
+                retained.push(format!("{}: {err}", staged.display()));
+            }
+        }
+        if retained.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "changes committed, but these staged backups could not be removed:\n{}",
+                retained.join("\n")
+            ))
+        }
+    }
+}
+
+fn ensure_writable_parent(path: &Path) -> Result<(), String> {
+    let mut probe_dir = None;
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => match fs::metadata(ancestor) {
+                Ok(meta) if meta.is_dir() => {
+                    probe_dir.get_or_insert(ancestor);
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "cannot create {}: {} is not a directory",
+                        path.display(),
+                        ancestor.display()
+                    ));
+                }
+                Err(err) => return Err(format!("checking {}: {err}", ancestor.display())),
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("checking {}: {err}", ancestor.display())),
+        }
+    }
+    match probe_dir {
+        Some(dir) => probe_writable(dir, |probe| fs::remove_file(probe)),
+        None => Ok(()),
+    }
+}
+
+fn probe_writable(dir: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<(), String> {
+    let mut attempt = 0usize;
+    loop {
+        let probe = dir.join(format!(
+            ".bluffproof-write-probe-{}-{attempt}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => {
+                return remove(&probe).map_err(|err| {
+                    format!(
+                        "could not remove the write probe {}: {err}",
+                        probe.display()
+                    )
+                });
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => attempt += 1,
+            Err(err) => {
+                return Err(format!(
+                    "directory {} is not writable: {err}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+}
+
+fn feature_paths(root: &Path, slug: &str) -> (PathBuf, PathBuf) {
+    (
+        root.join(format!("specs/{slug}.feature")),
+        root.join(format!("specs/{slug}.feature.md")),
+    )
+}
+
+fn feature_path_conflict(first: &Path, second: &Path) -> String {
+    format!(
+        "two feature paths for the same slug: {} and {}",
+        first.display(),
+        second.display()
+    )
+}
+
+fn plan_init_test_project(
+    root: &Path,
+    slug: &str,
+    language: InitLanguage,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let name = format!("bdd-{slug}");
+    let planned = match language {
+        InitLanguage::Rust => {
+            let mut list = vec![
+                (
+                    root.join("Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.88\"\npublish = false\n"
+                    ),
+                ),
+                (
+                    root.join("Cargo.lock"),
+                    format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+                ),
+            ];
+            let lib = root.join("src/lib.rs");
+            match fs::symlink_metadata(&lib) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+                Ok(_) => return Err(format!("refusing to overwrite existing {}", lib.display())),
+                Err(err) if err.kind() == ErrorKind::NotFound => list.push((lib, String::new())),
+                Err(err) => return Err(format!("checking {}: {err}", lib.display())),
+            }
+            list
+        }
+        InitLanguage::TypeScript => vec![(
+            root.join("package.json"),
+            format!("{{\"name\":\"{name}\",\"private\":true,\"type\":\"module\"}}\n"),
+        )],
+        InitLanguage::Python => vec![(
+            root.join("pyproject.toml"),
+            format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )],
+    };
+    let check_existing: Vec<_> = match language {
+        InitLanguage::Rust => planned.iter().take(2).map(|(p, _)| p).collect(),
+        _ => planned.iter().map(|(p, _)| p).collect(),
+    };
+    for path in check_existing {
+        if exists_or_symlink(path) {
+            return Err(format!("refusing to overwrite existing {}", path.display()));
+        }
+    }
+    Ok(planned)
+}
+
+pub(crate) fn exists_or_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecsDirState {
+    Empty,
+    HasRegularFeatures,
+    Ambiguous,
+}
+
+pub(crate) fn specs_dir_state(root: &Path) -> SpecsDirState {
+    let specs = root.join("specs");
+    let meta = match fs::symlink_metadata(&specs) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return SpecsDirState::Empty,
+        Err(_) => return SpecsDirState::Ambiguous,
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return SpecsDirState::Ambiguous;
+    }
+    let Ok(entries) = fs::read_dir(&specs) else {
+        return SpecsDirState::Ambiguous;
+    };
+    let mut has_feature_name = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return SpecsDirState::Ambiguous;
+        };
+        let path = entry.path();
+        if super::feature_stem(&path).is_none() {
+            continue;
+        }
+        has_feature_name = true;
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|entry_meta| !entry_meta.file_type().is_symlink() && entry_meta.is_file())
+        {
+            return SpecsDirState::HasRegularFeatures;
+        }
+    }
+    if has_feature_name {
+        SpecsDirState::Ambiguous
+    } else {
+        SpecsDirState::Empty
+    }
+}
+
+pub(crate) fn has_matching_feature_for_lean(root: &Path, lean_path: &Path) -> bool {
+    let specs_root = root.join("formal/Specs");
+    let canonical_specs = canonical_or_self(&specs_root);
+    let Ok(rel) = lean_path
+        .strip_prefix(&specs_root)
+        .or_else(|_| lean_path.strip_prefix(&canonical_specs))
+    else {
+        return true;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let Some(stem) = rel_str.strip_suffix(".lean") else {
+        return true;
+    };
+    let specs = root.join("specs");
+    match fs::symlink_metadata(&specs) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return false,
+        _ => return true,
+    }
+    let Ok(entries) = fs::read_dir(&specs) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        if super::feature_stem(&path).is_none() {
+            continue;
+        }
+        if ensure_regular_feature(&path).is_err() {
+            return true;
+        }
+        match load_sibling_identity(&path) {
+            Ok(Some(identity)) if identity.module.eq_ignore_ascii_case(stem) => return true,
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if super::dialect_and_stem(&path)
+                    .0
+                    .and_then(|s| super::module_name(s).ok())
+                    .is_none_or(|module| module.eq_ignore_ascii_case(stem))
+                {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 fn discover_features(root: &Path) -> Result<Vec<PathBuf>, String> {
     let directory = root.join("specs");
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
+    match fs::symlink_metadata(&directory) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlinked specs directory {}",
+                directory.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "specs path {} is not a directory",
+                directory.display()
+            ));
+        }
+        Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(format!("reading {}: {err}", directory.display())),
-    };
+    }
+    let entries = fs::read_dir(&directory)
+        .map_err(|err| format!("reading {}: {err}", directory.display()))?;
     let mut files = Vec::new();
     for entry in entries {
-        let path = entry.map_err(|err| err.to_string())?.path();
-        if path.extension().is_some_and(|ext| ext == "feature") && path.is_file() {
+        let path = entry
+            .map_err(|err| format!("reading {}: {err}", directory.display()))?
+            .path();
+        if super::feature_stem(&path).is_some() {
+            ensure_regular_feature(&path)?;
             files.push(path);
         }
     }
@@ -241,12 +1468,16 @@ fn discover_features(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn read_feature(path: &Path) -> Result<FeatureSpec, String> {
-    let slug_hint = path.file_stem().and_then(|s| s.to_str());
-    parse_feature(slug_hint, &read(path)?).map_err(|err| format!("{}: {err}", path.display()))
+    let (slug_hint, dialect) = super::dialect_and_stem(path);
+    let source = read_feature_source(path)?;
+    super::parse_feature_with_dialect(slug_hint, &source, dialect)
+        .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 pub(crate) struct CheckedFeatures {
     pub(crate) features: Vec<FeatureSpec>,
+    pub(crate) all_slugs: Vec<String>,
+    pub(crate) all_modules: BTreeSet<String>,
     pub(crate) type_ranges: BTreeMap<String, (usize, usize)>,
 }
 
@@ -255,36 +1486,50 @@ pub(crate) fn verify_features(
     filter: Option<&str>,
     config_path: Option<&Path>,
 ) -> Result<CheckedFeatures, String> {
-    let mut features = Vec::new();
-    let mut type_ranges = BTreeMap::new();
+    let mut discovered = Vec::new();
+    let mut modules = BTreeSet::new();
     let filter = filter.map(str::to_ascii_lowercase);
-    for path in discover_features(root)? {
-        let feature = match read_feature(&path) {
-            Ok(feature) => feature,
-            Err(_)
-                if filter.as_ref().is_some_and(|needle| {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .and_then(|s| super::module_name(s).ok())
-                        .is_some_and(|module| {
-                            !format!("Specs.{module}")
-                                .to_ascii_lowercase()
-                                .contains(needle)
-                        })
-                }) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        if filter.as_ref().is_some_and(|needle| {
-            !format!("Specs.{}", feature.module)
+    let matches_filter = |module: &str| {
+        filter.as_ref().is_none_or(|needle| {
+            format!("Specs.{module}")
                 .to_ascii_lowercase()
                 .contains(needle)
-        }) {
-            continue;
+        })
+    };
+    for path in discover_features(root)? {
+        let feature = read_feature(&path)?;
+        if !modules.insert(feature.module.to_ascii_lowercase()) {
+            return Err(format!(
+                "multiple feature files share Lean module {}",
+                feature.module
+            ));
         }
-        let source = check_generated(root, &feature, config_path)?;
+        discovered.push(feature);
+    }
+    let all_slugs: Vec<String> = discovered
+        .iter()
+        .map(|feature| feature.slug.clone())
+        .collect();
+    check_oracle_routes(discovered.iter().map(FeatureSpec::identity))?;
+    check_orphan_marker_files(root, &modules)?;
+    check_entrypoint_imports(root, &modules)?;
+    if !discovered.is_empty() {
+        let wire = root.join("formal/Specs/OracleWire.lean");
+        if read_optional(&wire)?.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
+            return Err(out_of_sync(&wire));
+        }
+        for feature in &discovered {
+            check_entrypoints(root, feature, &modules)?;
+        }
+    }
+
+    let mut features = Vec::new();
+    let mut type_ranges = BTreeMap::new();
+    for feature in discovered
+        .into_iter()
+        .filter(|feature| matches_filter(&feature.module))
+    {
+        let source = check_generated(root, &feature, config_path, None)?;
         check_bdd_theorems(&source, &feature.module, &feature.rules)
             .map_err(|err| format!("formal/Specs/{}.lean: {err}", feature.module))?;
         let types = generated_type_line_range(&source)
@@ -294,16 +1539,1028 @@ pub(crate) fn verify_features(
     }
     Ok(CheckedFeatures {
         features,
+        all_slugs,
+        all_modules: modules,
         type_ranges,
     })
 }
 
+fn specs_module_file(specs_root: &Path, fs_stem: &str) -> PathBuf {
+    specs_root.join(format!("{fs_stem}.lean"))
+}
+
+/// Whether `Specs/<stem>.lean` exists in any directory of the Lake package, which covers every
+/// package and library `srcDir`. A directory that cannot be read counts as holding the module,
+/// so `compile` never drops an import or a route it could not rule out.
+fn spec_module_exists(specs_root: &Path, fs_stem: &str) -> bool {
+    if specs_module_file(specs_root, fs_stem).is_file() {
+        return true;
+    }
+    let Some(formal) = specs_root.parent() else {
+        return true;
+    };
+    let mut pending = vec![formal.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name();
+            // `.lake` holds build outputs and copies of dependencies, not package sources.
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                return true;
+            };
+            if kind.is_dir() {
+                let path = entry.path();
+                if name == "Specs" && specs_module_file(&path, fs_stem).is_file() {
+                    return true;
+                }
+                pending.push(path);
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn classic_spec_stems(root: &Path, active_modules: &BTreeSet<String>) -> Vec<String> {
+    let specs_root = root.join("formal/Specs");
+    let Ok(files) = lean_files_in_dir(&specs_root) else {
+        return Vec::new();
+    };
+    let all_stems: BTreeSet<String> = files
+        .into_iter()
+        .filter_map(|path| {
+            path.strip_prefix(&specs_root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/")
+                .strip_suffix(".lean")
+                .map(str::to_owned)
+        })
+        .filter(|stem| stem != "OracleWire")
+        .collect();
+    all_stems
+        .iter()
+        .filter(|stem| {
+            let is_paired_check = stem
+                .strip_suffix("Check")
+                .is_some_and(|base| all_stems.contains(base));
+            !is_paired_check && !active_modules.contains(&stem.to_ascii_lowercase())
+        })
+        .cloned()
+        .collect()
+}
+
+fn lean_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in
+            fs::read_dir(&current).map_err(|err| format!("reading {}: {err}", current.display()))?
+        {
+            let entry = entry.map_err(|err| format!("reading {}: {err}", current.display()))?;
+            let path = entry.path();
+            if entry
+                .file_type()
+                .map_err(|err| format!("reading {}: {err}", path.display()))?
+                .is_dir()
+            {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "lean") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn check_orphan_marker_files(root: &Path, modules: &BTreeSet<String>) -> Result<(), String> {
+    let specs_root = root.join("formal/Specs");
+    for path in lean_files_in_dir(&specs_root)? {
+        let Ok(rel) = path.strip_prefix(&specs_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let Some(stem) = rel_str.strip_suffix(".lean") else {
+            continue;
+        };
+        if stem == "OracleWire" {
+            continue;
+        }
+        let source = read(&path)?;
+        if has_generated_markers(&source) && !modules.contains(&stem.to_ascii_lowercase()) {
+            return Err(format!(
+                "formal/Specs/{stem}.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/{stem}.lean, formal/Specs/{stem}Check.lean, and any generated parity test for {stem} under tests/, then run `bluffproof compile`."
+            ));
+        }
+        if let Some(base) = stem.strip_suffix("Check")
+            && !base.is_empty()
+            && !stem.contains('/')
+            && !modules.contains(&base.to_ascii_lowercase())
+            && !specs_root.join(format!("{base}.lean")).is_file()
+            && !specs_root.join(format!("{stem}Check.lean")).is_file()
+            && {
+                let stripped = strip_lean_comments_and_literals(&source)?;
+                collect_spec_imports(&source, &stripped)
+                    .iter()
+                    .any(|imp| imp.fs_stem == base)
+            }
+        {
+            return Err(format!(
+                "formal/Specs/{stem}.lean is an orphaned check module without formal/Specs/{base}.lean or a matching feature in specs/. Delete formal/Specs/{stem}.lean, then run `bluffproof compile`."
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct SpecsEntry {
+    has_module: bool,
+    imports: Vec<HeaderImport>,
+}
+
+struct SpecSource {
+    fs_stem: String,
+    source: String,
+    stripped: String,
+    has_module: bool,
+    imports: Vec<HeaderImport>,
+}
+
+struct ReachableSpecs {
+    all: BTreeSet<String>,
+    visible: BTreeSet<String>,
+    import_all: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvalWireAccess {
+    LocalMain,
+    NormalImport { target_has_module: bool },
+    ImportAll,
+}
+
+fn parse_specs_entry(source: &str) -> Result<SpecsEntry, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let (preamble, imports, _) = parse_header(source, &stripped);
+    Ok(SpecsEntry {
+        has_module: preamble.has_module,
+        imports,
+    })
+}
+
+fn load_specs_entry(formal_dir: &Path) -> Result<Option<SpecsEntry>, String> {
+    let path = formal_dir.join("Specs.lean");
+    let Some(source) = read_optional(&path)? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_specs_entry(&source)?))
+}
+
+fn load_spec_sources(specs_root: &Path) -> Result<Vec<SpecSource>, String> {
+    lean_files_in_dir(specs_root)?
+        .into_iter()
+        .map(|path| {
+            let fs_stem = path
+                .strip_prefix(specs_root)
+                .ok()
+                .and_then(|rel| {
+                    rel.to_string_lossy()
+                        .replace('\\', "/")
+                        .strip_suffix(".lean")
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let source = read(&path)?;
+            let stripped = strip_lean_comments_and_literals(&source)?;
+            let (preamble, imports, _) = parse_header(&source, &stripped);
+            Ok(SpecSource {
+                fs_stem,
+                source,
+                stripped,
+                has_module: preamble.has_module,
+                imports,
+            })
+        })
+        .collect()
+}
+
+fn find_spec_source<'a>(spec_sources: &'a [SpecSource], stem: &str) -> Option<&'a SpecSource> {
+    spec_sources.iter().find(|s| s.fs_stem == stem)
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum GraphNode {
+    RootSpecs,
+    Spec(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AccessLevel {
+    Visible,
+    ImportAll,
+}
+
+fn push_graph_node(
+    seen: &mut BTreeSet<GraphNode>,
+    queue: &mut std::collections::VecDeque<GraphNode>,
+    node: GraphNode,
+) {
+    if seen.insert(node.clone()) {
+        queue.push_back(node);
+    }
+}
+
+fn upgrade_access(
+    access: &mut BTreeMap<GraphNode, AccessLevel>,
+    queue: &mut std::collections::VecDeque<(GraphNode, AccessLevel)>,
+    node: GraphNode,
+    level: AccessLevel,
+) {
+    if access.get(&node).is_none_or(|&prev| level > prev) {
+        access.insert(node.clone(), level);
+        queue.push_back((node, level));
+    }
+}
+
+struct RootReachCtx<'a> {
+    spec_sources: &'a [SpecSource],
+    specs_entry: Option<&'a SpecsEntry>,
+    bypass_missing_stems: &'a BTreeSet<String>,
+    err_path: &'a Path,
+}
+
+fn validate_import_modifiers(
+    caller_has_module: bool,
+    imp: &HeaderImport,
+    err_path: &Path,
+) -> Result<(), String> {
+    if !caller_has_module {
+        if !imp.modifiers.is_empty() || imp.has_all {
+            return Err(out_of_sync(err_path));
+        }
+        return Ok(());
+    }
+    let mods: Vec<&str> = imp.modifiers.iter().map(String::as_str).collect();
+    let valid_order = matches!(
+        mods.as_slice(),
+        [] | ["public" | "meta"] | ["public", "meta"]
+    );
+    if !valid_order || (imp.is_public() && imp.has_all) {
+        return Err(out_of_sync(err_path));
+    }
+    Ok(())
+}
+
+fn check_single_import(
+    caller_has_module: bool,
+    imp: &HeaderImport,
+    ctx: &RootReachCtx<'_>,
+) -> Result<(), String> {
+    validate_import_modifiers(caller_has_module, imp, ctx.err_path)?;
+    if imp.is_root_specs {
+        let Some(entry) = ctx.specs_entry else {
+            return Err(out_of_sync(ctx.err_path));
+        };
+        if caller_has_module && !entry.has_module {
+            return Err(out_of_sync(ctx.err_path));
+        }
+        return Ok(());
+    }
+    let Some(spec) = &imp.spec else {
+        return Ok(());
+    };
+    if let Some(target) = find_spec_source(ctx.spec_sources, &spec.fs_stem) {
+        if caller_has_module && !target.has_module {
+            return Err(out_of_sync(ctx.err_path));
+        }
+    } else if !ctx
+        .bypass_missing_stems
+        .contains(&spec.fs_stem.to_ascii_lowercase())
+    {
+        return Err(out_of_sync(ctx.err_path));
+    }
+    Ok(())
+}
+
+fn node_edges<'a>(
+    node: &GraphNode,
+    specs_entry: Option<&'a SpecsEntry>,
+    spec_sources: &'a [SpecSource],
+) -> Option<(bool, &'a [HeaderImport])> {
+    match node {
+        GraphNode::RootSpecs => {
+            specs_entry.map(|entry| (entry.has_module, entry.imports.as_slice()))
+        }
+        GraphNode::Spec(stem) => find_spec_source(spec_sources, stem)
+            .map(|spec| (spec.has_module, spec.imports.as_slice())),
+    }
+}
+
+fn import_graph_node(imp: &HeaderImport) -> Option<GraphNode> {
+    if imp.is_root_specs {
+        Some(GraphNode::RootSpecs)
+    } else {
+        imp.spec
+            .as_ref()
+            .map(|spec| GraphNode::Spec(spec.fs_stem.clone()))
+    }
+}
+
+fn collect_reachability(
+    root_has_module: bool,
+    roots: &[HeaderImport],
+    specs_entry: Option<&SpecsEntry>,
+    spec_sources: &[SpecSource],
+    strict: Option<&RootReachCtx<'_>>,
+) -> Result<ReachableSpecs, String> {
+    let mut reachable = ReachableSpecs {
+        all: BTreeSet::new(),
+        visible: BTreeSet::new(),
+        import_all: BTreeSet::new(),
+    };
+    let mut seen_all = BTreeSet::new();
+    let mut all_queue = std::collections::VecDeque::new();
+    let mut access = BTreeMap::new();
+    let mut vis_queue = std::collections::VecDeque::new();
+    for imp in roots {
+        if let Some(ctx) = strict {
+            check_single_import(root_has_module, imp, ctx)?;
+        }
+        if let Some(node) = import_graph_node(imp) {
+            push_graph_node(&mut seen_all, &mut all_queue, node.clone());
+            if !imp.is_meta() {
+                let level = if root_has_module && imp.has_all {
+                    AccessLevel::ImportAll
+                } else {
+                    AccessLevel::Visible
+                };
+                upgrade_access(&mut access, &mut vis_queue, node, level);
+            }
+        }
+    }
+    while let Some(node) = all_queue.pop_front() {
+        if let GraphNode::Spec(stem) = &node {
+            reachable.all.insert(stem.clone());
+        }
+        let Some((node_has_module, imports)) = node_edges(&node, specs_entry, spec_sources) else {
+            continue;
+        };
+        for child in imports {
+            if let Some(ctx) = strict {
+                check_single_import(node_has_module, child, ctx)?;
+            }
+            if let Some(target) = import_graph_node(child) {
+                push_graph_node(&mut seen_all, &mut all_queue, target);
+            }
+        }
+    }
+    while let Some((node, cur_level)) = vis_queue.pop_front() {
+        if access.get(&node) > Some(&cur_level) {
+            continue;
+        }
+        let Some((node_has_module, imports)) = node_edges(&node, specs_entry, spec_sources) else {
+            continue;
+        };
+        for child in imports {
+            // Without `module` at the root every transitive import is in scope, `meta` included.
+            if root_has_module && child.is_meta() {
+                continue;
+            }
+            let Some(child_node) = import_graph_node(child) else {
+                continue;
+            };
+            let next_level = if !root_has_module || !node_has_module || child.is_public() {
+                Some(AccessLevel::Visible)
+            } else if cur_level == AccessLevel::ImportAll {
+                Some(if child.has_all {
+                    AccessLevel::ImportAll
+                } else {
+                    AccessLevel::Visible
+                })
+            } else {
+                None
+            };
+            if let Some(level) = next_level {
+                upgrade_access(&mut access, &mut vis_queue, child_node, level);
+            }
+        }
+    }
+    for (node, level) in access {
+        if let GraphNode::Spec(stem) = node {
+            if level == AccessLevel::ImportAll {
+                reachable.import_all.insert(stem.clone());
+            }
+            reachable.visible.insert(stem);
+        }
+    }
+    Ok(reachable)
+}
+
+fn validate_and_collect_reachable(
+    root_has_module: bool,
+    roots: &[HeaderImport],
+    specs_entry: Option<&SpecsEntry>,
+    spec_sources: &[SpecSource],
+    bypass_missing_stems: &BTreeSet<String>,
+    err_path: &Path,
+) -> Result<ReachableSpecs, String> {
+    let ctx = RootReachCtx {
+        spec_sources,
+        specs_entry,
+        bypass_missing_stems,
+        err_path,
+    };
+    collect_reachability(
+        root_has_module,
+        roots,
+        specs_entry,
+        spec_sources,
+        Some(&ctx),
+    )
+}
+
+fn collect_pruning_reachability(
+    root_has_module: bool,
+    roots: &[HeaderImport],
+    specs_entry: Option<&SpecsEntry>,
+    spec_sources: &[SpecSource],
+) -> Result<ReachableSpecs, String> {
+    collect_reachability(root_has_module, roots, specs_entry, spec_sources, None)
+}
+
+fn check_zero_feature_bdd_main(main_raw: &str, main_code: &str, main: &Path) -> Result<(), String> {
+    let comments_only = strip_comments_keep_idents(main_raw)?;
+    let (arms, _) = parse_dispatch_arms(main_raw, main_code, &comments_only)
+        .ok_or_else(|| out_of_sync(main))?;
+    let (_, has_underscore) =
+        dispatch_input_binder_span(main_raw, main_code).ok_or_else(|| out_of_sync(main))?;
+    // Matches `settle_input_binder`: Lake itself rejects an `_inputJson` that is used.
+    if !has_underscore && !arms.iter().any(|arm| arm.uses_input_json) {
+        return Err(out_of_sync(main));
+    }
+    let mut routes = BTreeSet::new();
+    for arm in &arms {
+        for route in &arm.routes {
+            if !routes.insert(route) {
+                return Err(out_of_sync(main));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every spec import of an entrypoint must resolve in formal/Specs. A module that `compile` kept
+/// because it lives under another source directory gets its own error, since running `compile`
+/// again cannot fix it.
+fn check_import_sources(
+    specs_root: &Path,
+    path: &Path,
+    imports: impl IntoIterator<Item = SpecImport>,
+) -> Result<(), String> {
+    for imp in imports {
+        if specs_module_file(specs_root, &imp.fs_stem).is_file() {
+            continue;
+        }
+        if spec_module_exists(specs_root, &imp.fs_stem) {
+            return Err(format!(
+                "{} imports {}, whose source is outside formal/Specs. Bluffproof reads spec modules only from formal/Specs.",
+                path.display(),
+                format_spec_module_name(&imp.fs_stem)
+            ));
+        }
+        return Err(out_of_sync(path));
+    }
+    Ok(())
+}
+
+fn check_entrypoint_imports(root: &Path, modules: &BTreeSet<String>) -> Result<(), String> {
+    let formal_dir = root.join("formal");
+    let specs_root = formal_dir.join("Specs");
+    let wire = specs_root.join("OracleWire.lean");
+    let spec_sources = load_spec_sources(&specs_root)?;
+    let specs_entry = load_specs_entry(&formal_dir)?;
+    let empty_bypass = BTreeSet::new();
+
+    let main = formal_dir.join("Main.lean");
+    if let Some(main_raw) = read_optional(&main)? {
+        let main_code = strip_lean_comments_and_literals(&main_raw)?;
+        check_import_sources(
+            &specs_root,
+            &main,
+            collect_spec_imports(&main_raw, &main_code),
+        )?;
+        let (preamble, main_imps, _) = parse_header(&main_raw, &main_code);
+        let reachable = validate_and_collect_reachable(
+            preamble.has_module,
+            &main_imps,
+            specs_entry.as_ref(),
+            &spec_sources,
+            &empty_bypass,
+            &main,
+        )?;
+        if reachable.all.contains("OracleWire") && !wire.is_file() {
+            return Err(out_of_sync(&wire));
+        }
+        check_eval_wire_refs(
+            &main_raw,
+            &main_code,
+            &spec_sources,
+            &reachable,
+            modules,
+            &main,
+        )?;
+        if !modules.is_empty() {
+            let dispatch = main_dispatch(&main_raw, &spec_sources, specs_entry.as_ref(), modules)
+                .ok_or_else(|| out_of_sync(&main))?;
+            if dispatch
+                .spec_imports
+                .iter()
+                .filter_map(|imp| imp.spec.as_ref())
+                .any(|spec| !specs_module_file(&specs_root, &spec.fs_stem).is_file())
+            {
+                return Err(out_of_sync(&main));
+            }
+        } else if is_generated_bdd_main(&main_raw)? {
+            check_zero_feature_bdd_main(&main_raw, &main_code, &main)?;
+        }
+    }
+    let specs = formal_dir.join("Specs.lean");
+    if let Some(specs_raw) = read_optional(&specs)? {
+        let specs_code = strip_lean_comments_and_literals(&specs_raw)?;
+        check_import_sources(
+            &specs_root,
+            &specs,
+            collect_spec_imports(&specs_raw, &specs_code),
+        )?;
+    }
+    if let Some(specs_entry) = &specs_entry {
+        let reachable = validate_and_collect_reachable(
+            specs_entry.has_module,
+            &specs_entry.imports,
+            None,
+            &spec_sources,
+            &empty_bypass,
+            &specs,
+        )?;
+        if reachable.all.contains("OracleWire") && !wire.is_file() {
+            return Err(out_of_sync(&wire));
+        }
+    }
+    Ok(())
+}
+
+fn is_lean_ident_char(ch: char) -> bool {
+    is_lean_id_rest(ch) || ch == '.'
+}
+
+fn lean_ident_segments(token: &str) -> Vec<&str> {
+    let mut idents = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut i = 0;
+    while i < token.len() {
+        let rest = &token[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '«'
+            && let Some(end) = rest['«'.len_utf8()..].find('»')
+        {
+            start.get_or_insert(i);
+            i += '«'.len_utf8() + end + '»'.len_utf8();
+            continue;
+        }
+        if is_lean_ident_char(ch) {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            idents.push(&token[s..i]);
+        }
+        i += ch.len_utf8();
+    }
+    if let Some(s) = start {
+        idents.push(&token[s..]);
+    }
+    idents
+}
+
+fn split_eval_wire_ref(ident: &str) -> Option<SpecImport> {
+    let parts = split_lean_dots(ident)?;
+    let first = parts.first().copied()?;
+    let parts = if parse_lean_ident_segment(first) == Some("_root_") {
+        &parts[1..]
+    } else {
+        parts.as_slice()
+    };
+    let (&last, prefix) = parts.split_last()?;
+    if parse_lean_ident_segment(last) != Some("evalWireJson") || prefix.is_empty() {
+        return None;
+    }
+    parse_spec_module_parts(prefix)
+}
+
+fn check_eval_wire_refs(
+    source: &str,
+    code: &str,
+    spec_sources: &[SpecSource],
+    reachable: &ReachableSpecs,
+    active_modules: &BTreeSet<String>,
+    main: &Path,
+) -> Result<(), String> {
+    for token in lean_code_tokens(source, code) {
+        for ident in lean_ident_segments(token) {
+            if let Some(imp) = split_eval_wire_ref(ident)
+                && imp.fs_stem != "OracleWire"
+                && !declares_eval_wire_target(
+                    spec_sources,
+                    reachable,
+                    active_modules,
+                    &imp,
+                    Some((source, code)),
+                )
+            {
+                let module = format_spec_module_name(&imp.fs_stem);
+                return Err(format!(
+                    "{} calls {module}.evalWireJson, but no import chain through formal/Specs reaches {module}. Bluffproof does not follow imports of modules outside Specs/, so import {module} directly in {}.",
+                    main.display(),
+                    main.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn declares_eval_wire_target(
+    spec_sources: &[SpecSource],
+    reachable: &ReachableSpecs,
+    active_modules: &BTreeSet<String>,
+    target: &SpecImport,
+    local_main: Option<(&str, &str)>,
+) -> bool {
+    if active_modules.contains(&target.fs_stem.to_ascii_lowercase()) {
+        return true;
+    }
+    if let Some((main_raw, main_code)) = local_main
+        && file_declares_eval_wire(
+            main_raw,
+            main_code,
+            &target.canonical_key,
+            EvalWireAccess::LocalMain,
+        )
+    {
+        return true;
+    }
+    spec_sources.iter().any(|spec| {
+        if !reachable.visible.contains(&spec.fs_stem) {
+            return false;
+        }
+        let access = if reachable.import_all.contains(&spec.fs_stem) {
+            EvalWireAccess::ImportAll
+        } else {
+            EvalWireAccess::NormalImport {
+                target_has_module: spec.has_module,
+            }
+        };
+        file_declares_eval_wire(&spec.source, &spec.stripped, &target.canonical_key, access)
+    })
+}
+
+fn line_start_offsets(source: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn consume_token_attributes<'a>(mut tok: &'a str, attr_depth: &mut usize) -> (bool, &'a str) {
+    let mut saw = false;
+    if *attr_depth > 0 {
+        saw = true;
+        let mut resume_at = None;
+        for (idx, byte) in tok.bytes().enumerate() {
+            match byte {
+                b'[' => *attr_depth += 1,
+                b']' => {
+                    *attr_depth = attr_depth.saturating_sub(1);
+                    if *attr_depth == 0 {
+                        resume_at = Some(idx + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = resume_at else {
+            return (true, "");
+        };
+        tok = &tok[next..];
+    }
+    while let Some(after_at) = tok.strip_prefix('@') {
+        saw = true;
+        if let Some(end) = crate::lean_audit::square_bracket_end(after_at) {
+            tok = &after_at[end..];
+        } else if after_at.starts_with('[') {
+            for byte in after_at.bytes() {
+                match byte {
+                    b'[' => *attr_depth += 1,
+                    b']' => *attr_depth = attr_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            return (true, "");
+        } else {
+            break;
+        }
+    }
+    (saw, tok)
+}
+
+fn is_lean_decl_stop_token(tok: &str) -> bool {
+    tok.starts_with('@')
+        || tok.starts_with('#')
+        || matches!(
+            tok,
+            "namespace"
+                | "section"
+                | "mutual"
+                | "end"
+                | "private"
+                | "public"
+                | "protected"
+                | "local"
+                | "scoped"
+                | "noncomputable"
+                | "partial"
+                | "unsafe"
+                | "meta"
+                | "def"
+                | "abbrev"
+                | "opaque"
+                | "theorem"
+                | "lemma"
+                | "example"
+                | "structure"
+                | "inductive"
+                | "class"
+                | "instance"
+                | "open"
+                | "variable"
+                | "universe"
+        )
+}
+
+fn decl_matches_target(
+    next_tok: &str,
+    scopes: &[(ScopeKind, Option<String>)],
+    target: &str,
+    allow_child: bool,
+    visible: bool,
+) -> bool {
+    let raw_name = strip_lean_decl_suffix(next_tok);
+    let Some(decl_name) = (!raw_name.is_empty())
+        .then(|| canonical_lean_name(raw_name))
+        .flatten()
+    else {
+        return false;
+    };
+    let prefix = active_namespace(scopes);
+    let full = if let Some(rooted) = decl_name.strip_prefix("_root_.") {
+        rooted.to_owned()
+    } else if prefix.is_empty() {
+        decl_name
+    } else {
+        format!("{prefix}.{decl_name}")
+    };
+    visible
+        && (full == target
+            || (allow_child
+                && target
+                    .strip_prefix(&full)
+                    .is_some_and(|rest| rest.starts_with('.'))))
+}
+
+#[derive(Default)]
+struct DeclScanState {
+    scopes: Vec<(ScopeKind, Option<String>)>,
+    pending_hidden: bool,
+    pending_public: bool,
+}
+
+fn handle_decl_keyword_step(
+    tok: &str,
+    tok_line: usize,
+    tokens: &[(usize, usize, &str)],
+    idx: &mut usize,
+    line_of: &dyn Fn(usize) -> usize,
+    state: &mut DeclScanState,
+) -> Option<bool> {
+    match tok {
+        "namespace" => {
+            state.pending_hidden = false;
+            state.pending_public = false;
+            let name = tokens
+                .get(*idx + 1)
+                .filter(|(_, _, n)| !is_lean_decl_stop_token(n))
+                .and_then(|(_, _, n)| canonical_lean_name(n));
+            if name.is_some() {
+                *idx += 1;
+            }
+            state.scopes.push((ScopeKind::Namespace, name));
+        }
+        "section" => {
+            state.pending_hidden = false;
+            state.pending_public = false;
+            let name = tokens
+                .get(*idx + 1)
+                .filter(|(s, _, _)| line_of(*s) == tok_line)
+                .map(|(_, _, n)| canonical_lean_name(n).unwrap_or_else(|| (*n).to_owned()));
+            if name.is_some() {
+                *idx += 1;
+            }
+            state.scopes.push((ScopeKind::Section, name));
+        }
+        "mutual" => {
+            state.pending_hidden = false;
+            state.pending_public = false;
+            state.scopes.push((ScopeKind::Mutual, None));
+        }
+        "end" => {
+            state.pending_hidden = false;
+            state.pending_public = false;
+            let name = tokens
+                .get(*idx + 1)
+                .filter(|(s, _, _)| line_of(*s) == tok_line)
+                .map(|(_, _, n)| canonical_lean_name(n).unwrap_or_else(|| (*n).to_owned()));
+            if name.is_some() {
+                *idx += 1;
+            }
+            if state
+                .scopes
+                .pop()
+                .is_none_or(|(_, open)| name.is_some() && open.as_deref() != name.as_deref())
+            {
+                return Some(false);
+            }
+        }
+        "private" | "local" | "scoped" => state.pending_hidden = true,
+        "public" => {
+            if tokens
+                .get(*idx + 1)
+                .is_some_and(|(_, _, next)| *next == "section")
+            {
+                let sec_line = line_of(tokens[*idx + 1].0);
+                state.pending_hidden = false;
+                state.pending_public = false;
+                *idx += 1;
+                let name = tokens
+                    .get(*idx + 1)
+                    .filter(|(s, _, _)| line_of(*s) == sec_line)
+                    .map(|(_, _, n)| canonical_lean_name(n).unwrap_or_else(|| (*n).to_owned()));
+                if name.is_some() {
+                    *idx += 1;
+                }
+                state.scopes.push((ScopeKind::PublicSection, name));
+            } else {
+                state.pending_public = true;
+            }
+        }
+        "protected" | "noncomputable" | "partial" | "unsafe" | "meta" => {}
+        _ => return None,
+    }
+    Some(true)
+}
+
+fn file_declares_symbol(
+    source: &str,
+    stripped: &str,
+    target: &str,
+    decl_keywords: &[&str],
+    allow_child: bool,
+    access: EvalWireAccess,
+) -> bool {
+    let tokens = lean_code_tokens_with_offsets(source, stripped);
+    let line_starts = line_start_offsets(source);
+    let line_of = |pos: usize| line_starts.partition_point(|&start| start <= pos);
+    let mut state = DeclScanState::default();
+    let mut attr_depth = 0usize;
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let (start, _, raw_tok) = tokens[idx];
+        let (saw_attr, tok) = consume_token_attributes(raw_tok, &mut attr_depth);
+        if saw_attr && tok.is_empty() {
+            idx += 1;
+            continue;
+        }
+        let tok_line = line_of(start);
+        if let Some(keep_going) =
+            handle_decl_keyword_step(tok, tok_line, &tokens, &mut idx, &line_of, &mut state)
+        {
+            if !keep_going {
+                return false;
+            }
+        } else if decl_keywords.contains(&tok) {
+            let in_public_section = state
+                .scopes
+                .iter()
+                .any(|(kind, _)| *kind == ScopeKind::PublicSection);
+            let visible = match access {
+                EvalWireAccess::LocalMain | EvalWireAccess::ImportAll => true,
+                EvalWireAccess::NormalImport {
+                    target_has_module: false,
+                } => !state.pending_hidden,
+                EvalWireAccess::NormalImport {
+                    target_has_module: true,
+                } => !state.pending_hidden && (state.pending_public || in_public_section),
+            };
+            if let Some((_, _, next_tok)) = tokens.get(idx + 1) {
+                if decl_matches_target(next_tok, &state.scopes, target, allow_child, visible) {
+                    return true;
+                }
+                idx += 1;
+            }
+            state.pending_hidden = false;
+            state.pending_public = false;
+        } else {
+            state.pending_hidden = false;
+            state.pending_public = false;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn file_declares_eval_wire(
+    source: &str,
+    stripped: &str,
+    canonical_mod_key: &str,
+    access: EvalWireAccess,
+) -> bool {
+    let wire_target = format!("Specs.{canonical_mod_key}.evalWireJson");
+    file_declares_symbol(
+        source,
+        stripped,
+        &wire_target,
+        &["def", "abbrev", "opaque"],
+        false,
+        access,
+    )
+}
+
+fn active_namespace(scopes: &[(ScopeKind, Option<String>)]) -> String {
+    scopes
+        .iter()
+        .filter_map(|(kind, name)| {
+            (*kind == ScopeKind::Namespace)
+                .then_some(name.as_deref())
+                .flatten()
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn check_oracle_routes<'a>(
+    features: impl IntoIterator<Item = FeatureIdentity<'a>>,
+) -> Result<(), String> {
+    let mut routes = BTreeSet::new();
+    for feature in features {
+        let slug = feature.slug;
+        let short = strip_numeric_prefix(slug);
+        for route in std::iter::once(slug).chain((short != slug).then_some(short)) {
+            if !routes.insert(route) {
+                return Err(format!("multiple features share oracle route {route:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn spec_path_for(root: &Path, module: &str) -> PathBuf {
+    root.join(format!("formal/Specs/{module}.lean"))
+}
+
+fn check_path_for(root: &Path, module: &str) -> PathBuf {
+    root.join(format!("formal/Specs/{module}Check.lean"))
+}
+
 fn spec_path(root: &Path, feature: &FeatureSpec) -> PathBuf {
-    root.join(format!("formal/Specs/{}.lean", feature.module))
+    spec_path_for(root, &feature.module)
 }
 
 fn check_path(root: &Path, feature: &FeatureSpec) -> PathBuf {
-    root.join(format!("formal/Specs/{}Check.lean", feature.module))
+    check_path_for(root, &feature.module)
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -314,6 +2571,7 @@ fn check_generated(
     root: &Path,
     feature: &FeatureSpec,
     config_path: Option<&Path>,
+    extra_language: Option<InitLanguage>,
 ) -> Result<String, String> {
     let path = spec_path(root, feature);
     let source = read(&path).map_err(|err| format!("{err}. Run `bluffproof compile`."))?;
@@ -344,8 +2602,14 @@ fn check_generated(
     if read_optional(&wire)?.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
         return Err(out_of_sync(&wire));
     }
-    check_entrypoints(root, feature)?;
-    super::harness::check(root, feature, config_path)?;
+    let mut active_modules = discover_features(root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| read_feature(p).ok().map(|f| f.module.to_ascii_lowercase()))
+        .collect::<BTreeSet<_>>();
+    active_modules.insert(feature.module.to_ascii_lowercase());
+    check_entrypoints(root, feature, &active_modules)?;
+    super::harness::check(root, feature, config_path, extra_language)?;
     Ok(source)
 }
 
@@ -395,35 +2659,64 @@ fn shadows_evaluate(source: &str, stripped: &str) -> Result<bool, String> {
     }))
 }
 
-fn check_entrypoints(root: &Path, feature: &FeatureSpec) -> Result<(), String> {
+fn check_entrypoints(
+    root: &Path,
+    feature: &FeatureSpec,
+    active_modules: &BTreeSet<String>,
+) -> Result<(), String> {
     let lakefile = root.join("formal/lakefile.toml");
     if read_optional(&lakefile)?
         .is_none_or(|source| source.trim_end() != LAKEFILE_TEMPLATE.trim_end())
     {
         return Err(out_of_sync(&lakefile));
     }
+    let lean_config = root.join("formal/lakefile.lean");
+    if fs::symlink_metadata(&lean_config).is_ok() {
+        return Err(format!(
+            "{} overrides the generated {}: Lake reads it first, so the oracle would not be the one Bluffproof generated. Remove it.",
+            lean_config.display(),
+            lakefile.display()
+        ));
+    }
 
     let specs = root.join("formal/Specs.lean");
-    let source = strip_lean_comments(&read(&specs)?)?;
-    let modules: Vec<_> = significant_lines(&source).map(str::trim).collect();
-    if !modules.iter().all(|line| spec_import(line).is_some())
-        || !modules.contains(&"import Specs.OracleWire")
-        || !modules.contains(&format!("import Specs.{}", feature.module).as_str())
-        || !modules.contains(&format!("import Specs.{}Check", feature.module).as_str())
+    let raw_specs = read(&specs)?;
+    let stripped_specs = strip_lean_comments_and_literals(&raw_specs)?;
+    let (specs_preamble, header_imports, after_imports) = parse_header(&raw_specs, &stripped_specs);
+    let check_module = format!("{}Check", feature.module);
+    let has_stem = |target: &str| {
+        header_imports
+            .iter()
+            .any(|imp| imp.spec.as_ref().is_some_and(|s| s.fs_stem == target))
+    };
+    if specs_preamble.has_module
+        || !stripped_specs[after_imports..].trim().is_empty()
+        || header_imports
+            .iter()
+            .any(|imp| imp.spec.is_none() || !imp.modifiers.is_empty() || imp.has_all)
+        || !has_stem("OracleWire")
+        || !has_stem(&feature.module)
+        || !has_stem(&check_module)
     {
         return Err(out_of_sync(&specs));
     }
 
-    let main = root.join("formal/Main.lean");
-    let source = strip_lean_comments(&read(&main)?)?;
-    let lines: Vec<_> = significant_lines(&source).collect();
-    let Some(dispatch) = main_dispatch(&lines) else {
-        return Err(out_of_sync(&main));
-    };
-    let expected = dispatch.render();
-    if !dispatch.modules.contains(&feature.module.as_str())
-        || !dispatch.arms.contains(&dispatch_arm(feature).as_str())
-        || !lines.into_iter().eq(significant_lines(&expected))
+    let formal_dir = root.join("formal");
+    let spec_sources = load_spec_sources(&formal_dir.join("Specs"))?;
+    let specs_entry = load_specs_entry(&formal_dir)?;
+    let main = formal_dir.join("Main.lean");
+    let dispatch = main_dispatch(
+        &read(&main)?,
+        &spec_sources,
+        specs_entry.as_ref(),
+        active_modules,
+    )
+    .ok_or_else(|| out_of_sync(&main))?;
+    if !dispatch.spec_imports.iter().any(|imp| {
+        imp.spec
+            .as_ref()
+            .is_some_and(|s| s.fs_stem == feature.module)
+    }) || !dispatch.arms.iter().any(|arm| arm.matches_feature(feature))
     {
         return Err(out_of_sync(&main));
     }
@@ -437,69 +2730,1237 @@ fn significant_lines(source: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.trim().is_empty())
 }
 
-fn spec_import(line: &str) -> Option<&str> {
-    line.strip_prefix("import Specs.")
-        .filter(|module| is_module_ident(module))
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct HeaderPreamble {
+    has_module: bool,
+    has_prelude: bool,
+    span_end: usize,
 }
 
-fn is_module_ident(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\''))
+#[derive(Clone)]
+struct SpecImport {
+    lean_path: String,
+    fs_stem: String,
+    canonical_key: String,
 }
 
-struct MainDispatch<'a> {
-    modules: Vec<&'a str>,
-    arms: Vec<&'a str>,
+#[derive(Clone)]
+struct HeaderImport {
+    modifiers: Vec<String>,
+    has_all: bool,
+    module_path: String,
+    is_root_specs: bool,
+    spec: Option<SpecImport>,
+    stmt_start: usize,
+    mod_end: usize,
+    span: Range<usize>,
 }
 
-impl MainDispatch<'_> {
+impl HeaderImport {
+    fn is_public(&self) -> bool {
+        self.modifiers.iter().any(|m| m == "public")
+    }
+
+    fn is_meta(&self) -> bool {
+        self.modifiers.iter().any(|m| m == "meta")
+    }
+
     fn render(&self) -> String {
-        render_main_lean_template(
-            &self.arms.join("\n  "),
-            &self.modules.join("\nimport Specs."),
-        )
+        let mut parts = self.modifiers.clone();
+        parts.push(String::from("import"));
+        if self.has_all {
+            parts.push(String::from("all"));
+        }
+        if let Some(spec) = &self.spec {
+            parts.push(format!("Specs.{}", spec.lean_path));
+        } else {
+            parts.push(self.module_path.clone());
+        }
+        parts.join(" ")
+    }
+
+    fn render_plain(&self) -> String {
+        if let Some(spec) = &self.spec {
+            format!("import Specs.{}", spec.lean_path)
+        } else {
+            format!("import {}", self.module_path)
+        }
     }
 }
 
-fn main_dispatch<'a>(lines: &[&'a str]) -> Option<MainDispatch<'a>> {
-    let modules: Vec<_> = lines
-        .iter()
-        .take_while(|line| line.starts_with("import "))
-        .filter_map(|line| spec_import(line))
-        .filter(|module| *module != "OracleWire")
-        .collect();
-    if modules.is_empty() {
+struct DispatchArm {
+    routes: Vec<String>,
+    raw_arm: String,
+    rhs_code: String,
+    code_tokens: Vec<String>,
+    uses_input_json: bool,
+    imps: Vec<SpecImport>,
+    span: Range<usize>,
+}
+
+impl DispatchArm {
+    fn render(&self) -> &str {
+        &self.raw_arm
+    }
+
+    fn is_canonical_for_module(&self, module: &str) -> bool {
+        self.code_tokens.len() == 2
+            && parse_lean_ident_segment(&self.code_tokens[1]) == Some("inputJson")
+            && self.imps.len() == 1
+            && self.imps[0].fs_stem.eq_ignore_ascii_case(module)
+    }
+
+    fn has_generated_route_shape(&self, feature: &FeatureSpec) -> bool {
+        if !self.is_canonical_for_module(&feature.module) {
+            return false;
+        }
+        let short = strip_numeric_prefix(&feature.slug);
+        match self.routes.as_slice() {
+            [only] => only == short,
+            [first, second] => {
+                first == short
+                    && second != short
+                    && strip_numeric_prefix(second) == short
+                    && second[..second.len() - short.len() - 1]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        }
+    }
+
+    fn matches_feature(&self, feature: &FeatureSpec) -> bool {
+        let short = strip_numeric_prefix(&feature.slug);
+        let expected_routes: Vec<&str> = if short == feature.slug {
+            vec![feature.slug.as_str()]
+        } else {
+            vec![short, feature.slug.as_str()]
+        };
+        let target_fn = format!("Specs.{}.evalWireJson", feature.module);
+        self.routes.iter().map(String::as_str).eq(expected_routes)
+            && self.code_tokens.len() == 2
+            && canonical_lean_name(&self.code_tokens[0]).as_deref() == Some(target_fn.as_str())
+            && parse_lean_ident_segment(&self.code_tokens[1]) == Some("inputJson")
+    }
+}
+
+fn strip_comments_keep_idents(raw: &str) -> Result<String, String> {
+    Ok(restore_escaped_idents(raw, &strip_lean_comments(raw)?))
+}
+
+fn parse_spec_module_segment(segment: &str) -> Option<&str> {
+    parse_lean_ident_segment(segment)
+        .filter(|inner| *inner != "." && *inner != ".." && !inner.contains(['/', '\\']))
+}
+
+fn parse_spec_module_parts(parts: &[&str]) -> Option<SpecImport> {
+    let mut iter = parts.iter().copied();
+    if parse_spec_module_segment(iter.next()?)? != "Specs" {
         return None;
     }
-    let start = lines.iter().position(|line| *line == "  match slug with")? + 1;
-    let mut routes = BTreeSet::new();
-    let mut arms = Vec::new();
-    for &line in lines.get(start..)? {
-        let Some(arm) = line.strip_prefix("  | \"") else {
+    let mut lean_parts = Vec::new();
+    let mut fs_parts = Vec::new();
+    for part in iter {
+        let decoded = parse_spec_module_segment(part)?;
+        lean_parts.push(canonical_lean_ident_segment(decoded));
+        fs_parts.push(decoded);
+    }
+    if fs_parts.is_empty() {
+        return None;
+    }
+    let lean_path = lean_parts.join(".");
+    Some(SpecImport {
+        canonical_key: lean_path.clone(),
+        lean_path,
+        fs_stem: fs_parts.join("/"),
+    })
+}
+
+fn parse_spec_module_path(raw: &str) -> Option<SpecImport> {
+    let parts = split_lean_dots(raw)?;
+    parse_spec_module_parts(&parts)
+}
+
+fn lean_code_tokens<'a>(source: &'a str, stripped_code: &'a str) -> Vec<&'a str> {
+    lean_code_tokens_with_offsets(source, stripped_code)
+        .into_iter()
+        .map(|(_, _, tok)| tok)
+        .collect()
+}
+
+fn horizontal_line_start(source: &str, pos: usize) -> usize {
+    let line_start = source[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+    if source[line_start..pos]
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t'))
+    {
+        line_start
+    } else {
+        pos
+    }
+}
+
+fn advance_past_trailing_line_comments(source: &str, stripped: &str, pos: usize) -> usize {
+    let line_end = stripped[pos..]
+        .find('\n')
+        .map_or(stripped.len(), |idx| pos + idx + 1);
+    if !stripped[pos..line_end].trim().is_empty() {
+        return pos;
+    }
+    let mut i = pos;
+    let mut block_depth = 0usize;
+    while i < source.len() {
+        let rest = &source[i..];
+        if block_depth == 0 {
+            if rest.starts_with("--") {
+                return source[i..].find('\n').map_or(source.len(), |n| i + n + 1);
+            }
+            if rest.starts_with("/-") {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+            if rest.starts_with('\n') {
+                return i + 1;
+            }
+            if rest.as_bytes()[0].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            return i;
+        } else if rest.starts_with("/-") {
+            block_depth += 1;
+            i += 2;
+        } else if rest.starts_with("-/") {
+            block_depth -= 1;
+            i += 2;
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    source.len()
+}
+
+fn parse_header(source: &str, stripped: &str) -> (HeaderPreamble, Vec<HeaderImport>, usize) {
+    let tokens = lean_code_tokens_with_offsets(source, stripped);
+    let mut imports = Vec::new();
+    let mut idx = 0;
+    let mut after_imports = 0;
+    let mut preamble = HeaderPreamble::default();
+    while let Some(&(_, end, tok)) = tokens.get(idx) {
+        match tok {
+            "module" if !preamble.has_module => preamble.has_module = true,
+            "prelude" if !preamble.has_prelude => preamble.has_prelude = true,
+            _ => break,
+        }
+        after_imports = advance_past_trailing_line_comments(source, stripped, end);
+        preamble.span_end = after_imports;
+        idx += 1;
+    }
+    while idx < tokens.len() {
+        let stmt_idx = idx;
+        let mut modifiers = Vec::new();
+        while modifiers.len() < 4
+            && tokens
+                .get(idx)
+                .is_some_and(|(_, _, tok)| matches!(*tok, "public" | "private" | "meta"))
+        {
+            modifiers.push(tokens[idx].2.to_owned());
+            idx += 1;
+        }
+        if tokens.get(idx).is_none_or(|(_, _, tok)| *tok != "import") {
+            break;
+        }
+        let stmt_start = tokens[stmt_idx].0;
+        idx += 1;
+        let has_all = if tokens.get(idx).is_some_and(|(_, _, tok)| *tok == "all") {
+            idx += 1;
+            true
+        } else {
+            false
+        };
+        let Some(&(_, mod_end, raw_mod)) = tokens.get(idx) else {
             break;
         };
-        let (patterns, module) = arm.split_once(" => Specs.")?;
-        let module = module.strip_suffix(".evalWireJson inputJson")?;
-        if !modules.contains(&module) {
+        let Some(module_path) = canonical_lean_name(raw_mod) else {
+            break;
+        };
+        idx += 1;
+        let is_root_specs = module_path == "Specs";
+        let spec = parse_spec_module_path(raw_mod);
+        let end = advance_past_trailing_line_comments(source, stripped, mod_end);
+        let span_end = if end > mod_end
+            && (end == source.len() || source.as_bytes().get(end - 1) == Some(&b'\n'))
+        {
+            end
+        } else {
+            mod_end
+        };
+        let span = horizontal_line_start(source, stmt_start)..span_end;
+        after_imports = end;
+        imports.push(HeaderImport {
+            modifiers,
+            has_all,
+            module_path,
+            is_root_specs,
+            spec,
+            stmt_start,
+            mod_end,
+            span,
+        });
+    }
+    (preamble, imports, after_imports)
+}
+
+fn collect_spec_imports(source: &str, stripped_code: &str) -> Vec<SpecImport> {
+    let tokens = lean_code_tokens(source, stripped_code);
+    let mut imports = Vec::new();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        if tokens[idx] == "import" {
+            let mut next = idx + 1;
+            if tokens.get(next).copied() == Some("all") {
+                next += 1;
+            }
+            if let Some(imp) = tokens
+                .get(next)
+                .and_then(|token| parse_spec_module_path(token))
+            {
+                imports.push(imp);
+            }
+        }
+        idx += 1;
+    }
+    imports
+}
+
+fn parse_route_literal(raw: &str) -> Option<String> {
+    let inner = raw.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let route = decode_lean_string(inner)?;
+    is_valid_slug(&route).then_some(route)
+}
+
+/// The value of a Lean string literal body, so `"\x72ate"` and `"rate"` name the same route.
+fn decode_lean_string(body: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return None,
+            '\\' => {}
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        }
+        let escaped = match chars.next()? {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '\\' => '\\',
+            '"' => '"',
+            '\'' => '\'',
+            'x' => hex_char(&mut chars, 2)?,
+            'u' => hex_char(&mut chars, 4)?,
+            '\n' => {
+                let rest = chars.as_str().trim_start_matches([' ', '\t', '\r', '\n']);
+                chars = rest.chars();
+                continue;
+            }
+            _ => return None,
+        };
+        out.push(escaped);
+    }
+    Some(out)
+}
+
+fn hex_char(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let hex: String = chars.by_ref().take(digits).collect();
+    if hex.len() != digits {
+        return None;
+    }
+    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)
+}
+
+fn parse_arm_routes(pat_comments: &str, pat_code: &str) -> Option<Vec<String>> {
+    let mut routes = Vec::new();
+    let mut start = 0;
+    for (idx, byte) in pat_code.bytes().enumerate() {
+        if byte == b'|' {
+            routes.push(parse_route_literal(&pat_comments[start..idx])?);
+            start = idx + 1;
+        }
+    }
+    routes.push(parse_route_literal(&pat_comments[start..])?);
+    (!routes.is_empty()).then_some(routes)
+}
+
+fn column_of_offset(source: &str, pos: usize) -> usize {
+    let line_start = source[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+    source[line_start..pos].chars().count()
+}
+
+fn is_standalone_keyword(stripped_all: &str, idx: usize, kw: &str) -> bool {
+    if !stripped_all[idx..].starts_with(kw) {
+        return false;
+    }
+    let before = stripped_all[..idx].chars().next_back();
+    let after = stripped_all[idx + kw.len()..].chars().next();
+    let is_ident = |ch: char| is_lean_id_rest(ch) || matches!(ch, '«' | '»');
+    before.is_none_or(|c| !is_ident(c)) && after.is_none_or(|c| !is_ident(c))
+}
+
+fn next_non_ws_is_alt_pipe(stripped_all: &str, idx: usize) -> bool {
+    let rest = stripped_all[idx..].trim_start();
+    rest.starts_with('|') && !rest.starts_with("||") && !rest.starts_with("|>")
+}
+
+fn find_next_arm_pipe(
+    source: &str,
+    stripped_all: &str,
+    from: usize,
+    outer_pipe_col: usize,
+) -> Option<usize> {
+    let bytes = stripped_all.as_bytes();
+    let mut depth = 0usize;
+    let mut in_nested_alts = false;
+    let mut at_line_start = false;
+    let mut idx = from;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'\n' {
+            at_line_start = true;
+            idx += 1;
+            continue;
+        }
+        if at_line_start && !b.is_ascii_whitespace() {
+            at_line_start = false;
+            if depth == 0 && column_of_offset(source, idx) <= outer_pipe_col {
+                in_nested_alts = false;
+            }
+        }
+        if stripped_all[idx..].starts_with('⟨') || matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+        } else if stripped_all[idx..].starts_with('⟩') || matches!(b, b')' | b']' | b'}') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && is_standalone_keyword(stripped_all, idx, "match") {
+            in_nested_alts = true;
+            idx += "match".len();
+            continue;
+        } else if depth == 0
+            && is_standalone_keyword(stripped_all, idx, "fun")
+            && next_non_ws_is_alt_pipe(stripped_all, idx + "fun".len())
+        {
+            in_nested_alts = true;
+            idx += "fun".len();
+            continue;
+        } else if depth == 0
+            && is_standalone_keyword(stripped_all, idx, "λ")
+            && next_non_ws_is_alt_pipe(stripped_all, idx + 'λ'.len_utf8())
+        {
+            in_nested_alts = true;
+            idx += 'λ'.len_utf8();
+            continue;
+        } else if b == b'|'
+            && depth == 0
+            && !in_nested_alts
+            && idx > from
+            && bytes[idx - 1].is_ascii_whitespace()
+            && bytes.get(idx + 1).is_none_or(u8::is_ascii_whitespace)
+        {
+            return Some(idx);
+        }
+        idx += stripped_all[idx..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn parse_dispatch_arms(
+    source: &str,
+    stripped_all: &str,
+    comments_only: &str,
+) -> Option<(Vec<DispatchArm>, usize)> {
+    let restored_all = restore_escaped_idents(source, stripped_all);
+    let tokens = lean_code_tokens_with_offsets(source, &restored_all);
+    let match_pos = tokens.windows(3).position(|w| {
+        w[0].2 == "match" && w[2].2 == "with" && parse_lean_ident_segment(w[1].2) == Some("slug")
+    })?;
+    let start = tokens[match_pos + 2].1;
+    parse_arms_from(source, stripped_all, comments_only, &restored_all, start)
+}
+
+/// String-route arms of the first `match <ident> with` inside `region` that parses as a route
+/// table. Other matches in the same declaration, such as one on a parse result, are skipped.
+fn parse_route_arms_in(
+    source: &str,
+    stripped_all: &str,
+    comments_only: &str,
+    restored_all: &str,
+    region: &Range<usize>,
+) -> Option<(String, Vec<DispatchArm>)> {
+    lean_code_tokens_with_offsets(source, restored_all)
+        .windows(3)
+        .filter(|w| region.contains(&w[0].0) && w[0].2 == "match" && w[2].2 == "with")
+        .find_map(|w| {
+            let scrutinee = canonical_lean_ident_segment(parse_lean_ident_segment(w[1].2)?);
+            parse_arms_from(source, stripped_all, comments_only, restored_all, w[2].1)
+                .map(|(arms, _)| arms)
+                .filter(|arms| !arms.is_empty())
+                .map(|arms| (scrutinee, arms))
+        })
+}
+
+fn parse_arms_from(
+    source: &str,
+    stripped_all: &str,
+    comments_only: &str,
+    restored_all: &str,
+    start: usize,
+) -> Option<(Vec<DispatchArm>, usize)> {
+    let mut pos = start;
+    let mut arms = Vec::new();
+    loop {
+        let rel_pipe = restored_all[pos..]
+            .bytes()
+            .position(|b| !b.is_ascii_whitespace())?;
+        let pipe = pos + rel_pipe;
+        let bytes = restored_all.as_bytes();
+        if bytes[pipe] != b'|' || matches!(bytes.get(pipe + 1), Some(b'|' | b'>')) {
             return None;
         }
-        for (index, route) in patterns.split(" | ").enumerate() {
-            let route = if index == 0 {
-                route
+        let arrow = pipe + 1 + stripped_all[pipe + 1..].find("=>")?;
+        let pat_comments = &comments_only[pipe + 1..arrow];
+        let pat_code = &stripped_all[pipe + 1..arrow];
+        let pat_trimmed = pat_comments.trim();
+        if !pat_code.contains('|')
+            && (pat_trimmed == "_" || parse_lean_ident_segment(pat_trimmed).is_some())
+        {
+            return Some((arms, horizontal_line_start(source, pipe)));
+        }
+        let routes = parse_arm_routes(pat_comments, pat_code)?;
+        let outer_pipe_col = column_of_offset(source, pipe);
+        let next_pipe = find_next_arm_pipe(source, stripped_all, arrow + 2, outer_pipe_col)?;
+        let span_end = horizontal_line_start(source, next_pipe);
+        if source[arrow + 2..span_end].trim().is_empty() {
+            return None;
+        }
+        let rhs_src = &source[arrow + 2..span_end];
+        let rhs_code = &restored_all[arrow + 2..span_end];
+        let code_tokens: Vec<String> = lean_code_tokens(rhs_src, rhs_code)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let imps: Vec<SpecImport> = code_tokens
+            .iter()
+            .flat_map(|tok| lean_ident_segments(tok))
+            .filter_map(split_eval_wire_ref)
+            .collect();
+        let uses_input_json =
+            arm_uses_outer_input_json(rhs_code, column_of_offset(source, arrow + 2));
+        let span = horizontal_line_start(source, pipe)..span_end;
+        let raw_arm = source[span.clone()]
+            .trim_end_matches([' ', '\t', '\r', '\n'])
+            .to_owned();
+        arms.push(DispatchArm {
+            routes,
+            raw_arm,
+            rhs_code: rhs_code.to_owned(),
+            code_tokens,
+            uses_input_json,
+            imps,
+            span,
+        });
+        pos = next_pipe;
+    }
+}
+
+fn dispatch_input_binder_span(source: &str, stripped_all: &str) -> Option<(Range<usize>, bool)> {
+    let restored = restore_escaped_idents(source, stripped_all);
+    let tokens = lean_code_tokens_with_offsets(source, &restored);
+    let def_idx = tokens
+        .windows(2)
+        .position(|w| w[0].2 == "def" && w[1].2 == "dispatchSpec")?;
+    let sig_start = tokens[def_idx + 1].1;
+    let body_offset = tokens[def_idx + 2..]
+        .iter()
+        .find(|(_, _, tok)| *tok == ":=" || tok.starts_with(":="))
+        .map_or(source.len(), |&(s, _, _)| s);
+    let sig_restored = &restored[sig_start..body_offset];
+    let subtokens = code_subtokens(sig_restored, column_of_offset(source, sig_start));
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < subtokens.len() {
+        match subtokens[i].kind {
+            CodeTokKind::Open => depth += 1,
+            CodeTokKind::Close => depth = depth.saturating_sub(1),
+            CodeTokKind::Word(w) if depth == 1 => {
+                if let Some(ident @ ("inputJson" | "_inputJson")) = parse_lean_ident_segment(w)
+                    && matches!(
+                        subtokens.get(i + 1).map(|t| t.kind),
+                        Some(CodeTokKind::Colon)
+                    )
+                    && let Some(CodeTokKind::Word(ty)) = subtokens.get(i + 2).map(|t| t.kind)
+                    && matches!(
+                        canonical_lean_name(ty).as_deref(),
+                        Some("Json" | "Lean.Json")
+                    )
+                    && matches!(
+                        subtokens.get(i + 3).map(|t| t.kind),
+                        Some(CodeTokKind::Close)
+                    )
+                {
+                    let start = sig_start + subtokens[i].byte_offset;
+                    return Some((start..start + w.len(), ident == "_inputJson"));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The dispatcher's input binder after arms were pruned. Pruning only removes uses, so an
+/// `_inputJson` that built before stays, and `inputJson` becomes `_inputJson` only when the scope
+/// tracker finds no remaining use. The tracker is never trusted to add a use, because a wrong
+/// guess there breaks `lake build --wfail` on a file that built.
+fn settle_input_binder(source: &str) -> Result<String, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let comments = strip_comments_keep_idents(source)?;
+    let Some((_, has_underscore)) = dispatch_input_binder_span(source, &stripped) else {
+        return Ok(source.to_owned());
+    };
+    if has_underscore {
+        return Ok(source.to_owned());
+    }
+    let used = parse_dispatch_arms(source, &stripped, &comments)
+        .is_none_or(|(arms, _)| arms.iter().any(|arm| arm.uses_input_json));
+    Ok(rewrite_dispatch_input_binder(source, &stripped, used))
+}
+
+fn rewrite_dispatch_input_binder(source: &str, stripped_all: &str, uses_input: bool) -> String {
+    let Some((span, _)) = dispatch_input_binder_span(source, stripped_all) else {
+        return source.to_owned();
+    };
+    let replacement = if uses_input {
+        "inputJson"
+    } else {
+        "_inputJson"
+    };
+    if &source[span.clone()] == replacement {
+        return source.to_owned();
+    }
+    format!(
+        "{}{replacement}{}",
+        &source[..span.start],
+        &source[span.end..]
+    )
+}
+
+struct MainDispatch {
+    spec_imports: Vec<HeaderImport>,
+    arms: Vec<DispatchArm>,
+}
+
+impl MainDispatch {
+    fn render(&self) -> String {
+        let mut imports = vec![
+            String::from("import Lean.Data.Json"),
+            String::from("import Specs.OracleWire"),
+        ];
+        let mut seen_specs = BTreeSet::from([String::from("OracleWire")]);
+        let mut seen_other = BTreeSet::from([String::from("import Lean.Data.Json")]);
+        for imp in &self.spec_imports {
+            if let Some(spec) = &imp.spec {
+                if seen_specs.insert(spec.canonical_key.clone()) {
+                    imports.push(imp.render_plain());
+                }
             } else {
-                route.strip_prefix('"')?
-            };
-            let route = route.strip_suffix('"')?;
-            if !is_valid_slug(route) || !routes.insert(route) {
+                let line = imp.render_plain();
+                if seen_other.insert(line.clone()) {
+                    imports.push(line);
+                }
+            }
+        }
+        let body_arms: Vec<&str> = self.arms.iter().map(DispatchArm::render).collect();
+        let mut base = empty_generated_main_lean().replace(
+            "import Lean.Data.Json\nimport Specs.OracleWire",
+            &imports.join("\n"),
+        );
+        if self.arms.iter().any(|arm| arm.uses_input_json) {
+            base = base.replace("(_inputJson : Json)", "(inputJson : Json)");
+        }
+        if body_arms.is_empty() {
+            base
+        } else {
+            base.replace(
+                "  match slug with\n",
+                &format!("  match slug with\n{}\n", body_arms.join("\n")),
+            )
+        }
+    }
+}
+
+fn main_dispatch(
+    source: &str,
+    spec_sources: &[SpecSource],
+    specs_entry: Option<&SpecsEntry>,
+    active_modules: &BTreeSet<String>,
+) -> Option<MainDispatch> {
+    if !is_generated_bdd_main(source).ok()? {
+        return None;
+    }
+    let stripped_all = strip_lean_comments_and_literals(source).ok()?;
+    let comments_only = strip_comments_keep_idents(source).ok()?;
+    let (preamble, header_imports, _) = parse_header(source, &stripped_all);
+    if preamble.has_module {
+        return None;
+    }
+    let reachable = validate_and_collect_reachable(
+        preamble.has_module,
+        &header_imports,
+        specs_entry,
+        spec_sources,
+        active_modules,
+        Path::new("formal/Main.lean"),
+    )
+    .ok()?;
+    let (parsed_arms, _) = parse_dispatch_arms(source, &stripped_all, &comments_only)?;
+    let uses_input = parsed_arms.iter().any(|arm| arm.uses_input_json);
+    let (_, has_underscore) = dispatch_input_binder_span(source, &stripped_all)?;
+    if uses_input == has_underscore {
+        return None;
+    }
+    let mut routes = BTreeSet::new();
+    for arm in &parsed_arms {
+        if arm.imps.is_empty()
+            || arm.imps.iter().any(|target| {
+                target.fs_stem != "OracleWire"
+                    && !declares_eval_wire_target(
+                        spec_sources,
+                        &reachable,
+                        active_modules,
+                        target,
+                        Some((source, &stripped_all)),
+                    )
+            })
+        {
+            return None;
+        }
+        for route in &arm.routes {
+            if !routes.insert(route.clone()) {
                 return None;
             }
         }
-        arms.push(line.strip_prefix("  ")?);
     }
-    Some(MainDispatch { modules, arms })
+    Some(MainDispatch {
+        spec_imports: header_imports,
+        arms: parsed_arms,
+    })
+}
+
+pub(crate) struct MainRouteMap {
+    pub(crate) entry: String,
+    pub(crate) routes: BTreeMap<String, Option<String>>,
+    /// Set when no route of the entry can be credited to any spec, with the reason.
+    pub(crate) unproven: Option<String>,
+}
+
+impl MainRouteMap {
+    pub(crate) fn unproven(entry: &Path, reason: String) -> Self {
+        Self {
+            entry: entry.display().to_string(),
+            routes: BTreeMap::new(),
+            unproven: Some(reason),
+        }
+    }
+}
+
+struct TopDecl {
+    qualified: String,
+    namespace: Vec<String>,
+    region: Range<usize>,
+    callees: Vec<String>,
+}
+
+enum DeclScope {
+    Namespace(Vec<String>),
+    Section,
+}
+
+fn open_namespace(scopes: &[DeclScope]) -> Vec<String> {
+    scopes
+        .iter()
+        .filter_map(|scope| match scope {
+            DeclScope::Namespace(parts) => Some(parts.iter().cloned()),
+            DeclScope::Section => None,
+        })
+        .flatten()
+        .collect()
+}
+
+fn lean_name_parts(word: &str) -> Vec<String> {
+    split_lean_dots(word)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(parse_lean_ident_segment)
+        .map(canonical_lean_ident_segment)
+        .collect()
+}
+
+/// Top-level `def` and `abbrev` declarations with their namespace, source span and the
+/// identifiers they mention.
+fn top_level_decls(restored_all: &str) -> Vec<TopDecl> {
+    let tokens = code_subtokens(restored_all, 0);
+    let mut decls: Vec<TopDecl> = Vec::new();
+    let mut scopes = Vec::new();
+    let mut current: Option<TopDecl> = None;
+    let mut close = |current: &mut Option<TopDecl>, end: usize| {
+        if let Some(mut decl) = current.take() {
+            decl.region.end = end;
+            decls.push(decl);
+        }
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let next = tokens.get(i + 1).and_then(|t| match t.kind {
+            CodeTokKind::Word(w) => Some(w),
+            _ => None,
+        });
+        let CodeTokKind::Word(w) = tok.kind else {
+            i += 1;
+            continue;
+        };
+        match (w, next) {
+            ("def" | "abbrev", Some(name)) => {
+                close(&mut current, tok.byte_offset);
+                let mut qualified = open_namespace(&scopes);
+                qualified.extend(lean_name_parts(name));
+                // Lean resolves a body of `def A.f` inside namespace `A` as well.
+                let namespace = qualified[..qualified.len().saturating_sub(1)].to_vec();
+                current = Some(TopDecl {
+                    qualified: qualified.join("."),
+                    namespace,
+                    region: tok.byte_offset..restored_all.len(),
+                    callees: Vec::new(),
+                });
+                i += 2;
+                continue;
+            }
+            ("namespace", Some(name)) => {
+                close(&mut current, tok.byte_offset);
+                scopes.push(DeclScope::Namespace(lean_name_parts(name)));
+                i += 2;
+                continue;
+            }
+            ("section", _) => {
+                close(&mut current, tok.byte_offset);
+                scopes.push(DeclScope::Section);
+            }
+            ("end", _) if tok.col == 0 => {
+                close(&mut current, tok.byte_offset);
+                scopes.pop();
+            }
+            (
+                "theorem" | "lemma" | "example" | "structure" | "inductive" | "class" | "instance"
+                | "open" | "mutual",
+                _,
+            ) if tok.col == 0 => close(&mut current, tok.byte_offset),
+            _ => {
+                if let Some(decl) = current.as_mut() {
+                    decl.callees.extend(
+                        lean_ident_segments(w)
+                            .into_iter()
+                            .filter(|ident| !is_lean_keyword(ident))
+                            .map(str::to_owned),
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+    close(&mut current, restored_all.len());
+    decls
+}
+
+/// Resolves an identifier used inside `namespace` the way Lean does for names declared in this
+/// file: innermost namespace first, then the root. A name that only an `open` could supply stays
+/// unresolved, because the declaration it reaches may live in another module.
+fn resolve_decl<'a>(
+    ident: &str,
+    namespace: &[String],
+    names: &'a BTreeSet<String>,
+) -> Option<&'a String> {
+    let key = canonical_lean_name(ident)?;
+    if let Some(rooted) = key.strip_prefix("_root_.") {
+        return names.get(rooted);
+    }
+    (0..=namespace.len()).rev().find_map(|depth| {
+        let candidate = if depth == 0 {
+            key.clone()
+        } else {
+            format!("{}.{key}", namespace[..depth].join("."))
+        };
+        names.get(&candidate)
+    })
+}
+
+/// Every declaration of this file that `ident` could name, including through an `open`. Used to
+/// over-approximate what `main` reaches, so an extra dispatcher is never missed.
+fn decl_candidates<'a>(
+    ident: &str,
+    namespace: &[String],
+    names: &'a BTreeSet<String>,
+) -> Vec<&'a String> {
+    let Some(key) = canonical_lean_name(ident) else {
+        return Vec::new();
+    };
+    let suffix = format!(".{key}");
+    let mut found: Vec<&String> = names
+        .iter()
+        .filter(|name| name.ends_with(&suffix))
+        .collect();
+    found.extend(resolve_decl(ident, namespace, names));
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn reachable_from_main<'a>(decls: &'a [TopDecl], names: &BTreeSet<String>) -> Vec<&'a TopDecl> {
+    let mut seen = BTreeSet::from([String::from("main")]);
+    let mut queue = vec![String::from("main")];
+    while let Some(name) = queue.pop() {
+        for decl in decls.iter().filter(|decl| decl.qualified == name) {
+            for ident in &decl.callees {
+                for callee in decl_candidates(ident, &decl.namespace, names) {
+                    if seen.insert(callee.clone()) {
+                        queue.push(callee.clone());
+                    }
+                }
+            }
+        }
+    }
+    decls
+        .iter()
+        .filter(|decl| seen.contains(&decl.qualified))
+        .collect()
+}
+
+fn is_word(tok: Option<&CodeTok<'_>>, word: &str) -> bool {
+    tok.is_some_and(|t| matches!(t.kind, CodeTokKind::Word(w) if w == word))
+}
+
+fn simple_ident(tok: Option<&CodeTok<'_>>) -> Option<String> {
+    match tok?.kind {
+        CodeTokKind::Word(w) => match lean_name_parts(w).as_slice() {
+            [only] if !is_lean_keyword(only) => Some(only.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Names of the explicit parameters of a declaration, in the order a call passes them.
+fn explicit_params(region: &str, tokens: &[CodeTok<'_>]) -> Vec<String> {
+    let mut params = Vec::new();
+    let mut i = 2;
+    while let Some(tok) = tokens.get(i) {
+        match tok.kind {
+            CodeTokKind::Assign | CodeTokKind::Colon => break,
+            CodeTokKind::Open => {
+                let explicit = region[tok.byte_offset..].starts_with('(');
+                let mut depth = 1;
+                let mut before_colon = true;
+                i += 1;
+                while depth > 0 {
+                    let Some(inner) = tokens.get(i) else {
+                        return params;
+                    };
+                    match inner.kind {
+                        CodeTokKind::Open => depth += 1,
+                        CodeTokKind::Close => depth -= 1,
+                        CodeTokKind::Colon if depth == 1 => before_colon = false,
+                        CodeTokKind::Word(_) if depth == 1 && before_colon && explicit => {
+                            params.extend(simple_ident(Some(inner)));
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            CodeTokKind::Word(_) => params.extend(simple_ident(Some(tok))),
+            _ => {}
+        }
+        i += 1;
+    }
+    params
+}
+
+fn binder_positions(tokens: &[CodeTok<'_>], name: &str) -> Vec<usize> {
+    (0..tokens.len())
+        .filter(|&i| {
+            simple_ident(tokens.get(i)).as_deref() == Some(name)
+                && i > 0
+                && (matches!(
+                    tokens[i - 1].kind,
+                    CodeTokKind::Word("let" | "fun" | "λ" | "have" | "for" | "mut")
+                        | CodeTokKind::Pipe
+                ) || (matches!(tokens[i - 1].kind, CodeTokKind::Open)
+                    && matches!(tokens.get(i + 1).map(|t| t.kind), Some(CodeTokKind::Colon))))
+        })
+        .collect()
+}
+
+/// The oracle entry with comments removed, as code with literals kept and as code with literals
+/// blanked. Both keep the byte offsets of the original source.
+struct EntryCode<'a> {
+    with_literals: &'a str,
+    restored_all: &'a str,
+}
+
+/// The whitespace-normalized line holding the one `let name` binder of `decl`.
+fn sole_let_line(
+    entry: &EntryCode<'_>,
+    decl: &TopDecl,
+    tokens: &[CodeTok<'_>],
+    name: &str,
+) -> Option<String> {
+    let [at] = binder_positions(tokens, name)[..] else {
+        return None;
+    };
+    let binder = tokens.get(at.checked_sub(1)?)?;
+    if !is_word(Some(binder), "let") {
+        return None;
+    }
+    let code = entry.with_literals;
+    let offset = decl.region.start + binder.byte_offset;
+    let start = code[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let end = code[offset..].find('\n').map_or(code.len(), |i| offset + i);
+    Some(
+        code[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// Whether `caller` binds `name` once, exactly as the generated oracle binds the request's
+/// `spec` string: `let specJson ← getObjField "envelope" "spec" j` and then
+/// `let name ← specJson.getStr?`, where `j` is a parameter the body never rebinds.
+fn binds_envelope_slug(entry: &EntryCode<'_>, caller: &TopDecl, name: &str) -> bool {
+    let region = &entry.restored_all[caller.region.clone()];
+    let tokens = code_subtokens(region, 0);
+    let Some(slug_line) = sole_let_line(entry, caller, &tokens, name) else {
+        return false;
+    };
+    let Some(spec_json) = slug_line
+        .strip_prefix(&format!("let {name} ← "))
+        .and_then(|rest| rest.strip_suffix(".getStr?"))
+    else {
+        return false;
+    };
+    let Some(field_line) = sole_let_line(entry, caller, &tokens, spec_json) else {
+        return false;
+    };
+    let body = tokens
+        .iter()
+        .position(|tok| matches!(tok.kind, CodeTokKind::Assign))
+        .unwrap_or(tokens.len());
+    explicit_params(region, &tokens).iter().any(|j| {
+        binder_positions(&tokens[body..], j).is_empty()
+            && ["", "OracleWire.", "Specs.OracleWire."].iter().any(|ns| {
+                field_line == format!("let {spec_json} ← {ns}getObjField \"envelope\" \"spec\" {j}")
+            })
+    })
+}
+
+/// Checks that the dispatcher is the generated one: a root declaration with two explicit
+/// parameters, whose route `match` scrutinizes the one every caller binds to the request's
+/// `spec` string as the generated oracle does. Returns the other parameter, the request input.
+fn dispatcher_input(
+    entry: &EntryCode<'_>,
+    reachable: &[&TopDecl],
+    names: &BTreeSet<String>,
+    dispatcher: &TopDecl,
+    scrutinee: &str,
+) -> Result<String, String> {
+    let name = &dispatcher.qualified;
+    if !dispatcher.namespace.is_empty() {
+        return Err(format!(
+            "the route table {name} is declared inside a namespace"
+        ));
+    }
+    let region = &entry.restored_all[dispatcher.region.clone()];
+    let tokens = code_subtokens(region, 0);
+    let params = explicit_params(region, &tokens);
+    let index = params
+        .iter()
+        .position(|param| param == scrutinee)
+        .ok_or_else(|| {
+            format!("the route `match {scrutinee}` in {name} does not scrutinize a parameter")
+        })?;
+    let [first, second] = params.as_slice() else {
+        return Err(format!("{name} does not take exactly a slug and an input"));
+    };
+    let input = if index == 0 { second } else { first };
+    let body = tokens
+        .iter()
+        .position(|tok| matches!(tok.kind, CodeTokKind::Assign))
+        .unwrap_or(tokens.len());
+    if let Some(rebound) = [scrutinee, input.as_str()]
+        .into_iter()
+        .find(|param| !binder_positions(&tokens[body..], param).is_empty())
+    {
+        return Err(format!("{name} rebinds {rebound} before its route `match`"));
+    }
+    let mut calls = 0;
+    for caller in reachable.iter().filter(|decl| decl.qualified != *name) {
+        let region = &entry.restored_all[caller.region.clone()];
+        let tokens = code_subtokens(region, 0);
+        for (i, tok) in tokens.iter().enumerate() {
+            let CodeTokKind::Word(word) = tok.kind else {
+                continue;
+            };
+            if !decl_candidates(word, &caller.namespace, names).contains(&name) {
+                continue;
+            }
+            calls += 1;
+            let args: Option<Vec<String>> = (1..=index + 1)
+                .map(|offset| simple_ident(tokens.get(i + offset)))
+                .collect();
+            let passed = args.and_then(|args| args.last().cloned());
+            if !passed.is_some_and(|arg| binds_envelope_slug(entry, caller, &arg)) {
+                return Err(format!(
+                    "cannot prove that {} passes the request's `spec` string to {name} unchanged",
+                    caller.qualified
+                ));
+            }
+        }
+    }
+    if calls == 0 {
+        return Err(format!("no declaration reachable from `main` calls {name}"));
+    }
+    Ok(input.clone())
+}
+
+/// The spec module a route arm evaluates, when its right-hand side is the generated call
+/// `Specs.<Module>.evalWireJson <input>` on the dispatcher's own input parameter. Custom helpers
+/// are not credited, whatever they call.
+fn arm_owner(arm: &DispatchArm, input: &str) -> Option<String> {
+    let mut words = Vec::new();
+    for tok in code_subtokens(&arm.rhs_code, 0) {
+        match tok.kind {
+            CodeTokKind::Word(w) => words.push(w),
+            CodeTokKind::Open | CodeTokKind::Close | CodeTokKind::Op("<|" | "$") => {}
+            _ => return None,
+        }
+    }
+    let [callee, arg] = words[..] else {
+        return None;
+    };
+    if !matches!(lean_name_parts(arg).as_slice(), [only] if only == input) {
+        return None;
+    }
+    split_eval_wire_ref(callee)
+        .map(|target| target.fs_stem)
+        .filter(|stem| stem != "OracleWire")
+}
+
+/// Maps each string route of the oracle entrypoint's dispatcher to the one spec module its arm
+/// evaluates, or to `None` when the arm is not the generated `Specs.<Module>.evalWireJson` call.
+/// Routes are read only from the single dispatcher reachable from `main`, and only when the
+/// request's `spec` string reaches its `match` through the generated binding. Otherwise the map
+/// is empty and says why.
+pub(crate) fn main_route_stems(root: &Path, entry: &Path) -> MainRouteMap {
+    let Ok(Some(source)) = read_optional(&root.join(entry)) else {
+        return MainRouteMap::unproven(
+            entry,
+            format!("cannot read the oracle entry {}", entry.display()),
+        );
+    };
+    let (Ok(stripped_all), Ok(comments_only)) = (
+        strip_lean_comments_and_literals(&source),
+        strip_comments_keep_idents(&source),
+    ) else {
+        return MainRouteMap::unproven(
+            entry,
+            format!("cannot parse the oracle entry {}", entry.display()),
+        );
+    };
+    let restored_all = restore_escaped_idents(&source, &stripped_all);
+    let decls = top_level_decls(&restored_all);
+    // A `Specs.<Module>.evalWireJson` declared here would make an arm look like the generated
+    // call while running local code.
+    if let Some(decl) = decls
+        .iter()
+        .find(|decl| decl.qualified.split('.').any(|part| part == "Specs"))
+    {
+        return MainRouteMap::unproven(
+            entry,
+            format!(
+                "{} declares {} under a Specs namespace",
+                entry.display(),
+                decl.qualified
+            ),
+        );
+    }
+    let names: BTreeSet<String> = decls.iter().map(|decl| decl.qualified.clone()).collect();
+    let reachable = reachable_from_main(&decls, &names);
+    let mut tables = reachable.iter().filter_map(|decl| {
+        parse_route_arms_in(
+            &source,
+            &stripped_all,
+            &comments_only,
+            &restored_all,
+            &decl.region,
+        )
+        .map(|table| (*decl, table))
+    });
+    let (dispatcher, (scrutinee, arms)) = match (tables.next(), tables.next()) {
+        (Some(found), None) => found,
+        (None, _) => {
+            return MainRouteMap::unproven(
+                entry,
+                format!(
+                    "no route table is reachable from `main` in {}",
+                    entry.display()
+                ),
+            );
+        }
+        (Some(_), Some(_)) => {
+            return MainRouteMap::unproven(
+                entry,
+                format!(
+                    "several declarations reachable from `main` in {} hold route tables",
+                    entry.display()
+                ),
+            );
+        }
+    };
+    let code = EntryCode {
+        with_literals: &comments_only,
+        restored_all: &restored_all,
+    };
+    let input = match dispatcher_input(&code, &reachable, &names, dispatcher, &scrutinee) {
+        Ok(input) => input,
+        Err(reason) => {
+            return MainRouteMap::unproven(entry, format!("{reason} in {}", entry.display()));
+        }
+    };
+    let mut map = MainRouteMap {
+        entry: entry.display().to_string(),
+        routes: BTreeMap::new(),
+        unproven: None,
+    };
+    for arm in arms {
+        let owner = arm_owner(&arm, &input);
+        for route in &arm.routes {
+            map.routes.insert(route.clone(), owner.clone());
+        }
+    }
+    map
 }
 
 pub(super) fn out_of_sync(path: &Path) -> String {
@@ -532,9 +3993,78 @@ pub(crate) fn generated_type_line_range(source: &str) -> Option<(usize, usize)> 
     Some((start, end))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Namespace,
+    Section,
+    PublicSection,
+    Mutual,
+}
+
+fn step_lean_scope(scopes: &mut Vec<(ScopeKind, Option<String>)>, raw: &str, live: &str) -> bool {
+    let tokens = lean_code_tokens(raw, live);
+    let command = tokens.first().copied();
+    let second = tokens.get(1).copied();
+    let rest_len = |start: usize| tokens.len() > start;
+    match (command, second) {
+        (Some("namespace"), raw_name) => {
+            if rest_len(2) {
+                return false;
+            }
+            let name = raw_name.map(|s| canonical_lean_name(s).unwrap_or_else(|| s.to_owned()));
+            scopes.push((ScopeKind::Namespace, name));
+        }
+        (Some("section"), raw_name) => {
+            if rest_len(2) {
+                return false;
+            }
+            let name = raw_name.map(|s| canonical_lean_name(s).unwrap_or_else(|| s.to_owned()));
+            scopes.push((ScopeKind::Section, name));
+        }
+        (Some("mutual"), name) => {
+            if name.is_some() {
+                return false;
+            }
+            scopes.push((ScopeKind::Mutual, None));
+        }
+        (Some("public"), Some("section")) => {
+            if rest_len(3) {
+                return false;
+            }
+            let section_name = tokens
+                .get(2)
+                .map(|s| canonical_lean_name(s).unwrap_or_else(|| (*s).to_owned()));
+            scopes.push((ScopeKind::PublicSection, section_name));
+        }
+        (Some("noncomputable"), Some("section")) => {
+            if rest_len(3) {
+                return false;
+            }
+            let section_name = tokens
+                .get(2)
+                .map(|s| canonical_lean_name(s).unwrap_or_else(|| (*s).to_owned()));
+            scopes.push((ScopeKind::Section, section_name));
+        }
+        (Some("end"), raw_name) => {
+            if rest_len(2) {
+                return false;
+            }
+            let name = raw_name.map(|s| canonical_lean_name(s).unwrap_or_else(|| s.to_owned()));
+            if scopes
+                .pop()
+                .is_none_or(|(_, open)| name.is_some() && open.as_deref() != name.as_deref())
+            {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 fn blocks_in_namespace(source: &str, stripped: &str, module: &str) -> bool {
     let namespace = format!("Specs.{module}");
-    let mut scopes = Vec::new();
+    let mut scopes: Vec<(ScopeKind, Option<String>)> = Vec::new();
     for (raw, live) in source.lines().zip(stripped.lines()) {
         if [
             TYPES_BEGIN,
@@ -545,35 +4075,14 @@ fn blocks_in_namespace(source: &str, stripped: &str, module: &str) -> bool {
             EXAMPLES_END,
         ]
         .contains(&raw.trim())
-            && scopes != [("namespace", Some(namespace.as_str()))]
+            && (scopes.len() != 1
+                || scopes[0].0 != ScopeKind::Namespace
+                || scopes[0].1.as_deref() != Some(namespace.as_str()))
         {
             return false;
         }
-        let mut words = live.split_whitespace();
-        let command = words.next();
-        let name = words.next();
-        match (command, name) {
-            (Some(kind @ ("namespace" | "section" | "mutual")), name) => {
-                if words.next().is_some() || (kind == "mutual" && name.is_some()) {
-                    return false;
-                }
-                scopes.push((kind, name));
-            }
-            (Some("public" | "noncomputable"), Some("section")) => {
-                scopes.push(("section", words.next()));
-                if words.next().is_some() {
-                    return false;
-                }
-            }
-            (Some("end"), name)
-                if words.next().is_some()
-                    || scopes
-                        .pop()
-                        .is_none_or(|(_, open)| name.is_some() && name != open) =>
-            {
-                return false;
-            }
-            _ => {}
+        if !step_lean_scope(&mut scopes, raw, live) {
+            return false;
         }
     }
     scopes.is_empty()
@@ -741,12 +4250,14 @@ fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2
             path.display()
         ));
     }
-    let (theorems, _) = extract_theorems_and_examples(&stripped);
+    let decl_code = restore_escaped_idents(&source, &stripped);
+    let (theorems, _) = extract_theorems_and_examples(&decl_code);
     let mut check = format!("import Specs.{}\n\n", feature.module);
     for theorem in theorems {
         let _ = writeln!(check, "#print axioms {theorem}");
     }
     let check_path = check_path(root, feature);
+    // Preflight readability of any existing check file before returning planned writes.
     read_optional(&check_path)?;
     Ok([(path, source), (check_path, check)])
 }
@@ -782,10 +4293,7 @@ fn append_rules(feature: &FeatureSpec, tail: &str, existing: &str) -> Result<Str
     Ok(format!("{}{stubs}\n{}", &tail[..pos], &tail[pos..]))
 }
 
-fn plan_wire_project(
-    root: &Path,
-    features: &[FeatureSpec],
-) -> Result<Vec<(PathBuf, String)>, String> {
+fn plan_formal_scaffolding(root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let mut files = Vec::new();
     for (name, value) in [
         ("lean-toolchain", DEFAULT_LEAN_TOOLCHAIN),
@@ -807,38 +4315,1276 @@ fn plan_wire_project(
         Some(source) if !source.ends_with('\n') => files.push((manifest, format!("{source}\n"))),
         Some(_) => {}
     }
-    let entry = root.join("formal/Specs.lean");
-    let existing = strip_lean_comments(&read_optional(&entry)?.unwrap_or_default())?;
+    Ok(files)
+}
+
+fn plan_specs_entry_file(
+    formal_dir: &Path,
+    specs_root: &Path,
+    features: &[FeatureSpec],
+    active_specs: &BTreeSet<String>,
+) -> Result<(PathBuf, String), String> {
+    let entry = formal_dir.join("Specs.lean");
+    let existing_specs = read_optional(&entry)?.unwrap_or_default();
+    let stripped_specs = strip_lean_comments_and_literals(&existing_specs)?;
+    let (_, existing_spec_imports, _) = parse_header(&existing_specs, &stripped_specs);
     let mut specs = String::from("import Specs.OracleWire\n");
-    for module in significant_lines(&existing).filter_map(|line| spec_import(line.trim())) {
-        specs = add_import(&specs, &format!("import Specs.{module}"))?;
+    for imp in existing_spec_imports {
+        if let Some(ref spec) = imp.spec
+            && (spec.fs_stem == "OracleWire"
+                || active_specs.contains(&spec.fs_stem)
+                || spec_module_exists(specs_root, &spec.fs_stem))
+        {
+            specs = add_import(&specs, &imp.render_plain())?;
+        }
     }
-    let main = root.join("formal/Main.lean");
-    let mut source = read_optional(&main)?;
     for feature in features {
         let module = &feature.module;
         specs = add_import(&specs, &format!("import Specs.{module}"))?;
         specs = add_import(&specs, &format!("import Specs.{module}Check"))?;
+    }
+    Ok((entry, specs))
+}
+
+const MIGRATION_DECL_KEYWORDS: [&str; 9] = [
+    "def",
+    "abbrev",
+    "opaque",
+    "theorem",
+    "lemma",
+    "structure",
+    "inductive",
+    "class",
+    "axiom",
+];
+
+/// Canonical `Specs.<...>.<decl>` name an identifier refers to. Any reachable spec file may
+/// declare it, because a namespace need not match the file that opens it.
+fn spec_symbol_ref(ident: &str) -> Option<String> {
+    let parts = split_lean_dots(ident)?;
+    let first = parts.first().copied()?;
+    let tail = if parse_lean_ident_segment(first) == Some("_root_") {
+        &parts[1..]
+    } else {
+        parts.as_slice()
+    };
+    if tail.len() < 3 || parse_spec_module_segment(tail[0]) != Some("Specs") {
+        return None;
+    }
+    canonical_lean_name(&tail.join("."))
+}
+
+fn find_blocking_import_all(
+    imports: &[HeaderImport],
+    specs_entry: Option<&SpecsEntry>,
+    spec_stem: &str,
+) -> String {
+    imports
+        .iter()
+        .find(|imp| imp.has_all && imp.spec.as_ref().is_some_and(|s| s.fs_stem == spec_stem))
+        .or_else(|| {
+            specs_entry.and_then(|entry| {
+                entry.imports.iter().find(|imp| {
+                    imp.has_all && imp.spec.as_ref().is_some_and(|s| s.fs_stem == spec_stem)
+                })
+            })
+        })
+        .or_else(|| imports.iter().find(|imp| imp.has_all))
+        .map_or_else(|| String::from("import all"), HeaderImport::render)
+}
+
+fn symbol_accessible_with_reach(spec: &SpecSource, reachable: &ReachableSpecs, decl: &str) -> bool {
+    if !reachable.visible.contains(&spec.fs_stem) {
+        return false;
+    }
+    let access = if reachable.import_all.contains(&spec.fs_stem) {
+        EvalWireAccess::ImportAll
+    } else {
+        EvalWireAccess::NormalImport {
+            target_has_module: spec.has_module,
+        }
+    };
+    file_declares_symbol(
+        &spec.source,
+        &spec.stripped,
+        decl,
+        &MIGRATION_DECL_KEYWORDS,
+        true,
+        access,
+    )
+}
+
+fn check_module_import_all_migration(
+    main_path: &Path,
+    pruned: &str,
+    specs_entry: Option<&SpecsEntry>,
+    spec_sources: &[SpecSource],
+    active_modules: &BTreeSet<String>,
+) -> Result<(), String> {
+    let stripped = strip_lean_comments_and_literals(pruned)?;
+    let comments = strip_comments_keep_idents(pruned)?;
+    let (preamble, imports, _) = parse_header(pruned, &stripped);
+    if !preamble.has_module {
+        return Ok(());
+    }
+    let reachable_with_all =
+        collect_pruning_reachability(true, &imports, specs_entry, spec_sources)?;
+    if reachable_with_all.import_all.is_empty() {
+        return Ok(());
+    }
+    let plain_imports: Vec<HeaderImport> = imports
+        .iter()
+        .map(|imp| HeaderImport {
+            modifiers: Vec::new(),
+            has_all: false,
+            ..imp.clone()
+        })
+        .collect();
+    let reachable_after =
+        collect_pruning_reachability(false, &plain_imports, specs_entry, spec_sources)?;
+    let Some((arms, _)) = parse_dispatch_arms(pruned, &stripped, &comments) else {
+        return Ok(());
+    };
+    let candidates: Vec<&SpecSource> = spec_sources
+        .iter()
+        .filter(|spec| {
+            reachable_with_all.visible.contains(&spec.fs_stem)
+                && spec.fs_stem != "OracleWire"
+                && !active_modules.contains(&spec.fs_stem.to_ascii_lowercase())
+        })
+        .collect();
+    for arm in arms {
+        for tok in code_subtokens(&arm.rhs_code, 0) {
+            let CodeTokKind::Word(w) = tok.kind else {
+                continue;
+            };
+            // An unqualified name can be a root-namespace declaration that only `import all`
+            // makes visible, so it is checked as well.
+            for decl in lean_ident_segments(w).into_iter().filter_map(|ident| {
+                spec_symbol_ref(ident).or_else(|| match lean_name_parts(ident).as_slice() {
+                    [only] if !is_lean_keyword(only) => Some(only.clone()),
+                    _ => None,
+                })
+            }) {
+                let Some(spec) = candidates.iter().find(|spec| {
+                    symbol_accessible_with_reach(spec, &reachable_with_all, &decl)
+                        && !symbol_accessible_with_reach(spec, &reachable_after, &decl)
+                }) else {
+                    continue;
+                };
+                let blocking_import =
+                    find_blocking_import_all(&imports, specs_entry, &spec.fs_stem);
+                return Err(format!(
+                    "cannot convert {} from Lean `module` mode while custom dispatch calls non-public {decl} unlocked by `{blocking_import}`; mark {decl} `public` first",
+                    main_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_wire_project(
+    root: &Path,
+    features: &[FeatureSpec],
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut files = plan_formal_scaffolding(root)?;
+    let formal_dir = root.join("formal");
+    let specs_root = formal_dir.join("Specs");
+    let spec_sources = load_spec_sources(&specs_root)?;
+    let specs_entry = load_specs_entry(&formal_dir)?;
+    let active_stems: BTreeSet<String> = features
+        .iter()
+        .map(|feature| feature.module.to_ascii_lowercase())
+        .collect();
+    let mut plan_active_modules = active_stems.clone();
+    plan_active_modules.insert(String::from("oraclewire"));
+    let mut active_specs = BTreeSet::new();
+    for feature in features {
+        active_specs.insert(feature.module.clone());
+        active_specs.insert(format!("{}Check", feature.module));
+    }
+    let (specs_entry_path, specs_entry_content) =
+        plan_specs_entry_file(&formal_dir, &specs_root, features, &active_specs)?;
+    let planned_specs_entry = parse_specs_entry(&specs_entry_content)?;
+    files.push((specs_entry_path, specs_entry_content));
+    let active_slugs: BTreeSet<&str> = features.iter().map(|f| f.slug.as_str()).collect();
+    let active_routes = ActiveRoutes {
+        features,
+        retired_slugs: super::harness::scan_retired_harnesses(root, &active_slugs)?
+            .into_iter()
+            .map(|retired| retired.slug)
+            .collect(),
+    };
+    let main = formal_dir.join("Main.lean");
+    let mut source = read_optional(&main)?
+        .map(|existing| {
+            if !is_generated_bdd_main(&existing)? {
+                return Ok::<_, String>(existing);
+            }
+            let pruned = prune_main_lean(
+                &existing,
+                &active_stems,
+                &specs_root,
+                specs_entry.as_ref(),
+                &spec_sources,
+                Some(&active_routes),
+            )?;
+            check_module_import_all_migration(
+                &main,
+                &pruned,
+                specs_entry.as_ref(),
+                &spec_sources,
+                &plan_active_modules,
+            )?;
+            let downgraded = strip_module_mode_for_active_main(&pruned)?;
+            let stripped = strip_lean_comments_and_literals(&downgraded)?;
+            Ok(rewrite_dispatch_input_binder(&downgraded, &stripped, true))
+        })
+        .transpose()?;
+    for feature in features {
         let arm = dispatch_arm(feature);
         source = Some(match source {
             Some(existing) => insert_dispatch(&existing, &arm, feature)?,
-            None => render_main_lean_template(&arm, module),
+            None => render_main_lean_template(&arm, &feature.module),
         });
     }
-    files.push((entry, specs));
     if let Some(source) = source {
-        let stripped = strip_lean_comments(&source)?;
-        let lines: Vec<_> = significant_lines(&stripped).collect();
-        let dispatch = main_dispatch(&lines)
-            .filter(|dispatch| {
-                features
-                    .iter()
-                    .all(|feature| dispatch.arms.contains(&dispatch_arm(feature).as_str()))
-            })
-            .ok_or_else(|| out_of_sync(&main))?;
+        let dispatch = main_dispatch(
+            &source,
+            &spec_sources,
+            Some(&planned_specs_entry),
+            &plan_active_modules,
+        )
+        .filter(|dispatch| {
+            features
+                .iter()
+                .all(|feature| dispatch.arms.iter().any(|arm| arm.matches_feature(feature)))
+        })
+        .ok_or_else(|| out_of_sync(&main))?;
         files.push((main, dispatch.render()));
     }
     Ok(files)
+}
+
+fn strip_module_mode_for_active_main(source: &str) -> Result<String, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let (preamble, imports, _) = parse_header(source, &stripped);
+    if !preamble.has_module && !preamble.has_prelude {
+        return Ok(source.to_owned());
+    }
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    if preamble.span_end > 0 {
+        edits.push((0..preamble.span_end, String::new()));
+    }
+    let tokens = lean_code_tokens_with_offsets(source, &stripped);
+    for w in tokens.windows(3) {
+        if w[0].2 == "public" && w[1].2 == "def" && w[2].2 == "main" {
+            edits.push((w[0].0..w[1].0, String::new()));
+            break;
+        }
+    }
+    for imp in imports {
+        if !imp.modifiers.is_empty() || imp.has_all {
+            edits.push((imp.stmt_start..imp.mod_end, imp.render_plain()));
+        }
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (range, rep) in edits {
+        if range.start > cursor {
+            out.push_str(&source[cursor..range.start]);
+        }
+        out.push_str(&rep);
+        cursor = cursor.max(range.end);
+    }
+    if cursor < source.len() {
+        out.push_str(&source[cursor..]);
+    }
+    Ok(out)
+}
+
+fn strip_byte_spans(source: &str, spans: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for span in spans {
+        if span.start > cursor {
+            out.push_str(&source[cursor..span.start]);
+        }
+        cursor = cursor.max(span.end);
+    }
+    if cursor < source.len() {
+        out.push_str(&source[cursor..]);
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeTokKind<'a> {
+    Open,
+    Close,
+    Semi,
+    Comma,
+    Colon,
+    Assign,
+    Arrow,
+    Pipe,
+    Op(&'a str),
+    Word(&'a str),
+}
+
+#[derive(Clone, Copy)]
+struct CodeTok<'a> {
+    line: usize,
+    col: usize,
+    byte_offset: usize,
+    kind: CodeTokKind<'a>,
+}
+
+fn is_word_start_char(ch: char) -> bool {
+    ch == '«' || is_lean_id_first(ch) || ch.is_ascii_digit()
+}
+
+fn is_subtoken_delimiter(restored: &str, idx: usize) -> bool {
+    let rest = &restored[idx..];
+    let Some(ch) = rest.chars().next() else {
+        return true;
+    };
+    ch.is_ascii_whitespace()
+        || matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '⟨' | '⟩' | ';' | ',' | ':' | '←'
+        )
+        || rest.starts_with("=>")
+        || (ch == '|' && !rest.starts_with("||") && !rest.starts_with("|>"))
+}
+
+fn scan_subtoken_word<'a>(restored: &'a str, i: &mut usize) -> &'a str {
+    let start = *i;
+    while *i < restored.len() {
+        let rest = &restored[*i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '«'
+            && let Some(end) = rest['«'.len_utf8()..].find('»')
+        {
+            *i += '«'.len_utf8() + end + '»'.len_utf8();
+        } else if ch == '.' {
+            let next = rest[1..].chars().next();
+            if next.is_some_and(|c| c == '«' || is_lean_id_first(c) || c.is_ascii_digit()) {
+                *i += 1;
+            } else {
+                break;
+            }
+        } else if is_lean_id_rest(ch) {
+            *i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &restored[start..*i]
+}
+
+fn scan_subtoken_op<'a>(restored: &'a str, i: &mut usize) -> &'a str {
+    let start = *i;
+    while let Some(ch) = restored[*i..].chars().next() {
+        if *i > start && (is_subtoken_delimiter(restored, *i) || is_word_start_char(ch)) {
+            break;
+        }
+        *i += ch.len_utf8();
+        if ch == '.' {
+            break;
+        }
+    }
+    &restored[start..*i]
+}
+
+fn code_subtokens(restored: &str, initial_col: usize) -> Vec<CodeTok<'_>> {
+    let bytes = restored.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut line = 0usize;
+    let mut line_col = initial_col;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\n' {
+            line += 1;
+            i += 1;
+            line_col = 0;
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            line_col += 1;
+            i += 1;
+            continue;
+        }
+        let col = line_col;
+        let byte_offset = i;
+        let rest = &restored[i..];
+        let kind = if rest.starts_with('⟨') || matches!(ch, b'(' | b'[' | b'{') {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            CodeTokKind::Open
+        } else if rest.starts_with('⟩') || matches!(ch, b')' | b']' | b'}') {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            CodeTokKind::Close
+        } else if ch == b';' {
+            i += 1;
+            CodeTokKind::Semi
+        } else if ch == b',' {
+            i += 1;
+            CodeTokKind::Comma
+        } else if rest.starts_with(":=") {
+            i += 2;
+            CodeTokKind::Assign
+        } else if ch == b':' {
+            i += 1;
+            CodeTokKind::Colon
+        } else if rest.starts_with("=>") {
+            i += 2;
+            CodeTokKind::Arrow
+        } else if ch == b'|' && !rest.starts_with("||") && !rest.starts_with("|>") {
+            i += 1;
+            CodeTokKind::Pipe
+        } else if rest.starts_with('←') {
+            i += '←'.len_utf8();
+            CodeTokKind::Assign
+        } else if rest.starts_with('λ') {
+            // `λ` is a binder keyword like `fun`, although it is not an identifier character.
+            i += 'λ'.len_utf8();
+            CodeTokKind::Word("λ")
+        } else if rest.chars().next().is_some_and(is_word_start_char) {
+            CodeTokKind::Word(scan_subtoken_word(restored, &mut i))
+        } else {
+            CodeTokKind::Op(scan_subtoken_op(restored, &mut i))
+        };
+        line_col += restored[byte_offset..i].chars().count();
+        out.push(CodeTok {
+            line,
+            col,
+            byte_offset,
+            kind,
+        });
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum BindWait {
+    Fun {
+        frame_depth: usize,
+        min_col: usize,
+        shadows: bool,
+        type_depth: Option<usize>,
+    },
+    Let {
+        frame_depth: usize,
+        col: usize,
+        shadows: bool,
+        in_rhs: bool,
+        rhs_line: usize,
+        type_depth: Option<usize>,
+        is_if_let: bool,
+    },
+}
+
+impl BindWait {
+    fn frame_depth(self) -> usize {
+        match self {
+            Self::Fun { frame_depth, .. } | Self::Let { frame_depth, .. } => frame_depth,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScopeFrame {
+    Root {
+        shadowed: bool,
+    },
+    Delim {
+        shadowed: bool,
+    },
+    Then {
+        delim_depth: usize,
+        shadowed: bool,
+        else_shadowed: bool,
+    },
+    Else {
+        delim_depth: usize,
+        body_col: Option<usize>,
+        shadowed: bool,
+    },
+    Fun {
+        delim_depth: usize,
+        min_col: usize,
+        arrow_line: usize,
+        shadowed: bool,
+    },
+    Do {
+        delim_depth: usize,
+        body_col: Option<usize>,
+        shadowed: bool,
+    },
+    Match {
+        delim_depth: usize,
+        in_scrutinee: bool,
+        pipe_col: Option<usize>,
+        in_pattern: bool,
+        entry_shadowed: bool,
+        arm_shadowed: bool,
+    },
+}
+
+impl ScopeFrame {
+    fn is_delim(self) -> bool {
+        matches!(self, Self::Delim { .. } | Self::Root { .. })
+    }
+
+    fn shadowed(self) -> bool {
+        match self {
+            Self::Root { shadowed }
+            | Self::Delim { shadowed }
+            | Self::Then { shadowed, .. }
+            | Self::Else { shadowed, .. }
+            | Self::Fun { shadowed, .. }
+            | Self::Do { shadowed, .. } => shadowed,
+            Self::Match { arm_shadowed, .. } => arm_shadowed,
+        }
+    }
+
+    fn set_shadowed(&mut self, val: bool) {
+        match self {
+            Self::Root { shadowed }
+            | Self::Delim { shadowed }
+            | Self::Then { shadowed, .. }
+            | Self::Else { shadowed, .. }
+            | Self::Fun { shadowed, .. }
+            | Self::Do { shadowed, .. } => *shadowed = val,
+            Self::Match { arm_shadowed, .. } => *arm_shadowed = val,
+        }
+    }
+}
+
+fn word_uses_outer_input_json(word: &str) -> bool {
+    let Some(parts) = split_lean_dots(word) else {
+        return false;
+    };
+    parts
+        .first()
+        .and_then(|first| parse_lean_ident_segment(first))
+        == Some("inputJson")
+}
+
+fn word_binds_input_json(word: &str) -> bool {
+    parse_lean_ident_segment(word) == Some("inputJson")
+}
+
+struct InputJsonTracker {
+    frames: Vec<ScopeFrame>,
+    delim_depth: usize,
+    binders: Vec<BindWait>,
+    pending_ifs: Vec<(usize, bool)>,
+    last_was_if: bool,
+}
+
+impl InputJsonTracker {
+    fn new() -> Self {
+        Self {
+            frames: vec![ScopeFrame::Root { shadowed: false }],
+            delim_depth: 0,
+            binders: Vec::new(),
+            pending_ifs: Vec::new(),
+            last_was_if: false,
+        }
+    }
+
+    fn cur_shadowed(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.shadowed())
+    }
+
+    fn apply_shadow(&mut self, shadows: bool) {
+        if shadows && let Some(top) = self.frames.last_mut() {
+            top.set_shadowed(true);
+        }
+    }
+
+    fn prune_binders_above_frames(&mut self) {
+        let len = self.frames.len();
+        while self.binders.last().is_some_and(|b| b.frame_depth() > len) {
+            self.binders.pop();
+        }
+    }
+
+    fn finish_let_if_ended(&mut self, tok: &CodeTok<'_>) -> bool {
+        let depth = self.frames.len();
+        if let Some(BindWait::Let {
+            frame_depth,
+            col,
+            shadows,
+            in_rhs: true,
+            rhs_line,
+            ..
+        }) = self.binders.last().copied()
+            && depth == frame_depth
+            && (matches!(
+                tok.kind,
+                CodeTokKind::Semi | CodeTokKind::Comma | CodeTokKind::Word("in" | "else")
+            ) || (tok.line > rhs_line && tok.col <= col))
+        {
+            self.binders.pop();
+            self.apply_shadow(shadows);
+            return matches!(tok.kind, CodeTokKind::Semi | CodeTokKind::Word("in"));
+        }
+        false
+    }
+
+    fn pop_layout_frames(&mut self, tok: &CodeTok<'_>) {
+        loop {
+            match self.frames.last().copied() {
+                Some(
+                    ScopeFrame::Do {
+                        delim_depth,
+                        body_col: Some(c),
+                        ..
+                    }
+                    | ScopeFrame::Else {
+                        delim_depth,
+                        body_col: Some(c),
+                        ..
+                    },
+                ) if delim_depth == self.delim_depth && tok.col < c => {
+                    self.frames.pop();
+                    self.prune_binders_above_frames();
+                }
+                Some(ScopeFrame::Fun {
+                    delim_depth,
+                    min_col,
+                    arrow_line,
+                    ..
+                }) if delim_depth == self.delim_depth
+                    && (matches!(tok.kind, CodeTokKind::Comma | CodeTokKind::Semi)
+                        || (tok.line > arrow_line && tok.col <= min_col)) =>
+                {
+                    self.frames.pop();
+                    self.prune_binders_above_frames();
+                }
+                Some(ScopeFrame::Match {
+                    delim_depth,
+                    in_scrutinee: false,
+                    pipe_col: Some(c),
+                    ..
+                }) if delim_depth == self.delim_depth
+                    && !matches!(tok.kind, CodeTokKind::Pipe)
+                    && tok.col < c =>
+                {
+                    self.frames.pop();
+                    self.prune_binders_above_frames();
+                }
+                _ => break,
+            }
+        }
+        if let Some(
+            ScopeFrame::Do {
+                delim_depth,
+                body_col,
+                ..
+            }
+            | ScopeFrame::Else {
+                delim_depth,
+                body_col,
+                ..
+            },
+        ) = self.frames.last_mut()
+            && *delim_depth == self.delim_depth
+            && body_col.is_none()
+        {
+            *body_col = Some(tok.col);
+        }
+    }
+
+    fn handle_close(&mut self) {
+        while let Some(frame) = self.frames.pop() {
+            if frame.is_delim() {
+                break;
+            }
+        }
+        if self.frames.is_empty() {
+            self.frames.push(ScopeFrame::Root { shadowed: false });
+        } else {
+            self.delim_depth = self.delim_depth.saturating_sub(1);
+        }
+        self.prune_binders_above_frames();
+        let depth = self.frames.len();
+        for b in &mut self.binders {
+            match b {
+                BindWait::Fun { type_depth, .. } | BindWait::Let { type_depth, .. } => {
+                    if type_depth.is_some_and(|td| td > depth) {
+                        *type_depth = None;
+                    }
+                }
+            }
+        }
+        while self
+            .pending_ifs
+            .last()
+            .is_some_and(|&(d, _)| d > self.delim_depth)
+        {
+            self.pending_ifs.pop();
+        }
+    }
+
+    fn handle_then(&mut self) {
+        let base_shadowed = self.cur_shadowed();
+        // Only an `if let` binding ends at `then`, and it scopes over the `then` branch alone.
+        // A plain `let` whose initializer holds this `if` is not in scope until it ends.
+        let mut if_let_shadow = false;
+        if let Some(BindWait::Let {
+            frame_depth,
+            shadows,
+            in_rhs: true,
+            is_if_let: true,
+            ..
+        }) = self.binders.last().copied()
+            && frame_depth == self.frames.len()
+        {
+            self.binders.pop();
+            if_let_shadow = shadows;
+        }
+        let if_shadow = if self
+            .pending_ifs
+            .last()
+            .is_some_and(|&(d, _)| d == self.delim_depth)
+        {
+            self.pending_ifs.pop().is_some_and(|(_, s)| s)
+        } else {
+            false
+        };
+        self.frames.push(ScopeFrame::Then {
+            delim_depth: self.delim_depth,
+            shadowed: base_shadowed || if_shadow || if_let_shadow,
+            else_shadowed: base_shadowed || if_shadow,
+        });
+    }
+
+    fn handle_else(&mut self) {
+        let mut else_shadowed = None;
+        while let Some(top) = self.frames.last().copied() {
+            match top {
+                ScopeFrame::Then {
+                    delim_depth,
+                    else_shadowed: es,
+                    ..
+                } if delim_depth == self.delim_depth => {
+                    else_shadowed = Some(es);
+                    self.frames.pop();
+                    break;
+                }
+                f if !f.is_delim() => {
+                    self.frames.pop();
+                }
+                _ => break,
+            }
+        }
+        self.prune_binders_above_frames();
+        let shadowed = else_shadowed.unwrap_or_else(|| self.cur_shadowed());
+        self.frames.push(ScopeFrame::Else {
+            delim_depth: self.delim_depth,
+            body_col: None,
+            shadowed,
+        });
+    }
+
+    fn handle_word(&mut self, w: &str, tok: &CodeTok<'_>) -> bool {
+        let depth = self.frames.len();
+        match w {
+            "fun" | "λ" => self.binders.push(BindWait::Fun {
+                frame_depth: depth,
+                min_col: tok.col,
+                shadows: false,
+                type_depth: None,
+            }),
+            "let" | "have" => self.binders.push(BindWait::Let {
+                frame_depth: depth,
+                col: tok.col,
+                shadows: false,
+                in_rhs: false,
+                rhs_line: tok.line,
+                type_depth: None,
+                is_if_let: self.last_was_if,
+            }),
+            "do" => self.frames.push(ScopeFrame::Do {
+                delim_depth: self.delim_depth,
+                body_col: None,
+                shadowed: self.cur_shadowed(),
+            }),
+            "if" => self.pending_ifs.push((self.delim_depth, false)),
+            "then" => self.handle_then(),
+            "else" => self.handle_else(),
+            "match" => {
+                let s = self.cur_shadowed();
+                self.frames.push(ScopeFrame::Match {
+                    delim_depth: self.delim_depth,
+                    in_scrutinee: true,
+                    pipe_col: None,
+                    in_pattern: false,
+                    entry_shadowed: s,
+                    arm_shadowed: s,
+                });
+            }
+            "with" => {
+                if let Some(ScopeFrame::Match { in_scrutinee, .. }) = self.frames.last_mut() {
+                    *in_scrutinee = false;
+                }
+            }
+            _ => {
+                if let Some(
+                    BindWait::Fun {
+                        shadows,
+                        type_depth,
+                        ..
+                    }
+                    | BindWait::Let {
+                        in_rhs: false,
+                        shadows,
+                        type_depth,
+                        ..
+                    },
+                ) = self.binders.last_mut()
+                    && type_depth.is_none()
+                {
+                    if word_binds_input_json(w) {
+                        *shadows = true;
+                    }
+                    return false;
+                }
+                if let Some(ScopeFrame::Match {
+                    in_pattern: true,
+                    arm_shadowed,
+                    ..
+                }) = self.frames.last_mut()
+                {
+                    if word_binds_input_json(w) {
+                        *arm_shadowed = true;
+                    }
+                    return false;
+                }
+                if !self.cur_shadowed() && word_uses_outer_input_json(w) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn step(&mut self, tok: CodeTok<'_>) -> bool {
+        let uses_outer = self.step_token(tok);
+        self.last_was_if = matches!(tok.kind, CodeTokKind::Word("if"));
+        uses_outer
+    }
+
+    fn step_token(&mut self, tok: CodeTok<'_>) -> bool {
+        if self.finish_let_if_ended(&tok) {
+            return false;
+        }
+        if !matches!(tok.kind, CodeTokKind::Close) {
+            self.pop_layout_frames(&tok);
+        }
+        let depth = self.frames.len();
+        match tok.kind {
+            CodeTokKind::Open => {
+                self.delim_depth += 1;
+                self.frames.push(ScopeFrame::Delim {
+                    shadowed: self.cur_shadowed(),
+                });
+            }
+            CodeTokKind::Close => self.handle_close(),
+            CodeTokKind::Semi | CodeTokKind::Comma | CodeTokKind::Op(_) => {}
+            CodeTokKind::Colon => {
+                if let Some(
+                    BindWait::Fun { type_depth, .. }
+                    | BindWait::Let {
+                        in_rhs: false,
+                        type_depth,
+                        ..
+                    },
+                ) = self.binders.last_mut()
+                {
+                    type_depth.get_or_insert(depth);
+                }
+            }
+            CodeTokKind::Assign => {
+                if let Some(BindWait::Let {
+                    frame_depth,
+                    in_rhs,
+                    rhs_line,
+                    type_depth,
+                    ..
+                }) = self.binders.last_mut()
+                    && *frame_depth == depth
+                    && !*in_rhs
+                {
+                    *in_rhs = true;
+                    *rhs_line = tok.line;
+                    *type_depth = None;
+                }
+            }
+            CodeTokKind::Pipe => {
+                if let Some(ScopeFrame::Match {
+                    delim_depth,
+                    in_scrutinee: false,
+                    pipe_col,
+                    in_pattern,
+                    entry_shadowed,
+                    arm_shadowed,
+                }) = self.frames.last_mut()
+                    && *delim_depth == self.delim_depth
+                {
+                    pipe_col.get_or_insert(tok.col);
+                    *arm_shadowed = *entry_shadowed;
+                    *in_pattern = true;
+                }
+            }
+            CodeTokKind::Arrow => {
+                if let Some(BindWait::Fun {
+                    frame_depth,
+                    min_col,
+                    shadows,
+                    ..
+                }) = self.binders.last().copied()
+                    && frame_depth == depth
+                {
+                    self.binders.pop();
+                    self.frames.push(ScopeFrame::Fun {
+                        delim_depth: self.delim_depth,
+                        min_col,
+                        arrow_line: tok.line,
+                        shadowed: self.cur_shadowed() || shadows,
+                    });
+                } else if let Some(ScopeFrame::Match { in_pattern, .. }) = self.frames.last_mut() {
+                    *in_pattern = false;
+                }
+            }
+            CodeTokKind::Word(w) => return self.handle_word(w, &tok),
+        }
+        false
+    }
+}
+
+fn arm_uses_outer_input_json(rhs_code: &str, initial_col: usize) -> bool {
+    let mut tracker = InputJsonTracker::new();
+    let tokens = code_subtokens(rhs_code, initial_col);
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let CodeTokKind::Word("fun" | "λ") = tok.kind
+            && matches!(tokens.get(i + 1).map(|t| t.kind), Some(CodeTokKind::Pipe))
+        {
+            tracker.pop_layout_frames(&tok);
+            let s = tracker.cur_shadowed();
+            tracker.frames.push(ScopeFrame::Match {
+                delim_depth: tracker.delim_depth,
+                in_scrutinee: false,
+                pipe_col: None,
+                in_pattern: false,
+                entry_shadowed: s,
+                arm_shadowed: s,
+            });
+            i += 1;
+            continue;
+        }
+        if let CodeTokKind::Word("if") = tok.kind
+            && let Some(CodeTokKind::Word(binder)) = tokens.get(i + 1).map(|t| t.kind)
+            && matches!(tokens.get(i + 2).map(|t| t.kind), Some(CodeTokKind::Colon))
+            && let Some(ident) = parse_lean_ident_segment(binder)
+            && !is_lean_keyword(ident)
+        {
+            tracker.pop_layout_frames(&tok);
+            tracker
+                .pending_ifs
+                .push((tracker.delim_depth, word_binds_input_json(binder)));
+            i += 3;
+            continue;
+        }
+        if tracker.step(tok) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn plan_empty_compile(
+    root: &Path,
+    active_slugs: &BTreeSet<&str>,
+    opts: &CompileOptions,
+) -> Result<PlannedCompile, String> {
+    super::harness::check_no_orphan_harnesses(root, active_slugs)?;
+    let formal_dir = root.join("formal");
+    let specs_root = formal_dir.join("Specs");
+    let spec_sources = load_spec_sources(&specs_root)?;
+    let mut files = Vec::new();
+    let mut root_imports = Vec::new();
+    let mut root_specs_entry = None;
+
+    let entry = formal_dir.join("Specs.lean");
+    if let Some(existing) = read_optional(&entry)? {
+        let pruned = prune_specs_imports(&existing, &specs_root)?;
+        let stripped = strip_lean_comments_and_literals(&pruned)?;
+        let (preamble, imports, _) = parse_header(&pruned, &stripped);
+        root_specs_entry = Some(SpecsEntry {
+            has_module: preamble.has_module,
+            imports: imports.clone(),
+        });
+        for imp in imports {
+            if let Some(spec) = imp.spec {
+                root_imports.push(spec);
+            }
+        }
+        if pruned != existing {
+            files.push((entry, pruned));
+        }
+    }
+
+    let main = formal_dir.join("Main.lean");
+    if let Some(existing) = read_optional(&main)? {
+        let main_next = if is_generated_bdd_main(&existing)? {
+            let pruned = prune_main_lean(
+                &existing,
+                &BTreeSet::new(),
+                &specs_root,
+                root_specs_entry.as_ref(),
+                &spec_sources,
+                None,
+            )?;
+            settle_input_binder(&pruned)?
+        } else {
+            existing.clone()
+        };
+        let stripped = strip_lean_comments_and_literals(&main_next)?;
+        let (_, imports, _) = parse_header(&main_next, &stripped);
+        for imp in imports {
+            if let Some(spec) = imp.spec {
+                root_imports.push(spec);
+            }
+        }
+        if main_next != existing {
+            files.push((main, main_next));
+        }
+    }
+
+    let reachable = reachable_for_pruning_specs(&root_imports, &spec_sources);
+    let needs_oracle_wire = reachable.contains("OracleWire")
+        || spec_sources.iter().any(|spec| {
+            spec.imports
+                .iter()
+                .any(|imp| imp.spec.as_ref().is_some_and(|s| s.fs_stem == "OracleWire"))
+        });
+    let wire = specs_root.join("OracleWire.lean");
+    if needs_oracle_wire && !wire.is_file() {
+        files.push((wire, ORACLE_WIRE_TEMPLATE.into()));
+    }
+    let installation = (!opts.no_agents)
+        .then(|| agents::plan_install(root))
+        .transpose()?;
+    Ok(PlannedCompile {
+        files,
+        removals: Vec::new(),
+        installation,
+        metadata_from: BTreeMap::new(),
+    })
+}
+
+fn reachable_for_pruning_specs(
+    roots: &[SpecImport],
+    spec_sources: &[SpecSource],
+) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> =
+        roots.iter().map(|imp| imp.fs_stem.clone()).collect();
+    while let Some(stem) = queue.pop_front() {
+        if !seen.insert(stem.clone()) {
+            continue;
+        }
+        if let Some(spec) = find_spec_source(spec_sources, &stem) {
+            for imp in &spec.imports {
+                if let Some(target) = &imp.spec
+                    && !seen.contains(&target.fs_stem)
+                {
+                    queue.push_back(target.fs_stem.clone());
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn prune_specs_imports(existing: &str, specs_root: &Path) -> Result<String, String> {
+    let stripped = strip_lean_comments_and_literals(existing)?;
+    let (_, imports, _) = parse_header(existing, &stripped);
+    let drop: Vec<_> = imports
+        .into_iter()
+        .filter(|imp| {
+            imp.spec.as_ref().is_some_and(|spec| {
+                spec.fs_stem != "OracleWire" && !spec_module_exists(specs_root, &spec.fs_stem)
+            })
+        })
+        .map(|imp| imp.span)
+        .collect();
+    Ok(strip_byte_spans(existing, &drop))
+}
+
+fn empty_generated_main_lean() -> String {
+    render_main_lean_template("__ARM__", "__MOD__")
+        .replace("import Specs.__MOD__\n", "")
+        .replace("(inputJson : Json)", "(_inputJson : Json)")
+        .replace("  __ARM__\n", "")
+}
+
+fn empty_generated_main_body() -> Result<String, String> {
+    let template = empty_generated_main_lean();
+    let stripped = strip_lean_comments_and_literals(&template)?;
+    let (_, _, after_imports) = parse_header(&template, &stripped);
+    Ok(template[after_imports..].replace("(_inputJson : Json)", "(inputJson : Json)"))
+}
+
+fn is_generated_bdd_main(existing: &str) -> Result<bool, String> {
+    let stripped_all = strip_lean_comments_and_literals(existing)?;
+    let comments_only = strip_comments_keep_idents(existing)?;
+    let (preamble, imports, _) = parse_header(existing, &stripped_all);
+    let mut has_json = false;
+    let mut has_wire = false;
+    let mut has_root_specs = false;
+    let mut drop_spans: Vec<Range<usize>> = Vec::new();
+    if preamble.span_end > 0 {
+        drop_spans.push(0..preamble.span_end);
+    }
+    for imp in imports {
+        if imp.spec.is_some() {
+            if imp.spec.as_ref().is_some_and(|s| s.fs_stem == "OracleWire") {
+                has_wire = true;
+            }
+        } else if imp.module_path == "Lean.Data.Json" {
+            has_json = true;
+        } else if imp.is_root_specs {
+            has_root_specs = true;
+        } else {
+            return Ok(false);
+        }
+        drop_spans.push(imp.span);
+    }
+    if !has_json || !(has_wire || has_root_specs) {
+        return Ok(false);
+    }
+    if let Some((arms, _)) = parse_dispatch_arms(existing, &stripped_all, &comments_only) {
+        drop_spans.extend(
+            arms.into_iter()
+                .filter(|a| !a.imps.is_empty())
+                .map(|a| a.span),
+        );
+    }
+    drop_spans.sort_by_key(|r| r.start);
+    let remainder = strip_byte_spans(existing, &drop_spans);
+    let rem_stripped = strip_lean_comments_and_literals(&remainder)?;
+    let remainder_rewritten = rewrite_dispatch_input_binder(&remainder, &rem_stripped, true);
+    let mut remainder_stripped = strip_comments_keep_idents(&remainder_rewritten)?;
+    if preamble.has_module {
+        remainder_stripped = remainder_stripped.replace("public def main", "def main");
+    }
+    let skeleton = empty_generated_main_body()?;
+    Ok(significant_lines(&remainder_stripped)
+        .map(str::trim)
+        .eq(significant_lines(&skeleton).map(str::trim)))
+}
+
+/// The active features and the slugs of the harnesses this compile retires.
+struct ActiveRoutes<'a> {
+    features: &'a [FeatureSpec],
+    retired_slugs: BTreeSet<String>,
+}
+
+impl ActiveRoutes<'_> {
+    fn owns(&self, route: &str) -> bool {
+        self.features
+            .iter()
+            .any(|f| f.slug == route || strip_numeric_prefix(&f.slug) == route)
+    }
+
+    /// A generated arm for an active feature's module is replaced only when every route it
+    /// serves stays served or belonged to a retired harness. A renumbered alias someone kept on
+    /// purpose is never dropped.
+    fn replaces(&self, arm: &DispatchArm) -> bool {
+        !self.features.iter().any(|f| arm.matches_feature(f))
+            && self.features.iter().any(|f| {
+                arm.has_generated_route_shape(f)
+                    && arm.routes.iter().all(|route| {
+                        *route == f.slug
+                            || route == strip_numeric_prefix(&f.slug)
+                            || self.retired_slugs.contains(route)
+                    })
+            })
+    }
+}
+
+fn prune_main_lean(
+    existing: &str,
+    keep_stems: &BTreeSet<String>,
+    specs_root: &Path,
+    specs_entry: Option<&SpecsEntry>,
+    spec_sources: &[SpecSource],
+    active: Option<&ActiveRoutes<'_>>,
+) -> Result<String, String> {
+    let stripped = strip_lean_comments_and_literals(existing)?;
+    let comments_only = strip_comments_keep_idents(existing)?;
+    let (preamble, header_imports, _) = parse_header(existing, &stripped);
+    let mut drop_spans = Vec::new();
+    let mut kept_imports = Vec::new();
+    for imp in header_imports {
+        let should_drop = imp.spec.as_ref().is_some_and(|spec| {
+            spec.fs_stem != "OracleWire"
+                && !keep_stems.contains(&spec.fs_stem.to_ascii_lowercase())
+                && !spec_module_exists(specs_root, &spec.fs_stem)
+        });
+        if should_drop {
+            drop_spans.push(imp.span);
+        } else {
+            kept_imports.push(imp);
+        }
+    }
+    let reachable = collect_pruning_reachability(
+        preamble.has_module,
+        &kept_imports,
+        specs_entry,
+        spec_sources,
+    )?;
+    if let Some((arms, _)) = parse_dispatch_arms(existing, &stripped, &comments_only) {
+        for arm in arms {
+            let drop_for_feature = active.is_some_and(|active| active.replaces(&arm));
+            // Only a generated arm whose spec module is gone and whose routes no active feature
+            // owns is retired. A custom arm is never pruned: its target may be reached through
+            // imports this scan cannot follow.
+            let retired = arm.imps.len() == 1
+                && arm.is_canonical_for_module(&arm.imps[0].fs_stem)
+                && !active.is_some_and(|active| arm.routes.iter().any(|r| active.owns(r)))
+                && arm.imps.iter().all(|target| {
+                    target.fs_stem != "OracleWire"
+                        && !keep_stems.contains(&target.fs_stem.to_ascii_lowercase())
+                        && !spec_module_exists(specs_root, &target.fs_stem)
+                        && !declares_eval_wire_target(
+                            spec_sources,
+                            &reachable,
+                            keep_stems,
+                            target,
+                            Some((existing, &stripped)),
+                        )
+                });
+            if drop_for_feature || retired {
+                drop_spans.push(arm.span);
+            }
+        }
+    }
+    drop_spans.sort_by_key(|r| r.start);
+    Ok(strip_byte_spans(existing, &drop_spans))
 }
 
 fn dispatch_arm(feature: &FeatureSpec) -> String {
@@ -852,55 +5598,43 @@ fn dispatch_arm(feature: &FeatureSpec) -> String {
 fn insert_dispatch(existing: &str, arm: &str, feature: &FeatureSpec) -> Result<String, String> {
     let module = &feature.module;
     let mut source = add_import(existing, &format!("import Specs.{module}"))?;
-    let stripped = strip_lean_comments_and_literals(&source)?;
-    let target = format!("Specs.{module}.evalWireJson");
-    for (offset, line) in line_offsets(&stripped) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let trimmed = source[offset..offset + line.len()].trim();
-        if trimmed == arm {
+    let stripped_all = strip_lean_comments_and_literals(&source)?;
+    let comments_only = strip_comments_keep_idents(&source)?;
+    let (arms, other_offset) = parse_dispatch_arms(&source, &stripped_all, &comments_only)
+        .ok_or_else(|| out_of_sync(Path::new("formal/Main.lean")))?;
+    let want_routes = [feature.slug.as_str(), strip_numeric_prefix(&feature.slug)];
+    for existing_arm in &arms {
+        if existing_arm.matches_feature(feature) {
             return Ok(source);
         }
-        if let Some((pattern, action)) = trimmed.split_once(" =>")
-            && pattern.starts_with('|')
+        if want_routes
+            .iter()
+            .any(|route| existing_arm.routes.iter().any(|r| r == route))
         {
-            if action.split_whitespace().next() == Some(target.as_str()) {
-                return Err(format!(
-                    "formal/Main.lean already dispatches to {target} with different routes"
-                ));
-            }
-            if [feature.slug.as_str(), strip_numeric_prefix(&feature.slug)]
-                .iter()
-                .any(|route| {
-                    pattern
-                        .split('|')
-                        .any(|part| part.trim() == lean_string(route))
-                })
-            {
-                return Err(format!(
-                    "formal/Main.lean already uses a route for {:?}",
-                    feature.slug
-                ));
-            }
-        }
-        if trimmed.starts_with("| other =>") {
-            source.insert_str(offset, &format!("  {arm}\n"));
-            return Ok(source);
+            return Err(format!(
+                "formal/Main.lean already uses a route for {:?}",
+                feature.slug
+            ));
         }
     }
-    Err("formal/Main.lean has no `| other =>` dispatch fallback".into())
+    let insert_at = source[..other_offset].rfind('\n').map_or(0, |p| p + 1);
+    source.insert_str(insert_at, &format!("  {arm}\n"));
+    Ok(source)
 }
 
 fn add_import(source: &str, import: &str) -> Result<String, String> {
     let stripped = strip_lean_comments_and_literals(source)?;
-    if stripped.lines().any(|line| line.trim() == import) {
+    let (_, imports, after_imports) = parse_header(source, &stripped);
+    let wanted = import
+        .trim()
+        .strip_prefix("import ")
+        .and_then(parse_spec_module_path);
+    if imports.iter().any(|imp| match (&imp.spec, &wanted) {
+        (Some(a), Some(b)) => a.canonical_key == b.canonical_key,
+        _ => imp.render() == import.trim(),
+    }) {
         return Ok(source.to_owned());
     }
-    let after_imports = line_offsets(&stripped)
-        .filter(|(_, line)| line.trim_start().starts_with("import "))
-        .last()
-        .map_or(0, |(start, line)| start + line.len());
     let separator = if after_imports != 0 && !source[..after_imports].ends_with('\n') {
         "\n"
     } else {
@@ -1156,4 +5890,292 @@ fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
     }
     let _ = writeln!(out, "{EXAMPLES_END}");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_files_do_not_count_toward_the_size_preflight() {
+        let dir = tempfile::tempdir().expect("size dir");
+        let same = dir.path().join("same");
+        let changed = dir.path().join("changed");
+        fs::write(&same, "x".repeat(9_000)).expect("same");
+        fs::write(&changed, "y".repeat(10)).expect("changed");
+        let planned = PlannedCompile {
+            files: vec![(same, "x".repeat(9_000)), (changed, "z".repeat(20))],
+            removals: Vec::new(),
+            installation: None,
+            metadata_from: BTreeMap::new(),
+        };
+        assert_eq!(planned_write_size(&planned, std::iter::empty()), 20);
+    }
+
+    #[test]
+    fn owned_temp_dirs_never_reuse_an_existing_path() {
+        let first = create_owned_temp_dir("owned-test").expect("first");
+        let second = create_owned_temp_dir("owned-test").expect("second");
+        assert_ne!(first, second);
+        fs::remove_dir(first).expect("rm first");
+        fs::remove_dir(second).expect("rm second");
+    }
+
+    #[test]
+    fn a_staged_backup_left_behind_fails_the_commit() {
+        let dir = tempfile::tempdir().expect("commit dir");
+        let target = dir.path().join("target");
+        let staged = dir.path().join("staged");
+        fs::write(&target, "new").expect("target");
+        fs::create_dir(&staged).expect("staged dir cannot be removed as a file");
+        let mut tx = WriteTransaction::default();
+        tx.ops.push(RollbackOp::StagedReplace {
+            target: target.clone(),
+            staged: staged.clone(),
+        });
+        let err = tx.commit().expect_err("retained backup is an error");
+        assert!(err.contains(&staged.display().to_string()), "{err}");
+        assert_eq!(fs::read_to_string(target).expect("kept"), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_fallback_refuses_a_hard_linked_file() {
+        let dir = tempfile::tempdir().expect("link dir");
+        let file = dir.path().join("harness");
+        let snapshot = dir.path().join("snapshot");
+        fs::write(&file, "old").expect("harness");
+        fs::hard_link(&file, &snapshot).expect("link");
+        let meta = fs::metadata(&file).expect("meta");
+        let mut tx = WriteTransaction::default();
+        let err = tx
+            .write_in_place_fallback(&file, "new", &meta)
+            .expect_err("hard link refused");
+        assert!(err.contains("hard links"), "{err}");
+        assert_eq!(fs::read_to_string(snapshot).expect("snapshot"), "old");
+    }
+
+    #[test]
+    fn a_write_probe_that_cannot_be_removed_is_reported_with_its_path() {
+        let dir = tempfile::tempdir().expect("probe dir");
+        let err = probe_writable(dir.path(), |_| Err(std::io::Error::other("busy")))
+            .expect_err("a retained probe is an error");
+        let probe = dir
+            .path()
+            .join(format!(".bluffproof-write-probe-{}-0", std::process::id()));
+        assert!(err.contains(&probe.display().to_string()), "{err}");
+        assert!(probe.is_file());
+        probe_writable(dir.path(), |probe| fs::remove_file(probe)).expect("removable probe");
+    }
+
+    const HEADER: &str =
+        "import Lean.Data.Json\nimport Specs.Alpha\nimport Specs.Beta\nopen Lean\n";
+    const MAIN: &str = "def processPayload (j : Json) : Except String Json := do\n  let specJson ← getObjField \"envelope\" \"spec\" j\n  let slug ← specJson.getStr?\n  dispatchSpec slug j\n\ndef main : IO Unit := do\n  let _ := processPayload Json.null\n  pure ()\n";
+
+    fn dispatcher(name: &str, arms: &str) -> String {
+        format!(
+            "private def {name} (slug : String) (inputJson : Json) : Except String Json :=\n  match slug with\n{arms}  | other => Except.error s!\"unknown '{{other}}'\"\n\n"
+        )
+    }
+
+    fn project(entries: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("route project");
+        let specs = dir.path().join("formal/Specs");
+        fs::create_dir_all(&specs).expect("create formal/Specs");
+        for name in ["Alpha", "Beta"] {
+            fs::write(
+                specs.join(format!("{name}.lean")),
+                format!("namespace Specs.{name}\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.{name}\n"),
+            )
+            .expect("write spec");
+        }
+        for (path, source) in entries {
+            fs::write(dir.path().join(path), source).expect("write entry");
+        }
+        dir
+    }
+
+    fn route(map: &MainRouteMap, slug: &str) -> Option<String> {
+        map.routes.get(slug).cloned().flatten()
+    }
+
+    #[test]
+    fn routes_come_from_the_dispatcher_main_reaches() {
+        let legacy = dispatcher(
+            "dispatchLegacy",
+            "  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n",
+        );
+        let current = dispatcher(
+            "dispatchCurrent",
+            "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n",
+        );
+        let source = format!(
+            "{HEADER}{legacy}{current}{}",
+            MAIN.replace("dispatchSpec", "dispatchCurrent")
+        );
+        let dir = project(&[("formal/Main.lean", &source)]);
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"));
+
+        let both = format!(
+            "{HEADER}{legacy}{current}{}",
+            MAIN.replace(
+                "dispatchSpec slug j",
+                "let _ := dispatchLegacy slug j\n  dispatchCurrent slug j"
+            )
+        );
+        fs::write(dir.path().join("formal/Main.lean"), both).expect("rewrite Main");
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert!(map.routes.is_empty(), "{:?}", map.routes);
+        assert!(
+            map.unproven
+                .as_deref()
+                .is_some_and(|why| why.contains("several")),
+            "{:?}",
+            map.unproven
+        );
+    }
+
+    #[test]
+    fn a_transformed_request_slug_credits_no_route() {
+        let arms = "  | \"Alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n";
+        for call in [
+            "dispatchSpec slug.toLower j",
+            "dispatchSpec (slug.drop 3) j",
+            "let s := slug.toLower\n  dispatchSpec s j",
+        ] {
+            let source = format!(
+                "{HEADER}{}{}",
+                dispatcher("dispatchSpec", arms),
+                MAIN.replace("dispatchSpec slug j", call)
+            );
+            let dir = project(&[("formal/Main.lean", &source)]);
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert!(map.routes.is_empty(), "{call}: {:?}", map.routes);
+            assert!(map.unproven.is_some(), "{call}");
+        }
+        let transformed =
+            dispatcher("dispatchSpec", arms).replace("match slug with", "match slug.toLower with");
+        let dir = project(&[("formal/Main.lean", &format!("{HEADER}{transformed}{MAIN}"))]);
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert!(map.unproven.is_some(), "{:?}", map.routes);
+    }
+
+    #[test]
+    fn helpers_behind_an_open_or_a_local_binding_are_not_credited() {
+        let helper = "namespace Old\ndef runModel (j : Json) : Except String Json := Specs.Alpha.evalWireJson j\nend Old\n\n";
+        let opened = format!(
+            "{HEADER}open Specs.Beta\n{helper}{}{MAIN}",
+            dispatcher("dispatchSpec", "  | \"alpha\" => runModel inputJson\n")
+        );
+        let dir = project(&[("formal/Main.lean", &opened)]);
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(map.routes.get("alpha"), Some(&None));
+
+        let alpha = "def helper (j : Json) := Specs.Alpha.evalWireJson j\n\n";
+        let shadowed = format!(
+            "{HEADER}{alpha}{}{MAIN}",
+            dispatcher(
+                "dispatchSpec",
+                "  | \"custom\" =>\n    let helper := Specs.Beta.evalWireJson\n    helper inputJson\n"
+            )
+        );
+        fs::write(dir.path().join("formal/Main.lean"), shadowed).expect("rewrite Main");
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(map.routes.get("custom"), Some(&None));
+    }
+
+    #[test]
+    fn escaped_route_literals_decode_like_lean() {
+        assert_eq!(
+            parse_route_literal("\"\\x72ate-limit\"").as_deref(),
+            Some("rate-limit")
+        );
+        assert_eq!(
+            parse_route_literal("\"r\\u0061te\"").as_deref(),
+            Some("rate")
+        );
+        assert_eq!(parse_route_literal("\"rate\\q\""), None);
+        assert_eq!(parse_route_literal("\"rate\\x7\""), None);
+    }
+
+    #[test]
+    fn custom_helper_arms_are_not_credited() {
+        let helper = "namespace Adapters\ndef alphaImpl (j : Json) : Except String Json := Specs.Alpha.evalWireJson j\nend Adapters\n\n";
+        let arms = "  | \"01-alpha\" => Adapters.alphaImpl inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n";
+        let source = format!("{HEADER}{helper}{}{MAIN}", dispatcher("dispatchSpec", arms));
+        let dir = project(&[("formal/Main.lean", &source)]);
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(map.routes.get("01-alpha"), Some(&None));
+        assert_eq!(route(&map, "alpha").as_deref(), Some("Beta"));
+    }
+
+    #[test]
+    fn only_the_generated_envelope_binding_and_input_binder_are_credited() {
+        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+        let generated = format!("{HEADER}{}{MAIN}", dispatcher("dispatchSpec", arms));
+        let dir = project(&[("formal/Main.lean", &generated)]);
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"));
+        let other_field = MAIN.replace("\"envelope\" \"spec\" j", "\"envelope\" \"kind\" j");
+        let other_input = dispatcher(
+            "dispatchSpec",
+            "  | \"alpha\" => Specs.Alpha.evalWireJson slug.toJson\n",
+        );
+        let local_spec = "namespace Specs.Alpha\ndef evalWireJson (j : Json) : Except String Json := .ok j\nend Specs.Alpha\n\n";
+        for source in [
+            format!("{HEADER}{}{other_field}", dispatcher("dispatchSpec", arms)),
+            format!(
+                "{HEADER}{local_spec}{}{MAIN}",
+                dispatcher("dispatchSpec", arms)
+            ),
+            format!("{HEADER}{other_input}{MAIN}"),
+            format!(
+                "{HEADER}namespace Inner\n{}end Inner\n{}",
+                dispatcher("dispatchSpec", arms),
+                MAIN.replace("dispatchSpec", "Inner.dispatchSpec")
+            ),
+        ] {
+            fs::write(dir.path().join("formal/Main.lean"), &source).expect("rewrite Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert_eq!(route(&map, "alpha"), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn routes_are_read_from_the_given_oracle_entry() {
+        let to = |spec: &str| {
+            format!(
+                "{HEADER}{}{MAIN}",
+                dispatcher(
+                    "dispatchSpec",
+                    &format!("  | \"alpha\" => Specs.{spec}.evalWireJson inputJson\n")
+                )
+            )
+        };
+        let dir = project(&[
+            ("formal/Main.lean", &to("Beta")),
+            ("formal/OracleEntry.lean", &to("Alpha")),
+        ]);
+        let map = main_route_stems(dir.path(), Path::new("formal/OracleEntry.lean"));
+        assert_eq!(map.entry, "formal/OracleEntry.lean");
+        assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"));
+    }
+
+    #[test]
+    fn outer_input_binder_stays_live_through_let_initializers_and_if_let_else() {
+        for rhs in [
+            "let inputJson := if True then inputJson else Json.null; Specs.Custom.evalWireJson inputJson",
+            "if let some inputJson := some Json.null then Specs.Custom.evalWireJson inputJson else Specs.Custom.evalWireJson inputJson",
+        ] {
+            assert!(arm_uses_outer_input_json(rhs, 0), "{rhs}");
+        }
+        for rhs in [
+            "let inputJson := Json.null; Specs.Custom.evalWireJson inputJson",
+            "if let some inputJson := some Json.null then Specs.Custom.evalWireJson inputJson else Specs.Custom.evalWireJson Json.null",
+            "(λ | some inputJson => Specs.Custom.evalWireJson inputJson | none => Specs.Custom.evalWireJson Json.null) none",
+        ] {
+            assert!(!arm_uses_outer_input_json(rhs, 0), "{rhs}");
+        }
+    }
 }

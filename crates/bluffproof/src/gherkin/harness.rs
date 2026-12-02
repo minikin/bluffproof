@@ -1,13 +1,17 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::compiler::{block_offsets, generated_markers, out_of_sync, read_optional};
+use super::compiler::{
+    block_offsets, exists_or_symlink, generated_markers, out_of_sync, read_optional,
+};
 use super::{FeatureSpec, Fields, KnownWireType};
-use crate::verify::InitLanguage;
+use crate::verify::{InitLanguage, canonical_target};
 
 const RUST: &str = include_str!("templates/parity.rs.txt");
 const PYTHON: &str = include_str!("templates/parity.py.txt");
@@ -19,13 +23,17 @@ const LANGUAGES: [InitLanguage; 3] = [
     InitLanguage::Python,
 ];
 
-pub(super) fn path(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> PathBuf {
-    let snake = feature.slug.replace('-', "_");
+pub(super) fn path_for_slug(root: &Path, slug: &str, language: InitLanguage) -> PathBuf {
+    let snake = slug.replace('-', "_");
     root.join(match language {
         InitLanguage::Rust => format!("tests/{snake}_oracle.rs"),
         InitLanguage::TypeScript => format!("tests/{snake}.oracle.test.ts"),
         InitLanguage::Python => format!("tests/test_{snake}_oracle.py"),
     })
+}
+
+pub(super) fn path(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> PathBuf {
+    path_for_slug(root, &feature.slug, language)
 }
 
 fn required_languages(
@@ -67,20 +75,179 @@ fn missing_markers(path: &Path) -> String {
     )
 }
 
-pub(super) fn plan(
+pub(super) struct RetiredHarness {
+    pub(super) path: PathBuf,
+    pub(super) language: InitLanguage,
+    pub(super) slug: String,
+    pub(super) module: String,
+    pub(super) source: String,
+}
+
+fn harness_filename_language(path: &Path) -> Option<InitLanguage> {
+    let name = path.file_name()?.to_str()?;
+    if name.ends_with("_oracle.rs") {
+        Some(InitLanguage::Rust)
+    } else if name.ends_with(".oracle.test.ts") {
+        Some(InitLanguage::TypeScript)
+    } else if name.starts_with("test_") && name.ends_with("_oracle.py") {
+        Some(InitLanguage::Python)
+    } else {
+        None
+    }
+}
+
+pub(super) fn embedded_slug(source: &str, language: InitLanguage) -> Option<&str> {
+    let [header, _] = regions(source, language)?;
+    if !blocks_are_live(source, std::slice::from_ref(&header), language) {
+        return None;
+    }
+    for line in source[header].lines() {
+        let trimmed = line.trim();
+        let slug = match language {
+            InitLanguage::Rust => trimmed
+                .strip_prefix("const SLUG: &str = \"")
+                .and_then(|s| s.strip_suffix("\";")),
+            InitLanguage::TypeScript => trimmed
+                .strip_prefix("const SLUG = '")
+                .and_then(|s| s.strip_suffix("';")),
+            InitLanguage::Python => trimmed
+                .strip_prefix("SLUG = \"")
+                .and_then(|s| s.strip_suffix('"')),
+        };
+        if slug.is_some() {
+            return slug;
+        }
+    }
+    None
+}
+
+pub(super) fn existing_active_languages(root: &Path, feature: &FeatureSpec) -> Vec<InitLanguage> {
+    LANGUAGES
+        .into_iter()
+        .filter(|&language| exists_or_symlink(&path(root, feature, language)))
+        .collect()
+}
+
+fn has_raw_harness_marker(bytes: &[u8], language: InitLanguage) -> bool {
+    let comment = if matches!(language, InitLanguage::Python) {
+        "#"
+    } else {
+        "//"
+    };
+    // Match on bytes so a non-UTF-8 annotation after the ASCII marker cannot hide it, and skip a
+    // leading UTF-8 byte order mark the way `regions` does.
+    let bytes = bytes.strip_prefix(UTF8_BOM.as_bytes()).unwrap_or(bytes);
+    bytes.split(|&b| b == b'\n').any(|raw_line| {
+        let Some(name) = raw_line
+            .trim_ascii()
+            .strip_prefix(comment.as_bytes())
+            .and_then(|s| s.strip_prefix(b" BEGIN GENERATED PARITY HARNESS"))
+        else {
+            return false;
+        };
+        name.is_empty() || name.starts_with(b" (")
+    })
+}
+
+pub(super) fn scan_retired_harnesses(
+    root: &Path,
+    active_slugs: &BTreeSet<&str>,
+) -> Result<Vec<RetiredHarness>, String> {
+    let tests_dir = root.join("tests");
+    match fs::metadata(&tests_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("reading {}: {err}", tests_dir.display())),
+    }
+    let mut paths: Vec<_> = fs::read_dir(&tests_dir)
+        .map_err(|err| format!("reading {}: {err}", tests_dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("reading {}: {err}", tests_dir.display()))?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    let canonical_or_self =
+        |path: &Path| canonical_target(path).unwrap_or_else(|| path.to_path_buf());
+    let mut retired = Vec::new();
+    for path in paths {
+        let Some(language) = harness_filename_language(&path) else {
+            continue;
+        };
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("reading {}: {err}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+        let live_comments = erase_code_spans_bytes(&bytes, language, false);
+        if !has_raw_harness_marker(&live_comments, language) {
+            continue;
+        }
+        let source =
+            String::from_utf8(bytes).map_err(|err| format!("reading {}: {err}", path.display()))?;
+        let Some(slug) = embedded_slug(&source, language).map(str::to_owned) else {
+            continue;
+        };
+        if active_slugs.contains(slug.as_str()) {
+            continue;
+        }
+        if canonical_or_self(&path) != canonical_or_self(&path_for_slug(root, &slug, language)) {
+            continue;
+        }
+        let Ok(module) = super::module_name(&slug) else {
+            continue;
+        };
+        retired.push(RetiredHarness {
+            path,
+            language,
+            slug,
+            module,
+            source,
+        });
+    }
+    Ok(retired)
+}
+
+pub(super) fn orphan_harness_error(root: &Path, retired: &RetiredHarness) -> String {
+    let display = retired
+        .path
+        .strip_prefix(root)
+        .unwrap_or(&retired.path)
+        .display();
+    format!(
+        "{display} is an orphaned generated parity test for slug {:?} without a matching feature in specs/. Delete {display}, then run `bluffproof compile`.",
+        retired.slug
+    )
+}
+
+pub(crate) fn check_no_orphan_harnesses(
+    root: &Path,
+    active_slugs: &BTreeSet<&str>,
+) -> Result<(), String> {
+    if let Some(first) = scan_retired_harnesses(root, active_slugs)?.first() {
+        return Err(orphan_harness_error(root, first));
+    }
+    Ok(())
+}
+
+pub(super) fn plan_with_fallback(
     root: &Path,
     feature: &FeatureSpec,
     language: InitLanguage,
     force: bool,
+    fallback_source: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
     let path = path(root, feature, language);
-    let existing = read_optional(&path)?;
+    let on_disk = read_optional(&path)?;
+    let existing = on_disk.as_deref().or(fallback_source).filter(|_| !force);
     let generated = || render(root, feature, language);
-    let updated = match existing.filter(|_| !force) {
+    let updated = match existing {
         Some(source) => {
             let [header, footer] =
-                regions(&source, language).ok_or_else(|| missing_markers(&path))?;
-            if !blocks_are_live(&source, &[header.clone(), footer.clone()], language) {
+                regions(source, language).ok_or_else(|| missing_markers(&path))?;
+            if !blocks_are_live(source, &[header.clone(), footer.clone()], language) {
                 return Err(missing_markers(&path));
             }
             let generated = generated();
@@ -104,12 +271,13 @@ pub(super) fn check(
     root: &Path,
     feature: &FeatureSpec,
     config_path: Option<&Path>,
+    extra_language: Option<InitLanguage>,
 ) -> Result<(), String> {
     let required = required_languages(root, config_path)?;
     for language in LANGUAGES {
         let path = path(root, feature, language);
         let Some(source) = read_optional(&path)? else {
-            if required.contains(&language) {
+            if required.contains(&language) || extra_language == Some(language) {
                 return Err(out_of_sync(&path));
             }
             continue;
@@ -132,13 +300,13 @@ pub(super) fn check(
 
 pub(crate) fn check_production_adapters(
     root: &Path,
-    features: &[FeatureSpec],
+    features: &[&FeatureSpec],
     config_path: Option<&Path>,
 ) -> Result<(), String> {
     let custom = crate::config::Config::load(root, config_path)?
         .is_some_and(|(_, config)| config.suites.is_some());
     let required = required_languages(root, config_path)?;
-    for feature in features {
+    for &feature in features {
         for language in LANGUAGES {
             let path = path(root, feature, language);
             if !(custom && path.exists() || required.contains(&language)) {
@@ -186,7 +354,14 @@ fn blocks_are_live(source: &str, ranges: &[Range<usize>], language: InitLanguage
 }
 
 fn erase_comments_and_literals(source: &str, language: InitLanguage) -> Vec<u8> {
-    let bytes = source.as_bytes();
+    erase_code_spans_bytes(source.as_bytes(), language, true)
+}
+
+fn erase_code_spans_bytes(
+    bytes: &[u8],
+    language: InitLanguage,
+    mask_line_comments: bool,
+) -> Vec<u8> {
     let mut masked = bytes.to_vec();
     let mut index = 0;
     while index < bytes.len() {
@@ -198,9 +373,12 @@ fn erase_comments_and_literals(source: &str, language: InitLanguage) -> Vec<u8> 
                 .iter()
                 .position(|byte| *byte == b'\n')
                 .unwrap_or(rest.len());
+            if !mask_line_comments {
+                continue;
+            }
         } else if !python && rest.starts_with(b"/*") {
             index = block_comment_end(bytes, index, language == InitLanguage::Rust);
-        } else if let Some((opening, end, escapes)) = literal_delimiter(rest, language) {
+        } else if let Some((opening, end, escapes)) = literal_delimiter(bytes, index, language) {
             index += opening;
             while index < bytes.len() {
                 if bytes[index..].starts_with(&end) {
@@ -243,13 +421,37 @@ fn block_comment_end(bytes: &[u8], mut index: usize, nested: bool) -> usize {
     index
 }
 
-fn literal_delimiter(rest: &[u8], language: InitLanguage) -> Option<(usize, Vec<u8>, bool)> {
+fn literal_delimiter(
+    bytes: &[u8],
+    index: usize,
+    language: InitLanguage,
+) -> Option<(usize, Vec<u8>, bool)> {
+    let rest = &bytes[index..];
     if language == InitLanguage::Rust && rest[0] == b'r' {
         let hashes = rest[1..].iter().take_while(|byte| **byte == b'#').count();
         if rest.get(1 + hashes) == Some(&b'"') {
             let mut end = vec![b'#'; 1 + hashes];
             end[0] = b'"';
             return Some((2 + hashes, end, false));
+        }
+    }
+    if language == InitLanguage::Python
+        && (index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
+    {
+        let prefix_len = rest
+            .iter()
+            .take(2)
+            .take_while(|b| matches!(**b, b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b'u' | b'U'))
+            .count();
+        if prefix_len > 0
+            && let Some(&quote @ (b'\'' | b'"')) = rest.get(prefix_len)
+        {
+            let end = if rest[prefix_len..].starts_with(&[quote; 3]) {
+                vec![quote; 3]
+            } else {
+                vec![quote]
+            };
+            return Some((prefix_len + end.len(), end, true));
         }
     }
     let quote = rest[0];
@@ -268,7 +470,13 @@ fn literal_delimiter(rest: &[u8], language: InitLanguage) -> Option<(usize, Vec<
     (string || rust_char).then(|| (1, vec![quote], true))
 }
 
+const UTF8_BOM: &str = "\u{FEFF}";
+
 fn regions(source: &str, language: InitLanguage) -> Option<[Range<usize>; 2]> {
+    if let Some(rest) = source.strip_prefix(UTF8_BOM) {
+        let bom = UTF8_BOM.len();
+        return regions(rest, language).map(|ranges| ranges.map(|r| r.start + bom..r.end + bom));
+    }
     let comment = if matches!(language, InitLanguage::Python) {
         "#"
     } else {
@@ -593,3 +801,38 @@ const TS_FAST_CHECK: &str =
     "    await fc.assert(fc.asyncProperty(arbitrary(SCHEMA), compare), { numRuns: 1000 });";
 const PY_PRNG: &str = "        for seed in range(1000):\n            self.compare(sample(SCHEMA, random.Random(seed)))";
 const PY_HYPOTHESIS: &str = "        @settings(max_examples=1000, deadline=None)\n        @given(st.integers(min_value=0, max_value=MAX_SAFE_INT))\n        def check(seed):\n            self.compare(sample(SCHEMA, random.Random(seed)))\n\n        check()";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leading_byte_order_mark_does_not_hide_harness_markers() {
+        let source = format!(
+            "{UTF8_BOM}// BEGIN GENERATED PARITY HARNESS\nconst SLUG: &str = \"01-x\";\n// END GENERATED PARITY HARNESS\nfn user() {{}}\n// BEGIN GENERATED PARITY TESTS\n// END GENERATED PARITY TESTS\n"
+        );
+        assert!(has_raw_harness_marker(
+            source.as_bytes(),
+            InitLanguage::Rust
+        ));
+        let [header, footer] = regions(&source, InitLanguage::Rust).expect("regions after BOM");
+        assert!(source[header].contains("const SLUG"));
+        assert!(source[..footer.start].contains("fn user()"));
+        assert!(source.starts_with(UTF8_BOM));
+    }
+
+    #[test]
+    fn harness_marker_with_non_utf8_annotation_is_recognized() {
+        let mut latin1 = b"import json\n# BEGIN GENERATED PARITY HARNESS (caf".to_vec();
+        latin1.extend_from_slice(&[0xE9, b')', b'\n']);
+        assert!(has_raw_harness_marker(&latin1, InitLanguage::Python));
+        assert!(has_raw_harness_marker(
+            "// BEGIN GENERATED PARITY HARNESS (café)\n".as_bytes(),
+            InitLanguage::Rust
+        ));
+        assert!(!has_raw_harness_marker(
+            b"# BEGIN GENERATED PARITY HARNESSES\n",
+            InitLanguage::Python
+        ));
+    }
+}
