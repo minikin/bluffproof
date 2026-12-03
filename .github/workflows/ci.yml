@@ -73,6 +73,28 @@ jobs:
       - name: Verify standalone open-source examples
         run: ./scripts/verify-examples.sh
 
+  gnu-coreutils:
+    # The hook, the oracle shim and the compile transaction call coreutils. ubuntu-latest ships
+    # uutils coreutils, so these tests also run on an image with GNU coreutils.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ACL tools
+        run: sudo apt-get install -y acl
+      - name: Run coreutils-dependent tests
+        # This job has no Lean toolchain on purpose. verify-specs runs the Lean-backed tests, so
+        # they skip here instead of failing as a missing toolchain under CI.
+        env:
+          CI: "false"
+        run: |
+          cargo test --locked -p bluffproof --bins --test compile_transaction
+          cargo test --locked -p bluffproof --test bdd_and_hooks hook_
+
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 10

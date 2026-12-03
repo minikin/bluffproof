@@ -7245,7 +7245,7 @@ fn hook_reads_many_function_definitions_and_git_options_in_linear_time() {
     let root = project.path();
     // An absolute time limit fails on a loaded CI runner, so compare growth instead: four times
     // the input costs about four times as long when linear and about sixteen times when
-    // quadratic.
+    // quadratic. The best of three runs keeps a load spike from looking like growth.
     let inputs: [fn(usize) -> String; 3] = [
         |n| format!("{}{}", "f(){\n".repeat(n), "( ".repeat(n)),
         |n| {
@@ -7259,10 +7259,14 @@ fn hook_reads_many_function_definitions_and_git_options_in_linear_time() {
     ];
     let time = |cmd: String| {
         let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
-        let started = std::time::Instant::now();
-        let output = hook(root, "claude", "PreToolUse", &payload);
-        assert!(output.status.success(), "{output:?}");
-        started.elapsed().as_secs_f64()
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let output = hook(root, "claude", "PreToolUse", &payload);
+                assert!(output.status.success(), "{output:?}");
+                started.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
     };
     for input in inputs {
         let small = time(input(20_000)).max(0.05);
