@@ -4155,9 +4155,6 @@ command = ["broken"]
         let root = temp_test_dir("oracle-shim-flush");
         let chatty_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
         let replies = root.join("replies.ndjson");
-        // More than one pipe buffer and less than two: an oracle writing straight to an unread
-        // pipe blocks, while a background copy lets it exit with replies still unwritten.
-        fs::write(&replies, "{\"result\":0}\n".repeat(6_000)).expect("write replies");
         write_script(
             &chatty_oracle,
             &format!(
@@ -4165,25 +4162,43 @@ command = ["broken"]
                 replies.display()
             ),
         );
+        // The replies fill the suite's pipe and spill into the shim's own reply pipe, so an oracle
+        // writing straight to an unread pipe blocks, while a background copy lets it exit with
+        // replies still unwritten. On Linux the suite's pipe is raised to the system maximum first,
+        // because uutils coreutils enlarge the pipes they write.
         let probe = r#"
 import os
 import subprocess
+import sys
 import time
 
+read_end, write_end = os.pipe()
+capacity = 65536
+if sys.platform == "linux":
+    import fcntl
+    with open("/proc/sys/fs/pipe-max-size") as limit:
+        fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, int(limit.read()))
+    capacity = fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ)
+count = (capacity + 32768) // len(b'{"result":0}\n') + 1
+with open("REPLIES", "wb") as replies:
+    replies.write(b'{"result":0}\n' * count)
 child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                         stdin=subprocess.PIPE, stdout=write_end)
+os.close(write_end)
 child.stdin.write(b'{"spec":"example","input":{}}\n')
 child.stdin.close()
 time.sleep(0.5)
 exited = child.poll() is not None
-lines = child.stdout.read().count(b"\n")
+with os.fdopen(read_end, "rb") as out:
+    lines = out.read().count(b"\n")
 assert child.wait(timeout=5) == 0
-assert lines == 6000, lines
+assert lines == count, (lines, count)
 assert not exited, "the oracle exit was observed before its replies were written"
-"#;
+"#
+        .replace("REPLIES", &replies.display().to_string());
         let path_env = env::var_os("PATH").unwrap_or_default();
         let entry = run_suite_cmd(
-            &Suite::new("Python", &root, &["python3", "-c", probe]),
+            &Suite::new("Python", &root, &["python3", "-c", &probe]),
             &chatty_oracle,
             &path_env,
             None,
