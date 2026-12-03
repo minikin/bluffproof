@@ -788,7 +788,7 @@ fn refuse_acl(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn ls_output(program: &str, flags: &str, path: &Path) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new(program)
         .arg(flags)
@@ -811,9 +811,29 @@ fn has_acl(path: &Path) -> Result<bool, String> {
     Ok(out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count() > 1)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+// uutils `ls`, the default on Ubuntu 26.04, marks any extended attribute with `+`, so Linux
+// reads the attribute names the kernel stores ACLs under instead.
+#[cfg(target_os = "linux")]
 fn has_acl(path: &Path) -> Result<bool, String> {
-    // GNU `ls -ld` marks a file with an ACL by a `+` after the mode bits.
+    const ACL_NAMES: [&[u8]; 4] = [
+        b"system.posix_acl_access",
+        b"system.posix_acl_default",
+        b"system.nfs4_acl",
+        b"system.richacl",
+    ];
+    let file = fs::File::open(path).map_err(|err| err.to_string())?;
+    match xattr_names(&file) {
+        Ok(names) => Ok(names
+            .split(|&byte| byte == 0)
+            .any(|name| ACL_NAMES.contains(&name))),
+        Err(rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn has_acl(path: &Path) -> Result<bool, String> {
+    // `ls -ld` marks a file with an ACL by a `+` after the mode bits.
     let out = ls_output("ls", "-ld", path)?;
     match out.get(10) {
         Some(&mark) => Ok(mark == b'+'),

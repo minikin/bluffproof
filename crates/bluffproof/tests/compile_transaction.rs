@@ -194,7 +194,7 @@ mod macos_xattrs {
 
 #[cfg(target_os = "linux")]
 mod linux_xattrs {
-    use super::{init, renumber, run, succeeded, text};
+    use super::{error, init, renumber, run, succeeded, text};
     use rustix::fs::XattrFlags;
     use std::fs;
     use std::path::Path;
@@ -251,5 +251,36 @@ mod linux_xattrs {
             read_tag(&root.join("tests/02_example_oracle.rs")),
             b"parity"
         );
+    }
+
+    #[test]
+    fn regenerating_a_harness_with_a_posix_acl_is_refused() {
+        let dir = tempfile::tempdir().expect("acl dir");
+        let root = dir.path();
+        init(root, "rust");
+        let harness = root.join("tests/01_example_oracle.rs");
+        let acl = std::process::Command::new("setfacl")
+            .args(["-m", "u:nobody:r"])
+            .arg(&harness)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !acl {
+            eprintln!("skipping ACL regression: setfacl is unavailable or unsupported here");
+            return;
+        }
+        fs::write(
+            root.join("specs/01-example.feature.md"),
+            text(root, "specs/01-example.feature.md").replace(" is 3", " is 7"),
+        )
+        .expect("edit feature");
+        let before = fs::read(&harness).expect("before");
+        let refused = run(root, &["compile", "--no-agents"]);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(
+            error(&refused).contains("access control list"),
+            "{}",
+            error(&refused)
+        );
+        assert_eq!(fs::read(&harness).expect("after"), before);
     }
 }
