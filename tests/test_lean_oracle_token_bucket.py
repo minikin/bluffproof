@@ -120,7 +120,9 @@ def query_raw_oracle(handle: OracleProcessHandle, raw_line: str) -> dict[str, An
 
 def query_oracle(handle: OracleProcessHandle, payload: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(payload, separators=(",", ":"))
-    resp = query_raw_oracle(handle, encoded)
+    # The envelope names the route, so `bluffproof verify` can credit the reply to TokenBucket.
+    envelope = json.dumps({"spec": "token-bucket", "input": payload}, separators=(",", ":"))
+    resp = query_raw_oracle(handle, envelope)
     if "error" in resp:
         raise AssertionError(
             f"Lean oracle returned error {resp['error']!r} for payload={encoded}"

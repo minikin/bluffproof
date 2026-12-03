@@ -16,6 +16,16 @@ Feature: Round trip
       Then result is 0
 ";
 
+const SIMPLE_MARKDOWN: &str = "\
+`@slug(01-example)`
+# Feature: Round trip
+## Rule: Preserve the input
+### Scenario: Return zero
+- Given value is 0
+- When evaluated
+- Then result is 0
+";
+
 const NESTED: &str = r#"
 @slug(01-example) @enum(status: ok, rate-limited)
 Feature: Round trip
@@ -150,7 +160,9 @@ fn init_bdd_and_from_install_the_selected_scaffolds() {
         root,
         &["init", "new-feature", "--bdd", "--lang", "python"],
     ));
-    assert!(root.join("specs/new-feature.feature").is_file());
+    let scaffold = text(root, "specs/new-feature.feature.md");
+    assert!(scaffold.starts_with("`@slug(new-feature)`\n# Feature: NewFeature\n"));
+    assert!(scaffold.contains("- Given value is 3"));
     assert!(root.join("tests/test_new_feature_oracle.py").is_file());
     assert!(root.join(".claude/rules/bluffproof.md").is_file());
 
@@ -170,6 +182,232 @@ fn init_bdd_and_from_install_the_selected_scaffolds() {
     assert_eq!(text(root, "specs/01-example.feature"), SIMPLE);
     assert!(root.join("tests/01_example.oracle.test.ts").is_file());
     succeeded(&run(root, &["compile", "--check"]));
+}
+
+#[test]
+fn init_bdd_keeps_an_existing_classic_feature() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    assert_eq!(text(root, "specs/01-example.feature"), SIMPLE);
+    assert!(!root.join("specs/01-example.feature.md").exists());
+    assert!(text(root, EXAMPLE_LEAN).contains("-- Scenario: Return zero"));
+
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
+        .expect("write second dialect");
+    let result = run(root, &["init", "01-example", "--bdd", "--no-agents"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(error(&result).contains("two feature paths for the same slug"));
+    assert_eq!(text(root, "specs/01-example.feature"), SIMPLE);
+    assert_eq!(text(root, "specs/01-example.feature.md"), SIMPLE_MARKDOWN);
+}
+
+#[test]
+fn init_from_keeps_the_import_dialect_and_rejects_the_opposite_extension() {
+    let source = tempfile::tempdir().expect("import directory");
+    for (extension, contents, opposite) in [
+        ("feature.md", SIMPLE_MARKDOWN, "feature"),
+        ("feature", SIMPLE, "feature.md"),
+        ("md", SIMPLE_MARKDOWN, "feature"),
+        ("markdown", SIMPLE_MARKDOWN, "feature"),
+    ] {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        let file = source.path().join(format!("01-example.{extension}"));
+        let (_, contents) = contents.split_once('\n').expect("remove the slug tag");
+        fs::write(&file, contents).expect("write import");
+        let args = [
+            "init",
+            "--from",
+            file.to_str().expect("UTF-8 path"),
+            "--no-agents",
+        ];
+        succeeded(&run(root, &args));
+        let destination = if opposite == "feature" {
+            "feature.md"
+        } else {
+            "feature"
+        };
+        assert_eq!(
+            text(root, &format!("specs/01-example.{destination}")),
+            contents
+        );
+        assert!(!root.join(format!("specs/01-example.{opposite}")).exists());
+        succeeded(&run(root, &args));
+
+        fs::write(root.join(format!("specs/01-example.{opposite}")), "keep me")
+            .expect("write conflicting feature");
+        let result = run(root, &args);
+        assert_eq!(result.status.code(), Some(1), "{extension}");
+        assert!(error(&result).contains("two feature paths for the same slug"));
+        assert_eq!(
+            text(root, &format!("specs/01-example.{opposite}")),
+            "keep me"
+        );
+    }
+}
+
+#[test]
+fn markdown_feature_compiles_the_same_lean_as_classic_gherkin() {
+    let markdown = r#"`@slug(01-example)` `@enum(mode: fast, safe)` <!-- tags -->
+# Feature: Round trip ###
+## Notes
+- This list is prose.
+<!--
+### Scenario: Hidden
+- Given hidden is true
+-->
+
+````gherkin
+### Scenario: Markdown example
+```
+<!-- This is literal code.
+`````
+
+### Background:
++ Given enabled is true
+
+## Rule: Preserve the input
+
+### Scenario: Return zero
+- Given these values
+  | Field | Value |
+  | :--- | ---: |
+  | value | 0 |
+  | mode | fast |
+* When evaluated
++ Then a result
+  ```json
+  {"result":0,"note":"<!-- literal -->"}
+  ```
+
+##### Scenario Outline: Return <number>
+- Given these values <!-- inline -->
+  ~~~
+  {"value":<number>,"mode":"<mode>"}
+  ~~~~
+- When evaluated
+- Then result is <number>
+- * note is "<note>"
+
+###### Examples: Safe mode
+  | number | mode | note |
+  | :---: | --- | ---: |
+  | 1 | safe | one |
+  | 9007199254740991 | safe | max |
+"#;
+    let classic = r#"@slug(01-example) @enum(mode: fast, safe)
+Feature: Round trip
+  Background:
+    Given enabled is true
+  Rule: Preserve the input
+    Scenario: Return zero
+      Given these values
+        | field | value |
+        | value | 0 |
+        | mode | fast |
+      When evaluated
+      Then a result
+        """json
+        {"result":0,"note":"<!-- literal -->"}
+        """
+    Scenario Outline: Return <number>
+      Given these values
+        """json
+        {"value":<number>,"mode":"<mode>"}
+        """
+      When evaluated
+      Then result is <number>
+      And note is "<note>"
+      Examples:
+        | number | mode | note |
+        | 1 | safe | one |
+        | 9007199254740991 | safe | max |
+"#;
+    let project = tempfile::tempdir().expect("Markdown project");
+    let root = project.path();
+    fs::create_dir(root.join("specs")).expect("create specs directory");
+    fs::write(root.join("specs/01-example.feature.md"), markdown).expect("write feature");
+    fs::write(root.join("specs/01-prose.md"), "Scenario: This is prose").expect("write prose");
+    let generated = compiled_spec(root);
+    assert_eq!(generated, compiled_spec(setup(classic).path()));
+    assert!(generated.contains("enabled : Bool\n  mode : SpecInput_Mode_Enum\n  value : Nat"));
+    assert!(generated.contains("note : String\n  result : Nat"));
+    assert!(generated.contains("OracleWire.requireStrField \"payload\" \"mode\""));
+    assert!(generated.contains("Lean.fromJson? (α := SpecInput)"));
+    assert!(generated.contains("-- Scenario: Return 9007199254740991"));
+    assert_eq!(generated.matches("example : evaluate").count(), 3);
+    succeeded(&run(root, &["compile", "--check"]));
+
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("remove discovered feature");
+    fs::write(root.join("explicit.markdown"), markdown).expect("write explicit input");
+    succeeded(&run(root, &["compile", "--check", "explicit.markdown"]));
+}
+
+#[test]
+fn compile_rejects_duplicate_dialects_before_writing() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
+        .expect("write second dialect");
+    let result = run(root, &["compile"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(error(&result).contains("share output path"));
+    assert!(!root.join("formal").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_rejects_duplicate_modules_even_outside_the_filter() {
+    for (classic_slug, markdown_slug, module) in [
+        ("01-example", "01-example", "Example"),
+        ("01-ex-ample", "01-example", "Example"),
+    ] {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        let tools = root.join("tools");
+        fs::create_dir(&tools).expect("create tools directory");
+        executable(&tools.join("lake"), "#!/bin/sh\nexit 91\n");
+        fs::create_dir_all(root.join("formal/Specs")).expect("create formal spec directory");
+        fs::write(
+            root.join("formal/Specs/Other.lean"),
+            "def marker : Nat := 0\n",
+        )
+        .expect("write a Lean source for the forbidden scan");
+        fs::create_dir(root.join("specs")).expect("create specs directory");
+        fs::write(
+            root.join(format!("specs/{classic_slug}.feature")),
+            SIMPLE.replace("01-example", classic_slug),
+        )
+        .expect("write classic feature");
+        fs::write(
+            root.join(format!("specs/{markdown_slug}.feature.md")),
+            SIMPLE_MARKDOWN.replace("01-example", markdown_slug),
+        )
+        .expect("write Markdown feature");
+        for filter in [None, Some("another-module")] {
+            let mut args = vec!["verify", "--proof-only", "--format", "json"];
+            if let Some(filter) = filter {
+                args.extend(["--spec", filter]);
+            }
+            let result = cli(root)
+                .env("PATH", &tools)
+                .env_remove("ELAN_HOME")
+                .args(&args)
+                .output()
+                .expect("run verify");
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            let report: Value = serde_json::from_slice(&result.stdout).expect("verify report");
+            let expected = format!("multiple feature files share Lean module {module}");
+            assert!(
+                report["failureExcerpt"]
+                    .as_str()
+                    .expect("failure")
+                    .contains(&expected),
+                "{report}"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -413,6 +651,14 @@ fn pre_tool_hooks_protect_generated_blocks_and_allow_partial_model_edits() {
         *decision(&response(&hook(root, "claude", "PreToolUse", &full))),
         "deny"
     );
+}
+
+#[test]
+fn pre_tool_hooks_block_shell_bypass_commands() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let claude = |input| json!({"cwd": root, "tool_input": input});
 
     for command in [
         "git commit --no-verify -m skip",
@@ -449,7 +695,6 @@ fn pre_tool_hooks_protect_generated_blocks_and_allow_partial_model_edits() {
     }
     for command in [
         "cat specs/01-example.feature",
-        "python3 -c 'from pathlib import Path; print(Path(\"specs/01-example.feature\").read_text())'",
         "rg '>' formal/Specs/OracleWire.lean",
         "rg \">\" formal/Specs/OracleWire.lean",
         "git log --grep commit -n 3",
@@ -493,6 +738,95 @@ fn post_tool_returns_context_only_for_supported_agents() {
         response(&hook(root, "antigravity", "PostToolUse", &antigravity)),
         json!({})
     );
+}
+
+#[test]
+fn markdown_feature_hooks_protect_direct_shell_and_patch_edits() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    let feature = "specs/01-example.feature.md";
+    let prose = "specs/01-prose.md";
+    fs::write(root.join(prose), "# Notes\n").expect("write prose");
+    let sed = "sed -i '' 's/zero/one/' specs/*.md";
+    let inline_python = format!(
+        "python3 - <<'PYCODE'\nfrom pathlib import Path\nPath('{feature}').write_text('overwrite')\nPYCODE"
+    );
+    let payload = |agent, key: &str, value: &str| {
+        if agent == "antigravity" {
+            json!({"workspacePaths": [root], "toolCall": {"args": {key: value}}})
+        } else {
+            json!({"cwd": root, "tool_input": {key: value}})
+        }
+    };
+    for (agent, key, allowed) in [
+        ("claude", "command", json!({})),
+        ("codex", "command", json!({})),
+        ("antigravity", "CommandLine", json!({"decision": "allow"})),
+    ] {
+        let glob = payload(agent, key, sed);
+        assert_eq!(response(&hook(root, agent, "PreToolUse", &glob)), allowed);
+        assert_eq!(
+            response(&hook(root, agent, "PostToolUse", &glob)),
+            json!({})
+        );
+    }
+
+    fs::write(root.join(feature), SIMPLE_MARKDOWN).expect("write Markdown feature");
+    for (agent, target_key, command_key) in [
+        ("claude", "file_path", "command"),
+        ("codex", "file_path", "command"),
+        ("antigravity", "TargetFile", "CommandLine"),
+    ] {
+        for input in [
+            payload(agent, target_key, feature),
+            payload(agent, command_key, sed),
+            payload(agent, command_key, inline_python.as_str()),
+        ] {
+            let pre = hook(root, agent, "PreToolUse", &input);
+            match agent {
+                "claude" => assert_eq!(*decision(&response(&pre)), "ask", "{input}"),
+                "codex" => {
+                    assert_eq!(pre.status.code(), Some(2), "{input}");
+                    assert!(error(&pre).contains("bluffproof compile"), "{input}");
+                }
+                _ => assert_eq!(*decision(&response(&pre)), "force_ask", "{input}"),
+            }
+            let post = response(&hook(root, agent, "PostToolUse", &input));
+            if agent == "antigravity" {
+                assert_eq!(post, json!({}), "{input}");
+            } else {
+                assert!(
+                    post.to_string().contains("bluffproof compile"),
+                    "{input}: {post}"
+                );
+            }
+        }
+    }
+    let patch = |target| {
+        json!({
+            "cwd": root,
+            "tool_name": "apply_patch",
+            "tool_input": {"patch": format!(
+                "*** Begin Patch\n*** Update File: {target}\n@@\n+# New heading\n*** End Patch"
+            )}
+        })
+    };
+    let edit = patch(feature);
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &edit).status.code(),
+        Some(2)
+    );
+    let context = response(&hook(root, "codex", "PostToolUse", &edit));
+    assert!(
+        context.to_string().contains("bluffproof compile"),
+        "{context}"
+    );
+    for event in ["PreToolUse", "PostToolUse"] {
+        assert_eq!(
+            response(&hook(root, "codex", event, &patch(prose))),
+            json!({})
+        );
+    }
 }
 
 #[test]
@@ -835,6 +1169,76 @@ fn openapi_spec_directory_does_not_override_the_bluffproof_root() {
 
 #[cfg(unix)]
 #[test]
+fn sub_specs_symlinks_files_and_unreadable_dirs_do_not_capture_root_or_disable_hooks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let project = setup(SIMPLE);
+    let root = project.path();
+    let generated = compiled_spec(root);
+    succeeded(&run(root, &["agents"]));
+    let shared = root.join("shared/openapi");
+    fs::create_dir_all(&shared).expect("create shared openapi dir");
+    fs::write(shared.join("api.yaml"), "openapi: 3.1.0\n").expect("write openapi file");
+
+    fs::write(
+        root.join(EXAMPLE_LEAN),
+        generated.replace("result : Nat", "drifted : Nat"),
+    )
+    .expect("introduce drift inside generated block at root");
+    let pkg = root.join("pkg/api");
+    fs::create_dir_all(&pkg).expect("create nested package");
+    let sub_specs = pkg.join("specs");
+
+    for variant in ["symlink", "dangling", "file", "unreadable"] {
+        match variant {
+            "symlink" => symlink("../../shared/openapi", &sub_specs).expect("symlink sub specs"),
+            "dangling" => symlink("missing-target", &sub_specs).expect("dangling sub specs"),
+            "file" => fs::write(&sub_specs, "not a dir\n").expect("regular file sub specs"),
+            "unreadable" => {
+                fs::create_dir(&sub_specs).expect("mkdir sub specs");
+                fs::set_permissions(&sub_specs, fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000 sub specs");
+            }
+            _ => unreachable!(),
+        }
+        let unreadable = variant != "unreadable" || fs::read_dir(&sub_specs).is_err();
+        if unreadable {
+            let report = proof_report_without_build(&pkg);
+            assert!(
+                report["failureExcerpt"]
+                    .as_str()
+                    .expect("find root drift")
+                    .contains(EXAMPLE_LEAN),
+                "{variant}: {report}"
+            );
+            for (target, expected) in [
+                ("../../specs/01-example.feature", "ask"),
+                ("../../formal/Main.lean", "deny"),
+                ("../../.claude/settings.json", "deny"),
+                ("../../formal/Specs/Example.lean", "deny"),
+            ] {
+                let payload =
+                    json!({"cwd": &pkg, "tool_input": {"file_path": target, "content": "-- x\n"}});
+                let reply = response(&hook(&pkg, "claude", "PreToolUse", &payload));
+                let actual = decision(&reply);
+                assert_eq!(actual, expected, "{variant} {target}");
+            }
+            let stop = response(&hook(&pkg, "claude", "Stop", &json!({"cwd": &pkg})));
+            assert_eq!(stop["decision"], "block", "{variant}: {stop}");
+        }
+
+        if variant == "unreadable" {
+            fs::set_permissions(&sub_specs, fs::Permissions::from_mode(0o755))
+                .expect("restore sub specs perms");
+            fs::remove_dir(&sub_specs).expect("remove sub specs dir");
+        } else {
+            fs::remove_file(&sub_specs).expect("remove sub specs entry");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn required_rules_need_distinct_public_theorems_with_matching_names_or_comments() {
     let feature = format!("{SIMPLE}\n  Rule: Return zero\n");
     let project = setup(&feature);
@@ -1173,26 +1577,54 @@ fn workspace_root() -> &'static Path {
         .expect("workspace root")
 }
 
-fn lean_environment(root: &Path) -> Option<Command> {
-    let mut command = cli(root);
+/// Points a command at the repository's local Lean toolchain when one is installed. Returns
+/// false when neither that toolchain nor a `lake` on `PATH` is available.
+fn apply_lean_toolchain(command: &mut Command) -> bool {
     let local = workspace_root().join(".elan");
-    let bin = local.join("bin/lake");
-    if bin.is_file() {
+    if local.join("bin/lake").is_file() {
         let paths = std::env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(local.join("bin")).chain(std::env::split_paths(&paths));
-        command.env("ELAN_HOME", local.clone());
-        command.env(
+        command.env("ELAN_HOME", &local).env(
             "PATH",
             std::env::join_paths(paths).expect("Lean toolchain PATH"),
         );
-    } else if !Command::new("lake")
+        return true;
+    }
+    Command::new("lake")
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success())
-    {
+}
+
+fn lean_environment(root: &Path) -> Option<Command> {
+    let mut command = cli(root);
+    if apply_lean_toolchain(&mut command) {
+        return Some(command);
+    }
+    eprintln!("skipping real Lean regression: lake is unavailable");
+    None
+}
+
+fn run_lean(root: &Path, args: &[&str]) -> Output {
+    lean_environment(root)
+        .expect("Lean toolchain")
+        .args(args)
+        .output()
+        .expect("run bluffproof with Lean")
+}
+
+fn lake_command(formal: &Path) -> Option<Command> {
+    let local_lake = workspace_root().join(".elan/bin/lake");
+    let mut command = if local_lake.is_file() {
+        Command::new(&local_lake)
+    } else {
+        Command::new("lake")
+    };
+    if !apply_lean_toolchain(&mut command) {
         eprintln!("skipping real Lean regression: lake is unavailable");
         return None;
     }
+    command.current_dir(formal);
     Some(command)
 }
 
@@ -2771,4 +3203,4055 @@ fn explicit_config_overrides_malformed_default_for_classic_and_bdd_proofs() {
         succeeded(&start);
         assert!(start.stderr.is_empty(), "{start:?}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_rejects_symlinked_features_while_hooks_keep_entrypoint_guard() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().expect("external directory");
+    let external = outside.path().join("external.feature.md");
+    fs::write(&external, SIMPLE_MARKDOWN).expect("write external feature");
+
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    fs::create_dir_all(root.join("specs")).expect("create specs directory");
+    fs::create_dir_all(root.join("formal")).expect("create formal directory");
+    fs::write(root.join("formal/Main.lean"), "-- placeholder\n").expect("write entrypoint");
+    symlink(&external, root.join("specs/01-link.feature.md")).expect("link feature");
+
+    let compiled = run(root, &["compile", "--no-agents"]);
+    assert_eq!(compiled.status.code(), Some(1));
+    assert!(error(&compiled).contains("refusing symlinked feature"));
+
+    let checked = run(root, &["compile", "--check"]);
+    assert_eq!(checked.status.code(), Some(1));
+    assert!(error(&checked).contains("refusing symlinked feature"));
+
+    let payload = json!({"cwd": root, "tool_input": {"file_path": "formal/Main.lean", "content": "-- altered\n"}});
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &payload))),
+        "deny"
+    );
+}
+
+#[test]
+fn explicit_compile_and_init_from_reject_route_collisions_with_siblings() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    let dup = root.join("specs/02-dup.feature.md");
+    fs::write(
+        &dup,
+        "`@slug(example)`\n# Feature: Duplicate\n## Rule: Keep\n### Scenario: One\n- Given value is 0\n- Then result is 0\n",
+    )
+    .expect("write conflicting feature");
+    let explicit = run(root, &["compile", "specs/02-dup.feature.md", "--no-agents"]);
+    assert_eq!(explicit.status.code(), Some(1));
+    assert!(error(&explicit).contains("multiple feature files share output path"));
+    assert!(!root.join("formal/Main.lean").exists());
+    fs::remove_file(&dup).expect("remove conflicting sibling");
+
+    let outside = tempfile::tempdir().expect("import source");
+    let import = outside.path().join("alias.feature.md");
+    fs::write(
+        &import,
+        "`@slug(example)`\n# Feature: Duplicate\n## Rule: Keep\n### Scenario: One\n- Given value is 0\n- Then result is 0\n",
+    )
+    .expect("write external import");
+    let imported = run(
+        root,
+        &[
+            "init",
+            "--from",
+            import.to_str().expect("UTF-8 path"),
+            "--no-agents",
+        ],
+    );
+    assert_eq!(imported.status.code(), Some(1));
+    assert!(error(&imported).contains("multiple feature files share output path"));
+    assert!(!root.join("specs/example.feature.md").exists());
+}
+
+#[test]
+fn init_bdd_and_explicit_compile_handle_custom_slug_and_draft_siblings() {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    fs::create_dir(root.join("specs")).expect("create specs directory");
+    fs::write(
+        root.join("specs/01-clamp.feature.md"),
+        SIMPLE_MARKDOWN.replace("01-example", "01-custom"),
+    )
+    .expect("write custom slug feature");
+    fs::write(
+        root.join("specs/02-other.feature.md"),
+        SIMPLE_MARKDOWN.replace("01-example", "01-clamp"),
+    )
+    .expect("write sibling claiming filename slug");
+    fs::write(
+        root.join("specs/03-draft.feature.md"),
+        "# Feature: Draft\n### Scenario: Incomplete\n- Given value is 1\n",
+    )
+    .expect("write incomplete draft");
+
+    succeeded(&run(
+        root,
+        &["compile", "specs/01-clamp.feature.md", "--no-agents"],
+    ));
+    succeeded(&run(
+        root,
+        &["compile", "--check", "specs/01-clamp.feature.md"],
+    ));
+
+    let failed_lang = run(
+        root,
+        &[
+            "compile",
+            "--check",
+            "specs/01-clamp.feature.md",
+            "--lang",
+            "ts",
+        ],
+    );
+    assert_eq!(failed_lang.status.code(), Some(1));
+    assert!(error(&failed_lang).contains("01_custom.oracle.test.ts"));
+
+    fs::remove_file(root.join("specs/03-draft.feature.md")).expect("remove incomplete draft");
+    succeeded(&run(root, &["init", "01-clamp", "--bdd", "--no-agents"]));
+    assert!(root.join("formal/Specs/Custom.lean").is_file());
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(root.join("formal/Specs/Clamp.lean").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_compile_symlinks_verify_orphans_and_dangling_hooks_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().expect("external directory");
+    let external = outside.path().join("external.feature.md");
+    fs::write(&external, SIMPLE_MARKDOWN).expect("write external feature");
+
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    fs::create_dir(root.join("specs")).expect("create specs directory");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
+        .expect("write markdown feature");
+    let generated = compiled_spec(root);
+    fs::write(
+        root.join(EXAMPLE_LEAN),
+        generated.replace(RULE_STUB, VALID_RULE),
+    )
+    .expect("replace sorry stub");
+    let linked = root.join("explicit-link.feature.md");
+    symlink(&external, &linked).expect("symlink explicit feature");
+    let link_compile = run(
+        root,
+        &[
+            "compile",
+            linked.to_str().expect("UTF-8 path"),
+            "--no-agents",
+        ],
+    );
+    assert_eq!(link_compile.status.code(), Some(1));
+    assert!(error(&link_compile).contains("refusing symlinked feature"));
+    fs::remove_file(&linked).expect("remove explicit symlink");
+
+    fs::create_dir(root.join("specs/02-dir.feature.md")).expect("create feature-named dir");
+    let dir_compile = run(root, &["compile", "--no-agents"]);
+    assert_eq!(dir_compile.status.code(), Some(1));
+    assert!(error(&dir_compile).contains("is not a regular file"));
+    fs::remove_dir(root.join("specs/02-dir.feature.md")).expect("remove feature-named dir");
+
+    symlink(
+        outside.path().join("missing.feature.md"),
+        root.join("specs/01-dangling.feature.md"),
+    )
+    .expect("dangling feature symlink");
+    let dangling_payload = json!({
+        "cwd": root,
+        "tool_input": {"file_path": "specs/01-dangling.feature.md", "content": "# overwrite\n"}
+    });
+    assert_eq!(
+        decision(&response(&hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &dangling_payload
+        ))),
+        "ask"
+    );
+    fs::remove_file(root.join("specs/01-dangling.feature.md")).expect("remove dangling symlink");
+
+    let patch_text_write = json!({
+        "cwd": root,
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "specs/01-example.feature.md",
+            "content": "*** Begin Patch\n*** End Patch\n"
+        }
+    });
+    assert_eq!(
+        decision(&response(&hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &patch_text_write
+        ))),
+        "ask"
+    );
+
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("remove backing feature");
+    let tools = root.join("tools");
+    fs::create_dir(&tools).expect("create tools directory");
+    executable(&tools.join("lake"), "#!/bin/sh\nexit 0\n");
+    let verified = cli(root)
+        .env("PATH", &tools)
+        .env_remove("ELAN_HOME")
+        .args(["verify", "--proof-only", "--format", "json"])
+        .output()
+        .expect("run verify");
+    assert_eq!(verified.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&verified.stdout).expect("parse verify json");
+    assert!(
+        report["failureExcerpt"]
+            .as_str()
+            .expect("failure excerpt")
+            .contains("without a matching feature in specs/"),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_rejects_broken_sibling_outside_filter_and_hooks_handle_symlinked_specs() {
+    use std::os::unix::fs::symlink;
+
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    fs::create_dir(root.join("specs")).expect("create specs directory");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
+        .expect("write markdown feature");
+    let real_specs = root.join("real_specs");
+    fs::rename(root.join("specs"), &real_specs).expect("move specs dir");
+    symlink(&real_specs, root.join("specs")).expect("symlink specs dir");
+    fs::create_dir_all(root.join("formal/Specs")).expect("create formal Specs dir");
+    fs::write(root.join("formal/Main.lean"), "-- entry\n").expect("write entrypoint");
+    fs::write(
+        root.join("formal/Specs/Other.lean"),
+        "def marker : Nat := 0\n",
+    )
+    .expect("write lean file for forbidden scan");
+
+    let direct_real = json!({
+        "cwd": root,
+        "tool_input": {"file_path": "real_specs/01-example.feature.md", "content": "# overwrite\n"}
+    });
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &direct_real))),
+        "ask"
+    );
+    let entrypoint_edit = json!({
+        "cwd": root,
+        "tool_input": {"file_path": "formal/Main.lean", "content": "-- altered\n"}
+    });
+    assert_eq!(
+        decision(&response(&hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &entrypoint_edit
+        ))),
+        "deny"
+    );
+    let syms = run(root, &["compile", "--no-agents"]);
+    assert_eq!(syms.status.code(), Some(1));
+    assert!(error(&syms).contains("refusing symlinked specs directory"));
+
+    fs::remove_file(root.join("specs")).expect("remove specs symlink");
+    fs::rename(&real_specs, root.join("specs")).expect("restore specs dir");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = fs::metadata(root.join("specs"))
+            .expect("specs metadata")
+            .permissions();
+        fs::set_permissions(root.join("specs"), fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 specs");
+        let unreadable = fs::read_dir(root.join("specs")).is_err();
+        let denied = hook(root, "claude", "PreToolUse", &entrypoint_edit);
+        fs::set_permissions(root.join("specs"), original).expect("restore specs permissions");
+        if unreadable {
+            assert_eq!(decision(&response(&denied)), "deny");
+        }
+    }
+    fs::write(
+        root.join("specs/02-broken.feature.md"),
+        "`@slug(01-example)`\n# Feature: Broken\n### Scenario: Missing Then\n- Given value is 1\n",
+    )
+    .expect("write broken feature");
+    let tools = root.join("tools");
+    fs::create_dir(&tools).expect("create tools directory");
+    executable(&tools.join("lake"), "#!/bin/sh\nexit 0\n");
+    let verified = cli(root)
+        .env("PATH", &tools)
+        .env_remove("ELAN_HOME")
+        .args([
+            "verify",
+            "--proof-only",
+            "--spec",
+            "Example",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run filtered verify");
+    assert_eq!(verified.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&verified.stdout).expect("parse verify json");
+    assert!(
+        report["failureExcerpt"]
+            .as_str()
+            .expect("failure excerpt")
+            .contains("02-broken.feature.md"),
+        "{report}"
+    );
+}
+
+#[test]
+fn hooks_init_preflight_and_custom_suites_lang_check_hold() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
+        .expect("write markdown feature");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("keep single format");
+    let generated = compiled_spec(root);
+    fs::write(
+        root.join(EXAMPLE_LEAN),
+        generated.replace(RULE_STUB, VALID_RULE),
+    )
+    .expect("prove rule");
+
+    // Direct target + patch body still inspects the patch.
+    let dual_patch = json!({
+        "cwd": root,
+        "tool_name": "CustomEdit",
+        "tool_input": {
+            "path": "README.md",
+            "patch": "*** Begin Patch\n*** Update File: specs/01-example.feature.md\n@@\n- # Feature: Round trip\n+ # Feature: Altered\n*** End Patch\n"
+        }
+    });
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &dual_patch))),
+        "ask"
+    );
+
+    // compile --check --lang ts honors --lang even when [suites] is configured.
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[suites.rust]\ncommand = [\"cargo\", \"test\"]\n",
+    )
+    .expect("write custom suites config");
+    let ts_check = run(root, &["compile", "--check", "--lang", "ts"]);
+    assert_eq!(ts_check.status.code(), Some(1));
+    assert!(error(&ts_check).contains("01_example.oracle.test.ts"));
+
+    // init <slug> --bdd with existing invalid feature does not leave Cargo.toml behind.
+    let empty_project = tempfile::tempdir().expect("empty dir");
+    let empty_root = empty_project.path();
+    fs::create_dir(empty_root.join("specs")).expect("create specs dir");
+    fs::write(
+        empty_root.join("specs/01-broken.feature.md"),
+        "# Feature: Broken\n### Scenario: S\n- Given x is 1\n",
+    )
+    .expect("write invalid existing feature");
+    let init_err = run(empty_root, &["init", "01-broken", "--bdd", "--no-agents"]);
+    assert_eq!(init_err.status.code(), Some(1));
+    assert!(!empty_root.join("Cargo.toml").exists());
+    assert!(!empty_root.join("Cargo.lock").exists());
+    assert!(!empty_root.join("src").exists());
+
+    // init --from x.feature.markdown creates specs/<slug>.feature.md end-to-end.
+    let import_dir = tempfile::tempdir().expect("import dir");
+    let import_src = import_dir.path().join("x.feature.markdown");
+    fs::write(&import_src, SIMPLE_MARKDOWN.replace("01-example", "07-md"))
+        .expect("write .feature.markdown");
+    let dest = tempfile::tempdir().expect("dest project");
+    succeeded(&run(
+        dest.path(),
+        &[
+            "init",
+            "--from",
+            import_src.to_str().expect("UTF-8 path"),
+            "--no-agents",
+        ],
+    ));
+    assert!(dest.path().join("specs/07-md.feature.md").is_file());
+    assert!(dest.path().join("formal/Specs/Md.lean").is_file());
+}
+
+#[test]
+fn verify_rejects_stale_entrypoints_with_zero_features_and_under_spec_filter() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
+        .expect("write markdown feature");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("keep single format");
+    let generated = compiled_spec(root);
+    fs::write(
+        root.join(EXAMPLE_LEAN),
+        generated.replace(RULE_STUB, VALID_RULE),
+    )
+    .expect("prove rule");
+
+    // Broken Main.lean fails Spec Discovery even when --spec selects an unrelated module.
+    let tools = root.join("tools");
+    fs::create_dir(&tools).expect("create tools directory");
+    executable(&tools.join("lake"), "#!/bin/sh\nexit 0\n");
+    let main_before = text(root, "formal/Main.lean");
+    fs::write(
+        root.join("formal/Main.lean"),
+        format!("{main_before}\ndef extraHelper : Nat := 1\n"),
+    )
+    .expect("corrupt main dispatch");
+    let run_json = |args: &[&str]| -> Value {
+        let out = cli(root)
+            .env("PATH", &tools)
+            .env_remove("ELAN_HOME")
+            .args(args)
+            .output()
+            .expect("run verify");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        serde_json::from_slice(&out.stdout).expect("parse verify json")
+    };
+    let filtered_report = run_json(&[
+        "verify",
+        "--proof-only",
+        "--spec",
+        "OtherClassic",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        filtered_report["failureExcerpt"]
+            .as_str()
+            .expect("filtered failure excerpt")
+            .contains("formal/Main.lean"),
+        "{filtered_report}"
+    );
+    fs::write(root.join("formal/Main.lean"), &main_before).expect("restore Main.lean");
+
+    // Removing last BDD feature + Lean module leaves stale Main.lean/Specs.lean import caught.
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("remove last feature");
+    fs::remove_file(root.join(EXAMPLE_LEAN)).expect("remove Example.lean");
+    fs::remove_file(root.join("formal/Specs/ExampleCheck.lean")).expect("remove ExampleCheck.lean");
+    let stale_main_report = run_json(&["verify", "--proof-only", "--format", "json"]);
+    assert!(
+        stale_main_report["failureExcerpt"]
+            .as_str()
+            .expect("stale main failure")
+            .contains("formal/Main.lean"),
+        "{stale_main_report}"
+    );
+    fs::remove_file(root.join("formal/Main.lean")).expect("remove Main.lean");
+    let stale_specs_report = run_json(&["verify", "--proof-only", "--format", "json"]);
+    assert!(
+        stale_specs_report["failureExcerpt"]
+            .as_str()
+            .expect("stale specs failure")
+            .contains("formal/Specs.lean"),
+        "{stale_specs_report}"
+    );
+}
+
+#[test]
+fn orphan_module_lifecycle_allows_safe_cleanup_and_prunes_entrypoints() {
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write first");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("keep single first format");
+    fs::write(
+        root.join("specs/02-quota.feature.md"),
+        SIMPLE_MARKDOWN.replace("01-example", "02-quota"),
+    )
+    .expect("write second feature");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    // Deleting Quota triggers orphan guidance in both `compile` and `compile --check`.
+    fs::remove_file(root.join("specs/02-quota.feature.md")).expect("delete quota feature");
+    for args in [&["compile", "--no-agents"][..], &["compile", "--check"]] {
+        let out = run(root, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let msg = error(&out);
+        assert!(
+            msg.contains("has generated Bluffproof markers without a matching feature in specs/")
+                && msg.contains("tests/"),
+            "{msg}"
+        );
+    }
+
+    // Hooks allow removing orphan Quota.lean (even with redirections), while blocking active/Write.
+    for cmd in [
+        "rm formal/Specs/Quota.lean",
+        "rm -f formal/Specs/Quota.lean 2>/dev/null",
+    ] {
+        let rm_orphan = json!({"cwd": root, "tool_input": {"command": cmd}});
+        assert_eq!(
+            response(&hook(root, "claude", "PreToolUse", &rm_orphan)),
+            json!({}),
+            "{cmd}"
+        );
+    }
+    let rm_active = json!({"cwd": root, "tool_input": {"command": "rm formal/Specs/Example.lean"}});
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &rm_active))),
+        "deny"
+    );
+    let patch_del_orphan = json!({
+        "cwd": root,
+        "tool_name": "apply_patch",
+        "tool_input": {"patch": "*** Begin Patch\n*** Delete File: formal/Specs/Quota.lean\n*** End Patch\n"}
+    });
+    assert_eq!(
+        response(&hook(root, "claude", "PreToolUse", &patch_del_orphan)),
+        json!({})
+    );
+    let write_orphan = json!({"cwd": root, "tool_input": {"file_path": "formal/Specs/Quota.lean", "content": "-- stripped"}});
+    assert_eq!(
+        decision(&response(&hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &write_orphan
+        ))),
+        "deny"
+    );
+
+    // Deleting Quota.lean alone leaves QuotaCheck.lean flagged until also removed.
+    fs::remove_file(root.join("formal/Specs/Quota.lean")).expect("remove Quota.lean");
+    for args in [&["compile", "--no-agents"][..], &["compile", "--check"]] {
+        let out = run(root, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert!(
+            error(&out).contains("is an orphaned check module"),
+            "{args:?}"
+        );
+    }
+    fs::remove_file(root.join("formal/Specs/QuotaCheck.lean")).expect("remove QuotaCheck.lean");
+    fs::remove_file(root.join("tests/02_quota_oracle.rs")).expect("remove Quota test");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(!text(root, "formal/Specs.lean").contains("Specs.Quota"));
+    assert!(!text(root, "formal/Main.lean").contains("Specs.Quota"));
+    succeeded(&run(root, &["compile", "--check"]));
+
+    // Deleting the last feature keeps a buildable fallback Main.lean and prunes Specs.lean.
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("delete last feature");
+    fs::remove_file(root.join(EXAMPLE_LEAN)).expect("remove Example.lean");
+    fs::remove_file(root.join("formal/Specs/ExampleCheck.lean")).expect("remove ExampleCheck.lean");
+    fs::remove_file(root.join("tests/01_example_oracle.rs")).expect("remove Example test");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(text(root, "formal/Main.lean").contains("(_inputJson : Json)"));
+    assert!(!text(root, "formal/Specs.lean").contains("Specs.Example"));
+    succeeded(&run(root, &["compile", "--check"]));
+    if let Some(mut lake) = lake_command(&root.join("formal")) {
+        succeeded(
+            &lake
+                .args(["build", "--wfail"])
+                .output()
+                .expect("lake build --wfail fallback"),
+        );
+    }
+}
+
+#[test]
+fn zero_feature_entrypoint_checks_handle_whitespace_nested_root_and_custom_namespace() {
+    let project = tempfile::tempdir().expect("create zero-feature project");
+    let root = project.path();
+    fs::create_dir(root.join("specs")).expect("create specs dir");
+    fs::create_dir(root.join("formal")).expect("create formal dir");
+    let tools = root.join("tools");
+    fs::create_dir(&tools).expect("create tools dir");
+    executable(&tools.join("lake"), "#!/bin/sh\nexit 0\n");
+    executable(&tools.join("leanchecker"), "#!/bin/sh\nexit 0\n");
+
+    let run_verify = || -> (i32, Value) {
+        let out = cli(root)
+            .env("PATH", &tools)
+            .env_remove("ELAN_HOME")
+            .args(["verify", "--proof-only", "--format", "json"])
+            .output()
+            .expect("run verify");
+        let code = out.status.code().expect("exit code");
+        let report = serde_json::from_slice(&out.stdout).expect("parse verify json");
+        (code, report)
+    };
+
+    for bad_main in [
+        "import  Specs.Missing\n",
+        "import Specs.Missing.Nested\n",
+        "def f := _root_.Specs.Missing.evalWireJson\n",
+    ] {
+        fs::write(root.join("formal/Main.lean"), bad_main).expect("write bad Main.lean");
+        let check = run(root, &["compile", "--check"]);
+        assert_eq!(check.status.code(), Some(1), "{bad_main}");
+        assert!(error(&check).contains("formal/Main.lean"), "{bad_main}");
+    }
+
+    // With `formal/Specs/Host.lean` present, `verify --proof-only` also rejects all three forms.
+    fs::create_dir(root.join("formal/Specs")).expect("create formal/Specs");
+    fs::write(
+        root.join("formal/Specs/Host.lean"),
+        "namespace Specs.CustomNs\ndef evalWireJson (x : Nat) : Nat := x\nend Specs.CustomNs\n",
+    )
+    .expect("write Host.lean");
+    for bad_main in [
+        "import  Specs.Missing\n",
+        "import Specs.Missing.Nested\n",
+        "def f := _root_.Specs.Missing.evalWireJson\n",
+    ] {
+        fs::write(root.join("formal/Main.lean"), bad_main).expect("write bad Main.lean");
+        let (code, report) = run_verify();
+        assert_eq!(code, 1, "{bad_main}: {report}");
+        assert!(
+            report["failureExcerpt"]
+                .as_str()
+                .expect("excerpt")
+                .contains("formal/Main.lean"),
+            "{bad_main}: {report}"
+        );
+    }
+
+    // Valid classic project: Main.lean references `namespace Specs.CustomNs` inside Host.lean.
+    fs::write(
+        root.join("formal/Main.lean"),
+        "import Specs.Host\ndef run := Specs.CustomNs.evalWireJson\n",
+    )
+    .expect("write classic Main.lean");
+    succeeded(&run(root, &["compile", "--check"]));
+    let _ = fs::remove_dir_all(root.join("formal/Specs"));
+    fs::remove_file(root.join("formal/Main.lean")).expect("clean Main.lean");
+}
+
+#[test]
+fn hook_specs_placeholder_capture_bash_patch_tail_and_padded_headers_hold() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write md");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("keep single format");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    // Subpackage with specs/placeholder.feature.md directory does not hijack find_repo_root.
+    let pkg = root.join("pkg");
+    fs::create_dir_all(pkg.join("specs/placeholder.feature.md"))
+        .expect("create dir named like feature");
+    let edit_from_pkg = json!({
+        "cwd": &pkg,
+        "tool_input": {"file_path": "../specs/01-example.feature.md", "content": "# edited"}
+    });
+    assert_eq!(
+        decision(&response(&hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &edit_from_pkg
+        ))),
+        "ask"
+    );
+
+    #[cfg(unix)]
+    {
+        fs::remove_dir(pkg.join("specs/placeholder.feature.md")).expect("remove dir");
+        std::os::unix::fs::symlink("missing-target", pkg.join("specs/placeholder.feature.md"))
+            .expect("create dangling symlink");
+        assert_eq!(
+            decision(&response(&hook(
+                root,
+                "claude",
+                "PreToolUse",
+                &edit_from_pkg
+            ))),
+            "ask"
+        );
+    }
+
+    // Bash command containing an inert patch block plus trailing `rm` is still inspected.
+    let trailing_rm = json!({
+        "cwd": root,
+        "tool_name": "Bash",
+        "tool_input": {"command": "*** Begin Patch\n*** End Patch\nrm specs/01-example.feature.md"}
+    });
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &trailing_rm))),
+        "ask"
+    );
+
+    // Padded patch header whitespace is still caught.
+    let padded_header = json!({
+        "cwd": root,
+        "tool_name": "apply_patch",
+        "tool_input": {"patch": "*** Begin Patch\n  *** Delete File:  specs/01-example.feature.md \n*** End Patch\n"}
+    });
+    assert_eq!(
+        decision(&response(&hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &padded_header
+        ))),
+        "ask"
+    );
+}
+
+fn init_bdd_beta(root: &Path) {
+    succeeded(&run(
+        root,
+        &["init", "01-beta", "--bdd", "--lang", "rust", "--no-agents"],
+    ));
+}
+
+#[test]
+fn compile_keeps_entrypoints_whose_module_lives_in_another_source_dir() {
+    let project = tempfile::tempdir().expect("srcDir project");
+    let root = project.path();
+    init_bdd_beta(root);
+    fs::create_dir_all(root.join("formal/model/Specs")).expect("create model/Specs");
+    for name in ["Beta.lean", "BetaCheck.lean"] {
+        fs::rename(
+            root.join("formal/Specs").join(name),
+            root.join("formal/model/Specs").join(name),
+        )
+        .expect("move spec module");
+    }
+    fs::remove_file(root.join("specs/01-beta.feature.md")).expect("remove feature");
+    fs::remove_file(root.join("tests/01_beta_oracle.rs")).expect("remove harness");
+    let main = text(root, "formal/Main.lean");
+    let specs = text(root, "formal/Specs.lean");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert_eq!(text(root, "formal/Main.lean"), main);
+    assert_eq!(text(root, "formal/Specs.lean"), specs);
+    let check = run(root, &["compile", "--check"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(
+        error(&check).contains("imports Specs.Beta, whose source is outside formal/Specs"),
+        "{}",
+        error(&check)
+    );
+}
+
+#[test]
+fn compile_keeps_a_renumbered_alias_no_retired_harness_explains() {
+    let project = tempfile::tempdir().expect("alias project");
+    let root = project.path();
+    init_bdd_beta(root);
+    let main = text(root, "formal/Main.lean").replace("\"01-beta\" =>", "\"99-beta\" =>");
+    fs::write(root.join("formal/Main.lean"), &main).expect("write custom alias");
+    let out = run(root, &["compile", "--no-agents"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        error(&out).contains("already uses a route"),
+        "{}",
+        error(&out)
+    );
+    assert_eq!(text(root, "formal/Main.lean"), main);
+}
+
+#[test]
+fn entrypoint_renumber_classic_preservation_and_imports_hold() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write md");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("keep single format");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    // Coexisting dotted module import survives `compile` and passes `compile --check`.
+    fs::create_dir_all(root.join("formal/Specs/Sub")).expect("create nested dir");
+    fs::write(
+        root.join("formal/Specs/Sub/Thing.lean"),
+        "def x : Nat := 1\n",
+    )
+    .expect("write helper");
+    let specs_with_sub = format!(
+        "{}\nimport Specs.Sub.Thing\n",
+        text(root, "formal/Specs.lean").trim_end()
+    );
+    fs::write(root.join("formal/Specs.lean"), specs_with_sub).expect("update Specs.lean");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(text(root, "formal/Specs.lean").contains("import Specs.Sub.Thing"));
+    succeeded(&run(root, &["compile", "--check"]));
+
+    // Renumbering `01-example` -> `02-example` keeps module name and updates routes.
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("remove old slug");
+    fs::write(
+        root.join("specs/02-example.feature.md"),
+        SIMPLE_MARKDOWN.replace("01-example", "02-example"),
+    )
+    .expect("write renumbered slug");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(text(root, "formal/Main.lean").contains("\"02-example\""));
+    assert!(!text(root, "formal/Main.lean").contains("\"01-example\""));
+    succeeded(&run(root, &["compile", "--check"]));
+
+    // Classic project entrypoints, string literals, and import variants behave consistently.
+    let classic = tempfile::tempdir().expect("create classic project");
+    let croot = classic.path();
+    fs::create_dir_all(croot.join("specs")).expect("specs");
+    fs::create_dir_all(croot.join("formal/Specs")).expect("formal/Specs");
+    fs::write(
+        croot.join("formal/Specs/Host.lean"),
+        "namespace Specs.CustomNs\ndef evalWireJson (x : Nat) : Nat := x\nend Specs.CustomNs\npublic def Specs.DirectNs.evalWireJson (x : Nat) : Nat := x\n",
+    )
+    .expect("write Host.lean");
+    let classic_specs = "import Specs.Host\ndef note : String := \"\nimport Specs.Missing\n\"\n";
+    let classic_main = "import Specs.Host\ndef a := Specs.CustomNs.evalWireJson 1\ndef b := _root_.Specs.DirectNs.evalWireJson 2\n";
+    fs::write(croot.join("formal/Specs.lean"), classic_specs).expect("write classic Specs.lean");
+    fs::write(croot.join("formal/Main.lean"), classic_main).expect("write classic Main.lean");
+    succeeded(&run(croot, &["compile", "--no-agents"]));
+    assert_eq!(text(croot, "formal/Specs.lean"), classic_specs);
+    assert_eq!(text(croot, "formal/Main.lean"), classic_main);
+    succeeded(&run(croot, &["compile", "--check"]));
+
+    for bad_specs in [
+        "public import Specs.Missing\n",
+        "import\n  Specs.Missing\n",
+        "import Specs.«Missing»\n",
+    ] {
+        fs::write(croot.join("formal/Specs.lean"), bad_specs).expect("write bad Specs.lean");
+        assert_eq!(
+            run(croot, &["compile", "--check"]).status.code(),
+            Some(1),
+            "{bad_specs}"
+        );
+    }
+    fs::write(croot.join("formal/Specs.lean"), classic_specs).expect("restore Specs.lean");
+    fs::write(
+        croot.join("formal/Main.lean"),
+        "def x := Specs.«Missing».evalWireJson\n",
+    )
+    .expect("bad ref");
+    assert_eq!(run(croot, &["compile", "--check"]).status.code(), Some(1));
+}
+
+#[test]
+fn utf16_sibling_and_hunk_context_and_heredoc_hooks_hold() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write md");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("keep single format");
+    let mut utf16 = vec![0xFFu8, 0xFE];
+    for unit in SIMPLE.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(root.join("specs/02-bad.feature"), utf16).expect("write utf16 sibling");
+    let out = run(
+        root,
+        &["compile", "--no-agents", "specs/01-example.feature.md"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!root.join(EXAMPLE_LEAN).exists());
+    fs::remove_file(root.join("specs/02-bad.feature")).expect("remove invalid utf16");
+
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let context_end = json!({
+        "cwd": root,
+        "tool_name": "apply_patch",
+        "tool_input": {
+            "patch": "*** Begin Patch\n*** Update File: docs/note.md\n@@\n *** End Patch\n*** Delete File: formal/Specs/Example.lean\n*** End Patch\n"
+        }
+    });
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &context_end))),
+        "deny"
+    );
+
+    let multi_key = json!({
+        "cwd": root,
+        "tool_name": "apply_patch",
+        "tool_input": {
+            "command": "echo ok",
+            "patch": "*** Begin Patch\n*** Delete File: formal/Specs/Example.lean\n*** End Patch\n"
+        }
+    });
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &multi_key))),
+        "deny"
+    );
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &multi_key).status.code(),
+        Some(2)
+    );
+
+    let heredoc_doc = json!({
+        "cwd": root,
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: docs/note.md\n@@\n+echo x > formal/Main.lean\n*** End Patch\nEOF"
+        }
+    });
+    assert_eq!(
+        response(&hook(root, "claude", "PreToolUse", &heredoc_doc)),
+        json!({})
+    );
+
+    let heredoc_tail = json!({
+        "cwd": root,
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: docs/note.md\n@@\n+ok\n*** End Patch\nEOF\nrm specs/01-example.feature.md"
+        }
+    });
+    assert_eq!(
+        decision(&response(&hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &heredoc_tail
+        ))),
+        "ask"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_apply_patch_move_blank_line_and_heredoc_bounds_hold() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    fs::create_dir_all(root.join("docs/sub")).expect("create nested docs dir");
+    compiled_spec(root);
+    let ask_bash = |cmd: &str| {
+        let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
+        assert_eq!(
+            decision(&response(&hook(root, "claude", "PreToolUse", &payload))),
+            "ask",
+            "{cmd}"
+        );
+    };
+    ask_bash("apply_patch\n*** Begin Patch\nrm specs/01-example.feature\n*** End Patch");
+    ask_bash(
+        "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: docs/note.md\n@@\n+ok\n*** End Patch\nEOF\nrm specs/01-example.feature",
+    );
+    ask_bash(
+        "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: docs/note.md\n@@\n+ok\nrm specs/01-example.feature",
+    );
+    ask_bash(
+        "apply_patch $(sh <<'EOF'\n*** Begin Patch\nrm specs/01-example.feature\n*** End Patch\nEOF\n)",
+    );
+    ask_bash(
+        "cd docs/sub && apply_patch <<'EOF' && cd ..\n*** Begin Patch\n*** Update File: ../../specs/01-example.feature\n@@\n-a\n+b\n*** End Patch\nEOF",
+    );
+    let deny_bash = json!({
+        "cwd": root,
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "true || apply_patch\n*** Begin Patch\necho x > formal/Main.lean\n*** End Patch"
+        }
+    });
+    assert_eq!(
+        decision(&response(&hook(root, "claude", "PreToolUse", &deny_bash))),
+        "deny"
+    );
+
+    let move_end = json!({
+        "cwd": root,
+        "tool_name": "apply_patch",
+        "tool_input": "*** Begin Patch\n*** Update File: docs/a.md\n*** Move to: docs/b.md\n@@\n-old\n+new\n *** End Patch\n*** Update File: specs/01-example.feature\n@@\n-a\n+b\n*** End Patch"
+    });
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &move_end).status.code(),
+        Some(2)
+    );
+    let blank_end = json!({
+        "cwd": root,
+        "tool_name": "apply_patch",
+        "tool_input": "*** Begin Patch\n*** Update File: docs/a.md\n@@\n context\n\n *** End Patch\n*** Update File: formal/Main.lean\n@@\n-a\n+b\n*** End Patch"
+    });
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &blank_end).status.code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn quoted_imports_and_partial_cleanup_preserve_active_modules() {
+    let quota = "# Feature: Quota\n\n## Rule: Keep quota\n\n### Scenario: Positive quota\n\n- Given limit is 2\n- Then ok is true\n";
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write markdown");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("remove classic");
+    fs::write(root.join("specs/02-quota.feature.md"), quota).expect("write quota");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    fs::create_dir_all(root.join("formal/Specs/Sub")).expect("create sub dir");
+    fs::write(
+        root.join("formal/Specs/Sub/with-dash.lean"),
+        "namespace Specs.Sub.«with-dash»\ndef helper : Nat := 1\nend Specs.Sub.«with-dash»\n",
+    )
+    .expect("write dashed module");
+    for file in ["formal/Specs.lean", "formal/Main.lean"] {
+        let updated = text(root, file).replacen(
+            "import Specs.Example\n",
+            "import Specs.Sub.«with-dash»\nimport Specs.Example\n",
+            1,
+        );
+        fs::write(root.join(file), updated).expect("insert quoted import");
+    }
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["compile", "--check"]));
+    assert!(text(root, "formal/Specs.lean").contains("import Specs.Sub.«with-dash»"));
+    assert!(text(root, "formal/Main.lean").contains("import Specs.Sub.«with-dash»"));
+    for file in [EXAMPLE_LEAN, "formal/Specs/Quota.lean"] {
+        let proved = text(root, file).replace("  sorry", "  rfl");
+        fs::write(root.join(file), proved).expect("rfl");
+    }
+    if let Some(mut lake) = lake_command(&root.join("formal")) {
+        let out = lake
+            .args(["build", "--wfail"])
+            .output()
+            .expect("lake quoted");
+        succeeded(&out);
+    }
+    let tweaked_main = text(root, "formal/Main.lean")
+        .replace("import Lean.Data.Json\n", "import Lean.Data.Json -- note\n")
+        .replace("import Specs.Quota\n", "import all Specs.Quota\n");
+    fs::write(root.join("formal/Main.lean"), tweaked_main).expect("tweak imports");
+    for stale in [
+        "specs/02-quota.feature.md",
+        "formal/Specs/Quota.lean",
+        "formal/Specs/QuotaCheck.lean",
+        "tests/02_quota_oracle.rs",
+    ] {
+        let _ = fs::remove_file(root.join(stale));
+    }
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(!text(root, "formal/Main.lean").contains("Specs.Quota"));
+    succeeded(&run(root, &["compile", "--check"]));
+}
+
+#[test]
+fn last_bdd_cleanup_preserves_host_modules() {
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write markdown");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("remove classic");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    fs::create_dir_all(root.join("formal/Specs/Sub")).expect("create sub dir");
+    fs::write(
+        root.join("formal/Specs/Sub/with-dash.lean"),
+        "namespace Specs.Sub.«with-dash»\ndef helper : Nat := 1\nend Specs.Sub.«with-dash»\n",
+    )
+    .expect("write dashed module");
+    let specs_with_host = format!(
+        "{}import Specs.Sub.«with-dash»\nimport Specs.Host\nimport Specs.HostCheck\n",
+        text(root, "formal/Specs.lean")
+    );
+    let main_with_host = text(root, "formal/Main.lean").replacen(
+        "import Specs.OracleWire\n",
+        "import Specs.OracleWire\nimport Specs.Sub.«with-dash»\nimport Specs.Host\n",
+        1,
+    );
+    for (file, contents) in [
+        (
+            "formal/Specs/Host.lean",
+            "namespace Specs.Host\ntheorem ok : True := trivial\nend Specs.Host\n".to_owned(),
+        ),
+        (
+            "formal/Specs/HostCheck.lean",
+            "import Specs.Host\n#print axioms Specs.Host.ok\n".to_owned(),
+        ),
+        ("formal/Specs.lean", specs_with_host),
+        ("formal/Main.lean", main_with_host),
+    ] {
+        fs::write(root.join(file), contents).expect("write Host file");
+    }
+    fs::remove_dir_all(root.join("formal/Specs/Sub")).expect("remove Sub");
+    for stale in [
+        "specs/01-example.feature.md",
+        EXAMPLE_LEAN,
+        "formal/Specs/ExampleCheck.lean",
+        "tests/01_example_oracle.rs",
+    ] {
+        fs::remove_file(root.join(stale)).expect("remove last feature file");
+    }
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(!text(root, "formal/Main.lean").contains("with-dash"));
+    assert!(!text(root, "formal/Specs.lean").contains("with-dash"));
+    assert!(text(root, "formal/Main.lean").contains("import Specs.Host"));
+    assert!(text(root, "formal/Main.lean").contains("(_inputJson : Json)"));
+    succeeded(&run(root, &["compile", "--check"]));
+    if let Some(mut lean) = lean_environment(root) {
+        succeeded(
+            &lean
+                .args(["verify", "--proof-only"])
+                .output()
+                .expect("proof"),
+        );
+    }
+}
+
+#[test]
+fn local_wire_decls_unicode_oracle_wire_and_utf16_hold() {
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write markdown");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("remove classic");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    fs::write(
+        root.join("formal/Specs/Host.lean"),
+        "namespace Specs.Host\ndef hostVal : Nat := 1\nend Specs.Host\n",
+    )
+    .expect("write Host.lean");
+    fs::remove_file(root.join("formal/Specs/OracleWire.lean")).expect("delete OracleWire");
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(root.join("formal/Specs/OracleWire.lean").is_file());
+
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("delete feature");
+    fs::remove_file(root.join(EXAMPLE_LEAN)).expect("remove Example");
+    fs::remove_file(root.join("formal/Specs/ExampleCheck.lean")).expect("remove ExampleCheck");
+    fs::remove_file(root.join("tests/01_example_oracle.rs")).expect("remove Example test");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    let local_main = "\
+import Lean.Data.Json
+import Specs.OracleWire
+import Specs.Host
+open Lean (Json)
+namespace Specs.«Escaped»
+def evalWireJson (_ : Json) : String := \"{}\"
+end Specs.«Escaped»
+public def Specs.Local.evalWireJson (_ : Json) : String := \"{}\"
+@[inline] def Specs.Attr.evalWireJson (_ : Json) : String := \"{}\"
+def callLocal (j : Json) : String := Specs.Local.evalWireJson j
+def callAttr (j : Json) : String := Specs.Attr.evalWireJson j
+def callEscaped (j : Json) : String := Specs.«Escaped».evalWireJson j
+";
+    fs::write(root.join("formal/Main.lean"), local_main).expect("write local decls");
+    succeeded(&run(root, &["compile", "--check"]));
+    fs::write(
+        root.join("formal/Main.lean"),
+        format!("{local_main}import Specs.Míssing\n"),
+    )
+    .expect("write missing unicode import");
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    fs::write(
+        root.join("formal/Main.lean"),
+        format!("{local_main}def bad (j : Json) : String := _root_.Specs.Míssing.evalWireJson j\n"),
+    )
+    .expect("write missing unicode evalWireJson");
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("restore");
+    let utf16le: Vec<u8> = "# Feature: Other\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(root.join("specs/02-other.feature.md"), utf16le).expect("write bom-less utf16");
+    let failed = run(
+        root,
+        &["compile", "specs/01-example.feature.md", "--no-agents"],
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(error(&failed).contains("NUL byte"), "{}", error(&failed));
+}
+
+#[test]
+fn atomic_init_and_harness_migration_hold() {
+    let orphan_init = tempfile::tempdir().expect("orphan init dir");
+    fs::create_dir_all(orphan_init.path().join("formal/Specs")).expect("mkdir");
+    fs::write(
+        orphan_init.path().join("formal/Specs/OldCheck.lean"),
+        "import Specs.Old\n",
+    )
+    .expect("write orphan check");
+    let failed = run(
+        orphan_init.path(),
+        &["init", "example", "--bdd", "--lang", "rust", "--no-agents"],
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(error(&failed).contains("OldCheck.lean"));
+    for unexpected in ["specs", "Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+        assert!(
+            !orphan_init.path().join(unexpected).exists(),
+            "{unexpected}"
+        );
+    }
+
+    let orphan_from = tempfile::tempdir().expect("orphan from dir");
+    let from_root = orphan_from.path();
+    fs::create_dir_all(from_root.join("specs")).expect("mkdir specs");
+    fs::create_dir_all(from_root.join("formal/Specs")).expect("mkdir formal");
+    fs::create_dir_all(from_root.join("src")).expect("mkdir src");
+    fs::write(
+        from_root.join("specs/01-example.feature.md"),
+        SIMPLE_MARKDOWN,
+    )
+    .expect("spec");
+    fs::write(
+        from_root.join("formal/Specs/OldCheck.lean"),
+        "import Specs.Old\n",
+    )
+    .expect("check");
+    let failed_from = run(
+        from_root,
+        &[
+            "init",
+            "--from",
+            "specs/01-example.feature.md",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    );
+    assert_eq!(failed_from.status.code(), Some(1));
+    assert!(!from_root.join("tests").exists());
+    assert!(!from_root.join("formal/Main.lean").exists());
+
+    let project = tempfile::tempdir().expect("renumber dir");
+    let root = project.path();
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    set_parity_adapter(
+        root,
+        "tests/01_example_oracle.rs",
+        "//",
+        "// custom-adapter\nfn evaluate(input: &Json) -> Json { input.clone() }",
+    );
+    let updated_feature =
+        text(root, "specs/01-example.feature.md").replace("@slug(01-example)", "@slug(02-example)");
+    fs::write(root.join("specs/02-example.feature.md"), updated_feature).expect("write 02");
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("remove 01");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(!root.join("tests/01_example_oracle.rs").exists());
+    let migrated = text(root, "tests/02_example_oracle.rs");
+    assert!(migrated.contains("// custom-adapter"));
+    assert!(migrated.contains("const SLUG: &str = \"02-example\";"));
+    succeeded(&run(root, &["compile", "--check"]));
+}
+
+#[test]
+fn suite_scoping_skips_excluded_and_fails_when_empty_hold() {
+    let project = tempfile::tempdir().expect("suite scoping project");
+    let root = project.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    let quota_feature = "# Feature: Quota\n\n## Rule: Preserve the input\n\n### Scenario: Keep three\n\n- Given value is 3\n- Then result is 3\n";
+    fs::write(root.join("specs/02-quota.feature.md"), quota_feature).expect("write quota");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    for lean_file in [EXAMPLE_LEAN, "formal/Specs/Quota.lean"] {
+        let updated = text(root, lean_file)
+            .replace(
+                "  def evaluate (_input : SpecInput) : SpecOutput :=\n    { result := 3 : SpecOutput }",
+                "def evaluate (input : SpecInput) : SpecOutput := ⟨input.value⟩",
+            )
+            .replace("evaluate input = evaluate input := by\n  sorry", "(evaluate input).result = input.value := by\n  rfl");
+        fs::write(root.join(lean_file), updated).expect("prove model");
+    }
+    let adapter = "fn evaluate(input: &Json) -> Json {\n    let v = match input {\n        Json::Object(f) => match f.get(\"value\") { Some(Json::Nat(n)) => *n, _ => 0 },\n        _ => 0,\n    };\n    let mut fields = BTreeMap::new();\n    fields.insert(\"result\".into(), Json::Nat(v));\n    Json::Object(fields)\n}";
+    set_parity_adapter(root, "tests/01_example_oracle.rs", "//", adapter);
+    assert!(text(root, "tests/02_quota_oracle.rs").contains("SCENARIOS[SCENARIOS.len() - 1]"));
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[suites.ex]\nspec = \"01-example\"\ncommand = [\"cargo\", \"test\", \"--locked\", \"--test\", \"01_example_oracle\"]\n\n[suites.qu]\nspec = \"02-quota\"\ncommand = [\"cargo\", \"test\", \"--locked\", \"--test\", \"02_quota_oracle\"]\n",
+    )
+    .expect("write scoped suites config");
+
+    let verify_json = |args: &[&str], code: i32| -> Value {
+        let mut lean = lean_environment(root).expect("recreate lean command");
+        let out = lean
+            .args(args)
+            .args(["--require-suites", "--format", "json"])
+            .output()
+            .expect("verify");
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        serde_json::from_slice(&out.stdout).expect("parse verify json")
+    };
+    for args in [
+        &["verify", "--spec", "Example"][..],
+        &["verify", "--suite", "ex"][..],
+    ] {
+        let report = verify_json(args, 0);
+        assert_eq!(report["passed"], true, "{report}");
+        assert_eq!(
+            report["suites"].as_array().map(Vec::len),
+            Some(1),
+            "{report}"
+        );
+    }
+    let mismatch = verify_json(&["verify", "--spec", "Example", "--suite", "qu"], 1);
+    assert!(
+        mismatch["failureExcerpt"]
+            .as_str()
+            .unwrap()
+            .contains("excluded by --spec")
+    );
+
+    fs::write(
+        root.join("formal/Specs/Classic.lean"),
+        "namespace Specs.Classic\ntheorem ok : True := trivial\nend Specs.Classic\n",
+    )
+    .expect("write Classic.lean");
+    fs::write(
+        root.join("formal/Specs/ClassicCheck.lean"),
+        "import Specs.Classic\n#print axioms Specs.Classic.ok\n",
+    )
+    .expect("write ClassicCheck.lean");
+    let specs_with_classic = format!(
+        "{}import Specs.Classic\nimport Specs.ClassicCheck\n",
+        text(root, "formal/Specs.lean")
+    );
+    fs::write(root.join("formal/Specs.lean"), specs_with_classic).expect("import Classic");
+    let empty_report = verify_json(&["verify", "--spec", "Classic"], 1);
+    assert_eq!(empty_report["oracleParity"], "failed", "{empty_report}");
+    assert!(
+        empty_report["failureExcerpt"]
+            .as_str()
+            .unwrap()
+            .contains("no differential test suites were selected")
+    );
+}
+
+#[test]
+fn wave8_shell_patch_variants_and_heredoc_cwd_hold() {
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write md");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("remove classic");
+    succeeded(&run(root, &["compile"]));
+    let patch_body = "*** Begin Patch\n*** Update File: formal/Specs/Example.lean\n@@\n-  value : Nat\n+  value : Bool\n*** End Patch";
+    let variants = [
+        format!("cat <<'EOF' | apply_patch\n{patch_body}\nEOF"),
+        format!("apply_patch \"$(cat <<'EOF'\n{patch_body}\nEOF\n)\""),
+        format!("apply_patch 2>/dev/null <<'EOF'\n{patch_body}\nEOF"),
+        format!("X=$HOME apply_patch <<'EOF'\n{patch_body}\nEOF"),
+        format!("echo 'a\nb'; apply_patch <<'EOF'\n{patch_body}\nEOF"),
+        format!("apply_patch \\\n<<'EOF'\n{patch_body}\nEOF"),
+        format!("echo $((1<<2))\napply_patch <<'EOF'\n{patch_body}\nEOF"),
+        format!("cat <<'КОНЕЦ'\nhello\nКОНЕЦ\napply_patch <<'EOF'\n{patch_body}\nEOF"),
+        format!("applypatch <<'EOF'\n{patch_body}\nEOF"),
+        format!("echo '{patch_body}' | apply_patch"),
+    ];
+    for cmd in &variants {
+        let out = hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &json!({"cwd": root, "tool_input": {"command": cmd}}),
+        );
+        assert_eq!(decision(&response(&out)), "deny", "{cmd}");
+    }
+    let feat_body = "*** Begin Patch\n*** Update File: specs/01-example.feature.md\n@@\n- Then result is 0\n+ Then result is 1\n*** End Patch";
+    let feat_cmd = format!("cat <<'EOF' | apply_patch\n{feat_body}\nEOF");
+    let feat_out = hook(
+        root,
+        "claude",
+        "PreToolUse",
+        &json!({"cwd": root, "tool_input": {"command": feat_cmd}}),
+    );
+    assert_eq!(decision(&response(&feat_out)), "ask");
+    let cd_in_heredoc = "cat > docs/run.sh <<'X'\ncd docs/sub\nX\nrm specs/01-example.feature.md";
+    let cd_out = hook(
+        root,
+        "claude",
+        "PreToolUse",
+        &json!({"cwd": root, "tool_input": {"command": cd_in_heredoc}}),
+    );
+    assert_eq!(decision(&response(&cd_out)), "ask");
+}
+
+#[test]
+fn wave8_blank_hunks_and_wrapper_only_hooks_hold() {
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write md");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("remove classic");
+    succeeded(&run(root, &["compile"]));
+    let updated_lean = text(root, EXAMPLE_LEAN).replace(
+        "  def evaluate",
+        "  -- model gap\n\n  -- after gap\n  def evaluate",
+    );
+    fs::write(root.join(EXAMPLE_LEAN), updated_lean).expect("add blank model gap");
+    let model_patch = "*** Begin Patch\n*** Update File: formal/Specs/Example.lean\n@@\n   -- model gap\n\n-  -- after gap\n+  -- edited gap\n*** End Patch\n";
+    let model_out = hook(
+        root,
+        "codex",
+        "PreToolUse",
+        &json!({"cwd": root, "tool_name": "apply_patch", "tool_input": model_patch}),
+    );
+    assert_eq!(response(&model_out), json!({}));
+    let gen_patch = "*** Begin Patch\n*** Update File: formal/Specs/Example.lean\n@@\n-  value : Nat\n+  value : Bool\n   deriving Repr, DecidableEq, FromJson, ToJson\n -- END GENERATED TYPES\n\n   -- model gap\n*** End Patch\n";
+    let gen_out = hook(
+        root,
+        "claude",
+        "PreToolUse",
+        &json!({"cwd": root, "tool_name": "apply_patch", "tool_input": gen_patch}),
+    );
+    assert_eq!(decision(&response(&gen_out)), "deny");
+
+    let wrapper_only = tempfile::tempdir().expect("wrapper only repo");
+    let wroot = wrapper_only.path();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(wroot)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    succeeded(&run(wroot, &["agents"]));
+    assert!(
+        hook(wroot, "claude", "SessionStart", &json!({"cwd": wroot}))
+            .status
+            .success()
+    );
+    fs::write(wroot.join("README.md"), "dirty\n").expect("dirty");
+    let claude_stop = hook(wroot, "claude", "Stop", &json!({"cwd": wroot}));
+    assert_eq!(response(&claude_stop), json!({}));
+    let agy_stop = hook(wroot, "antigravity", "Stop", &json!({"cwd": wroot}));
+    assert_eq!(response(&agy_stop), json!({"decision": "stop"}));
+    assert!(
+        hook(wroot, "codex", "Stop", &json!({"cwd": wroot}))
+            .status
+            .success()
+    );
+    assert!(!wroot.join("formal").exists());
+    let nested_hook = hook(
+        wroot,
+        "claude",
+        "PreToolUse",
+        &json!({"cwd": wroot, "tool_input": {"file_path": "app/.agents/hooks/bluffproof-hook.sh", "content": "x"}}),
+    );
+    assert_eq!(decision(&response(&nested_hook)), "deny");
+}
+
+#[test]
+fn wave8_multiline_and_quoted_imports_and_commented_arms_hold() {
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write md");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("remove classic");
+    fs::write(
+        root.join("specs/02-quota.feature.md"),
+        SIMPLE_MARKDOWN.replace("01-example", "02-quota"),
+    )
+    .expect("write second");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    fs::create_dir_all(root.join("formal/Specs/Sub")).expect("mkdir Sub");
+    fs::write(root.join("formal/Specs/Host.lean"), "import Lean.Data.Json\nimport Specs.OracleWire\nnamespace Specs.Host\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\ntheorem ok : True := trivial\nend Specs.Host\n").expect("Host");
+    fs::write(
+        root.join("formal/Specs/Host.Helper.lean"),
+        "namespace Specs.«Host.Helper»\ndef helper : Nat := 1\nend Specs.«Host.Helper»\n",
+    )
+    .expect("Host.Helper");
+    fs::write(
+        root.join("formal/Specs/Sub/with.dot.lean"),
+        "namespace Specs.Sub.«with.dot»\ndef dotted : Nat := 1\nend Specs.Sub.«with.dot»\n",
+    )
+    .expect("with.dot");
+
+    let specs_valid = text(root, "formal/Specs.lean").replacen(
+        "import Specs.Example",
+        "import\n  Specs.Host\nimport Specs.«Host.Helper»\nimport Specs.Sub.«with.dot»\nimport Specs.Example",
+        1,
+    );
+    let main_valid = text(root, "formal/Main.lean")
+        .replacen(
+            "import Specs.Example",
+            "import\n  Specs.Host\nimport Specs.«Host.Helper»\nimport Specs.Sub.«with.dot»\nimport Specs.Example",
+            1,
+        )
+        .replacen(
+            "=> Specs.Quota.evalWireJson inputJson",
+            "=>\n    -- arm note\n    Specs.Quota.evalWireJson inputJson\n  | \"host\" => Specs.Host.evalWireJson Json.null",
+            1,
+        );
+    fs::write(root.join("formal/Specs.lean"), &specs_valid).expect("write valid Specs");
+    fs::write(root.join("formal/Main.lean"), &main_valid).expect("write valid Main");
+    succeeded(&run(root, &["compile", "--check"]));
+
+    fs::write(
+        root.join("formal/Specs.lean"),
+        specs_valid.replacen("import Specs.Quota\n", "public\nimport Specs.Quota\n", 1),
+    )
+    .expect("write invalid public Specs");
+    fs::write(
+        root.join("formal/Main.lean"),
+        main_valid.replacen("import Specs.Quota\n", "public\nimport Specs.Quota\n", 1),
+    )
+    .expect("write invalid public Main");
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+
+    for stale in [
+        "specs/02-quota.feature.md",
+        "formal/Specs/Quota.lean",
+        "formal/Specs/QuotaCheck.lean",
+        "tests/02_quota_oracle.rs",
+    ] {
+        fs::remove_file(root.join(stale)).expect("remove quota");
+    }
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let pruned_specs = text(root, "formal/Specs.lean");
+    assert!(!pruned_specs.contains("Quota") && !pruned_specs.contains("public\nimport"));
+    for kept in [
+        "import Specs.Host",
+        "import Specs.«Host.Helper»",
+        "import Specs.Sub.«with.dot»",
+    ] {
+        assert!(pruned_specs.contains(kept), "{pruned_specs}");
+        assert!(text(root, "formal/Main.lean").contains(kept));
+    }
+    assert!(!text(root, "formal/Main.lean").contains("Quota"));
+    removing_the_last_feature_restores_the_wire_and_builds(root);
+}
+
+fn removing_the_last_feature_restores_the_wire_and_builds(root: &Path) {
+    for last in [
+        "specs/01-example.feature.md",
+        EXAMPLE_LEAN,
+        "formal/Specs/ExampleCheck.lean",
+        "tests/01_example_oracle.rs",
+    ] {
+        fs::remove_file(root.join(last)).expect("remove last");
+    }
+    fs::remove_file(root.join("formal/Specs/OracleWire.lean")).expect("remove OracleWire");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(root.join("formal/Specs/OracleWire.lean").is_file());
+    assert!(text(root, "formal/Main.lean").contains("(_inputJson : Json)"));
+    succeeded(&run(root, &["compile", "--check"]));
+    if let Some(mut lake) = lake_command(&root.join("formal")) {
+        succeeded(
+            &lake
+                .args(["build", "--wfail"])
+                .output()
+                .expect("lake build"),
+        );
+    }
+}
+
+#[test]
+fn wave8_eval_wire_decl_and_kernel_escaped_idents_hold() {
+    let project = tempfile::tempdir().expect("evalWire project");
+    let root = project.path();
+    fs::create_dir_all(root.join("specs")).expect("specs");
+    fs::create_dir_all(root.join("formal/Specs")).expect("formal/Specs");
+    fs::write(
+        root.join("formal/Specs/Host.lean"),
+        "namespace Specs.Host\nend Specs.Host\n",
+    )
+    .expect("empty ns");
+    fs::write(
+        root.join("formal/Main.lean"),
+        "import Specs.Host\ndef f := _root_.Specs.Host.evalWireJson\n",
+    )
+    .expect("bad ref");
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    fs::write(root.join("formal/Main.lean"), "import Lean.Data.Json\nopen Lean (Json)\n@[inline]\npublic\ndef Specs.Attr.evalWireJson (_ : Json) : String := \"{}\"\ndef g := Specs.Attr.evalWireJson\n").expect("attr decl");
+    succeeded(&run(root, &["compile", "--check"]));
+
+    let kernel = tempfile::tempdir().expect("kernel quoted project");
+    let kroot = kernel.path();
+    if lean_environment(kroot).is_none() {
+        return;
+    }
+    succeeded(&run(
+        kroot,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    fs::create_dir_all(kroot.join("formal/Specs/Sub")).expect("mkdir Sub");
+    fs::write(kroot.join("formal/Specs/Sub/with-dash.lean"), "namespace Specs.Sub.«with-dash»\ntheorem ok : True := trivial\nend Specs.Sub.«with-dash»\n").expect("with-dash");
+    fs::write(
+        kroot.join("formal/Specs/Sub/with-dashCheck.lean"),
+        "import Specs.Sub.«with-dash»\n#print axioms Specs.Sub.«with-dash».ok\n",
+    )
+    .expect("with-dashCheck");
+    let proved = text(kroot, EXAMPLE_LEAN)
+        .replace(
+            "  def evaluate (_input : SpecInput) : SpecOutput :=\n    { result := 3 : SpecOutput }",
+            "def evaluate (input : SpecInput) : SpecOutput := ⟨input.value⟩",
+        )
+        .replace(
+            "evaluate input = evaluate input := by\n  sorry",
+            "(evaluate input).result = input.value := by\n  rfl",
+        );
+    fs::write(kroot.join(EXAMPLE_LEAN), proved).expect("prove");
+    let kspecs = text(kroot, "formal/Specs.lean").replacen(
+        "import Specs.Example",
+        "import Specs.Sub.«with-dash»\nimport Specs.Sub.«with-dashCheck»\nimport Specs.Example",
+        1,
+    );
+    fs::write(kroot.join("formal/Specs.lean"), kspecs).expect("write Specs");
+    let mut lean = lean_environment(kroot).expect("lean env");
+    succeeded(
+        &lean
+            .args(["verify", "--proof-only"])
+            .output()
+            .expect("verify proof"),
+    );
+}
+
+#[test]
+fn wave8_suite_typo_and_cross_route_isolation_hold() {
+    let project = tempfile::tempdir().expect("suite typo project");
+    let root = project.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(
+        root,
+        &["init", "01-alpha", "--bdd", "--lang", "rust", "--no-agents"],
+    ));
+    let proved = text(root, "formal/Specs/Alpha.lean")
+        .replace(
+            "  def evaluate (_input : SpecInput) : SpecOutput :=\n    { result := 3 : SpecOutput }",
+            "def evaluate (input : SpecInput) : SpecOutput := ⟨input.value⟩",
+        )
+        .replace(
+            "evaluate input = evaluate input := by\n  sorry",
+            "(evaluate input).result = input.value := by\n  rfl",
+        );
+    fs::write(root.join("formal/Specs/Alpha.lean"), proved).expect("prove");
+    let adapter = "fn evaluate(input: &Json) -> Json {\n    let v = match input {\n        Json::Object(f) => match f.get(\"value\") { Some(Json::Nat(n)) => *n, _ => 0 },\n        _ => 0,\n    };\n    let mut fields = BTreeMap::new();\n    fields.insert(\"result\".into(), Json::Nat(v));\n    Json::Object(fields)\n}";
+    set_parity_adapter(root, "tests/01_alpha_oracle.rs", "//", adapter);
+    fs::write(
+        root.join("formal/Specs/Classic.lean"),
+        "namespace Specs.Classic\ntheorem ok : True := trivial\nend Specs.Classic\n",
+    )
+    .expect("Classic");
+    fs::write(
+        root.join("formal/Specs/ClassicCheck.lean"),
+        "import Specs.Classic\n#print axioms Specs.Classic.ok\n",
+    )
+    .expect("ClassicCheck");
+    let specs_mix = format!(
+        "{}import Specs.Classic\nimport Specs.ClassicCheck\n",
+        text(root, "formal/Specs.lean")
+    );
+    fs::write(root.join("formal/Specs.lean"), specs_mix).expect("Specs");
+
+    let run_v = |toml: &str, suite: &str| -> (i32, Value) {
+        fs::write(root.join(".bluffproof.toml"), toml).expect("toml");
+        let mut lean = lean_environment(root).expect("lean");
+        let out = lean
+            .args([
+                "verify",
+                "--spec",
+                "Classic",
+                "--suite",
+                suite,
+                "--require-suites",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("verify");
+        (
+            out.status.code().expect("code"),
+            serde_json::from_slice(&out.stdout).expect("json"),
+        )
+    };
+    let (c1, r1) = run_v(
+        "[suites.typo]\nspec = \"01-alhpa\"\ncommand = [\"cargo\", \"test\", \"--locked\", \"--test\", \"01_alpha_oracle\"]\n",
+        "typo",
+    );
+    assert_eq!(c1, 1, "{r1}");
+    assert!(
+        r1["failureExcerpt"]
+            .as_str()
+            .unwrap()
+            .contains("unknown spec \"01-alhpa\"")
+    );
+    let (c2, r2) = run_v(
+        "[suites.classic]\nspec = \"classic\"\ncommand = [\"cargo\", \"test\", \"--locked\", \"--test\", \"01_alpha_oracle\"]\n",
+        "classic",
+    );
+    assert_eq!(c2, 1, "{r2}");
+    assert!(
+        r2["failureExcerpt"]
+            .as_str()
+            .unwrap()
+            .contains("\"classic\"")
+    );
+}
+
+#[test]
+fn wave8_atomic_init_rollback_and_existing_lib_hold() {
+    let bdd_dir = tempfile::tempdir().expect("bdd rollback");
+    let broot = bdd_dir.path();
+    fs::write(broot.join("src"), "blocker").expect("file src");
+    assert_eq!(
+        run(
+            broot,
+            &[
+                "init",
+                "01-example",
+                "--bdd",
+                "--lang",
+                "rust",
+                "--no-agents"
+            ]
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    for left in ["specs", "Cargo.toml", "Cargo.lock"] {
+        assert!(!broot.join(left).exists(), "{left}");
+    }
+    fs::remove_file(broot.join("src")).expect("rm src file");
+    succeeded(&run(
+        broot,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+
+    let from_dir = tempfile::tempdir().expect("from rollback");
+    let froot = from_dir.path();
+    fs::create_dir(froot.join("specs")).expect("specs");
+    fs::write(froot.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("spec");
+    fs::write(froot.join("src"), "blocker").expect("file src");
+    assert_eq!(
+        run(
+            froot,
+            &[
+                "init",
+                "--from",
+                "specs/01-example.feature.md",
+                "--lang",
+                "rust",
+                "--no-agents"
+            ]
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    for left in ["Cargo.toml", "Cargo.lock"] {
+        assert!(!froot.join(left).exists(), "{left}");
+    }
+    fs::remove_file(froot.join("src")).expect("rm src file");
+    fs::create_dir(froot.join("src")).expect("mkdir src");
+    fs::write(froot.join("src/lib.rs"), "// existing lib\n").expect("custom lib");
+    succeeded(&run(
+        froot,
+        &[
+            "init",
+            "--from",
+            "specs/01-example.feature.md",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    assert_eq!(text(froot, "src/lib.rs"), "// existing lib\n");
+}
+
+#[test]
+fn wave8_symlink_and_same_path_migration_hold() {
+    #[cfg(unix)]
+    {
+        let sym_dir = tempfile::tempdir().expect("symlink tests dir");
+        let sroot = sym_dir.path();
+        succeeded(&run(
+            sroot,
+            &[
+                "init",
+                "01-example",
+                "--bdd",
+                "--lang",
+                "rust",
+                "--no-agents",
+            ],
+        ));
+        fs::rename(sroot.join("tests"), sroot.join("real_tests")).expect("mv tests");
+        std::os::unix::fs::symlink(sroot.join("real_tests"), sroot.join("tests"))
+            .expect("ln tests");
+        set_parity_adapter(
+            sroot,
+            "tests/01_example_oracle.rs",
+            "//",
+            "// sym-adapter\nfn evaluate(input: &Json) -> Json { input.clone() }",
+        );
+        fs::write(
+            sroot.join("specs/02-example.feature.md"),
+            text(sroot, "specs/01-example.feature.md")
+                .replace("@slug(01-example)", "@slug(02-example)"),
+        )
+        .expect("02");
+        fs::remove_file(sroot.join("specs/01-example.feature.md")).expect("rm 01");
+        succeeded(&run(sroot, &["compile", "--no-agents"]));
+        assert!(text(sroot, "tests/02_example_oracle.rs").contains("// sym-adapter"));
+    }
+
+    let same_dir = tempfile::tempdir().expect("same path dir");
+    let mroot = same_dir.path();
+    succeeded(&run(
+        mroot,
+        &[
+            "init",
+            "01-item-name",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    set_parity_adapter(
+        mroot,
+        "tests/01_item_name_oracle.rs",
+        "//",
+        "// same-path\nfn evaluate(input: &Json) -> Json { input.clone() }",
+    );
+    let reslug = text(mroot, "specs/01-item-name.feature.md")
+        .replace("@slug(01-item-name)", "@slug(01-item_name)");
+    fs::write(mroot.join("specs/01-item_name.feature.md"), reslug).expect("item_name");
+    fs::remove_file(mroot.join("specs/01-item-name.feature.md")).expect("rm old");
+    succeeded(&run(mroot, &["compile", "--no-agents"]));
+    let kept = text(mroot, "tests/01_item_name_oracle.rs");
+    assert!(kept.contains("// same-path") && kept.contains("const SLUG: &str = \"01-item_name\";"));
+    succeeded(&run(mroot, &["compile", "--check"]));
+}
+
+#[test]
+fn wave8_dual_lang_and_latin1_harness_hold() {
+    let dual_dir = tempfile::tempdir().expect("dual lang dir");
+    let droot = dual_dir.path();
+    succeeded(&run(
+        droot,
+        &[
+            "init",
+            "01-item-name",
+            "--bdd",
+            "--lang",
+            "python",
+            "--no-agents",
+        ],
+    ));
+    succeeded(&run(droot, &["compile", "--lang", "rust", "--no-agents"]));
+    set_parity_adapter(
+        droot,
+        "tests/test_01_item_name_oracle.py",
+        "#",
+        "# py-dual\ndef evaluate(x): return x",
+    );
+    set_parity_adapter(
+        droot,
+        "tests/01_item_name_oracle.rs",
+        "//",
+        "// rs-dual\nfn evaluate(i: &Json) -> Json { i.clone() }",
+    );
+    fs::write(
+        droot.join("specs/02-item-name.feature.md"),
+        text(droot, "specs/01-item-name.feature.md")
+            .replace("@slug(01-item-name)", "@slug(02-item-name)"),
+    )
+    .expect("02");
+    fs::remove_file(droot.join("specs/01-item-name.feature.md")).expect("rm 01");
+    fs::write(
+        droot.join("tests/test_metrics_oracle.py"),
+        b"# -*- coding: latin-1 -*-\nLABEL = '\xe9'\n",
+    )
+    .expect("latin1");
+    succeeded(&run(droot, &["compile", "--lang", "rust", "--no-agents"]));
+    assert!(text(droot, "tests/02_item_name_oracle.rs").contains("// rs-dual"));
+    assert!(text(droot, "tests/test_02_item_name_oracle.py").contains("# py-dual"));
+    succeeded(&run(droot, &["compile", "--lang", "rust", "--check"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn wave9_hook_patch_tail_cd_outside_paths_and_wrapper_ancestors_hold() {
+    let project = setup(SIMPLE_MARKDOWN);
+    let root = project.path();
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write md");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("remove classic");
+    succeeded(&run(root, &["compile"]));
+
+    let patch_ok = "*** Begin Patch\n*** Update File: notes.md\n@@\n-a\n+b\n*** End Patch";
+    let deny_tail =
+        format!("apply_patch <<'EOF'\n{patch_ok}\nEOF\n && cd formal/Specs && rm OracleWire.lean");
+    let pre_tail = hook(
+        root,
+        "claude",
+        "PreToolUse",
+        &json!({"cwd": root, "tool_input": {"command": deny_tail}}),
+    );
+    assert_eq!(decision(&response(&pre_tail)), "deny");
+
+    let post_tail = format!(
+        "apply_patch <<'EOF'\n{patch_ok}\nEOF\n && cd formal/Specs && touch OracleWire.lean"
+    );
+    let post_out = response(&hook(
+        root,
+        "claude",
+        "PostToolUse",
+        &json!({"cwd": root, "tool_input": {"command": post_tail}}),
+    ));
+    assert!(
+        post_out.to_string().contains("verify --proof-only"),
+        "{post_out}"
+    );
+
+    for outside in [
+        "rm ~/.claude/settings.json",
+        "rm $HOME/.claude/settings.json",
+        "rm ${TMPDIR:-/tmp}/.claude/settings.json",
+    ] {
+        let out = hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &json!({"cwd": root, "tool_input": {"command": outside}}),
+        );
+        assert_eq!(response(&out), json!({}), "{outside}");
+    }
+    for denied in [
+        "rm $PWD/.claude/settings.json",
+        "echo $[1<<2] && cd formal/Specs && rm OracleWire.lean",
+    ] {
+        let out = hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &json!({"cwd": root, "tool_input": {"command": denied}}),
+        );
+        assert_eq!(decision(&response(&out)), "deny", "{denied}");
+    }
+    for ask_cmd in [
+        "# don't touch\nrm specs/01-example.feature.md",
+        "echo ok\npython3 - <<'EOF'\nopen(\"specs/01-example.feature.md\", \"w\").write(\"x\")\nEOF",
+    ] {
+        let out = hook(
+            root,
+            "claude",
+            "PreToolUse",
+            &json!({"cwd": root, "tool_input": {"command": ask_cmd}}),
+        );
+        assert_eq!(decision(&response(&out)), "ask", "{ask_cmd}");
+    }
+
+    let wrapper_only = tempfile::tempdir().expect("wrapper ancestor dir");
+    let wroot = wrapper_only.path();
+    fs::create_dir_all(wroot.join(".agents/hooks")).expect("mkdir hooks");
+    executable(
+        &wroot.join(".agents/hooks/bluffproof-hook.sh"),
+        "#!/bin/sh\n",
+    );
+    fs::create_dir(wroot.join("sub")).expect("mkdir sub");
+    let sub_out = hook(
+        &wroot.join("sub"),
+        "claude",
+        "PreToolUse",
+        &json!({"cwd": wroot.join("sub"), "tool_input": {"command": "rm ../.agents/hooks/bluffproof-hook.sh"}}),
+    );
+    assert_eq!(decision(&response(&sub_out)), "deny");
+}
+
+#[cfg(unix)]
+#[test]
+fn wave9_ro_rollback_preserves_custom_harness() {
+    use std::os::unix::fs::PermissionsExt;
+    let ro_dir = tempfile::tempdir().expect("ro rollback dir");
+    let rroot = ro_dir.path();
+    succeeded(&run(
+        rroot,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    set_parity_adapter(
+        rroot,
+        "tests/01_example_oracle.rs",
+        "//",
+        "// keep-custom\nfn evaluate(i: &Json) -> Json { i.clone() }",
+    );
+    fs::write(
+        rroot.join("specs/02-example.feature.md"),
+        text(rroot, "specs/01-example.feature.md")
+            .replace("@slug(01-example)", "@slug(02-example)"),
+    )
+    .expect("02");
+    fs::remove_file(rroot.join("specs/01-example.feature.md")).expect("rm 01");
+    fs::write(rroot.join("CLAUDE.md"), "# Locked\n").expect("claude");
+    let ro = fs::Permissions::from_mode(0o444);
+    fs::set_permissions(rroot.join("CLAUDE.md"), ro).expect("chmod claude");
+    let ro_blocked = fs::OpenOptions::new()
+        .write(true)
+        .open(rroot.join("CLAUDE.md"))
+        .is_err();
+    if ro_blocked {
+        let out = run(
+            rroot,
+            &[
+                "init",
+                "--from",
+                "specs/02-example.feature.md",
+                "--lang",
+                "rust",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(rroot, "tests/01_example_oracle.rs").contains("// keep-custom"));
+        assert!(!rroot.join("tests/02_example_oracle.rs").exists());
+        assert!(!rroot.join("AGENTS.md").exists());
+    }
+    fs::set_permissions(rroot.join("CLAUDE.md"), fs::Permissions::from_mode(0o644))
+        .expect("unlock");
+}
+
+#[cfg(unix)]
+#[test]
+fn wave9_compile_ro_rollback_and_multilang_latin1_hold() {
+    use std::os::unix::fs::PermissionsExt;
+    let c_ro = tempfile::tempdir().expect("compile ro dir");
+    let croot = c_ro.path();
+    succeeded(&run(
+        croot,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    let edit_4 = text(croot, "specs/01-example.feature.md").replace('3', "4");
+    fs::write(croot.join("specs/01-example.feature.md"), edit_4).expect("edit");
+    fs::write(croot.join("formal/Specs.lean"), "-- trigger\n").expect("stale Specs");
+    let ro = fs::Permissions::from_mode(0o444);
+    fs::set_permissions(croot.join("formal/Specs.lean"), ro).expect("chmod Specs");
+    if fs::OpenOptions::new()
+        .write(true)
+        .open(croot.join("formal/Specs.lean"))
+        .is_err()
+    {
+        assert_eq!(
+            run(croot, &["compile", "--no-agents"]).status.code(),
+            Some(1)
+        );
+        assert!(text(croot, EXAMPLE_LEAN).contains("value := 3"));
+    }
+    fs::set_permissions(
+        croot.join("formal/Specs.lean"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .expect("unlock Specs");
+    succeeded(&run(croot, &["compile", "--no-agents"]));
+
+    let revert_3 = text(croot, "specs/01-example.feature.md").replace('4', "3");
+    fs::write(croot.join("specs/01-example.feature.md"), revert_3).expect("revert");
+    succeeded(&run(croot, &["compile", "--lang", "ts", "--no-agents"]));
+    assert!(croot.join("tests/01_example.oracle.test.ts").is_file());
+    let edit_5 = text(croot, "specs/01-example.feature.md").replace('3', "5");
+    fs::write(croot.join("specs/01-example.feature.md"), edit_5).expect("update");
+    succeeded(&run(croot, &["compile", "--no-agents"]));
+    assert!(text(croot, "tests/01_example.oracle.test.ts").contains('5'));
+    succeeded(&run(croot, &["compile", "--check"]));
+    fs::write(
+        croot.join("tests/legacy_test.py"),
+        b"# -*- coding: latin-1 -*-\nM = '\xe9 \"BEGIN GENERATED PARITY HARNESS\"'\n",
+    )
+    .expect("latin1");
+    succeeded(&run(croot, &["compile", "--no-agents"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn wave9_classic_route_stem_isolation_holds() {
+    let dir = tempfile::tempdir().expect("classic route dir");
+    let r = dir.path();
+    if lean_environment(r).is_none() {
+        return;
+    }
+    succeeded(&run(
+        r,
+        &[
+            "init",
+            "01-alpha",
+            "--bdd",
+            "--lang",
+            "python",
+            "--no-agents",
+        ],
+    ));
+    fs::remove_file(r.join("specs/01-alpha.feature.md")).expect("rm feat");
+    fs::remove_file(r.join("tests/test_01_alpha_oracle.py")).expect("rm py");
+    for (name, ns) in [("Alpha", "Specs.Alpha"), ("Beta", "Specs.Beta")] {
+        let mod_src = format!(
+            "import Lean.Data.Json\nnamespace {ns}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\ntheorem ok : True := trivial\nend {ns}\n"
+        );
+        fs::write(r.join(format!("formal/Specs/{name}.lean")), mod_src).expect(name);
+        fs::write(
+            r.join(format!("formal/Specs/{name}Check.lean")),
+            format!("import {ns}\n#print axioms {ns}.ok\n"),
+        )
+        .expect("check");
+    }
+    fs::write(
+        r.join("formal/Specs.lean"),
+        "import Specs.Alpha\nimport Specs.AlphaCheck\nimport Specs.Beta\nimport Specs.BetaCheck\n",
+    )
+    .expect("Specs");
+    let main = "import Lean.Data.Json\nimport Specs.Alpha\nimport Specs.Beta\nopen Lean\nprivate def dispatchSpec (slug : String) (inputJson : Json) : Except String Json :=\n  match slug with\n  | \"01-alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n  | other => Except.error s!\"unknown '{other}'\"\ndef main : IO Unit := do\n  let _ := dispatchSpec \"alpha\" Json.null\n  pure ()\n";
+    fs::write(r.join("formal/Main.lean"), main).expect("Main");
+    let probe = r.join("probe.py");
+    fs::write(&probe, "import json, os, subprocess\np = subprocess.Popen([os.environ['BLUFFPROOF_ORACLE_BIN']], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\nout, _ = p.communicate(''.join(json.dumps({'spec':'alpha','input':{'value':0}})+'\\n' for _ in range(10)))\nassert p.returncode == 0\n").expect("probe");
+    let oracle = r.join("oracle.py");
+    executable(&oracle, FIXTURE_ORACLE);
+    fs::write(
+        r.join(".bluffproof.toml"),
+        "[suites.sample]\nspec = \"01-alpha\"\ncommand = [\"python3\", \"probe.py\"]\n",
+    )
+    .expect("toml");
+    let mut lean = lean_environment(r).expect("lean");
+    let out = lean
+        .env("BLUFFPROOF_ORACLE_BIN", &oracle)
+        .args([
+            "verify",
+            "--spec",
+            "Alpha",
+            "--suite",
+            "sample",
+            "--require-suites",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("verify");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert!(
+        report["failureExcerpt"]
+            .as_str()
+            .unwrap()
+            .contains("\"01-alpha\""),
+        "{report}"
+    );
+}
+
+#[test]
+fn wave9_module_headers_raw_rhs_and_escaped_theorems_hold() {
+    let dir = tempfile::tempdir().expect("raw rhs dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    fs::write(
+        root.join("formal/Specs/Host.  Helper.lean"),
+        "import Lean.Data.Json\nnamespace Specs.«Host.  Helper»\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json :=\n  Except.ok (Lean.Json.str r#\"keep \"two  spaces\"#)\ntheorem «with space» : True := trivial\ntheorem «with:punct» : True := trivial\ntheorem «valid» : True := trivial\nend Specs.«Host.  Helper»\n",
+    )
+    .expect("Host.  Helper");
+    fs::write(
+        root.join("formal/Specs/Host.  HelperCheck.lean"),
+        "import Specs.«Host.  Helper»\n#print axioms Specs.«Host.  Helper».«with space»\n#print axioms Specs.«Host.  Helper».«with:punct»\n#print axioms Specs.«Host.  Helper».«valid»\n",
+    )
+    .expect("Host.  HelperCheck");
+    let proved = text(root, EXAMPLE_LEAN)
+        .replace(
+            "  def evaluate (_input : SpecInput) : SpecOutput :=\n    { result := 3 : SpecOutput }",
+            "def evaluate (input : SpecInput) : SpecOutput := ⟨input.value⟩",
+        )
+        .replace(
+            "evaluate input = evaluate input := by\n  sorry",
+            "(evaluate input).result = input.value := by\n  rfl",
+        );
+    fs::write(root.join(EXAMPLE_LEAN), proved).expect("prove example");
+    let specs_tail = text(root, "formal/Specs.lean").replacen(
+        "import Specs.Example\n",
+        "import Specs.«Host.  Helper»\nimport Specs.«Host.  HelperCheck»\nimport Specs.Example\n",
+        1,
+    );
+    fs::write(root.join("formal/Specs.lean"), specs_tail).expect("Specs");
+    let main_rhs = text(root, "formal/Main.lean")
+        .replacen(
+            "import Specs.Example\n",
+            "import Specs.«Host.  Helper»\nimport Specs.Example\n",
+            1,
+        )
+        .replacen(
+            "| other =>",
+            "| \"host\" => let «x | y» := inputJson; Specs.«Host.  Helper».evalWireJson «x | y»\n  | \"raw\" => let _ := r#\"keep \"two  spaces\"#; Specs.«Host.  Helper».evalWireJson inputJson\n  | other =>",
+            1,
+        );
+    fs::write(root.join("formal/Main.lean"), main_rhs).expect("Main");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let after_main = text(root, "formal/Main.lean");
+    assert!(
+        after_main.contains("r#\"keep \"two  spaces\"#"),
+        "{after_main}"
+    );
+    succeeded(&run(root, &["compile", "--check"]));
+    let mut lean = lean_environment(root).expect("lean");
+    succeeded(
+        &lean
+            .args(["verify", "--proof-only"])
+            .output()
+            .expect("verify proof"),
+    );
+}
+
+#[test]
+fn wave9_zero_feature_input_json_and_visibility_hold() {
+    let dir = tempfile::tempdir().expect("zero visibility dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    fs::write(
+        root.join("formal/Specs/Through.lean"),
+        "module\npublic import Specs.Helper\n",
+    )
+    .expect("Through");
+    fs::write(
+        root.join("formal/Specs/Helper.lean"),
+        "module\npublic import Lean.Data.Json\nnamespace Specs.Helper\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok (Lean.toJson j.compress)\nend Specs.Helper\n",
+    )
+    .expect("Helper");
+    fs::write(
+        root.join("formal/Specs/PrivMod.lean"),
+        "module\npublic import Lean.Data.Json\nnamespace Specs.PrivMod\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\nend Specs.PrivMod\n",
+    )
+    .expect("PrivMod");
+    for rm in [
+        "specs/01-example.feature.md",
+        EXAMPLE_LEAN,
+        "formal/Specs/ExampleCheck.lean",
+        "tests/01_example_oracle.rs",
+    ] {
+        fs::remove_file(root.join(rm)).expect("rm bdd");
+    }
+    let compress_main = text(root, "formal/Main.lean")
+        .replacen("import Specs.Example\n", "import Specs.Through\n", 1)
+        .replacen(
+            "  | \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson\n",
+            "  | \"compress\" => Specs.Helper.evalWireJson (Lean.toJson inputJson.compress)\n  | \"quoted\" => Specs.Helper.evalWireJson «inputJson»\n",
+            1,
+        );
+    fs::write(root.join("formal/Main.lean"), compress_main).expect("Main compress");
+    fs::write(
+        root.join("formal/Specs.lean"),
+        "import Specs.OracleWire\nimport Specs.Through\n",
+    )
+    .expect("Specs");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(text(root, "formal/Main.lean").contains("(inputJson : Json)"));
+    succeeded(&run(root, &["compile", "--check"]));
+
+    let only_shadow = text(root, "formal/Main.lean")
+        .replacen(
+            "  | \"compress\" => Specs.Helper.evalWireJson (Lean.toJson inputJson.compress)\n",
+            "  | \"combo\" => let _ := Specs.Helper.evalWireJson Json.null; Specs.Gone.evalWireJson Json.null\n  | \"shadow\" => let inputJson := Json.null; Specs.Helper.evalWireJson inputJson\n",
+            1,
+        )
+        .replacen(
+            "  | \"quoted\" => Specs.Helper.evalWireJson «inputJson»\n",
+            "",
+            1,
+        );
+    fs::write(root.join("formal/Main.lean"), only_shadow).expect("only shadow");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let after_shadow = text(root, "formal/Main.lean");
+    // A custom arm is kept even when its target is gone, so Lake reports it instead of
+    // `compile` deleting the user's route.
+    assert!(
+        after_shadow.contains("Specs.Gone") && after_shadow.contains("(_inputJson : Json)"),
+        "{after_shadow}"
+    );
+    fs::write(
+        root.join("formal/Main.lean"),
+        "import Lean.Data.Json\nopen Lean (Json)\nnamespace\n  Specs.Local\nprivate def evalWireJson (_ : Json) : Except String Json := Except.ok Json.null\nend Specs.Local\ndef f := Specs.Local.evalWireJson\n",
+    )
+    .expect("multiline local ns");
+    succeeded(&run(root, &["compile", "--check"]));
+}
+
+#[test]
+fn wave9_module_visibility_and_transitive_missing_hold() {
+    let dir = tempfile::tempdir().expect("module vis dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    let w = |rel: &str, body: &str| fs::write(root.join(rel), body).expect("write");
+    w(
+        "formal/Specs/Helper.lean",
+        "module\npublic import Lean.Data.Json\nnamespace Specs.Helper\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\nend Specs.Helper\n",
+    );
+    w(
+        "formal/Specs/Through.lean",
+        "import Specs.Helper\nimport Specs.Míssing\n",
+    );
+    w(
+        "formal/Specs/PrivMod.lean",
+        "module\npublic import Lean.Data.Json\nnamespace Specs.PrivMod\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\nend Specs.PrivMod\n",
+    );
+    for rm in [
+        "specs/01-example.feature.md",
+        EXAMPLE_LEAN,
+        "formal/Specs/ExampleCheck.lean",
+        "tests/01_example_oracle.rs",
+    ] {
+        fs::remove_file(root.join(rm)).expect("rm bdd");
+    }
+    for bad in [
+        "import Specs.Through\ndef f := Specs.Helper.evalWireJson\n",
+        "import Specs.PrivMod\ndef f := Specs.PrivMod.evalWireJson\n",
+        "import Lean.Data.Json\nopen Lean (Json)\ndef f := Specs.Local.«evalWireJson»\n",
+    ] {
+        w("formal/Main.lean", bad);
+        assert_eq!(
+            run(root, &["compile", "--check"]).status.code(),
+            Some(1),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn wave9_module_mode_zero_to_active_migration_hold() {
+    let dir = tempfile::tempdir().expect("module migration dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    let feature_body = text(root, "specs/01-example.feature.md");
+    let base_main = text(root, "formal/Main.lean");
+    let w = |rel: &str, body: &str| fs::write(root.join(rel), body).expect("write");
+    for rm in [
+        "specs/01-example.feature.md",
+        EXAMPLE_LEAN,
+        "formal/Specs/ExampleCheck.lean",
+        "tests/01_example_oracle.rs",
+    ] {
+        fs::remove_file(root.join(rm)).expect("rm bdd");
+    }
+    w(
+        "formal/Specs.lean",
+        "module\npublic import Specs.OracleWire /- tail comment -/\n",
+    );
+    let mod_main = format!(
+        "module\n{}",
+        base_main
+            .replacen(
+                "import Lean.Data.Json\n",
+                "public import Lean.Data.Json\n",
+                1
+            )
+            .replacen(
+                "import Specs.OracleWire\n",
+                "public import Specs.OracleWire\npublic import Specs.Old\n",
+                1
+            )
+            .replacen("import Specs.Example\n", "", 1)
+            .replacen(
+                "| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson",
+                "| \"01-old\" => Specs.Old.evalWireJson inputJson",
+                1
+            )
+            .replacen("def main : IO Unit", "public def main : IO Unit", 1)
+    );
+    w("formal/Main.lean", &mod_main);
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let zero_main = text(root, "formal/Main.lean");
+    assert!(
+        !zero_main.contains("Specs.Old") && zero_main.contains("(_inputJson : Json)"),
+        "{zero_main}"
+    );
+
+    w("specs/01-example.feature.md", &feature_body);
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let active_specs = text(root, "formal/Specs.lean");
+    let active_main = text(root, "formal/Main.lean");
+    assert!(!active_specs.starts_with("module") && active_specs.contains("import Specs.Example\n"));
+    assert!(!active_main.contains("module") && !active_main.contains("public def main"));
+    let proved = text(root, EXAMPLE_LEAN)
+        .replace(
+            "  def evaluate (_input : SpecInput) : SpecOutput :=\n    { result := 3 : SpecOutput }",
+            "def evaluate (input : SpecInput) : SpecOutput := ⟨input.value⟩",
+        )
+        .replace(
+            "evaluate input = evaluate input := by\n  sorry",
+            "(evaluate input).result = input.value := by\n  rfl",
+        );
+    w(EXAMPLE_LEAN, &proved);
+    succeeded(&run(root, &["compile", "--check"]));
+    let mut lake = lake_command(&root.join("formal")).expect("lake");
+    succeeded(
+        &lake
+            .args(["build", "--wfail"])
+            .output()
+            .expect("lake build"),
+    );
+}
+
+#[test]
+fn hook_literal_paths_param_fallback_and_heredoc_isolation_hold() {
+    let tmp = tempfile::tempdir().expect("dollar root");
+    let root = tmp.path().join("proj$one");
+    fs::create_dir_all(root.join("specs")).expect("specs dir");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write feature");
+    succeeded(&run(&root, &["compile", "--no-agents"]));
+
+    let claude = |input| json!({"cwd": &root, "tool_input": input});
+    for path in [
+        "formal/Specs/$(x)/../OracleWire.lean",
+        "formal/Specs/`x`/../OracleWire.lean",
+        "formal/Specs/$NOPE/../OracleWire.lean",
+        "formal/Specs/OracleWire.lean",
+    ] {
+        let p = claude(json!({"file_path": path, "content": "x"}));
+        assert_eq!(
+            *decision(&response(&hook(&root, "claude", "PreToolUse", &p))),
+            "deny",
+            "{path}"
+        );
+        let ap = claude(
+            json!({"command": format!("*** Begin Patch\n*** Delete File: {path}\n*** End Patch")}),
+        );
+        assert_eq!(
+            hook(&root, "codex", "PreToolUse", &ap).status.code(),
+            Some(2),
+            "{path}"
+        );
+    }
+    let ok_src = claude(json!({"file_path": root.join("src/lib.rs"), "content": "pub fn ok() {}"}));
+    assert_eq!(
+        response(&hook(&root, "claude", "PreToolUse", &ok_src)),
+        json!({})
+    );
+
+    for blocked in [
+        "cd ${UNSET-formal/Specs} && rm OracleWire.lean",
+        "rm ${UNSET:-specs/01-example.feature.md}",
+        "rm ${UNSET-${FALLBACK:-formal/Specs/OracleWire.lean}}",
+        "echo ${a[1<<2]}; cd formal/Specs && rm OracleWire.lean",
+        "a[1<<2]=v; cd formal/Specs && rm OracleWire.lean",
+        "foo;# <<EOF\ncd formal/Specs && rm OracleWire.lean",
+        "apply_patch <<'P'\n*** Begin Patch\n*** Add File: n.md\n+x\n*** End Patch\nP\nbash <<'S'\ncd formal/Specs\nrm OracleWire.lean\nS",
+    ] {
+        let payload = claude(json!({"command": blocked}));
+        assert_eq!(
+            hook(&root, "codex", "PreToolUse", &payload).status.code(),
+            Some(2),
+            "{blocked}"
+        );
+    }
+    let allowed = "cat <<'S' > notes.md\ncd formal/Specs\nS\nrm notes.md";
+    assert_eq!(
+        response(&hook(
+            &root,
+            "codex",
+            "PreToolUse",
+            &claude(json!({"command": allowed}))
+        )),
+        json!({})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_hardlink_and_readonly_dir_in_place_harness_hold() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().expect("wave10 c dir");
+    let root = dir.path();
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    let old_test = root.join("tests/01_example_oracle.rs");
+    let link = root.join("tests/01_example_link.rs");
+    fs::hard_link(&old_test, &link).expect("hardlink");
+    let ino = fs::metadata(&old_test).expect("meta").len();
+    fs::write(
+        root.join("specs/02-example.feature.md"),
+        text(root, "specs/01-example.feature.md").replace("@slug(01-example)", "@slug(02-example)"),
+    )
+    .expect("02");
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("rm 01");
+    fs::write(root.join("CLAUDE.md"), "# Locked\n").expect("claude");
+    fs::set_permissions(root.join("CLAUDE.md"), fs::Permissions::from_mode(0o444)).expect("ro");
+    if fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("CLAUDE.md"))
+        .is_err()
+    {
+        assert_eq!(
+            run(
+                root,
+                &[
+                    "init",
+                    "--from",
+                    "specs/02-example.feature.md",
+                    "--lang",
+                    "rust"
+                ]
+            )
+            .status
+            .code(),
+            Some(1)
+        );
+        assert_eq!(
+            fs::metadata(&old_test).expect("m1").ino(),
+            fs::metadata(&link).expect("m2").ino()
+        );
+        assert_eq!(fs::metadata(&old_test).expect("len").len(), ino);
+    }
+    fs::set_permissions(root.join("CLAUDE.md"), fs::Permissions::from_mode(0o644)).expect("rw");
+    fs::remove_file(&link).expect("rm link");
+    fs::write(
+        root.join("specs/01-example.feature.md"),
+        text(root, "specs/02-example.feature.md").replace("@slug(02-example)", "@slug(01-example)"),
+    )
+    .expect("restore 01");
+    fs::remove_file(root.join("specs/02-example.feature.md")).expect("rm 02");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    fs::write(
+        root.join("specs/01-example.feature.md"),
+        text(root, "specs/01-example.feature.md").replace('3', "8"),
+    )
+    .expect("edit 8");
+    fs::set_permissions(root.join("tests"), fs::Permissions::from_mode(0o555))
+        .expect("ro tests dir");
+    let res = run(root, &["compile", "--no-agents"]);
+    fs::set_permissions(root.join("tests"), fs::Permissions::from_mode(0o755))
+        .expect("rw tests dir");
+    succeeded(&res);
+    assert!(text(root, "tests/01_example_oracle.rs").contains('8'));
+}
+
+#[test]
+fn dispatch_custom_routes_raw_binder_and_module_migration_errors_hold() {
+    let dir = tempfile::tempdir().expect("wave10 d dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    let orig_main = text(root, "formal/Main.lean");
+    let w = |rel: &str, body: &str| fs::write(root.join(rel), body).expect("write");
+    w(
+        "formal/Specs/Host.lean",
+        "module\npublic import Lean.Data.Json\nnamespace Specs.Host\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\npublic theorem ok : True := trivial\nend Specs.Host\n",
+    );
+    w(
+        "formal/Specs/HostCheck.lean",
+        "module\nimport all Specs.Host\n#print axioms Specs.Host.ok\n",
+    );
+    let mod_err_main = orig_main
+        .replacen(
+            "import Lean.Data.Json\n",
+            "module\npublic import Lean.Data.Json\n",
+            1,
+        )
+        .replacen("import Specs.Example\n", "import all Specs.Host\n", 1)
+        .replacen(
+            "| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson",
+            "| \"host\" => Specs.Host.evalWireJson inputJson",
+            1,
+        )
+        .replacen("def main : IO Unit", "public def main : IO Unit", 1);
+    w("formal/Main.lean", &mod_err_main);
+    let err_out = run(root, &["compile", "--no-agents"]);
+    assert_eq!(err_out.status.code(), Some(1));
+    assert!(
+        error(&err_out).contains("cannot convert")
+            && error(&err_out).contains("Specs.Host.evalWireJson"),
+        "{}",
+        error(&err_out)
+    );
+
+    w(
+        "formal/Specs/Host.lean",
+        "import Lean.Data.Json\nnamespace Specs.Host\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\ntheorem ok : True := trivial\nend Specs.Host\n",
+    );
+    w(
+        "formal/Specs/HostCheck.lean",
+        "import Specs.Host\n#print axioms Specs.Host.ok\n",
+    );
+    let custom_main = orig_main
+        .replacen("import Specs.Example\n", "import Specs.Example\nimport Specs.Host\n", 1)
+        .replacen("| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson", "| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson\n  | \"host\" => do\n    let _ ← Specs.Example.evalWireJson inputJson\n    Specs.Host.evalWireJson (.str r#\"(_inputJson : Json)\"#)", 1);
+    w("formal/Main.lean", &custom_main);
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["compile", "--check"]));
+    assert!(
+        text(root, "formal/Main.lean")
+            .contains("Specs.Host.evalWireJson (.str r#\"(_inputJson : Json)\"#)")
+    );
+}
+
+fn hook_edge_case_project() -> TempDir {
+    let dir = tempfile::tempdir().expect("hook edge cases dir");
+    let root = dir.path();
+    fs::create_dir(root.join("specs")).expect("create specs");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write feature");
+    fs::create_dir(root.join("src")).expect("create src");
+    fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("write src");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    dir
+}
+
+fn bash_payload(root: &Path, cmd: &str) -> Value {
+    json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}})
+}
+
+#[test]
+fn hook_utf8_braces_nested_heredoc_and_unset_expansion_hold() {
+    let dir = hook_edge_case_project();
+    let root = dir.path();
+    let claude = |cmd: &str| bash_payload(root, cmd);
+    for (want, cmds) in [
+        (
+            "ask",
+            [
+                "rm ${X:-é}/../specs/01-example.feature.md",
+                "rm ${L-журнал}/../specs/01-example.feature.md",
+                "rm specs/$NOPE",
+                "rm \"specs/$NOPE\"",
+                "rm ${NOPE:-specs/01-example.feature.md}",
+                "echo $(date)#t <<'E'\napply_patch <<'P'\n*** Begin Patch\nE\nrm specs/01-example.feature.md\nP",
+            ]
+            .as_slice(),
+        ),
+        (
+            "deny",
+            [
+                "bash <<'OUTER'\ncd formal/Specs\napply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: OracleWire.lean\n*** End Patch\nEOF\nOUTER",
+                "apply_patch <<EOF\n*** Begin Patch\n$(\nrm formal/Specs/OracleWire.lean\n)\n*** End Patch\nEOF",
+                "/tmp/x/apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: formal/Specs/OracleWire.lean\n*** End Patch\nEOF",
+                ". /dev/stdin <<'EOF'\ncd formal/Specs\nEOF\nrm OracleWire.lean",
+                "cat x[ <<'E'\nhi\nE\nrm formal/Specs/OracleWire.lean",
+                "echo `rm formal/Specs/OracleWire.lean`",
+                "echo \"$(cd formal/Specs && rm OracleWire.lean)\"",
+                "diff <(rm formal/Specs/OracleWire.lean) x",
+                "echo ${X:-$(rm formal/Specs/OracleWire.lean)}",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        for cmd in cmds {
+            assert_eq!(
+                *decision(&response(&hook(root, "claude", "PreToolUse", &claude(cmd)))),
+                want,
+                "expected {want} for: {cmd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hook_decides_substitutions_past_the_nesting_limit() {
+    let dir = hook_edge_case_project();
+    let root = dir.path();
+    let claude = |cmd: &str| bash_payload(root, cmd);
+    // Past the nesting limit subshell scope is lost, so a path after a `cd` there is a question.
+    for (want, deep) in [
+        (
+            "deny",
+            format!(
+                "echo {}rm formal/Specs/OracleWire.lean{}",
+                "$(".repeat(12),
+                ")".repeat(12)
+            ),
+        ),
+        (
+            "ask",
+            format!(
+                "echo {}cd formal/Specs && rm OracleWire.lean{}",
+                "$(".repeat(12),
+                ")".repeat(12)
+            ),
+        ),
+    ] {
+        assert_eq!(
+            *decision(&response(&hook(
+                root,
+                "claude",
+                "PreToolUse",
+                &claude(&deep)
+            ))),
+            want,
+            "expected {want} for: {deep}"
+        );
+    }
+}
+
+#[test]
+fn hook_allows_literal_quoted_and_arithmetic_commands() {
+    let dir = hook_edge_case_project();
+    let root = dir.path();
+    let claude = |cmd: &str| bash_payload(root, cmd);
+    for allowed in [
+        "echo ${X:-é}",
+        "touch 'src/$NOPE'",
+        "touch src/\\$NOPE",
+        "cat x[ <<'E'\ncd formal/Specs\nE\nrm OracleWire.lean",
+        "echo $(date)#t <<'E'\ncd formal/Specs\nE\nrm OracleWire.lean",
+        "echo '$(rm formal/Specs/OracleWire.lean)'",
+        "echo $((1+2)) > /dev/null",
+        "echo $(cd formal/Specs) && rm OracleWire.lean",
+    ] {
+        assert_eq!(
+            response(&hook(root, "claude", "PreToolUse", &claude(allowed))),
+            json!({}),
+            "expected allow for: {allowed}"
+        );
+    }
+    let lit = json!({
+        "cwd": root,
+        "tool_name": "Write",
+        "tool_input": {"file_path": "$PWD/specs/01-example.feature.md", "content": "x"}
+    });
+    assert_eq!(
+        response(&hook(root, "claude", "PreToolUse", &lit)),
+        json!({})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_symlink_orphan_delete_and_large_heredoc_perf_hold() {
+    let dir = tempfile::tempdir().expect("symlink perf dir");
+    let root = dir.path();
+    fs::create_dir(root.join("specs")).expect("create specs");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write feature");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    fs::rename(
+        root.join("formal/Specs/Example.lean"),
+        root.join("formal/Specs/Real.lean"),
+    )
+    .expect("move generated Example.lean to Real.lean");
+    std::os::unix::fs::symlink("Real.lean", root.join("formal/Specs/Example.lean"))
+        .expect("symlink Example.lean");
+
+    let rm_symlink = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": "rm formal/Specs/Example.lean"}});
+    let patch_symlink = json!({"cwd": root, "tool_name": "apply_patch", "tool_input": {"command": "*** Begin Patch\n*** Delete File: formal/Specs/Example.lean\n*** End Patch"}});
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &rm_symlink).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &patch_symlink)
+            .status
+            .code(),
+        Some(2)
+    );
+
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("remove feature");
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &rm_symlink).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        hook(root, "codex", "PreToolUse", &patch_symlink)
+            .status
+            .code(),
+        Some(2)
+    );
+
+    let huge = "cat <<'E'\nx\nE\n".repeat(16_000);
+    let started = std::time::Instant::now();
+    let res = hook(
+        root,
+        "claude",
+        "PreToolUse",
+        &json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": huge}}),
+    );
+    assert!(
+        started.elapsed().as_secs_f64() < 2.0,
+        "16k heredocs exceeded linear budget: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response(&res), json!({}));
+}
+
+#[test]
+fn hook_directory_operands_expansion_edges_and_redirect_forms_are_checked() {
+    let dir = tempfile::tempdir().expect("hook regression dir");
+    let root = dir.path();
+    fs::create_dir(root.join("specs")).expect("create specs");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write feature");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["agents"]));
+
+    let claude =
+        |cmd: &str| json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
+    let wire = "formal/Specs/OracleWire.lean";
+    let deny = [
+        format!(": > \"${{X:-{{}}\" ; echo x > {wire}"),
+        "rm -rf formal/Specs".into(),
+        "rm -rf formal".into(),
+        "rm -rf .agents".into(),
+        "git checkout -- formal/Specs".into(),
+        "cp /tmp/OracleWire.lean formal/Specs/".into(),
+        "mv formal/Specs /tmp/x".into(),
+        format!("cat $((1))#t <<E\n'\nE\necho x > {wire} #'"),
+        format!("cat <(date)#t <<E\n'\nE\necho x > {wire} #'"),
+        format!(
+            "bash <<'A'\nbash <<'B'\nbash <<'C'\nbash <<'D'\nbash <<'E'\necho x > {wire}\nE\nD\nC\nB\nA"
+        ),
+        "builtin . /dev/stdin <<'EOF'\ncd formal/Specs\nEOF\necho x > OracleWire.lean".into(),
+        format!(
+            "hash -p /bin/bash apply_patch\napply_patch <<'EOF'\n*** Begin Patch\nEOF\necho x > {wire}"
+        ),
+        format!("echo x >| {wire}"),
+        format!("echo x >& {wire}"),
+        format!("sudo -u u rm {wire}"),
+        "cd -- formal/Specs && rm OracleWire.lean".into(),
+        "rm formal/Specs/OracleWir?.lean".into(),
+    ];
+    for cmd in &deny {
+        assert_eq!(
+            *decision(&response(&hook(root, "claude", "PreToolUse", &claude(cmd)))),
+            "deny",
+            "expected deny for: {cmd}"
+        );
+    }
+    for cmd in ["rm -rf specs", "mv specs specs2"] {
+        assert_eq!(
+            *decision(&response(&hook(root, "claude", "PreToolUse", &claude(cmd)))),
+            "ask",
+            "expected ask for: {cmd}"
+        );
+    }
+    let unterminated = hook(root, "claude", "PreToolUse", &claude("rm ${X"));
+    assert!(unterminated.status.success(), "{unterminated:?}");
+
+    let started = std::time::Instant::now();
+    let res = hook(root, "claude", "PreToolUse", &claude(&"a[".repeat(80_000)));
+    assert!(
+        started.elapsed().as_secs_f64() < 2.0,
+        "statement-initial `x[` scan exceeded linear budget: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response(&res), json!({}));
+}
+
+fn hook_policy_fixture() -> TempDir {
+    let dir = tempfile::tempdir().expect("hook policy dir");
+    let root = dir.path();
+    fs::create_dir(root.join("specs")).expect("create specs");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("write feature");
+    fs::write(root.join("notes.txt"), "n\n").expect("write notes");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["agents"]));
+    dir
+}
+
+/// Checks the Claude `PreToolUse` decision for each `(want, command)`. `{W}` stands for the
+/// shared `OracleWire` module, and `allow` means an empty response.
+fn expect_decisions(root: &Path, cases: &[(&str, &str)]) {
+    for (want, template) in cases {
+        let cmd = template.replace("{W}", "formal/Specs/OracleWire.lean");
+        let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
+        let result = response(&hook(root, "claude", "PreToolUse", &payload));
+        let got = if result == json!({}) {
+            "allow"
+        } else {
+            decision(&result).as_str().unwrap_or("")
+        };
+        assert_eq!(got, *want, "decision for: {cmd}");
+    }
+}
+
+#[test]
+fn hook_follows_directory_changes_and_asks_once_it_loses_track() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("deny", "cd /tmp & rm {W}"),
+            ("deny", "cd /tmp | true; rm {W}"),
+            ("deny", "cd formal && cd Specs && rm OracleWire.lean"),
+            ("deny", "cd -P formal/Specs; rm OracleWire.lean"),
+            ("deny", "{ cd formal/Specs; }; rm OracleWire.lean"),
+            ("deny", "function f { rm {W}; }; f"),
+            ("deny", "git -C formal rm Specs/OracleWire.lean"),
+            ("deny", "git -C formal checkout Specs/OracleWire.lean"),
+            ("ask", "pushd /tmp >/dev/null; popd >/dev/null; rm {W}"),
+            ("ask", "cd /tmp; cd -; rm {W}"),
+            ("ask", "cd ~- ; rm {W}"),
+            ("ask", "cd /tmp; cd \"$OLDPWD\"; rm {W}"),
+            ("ask", "cd /nonexistent-dir 2>/dev/null; rm {W}"),
+            ("ask", "false && cd /tmp; rm {W}"),
+            ("ask", "true || cd /tmp; echo x > {W}"),
+            ("ask", "if false; then cd /tmp; fi; rm {W}"),
+            ("ask", "if [ -d build ]; then cd build; fi; echo x > {W}"),
+            ("ask", "f() { cd /tmp; }; rm {W}"),
+            ("ask", "D=formal/Specs; cd $D; rm OracleWire.lean"),
+            ("ask", "cd formal/Sp*s && rm OracleWire.lean"),
+            ("ask", "CDPATH=formal cd Specs && rm OracleWire.lean"),
+            ("ask", "cd /tmp; cd -; rm -rf *"),
+            ("allow", "cd /tmp; cd -; touch notes.txt"),
+            ("allow", "cd \"$tmp\" && rm -rf build"),
+            ("allow", "{ cd /tmp; }; rm {W}"),
+        ],
+    );
+}
+
+#[test]
+fn hook_asks_for_commands_it_cannot_model() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("ask", "eval rm {W}"),
+            ("ask", "eval 'echo x > {W}'"),
+            ("ask", "bash -c 'rm {W}'"),
+            ("ask", "sh -c \"echo x > {W}\""),
+            ("ask", "xargs rm <<< {W}"),
+            ("ask", "find formal/Specs -name OracleWire.lean -delete"),
+            ("ask", "find formal -name 'OracleWire*' -exec rm {} +"),
+            ("ask", "source formal/env.sh"),
+            ("ask", "env -S 'rm {W}'"),
+            ("ask", "{rm,{W}}"),
+            ("ask", "a=rm; $a {W}"),
+            ("ask", "$(echo rm) {W}"),
+            (
+                "ask",
+                "python3 - <<'EOF'\nimport pathlib\np=pathlib.Path('formal')/'Specs'/'OracleWire.lean'\np.write_text('x')\nEOF",
+            ),
+            ("ask", "rm $(echo {W})"),
+            ("ask", "echo x > $'formal/Specs/Oracle\\x57ire.lean'"),
+            ("ask", "rm formal/Specs/OracleWir[e].lean"),
+            ("ask", "rm -rf formal/{Specs,x}"),
+            ("ask", "d=formal/Specs; rm $d/OracleWire.lean"),
+            ("ask", "f={W}; rm \"$f\""),
+            ("ask", "ln -s $PWD/formal/Specs /tmp/sl"),
+            ("ask", "git reset --hard HEAD"),
+            ("ask", "git stash"),
+            ("ask", "chmod -R u+w ."),
+            ("ask", "rm $(mktemp -d)/.claude/settings.json"),
+            (
+                "ask",
+                "curl -O --output-dir formal/Specs https://x/OracleWire.lean",
+            ),
+            ("ask", "git apply /tmp/fix.diff"),
+            ("ask", "git am /tmp/x.mbox"),
+            ("ask", "rsync /tmp/x {W}"),
+            ("ask", "tar -xf x.tar -C formal/Specs"),
+            (
+                "ask",
+                "TMPDIR=formal/Specs; echo x > $TMPDIR/OracleWire.lean",
+            ),
+            ("ask", "HOME=$PWD/formal; echo x > ~/Specs/OracleWire.lean"),
+            ("ask", "python3 -c \"open('{W}', mode='w')\""),
+            ("ask", "python3 -c \"print(len(open('{W}').read()) > 100)\""),
+            (
+                "ask",
+                "python3 -c 'from pathlib import Path; print(Path(\"specs/01-example.feature.md\").read_text())'",
+            ),
+            ("ask", "perl -e 'unlink \"{W}\"'"),
+        ],
+    );
+    // Codex cannot ask, so the question blocks there. Antigravity gets its forced prompt.
+    let root = project.path();
+    let eval = "eval rm formal/Specs/OracleWire.lean";
+    let codex = hook(
+        root,
+        "codex",
+        "PreToolUse",
+        &json!({"cwd": root, "tool_input": {"command": eval}}),
+    );
+    assert_eq!(codex.status.code(), Some(2), "{codex:?}");
+    let antigravity = response(&hook(
+        root,
+        "antigravity",
+        "PreToolUse",
+        &json!({"workspacePaths": [root], "toolCall": {"args": {"CommandLine": eval}}}),
+    ));
+    assert_eq!(antigravity["decision"], "force_ask");
+}
+
+#[test]
+fn hook_denies_proven_writes_behind_quoting_redirects_and_wrappers() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("deny", "echo $$'\\' ; rm {W} #'"),
+            ("deny", "echo \\$'\\' ; rm {W} #'"),
+            ("deny", "tee {W}</dev/null"),
+            ("deny", "cat >{W}</dev/null"),
+            ("deny", "tee {W}<<<x"),
+            ("deny", "2>/dev/null rm {W}"),
+            ("deny", "</dev/null rm {W}"),
+            ("deny", "timeout 5 rm {W}"),
+            ("deny", "coproc rm {W}"),
+            ("deny", "rm formal/*/OracleWire.lean"),
+            ("deny", "rm formal/Spec?/OracleWire.lean"),
+            ("deny", "echo x > $\"{W}\""),
+            ("deny", "a=(#it's\n); rm {W} #'"),
+            ("deny", "sed -Ei '' 's/a/b/' {W}"),
+            ("deny", "sed -e 's/a/b/' -i {W}"),
+            ("deny", "perl -0pi -e 's/a/b/' {W}"),
+            ("deny", "python3 -c \"import os; os.truncate('{W}',0)\""),
+            ("deny", "ruby -e \"File.write('{W}','x')\""),
+            ("deny", "dd if=/dev/null of={W}"),
+            ("deny", "curl -o {W} file:///dev/null"),
+            ("deny", "ex -sc '%d|x' {W}"),
+            ("deny", "echo x > ~+/{W}"),
+            ("deny", "cat <<EOF\n$(rm {W})\nEOF"),
+            ("deny", "cp /tmp/OracleWire.lean formal/Specs/"),
+            ("deny", "sed -i -n -e '/x/p' -E {W}"),
+            ("deny", "perl -pi -e 's/a/b/' -l {W}"),
+            ("deny", "install -S /tmp/x {W}"),
+            ("deny", "curl -sSo {W} https://x"),
+            ("deny", "curl -o{W} https://x"),
+            ("deny", "wget -qO {W} https://x"),
+            ("deny", "/usr/bin/env rm -f {W}"),
+            ("deny", "/usr/bin/sudo rm {W}"),
+            ("deny", "/usr/bin/time rm {W}"),
+            (
+                "deny",
+                "git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\" && rm {W}",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn hook_allows_unknown_targets_that_cannot_reach_protected_files() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("allow", "f=/tmp/x.log; echo hi > \"$f\""),
+            ("allow", "echo hi > \"$(mktemp)\""),
+            ("allow", "out=$(mktemp); cargo test > \"$out\" 2>&1"),
+            ("allow", "tmp=$(mktemp -d); rm -rf \"$tmp\""),
+            ("allow", "mv \"$src\" \"$dst\""),
+            ("allow", "for f in *.txt; do mv \"$f\" \"$f.bak\"; done"),
+            ("allow", "[[ $a > $b ]] && echo y"),
+            ("allow", "rm -f \"$@\""),
+            ("allow", "cp /tmp/x ."),
+            ("allow", "cp /tmp/x formal/Specs/"),
+            ("allow", "touch ."),
+            ("allow", "git restore --staged ."),
+            ("allow", "mv notes.txt .."),
+            ("allow", "cp notes.txt ~/"),
+            ("allow", "cat <<'EOF' > notes.md\nrm {W}\nEOF"),
+            (
+                "allow",
+                "git commit -m \"$(cat <<'EOF'\nfix: stop rm {W}\nEOF\n)\"",
+            ),
+            ("allow", "git stash list"),
+            ("allow", "cat {W}"),
+            ("allow", "cd formal && lake build 2>&1 | tail -5"),
+            (
+                "allow",
+                "git commit -m \"$(cat <<'EOF'\nfix: map feature -> formal/Specs/Example.lean\nrm x\nEOF\n)\"",
+            ),
+            (
+                "allow",
+                "gh pr create --title t --body \"$(cat <<'EOF'\na > b\nrm -rf formal\nEOF\n)\"",
+            ),
+            ("allow", "x=$(cat <<'EOF'\nrm -rf formal\nEOF\n)"),
+            ("allow", "grep -n x {W}"),
+            ("allow", "python3 -c 'print(1 > 0)'"),
+            ("allow", "F=specs/01-example.feature.md; cat \"$F\""),
+            (
+                "allow",
+                "for f in formal/Specs/*.lean; do wc -l \"$f\"; done",
+            ),
+            ("allow", "for d in formal specs; do ls \"$d\"; done"),
+            ("allow", "[[ -f {W} ]] && echo y"),
+            ("allow", "mkdir -p formal/Specs"),
+            ("allow", "export D=formal"),
+        ],
+    );
+}
+
+#[test]
+fn hook_checks_recursive_copies_and_walks_only_what_can_reach_the_project() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let outside = tempfile::tempdir().expect("outside dir");
+    let source = outside.path().join("src");
+    fs::create_dir_all(source.join("Specs")).expect("create source tree");
+    fs::write(source.join("Specs/OracleWire.lean"), "forged\n").expect("write forged wire");
+    fs::create_dir_all(source.join("notes")).expect("create notes");
+    let big = outside.path().join("big");
+    for dir in [big.clone(), root.join("node_modules")] {
+        fs::create_dir_all(&dir).expect("create large dir");
+        for file in 0..20_001 {
+            fs::write(dir.join(format!("f{file}")), "").expect("write large dir entry");
+        }
+    }
+    let (source, big) = (source.display(), big.display());
+    let cases = [
+        ("deny", format!("cp -r {source}/Specs formal/")),
+        ("deny", format!("cp -R {source}/Specs formal")),
+        ("deny", format!("cp -a {source}/Specs/. formal/Specs/")),
+        ("deny", format!("cp --recursive {source}/Specs/ formal/")),
+        ("ask", "cp -R \"$SRC\" formal/".to_owned()),
+        ("allow", format!("cp -r {source}/notes formal/")),
+        (
+            "allow",
+            format!("cp -r {source}/Specs /tmp/bluffproof-elsewhere"),
+        ),
+        ("allow", "rm -rf node_modules".to_owned()),
+        ("allow", "rm -rf node_modules/*".to_owned()),
+        ("allow", format!("rm -rf {big}")),
+        ("allow", format!("rm -rf {big}/*")),
+        ("deny", "rm -rf node_modules formal".to_owned()),
+    ];
+    for (want, cmd) in &cases {
+        let started = std::time::Instant::now();
+        expect_decisions(root, &[(want, cmd)]);
+        assert!(
+            started.elapsed().as_secs_f64() < 2.0,
+            "slow decision for {cmd}: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn hook_reads_long_heredoc_lines_and_unknown_targets_in_linear_time() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    for dir in 0..50 {
+        let bulk = root.join(format!("bulk/d{dir}"));
+        fs::create_dir_all(&bulk).expect("create bulk dir");
+        for file in 0..100 {
+            fs::write(bulk.join(format!("f{file}.txt")), "").expect("write bulk file");
+        }
+    }
+    let heredocs = format!(
+        "cat {}\n{}",
+        "<<a ".repeat(32_000),
+        "x > y\na\n".repeat(32_000)
+    );
+    assert!(heredocs.len() > 375_000);
+    for cmd in [heredocs, "rm \"$a\"; ".repeat(400)] {
+        let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
+        let started = std::time::Instant::now();
+        let result = response(&hook(root, "claude", "PreToolUse", &payload));
+        assert!(
+            started.elapsed().as_secs_f64() < 2.0,
+            "hook exceeded its linear budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result, json!({}));
+    }
+}
+
+#[test]
+fn retired_latin1_python_harness_and_post_commit_cleanup_hold() {
+    let dir = tempfile::tempdir().expect("latin1 python dir");
+    let root = dir.path();
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "python",
+            "--no-agents",
+        ],
+    ));
+    let literal_file =
+        b"# coding: latin-1\na = \"\xe9\"\nx = \"\"\"\n# BEGIN GENERATED PARITY HARNESS\n\"\"\"\n";
+    fs::write(root.join("tests/test_latin1_lit_oracle.py"), literal_file).expect("write lit py");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+
+    let comment_file = b"# coding: latin-1\na = \"\xe9\"\n# BEGIN GENERATED PARITY HARNESS\n";
+    fs::write(root.join("tests/test_latin1_live_oracle.py"), comment_file).expect("write live py");
+    let retired = run(root, &["compile", "--no-agents"]);
+    assert_eq!(retired.status.code(), Some(1));
+    assert!(
+        error(&retired).contains("test_latin1_live_oracle.py"),
+        "{}",
+        error(&retired)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fsize_limit_preserves_hardlinked_harness_rollback() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().expect("fsize dir");
+    let root = dir.path();
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    let harness = root.join("tests/01_example_oracle.rs");
+    let mut content = text(root, "tests/01_example_oracle.rs");
+    content.push_str("\n// ");
+    content.push_str(&"x".repeat(25_000));
+    content.push('\n');
+    fs::write(&harness, content).expect("pad harness");
+    let link = root.join("tests/01_example_link.rs");
+    fs::hard_link(&harness, &link).expect("hardlink harness");
+    let orig_ino = fs::metadata(&harness).expect("meta").ino();
+    let orig_len = fs::metadata(&harness).expect("meta").len();
+
+    fs::write(
+        root.join("specs/01-example.feature.md"),
+        text(root, "specs/01-example.feature.md").replace('3', "9"),
+    )
+    .expect("update feature");
+    let bin = env!("CARGO_BIN_EXE_bluffproof");
+    let limited = Command::new("/bin/sh")
+        .current_dir(root)
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 32 && exec \"$1\" compile --no-agents",
+            "_",
+            bin,
+        ])
+        .output()
+        .expect("run limited compile");
+    assert_eq!(limited.status.code(), Some(1), "{limited:?}");
+    assert_eq!(fs::metadata(&harness).expect("after").ino(), orig_ino);
+    assert_eq!(fs::metadata(&link).expect("link").ino(), orig_ino);
+    assert_eq!(fs::metadata(&harness).expect("len").len(), orig_len);
+}
+
+fn setup_classic_alpha_beta_project(root: &Path) -> String {
+    succeeded(&run(
+        root,
+        &["init", "01-alpha", "--lang", "python", "--no-agents"],
+    ));
+    for path in fs::read_dir(root.join("specs")).expect("read specs") {
+        let p = path.expect("entry").path();
+        if p.extension().is_some_and(|e| e == "md") {
+            fs::remove_file(p).expect("rm md");
+        }
+    }
+    for (name, val) in [("Alpha", 11u32), ("Beta", 22u32)] {
+        let spec_body = format!(
+            "import Lean.Data.Json\nnamespace Specs.{name}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok (Lean.toJson ({val} : Nat))\ntheorem ok : True := trivial\nend Specs.{name}\n"
+        );
+        fs::write(root.join(format!("formal/Specs/{name}.lean")), spec_body).expect("spec");
+        fs::write(
+            root.join(format!("formal/Specs/{name}Check.lean")),
+            format!("import Specs.{name}\n#print axioms Specs.{name}.ok\n"),
+        )
+        .expect("check");
+    }
+    fs::write(
+        root.join("formal/Specs.lean"),
+        "import Specs.AlphaCheck\nimport Specs.BetaCheck\n",
+    )
+    .expect("Specs.lean");
+    fs::write(
+        root.join("probe.py"),
+        "import os, json, pathlib, subprocess\nr, w = pathlib.Path('choice').read_text().split()\np = subprocess.run([os.environ['BLUFFPROOF_ORACLE_BIN']], input=''.join(json.dumps({'spec': r, 'input': i}) + '\\n' for i in range(100)), text=True, capture_output=True, check=True)\nassert p.stdout.splitlines() == [w] * 100, p.stdout\n",
+    )
+    .expect("probe");
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[suites.sample]\nspec = \"01-alpha\"\ncommand = [\"python3\", \"probe.py\"]\n",
+    )
+    .expect("toml");
+    let orig = text(root, "formal/Main.lean").replace(
+        "import Specs.Alpha\n",
+        "import Specs.Alpha\nimport Specs.Beta\n",
+    );
+    let head = orig.find("  | \"alpha\"").expect("alpha arm");
+    let tail = orig[head..]
+        .find("\n\nprivate def processPayload")
+        .expect("tail")
+        + head;
+    format!(
+        "{}  | \"01-alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n  | _ => Except.error \"unknown\"{}",
+        &orig[..head],
+        &orig[tail..]
+    )
+}
+
+#[test]
+fn classic_route_scoping_rejects_catchall_renamed_and_helpers() {
+    let dir = tempfile::tempdir().expect("classic scoping dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    let base = setup_classic_alpha_beta_project(root);
+    let args = [
+        "verify",
+        "--spec",
+        "Alpha",
+        "--suite",
+        "sample",
+        "--require-suites",
+    ];
+    fs::write(root.join("formal/Main.lean"), &base).expect("write Main");
+    fs::write(root.join("choice"), "01-alpha 11").expect("choice");
+    succeeded(&run_lean(root, &args));
+
+    fs::write(root.join("choice"), "alpha 22").expect("choice wrong");
+    assert_eq!(run_lean(root, &args).status.code(), Some(1));
+
+    let renamed = base
+        .replace("(slug : String)", "(route : String)")
+        .replace("match slug with", "match route with");
+    fs::write(root.join("formal/Main.lean"), &renamed).expect("renamed Main");
+    assert_eq!(run_lean(root, &args).status.code(), Some(1));
+
+    let indirect = base
+        .replace(
+            "private def dispatchSpec",
+            "private def betaEval := Specs.Beta.evalWireJson\n\nprivate def dispatchSpec",
+        )
+        .replace(
+            "\"01-alpha\" => Specs.Alpha.evalWireJson",
+            "\"01-alpha\" => betaEval",
+        )
+        .replace(
+            "\"alpha\" => Specs.Beta.evalWireJson",
+            "\"alpha\" => betaEval",
+        );
+    fs::write(root.join("formal/Main.lean"), indirect).expect("indirect Main");
+    fs::write(root.join("choice"), "01-alpha 22").expect("choice indirect");
+    assert_eq!(run_lean(root, &args).status.code(), Some(1));
+}
+
+#[test]
+fn lean_visibility_migration_and_target_configs_hold() {
+    let dir = tempfile::tempdir().expect("visibility target dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    let wire = text(root, "formal/Specs/OracleWire.lean").replacen(
+        "import Lean.Data.Json\n",
+        "module\npublic import Lean.Data.Json\npublic section\n",
+        1,
+    );
+    fs::write(root.join("formal/Specs/OracleWire.lean"), wire).expect("wire module");
+    let custom_pub = "module\npublic import Lean.Data.Json\nnamespace Specs.Custom\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\npublic theorem sound : True := trivial\nend Specs.Custom\n";
+    fs::write(root.join("formal/Specs/Custom.lean"), custom_pub).expect("write Custom");
+    fs::write(
+        root.join("formal/Specs/Bridge.lean"),
+        "module\nimport Specs.Custom\n",
+    )
+    .expect("Bridge");
+    let main_mod = format!(
+        "module\n{}",
+        text(root, "formal/Main.lean")
+            .replacen("import Lean.Data.Json\n", "public import Lean.Data.Json\n", 1)
+            .replacen("import Specs.Example\n", "import Specs.Example\nimport all Specs.Bridge\n", 1)
+            .replacen("| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson", "| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson\n  | \"custom\" => Specs.Custom.evalWireJson inputJson", 1)
+            .replacen("\ndef main :", "\npublic def main :", 1)
+    );
+    fs::write(root.join("formal/Main.lean"), main_mod).expect("Main module");
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("rm feature");
+    fs::remove_file(root.join("formal/Specs/Example.lean")).expect("rm Example");
+    fs::remove_file(root.join("formal/Specs/ExampleCheck.lean")).expect("rm ExampleCheck");
+    fs::remove_dir_all(root.join("tests")).expect("rm generated tests");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["compile", "--check"]));
+    let pruned = text(root, "formal/Main.lean");
+    assert!(
+        !pruned.contains("Specs.Example") && pruned.contains("Specs.Custom.evalWireJson"),
+        "{pruned}"
+    );
+
+    fs::write(
+        root.join("formal/Specs/Custom.lean"),
+        custom_pub.replacen(
+            "public def evalWireJson",
+            "def adjust (j : Lean.Json) : Lean.Json := j\npublic def evalWireJson",
+            1,
+        ),
+    )
+    .expect("write Custom adjust");
+    let mig_main = pruned
+        .replacen("import all Specs.Bridge\n", "import all Specs.Custom\n", 1)
+        .replacen(
+            "Specs.Custom.evalWireJson inputJson",
+            "Specs.Custom.evalWireJson (Specs.Custom.adjust inputJson)",
+            1,
+        );
+    fs::write(root.join("formal/Main.lean"), mig_main).expect("mig Main");
+    fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("restore feature");
+    let mig_err = run(root, &["compile", "--no-agents"]);
+    assert_eq!(mig_err.status.code(), Some(1));
+    assert!(
+        error(&mig_err).contains("Specs.Custom.adjust"),
+        "{}",
+        error(&mig_err)
+    );
+}
+
+#[test]
+fn lake_toml_srcdir_targets_are_built_on_verify() {
+    let dir = tempfile::tempdir().expect("srcdir target dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(root, &["init", "01-alpha", "--no-agents"]));
+    fs::remove_file(root.join("specs/01-alpha.md")).expect("rm alpha md");
+    fs::remove_file(root.join("formal/Specs.lean")).expect("rm Specs.lean");
+    fs::remove_file(root.join("formal/Specs/Alpha.lean")).expect("rm Alpha.lean");
+    fs::remove_file(root.join("formal/Specs/AlphaCheck.lean")).expect("rm AlphaCheck.lean");
+    fs::write(root.join("formal/Specs/Custom.lean"), "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\ntheorem sound : True := trivial\nend Specs.Custom\n").expect("write Custom");
+    fs::write(
+        root.join("formal/Specs/CustomCheck.lean"),
+        "import Specs.Custom\n#print axioms Specs.Custom.sound\n",
+    )
+    .expect("write CustomCheck");
+    fs::write(
+        root.join("formal/Main.lean"),
+        "def main : IO Unit := pure ()\n",
+    )
+    .expect("write Main");
+    fs::create_dir_all(root.join("formal/extra")).expect("extra dir");
+    fs::write(
+        root.join("formal/extra/Specs.lean"),
+        "def broken : Nat := missingEntry\n",
+    )
+    .expect("broken extra");
+    fs::write(root.join("formal/lakefile.toml"), "name = \"formal\"\ndefaultTargets = [\"Model\"]\n[[lean_lib]]\nname = \"Model\"\nroots = [\"Specs.Custom\"]\n[[lean_lib]]\nname = \"ProofEntrypoint\"\nroots = [\"Specs\"]\nsrcDir = \"extra\"\n").expect("write toml srcDir");
+    assert_eq!(
+        run_lean(root, &["verify", "--proof-only"]).status.code(),
+        Some(1)
+    );
+    fs::write(
+        root.join("formal/extra/Specs.lean"),
+        "def extraOk : Nat := 1\n",
+    )
+    .expect("valid extra Specs");
+    succeeded(&run_lean(root, &["verify", "--proof-only"]));
+}
+
+#[test]
+fn lean_operators_lambdas_layout_and_meta_edges_hold() {
+    let dir = tempfile::tempdir().expect("operators layout dir");
+    let root = dir.path();
+    if lean_environment(root).is_none() {
+        return;
+    }
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    let custom = "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\nend Specs.Custom\n";
+    fs::write(root.join("formal/Specs/Custom.lean"), custom).expect("Custom");
+    let orig = text(root, "formal/Main.lean");
+    let bad_meta = orig.replacen(
+        "import Specs.Example\n",
+        "import Specs.Example\nmeta public import Specs.Custom\n",
+        1,
+    );
+    fs::write(root.join("formal/Main.lean"), bad_meta).expect("bad meta");
+    assert_eq!(
+        run(root, &["compile", "--no-agents"]).status.code(),
+        Some(1)
+    );
+
+    let spaced_arm = concat!(
+        "|   \"custom\"   =>\n",
+        "    if inputJson==Lean.Json.null then\n",
+        "      Except.ok Lean.Json.null\n",
+        "    else if _h : True then\n",
+        "      (some inputJson) |> fun\n",
+        "        | some («inputJson» : Lean.Json) => Specs.Custom.evalWireJson «inputJson»\n",
+        "        | none => Except.error \"none\"\n",
+        "    else Except.error \"unreachable\"",
+    );
+    let custom_main = orig
+        .replacen("import Specs.Example\n", "import Specs.Example\nimport Specs.Custom\n", 1)
+        .replacen("| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson", &format!("| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson\n  {spaced_arm}"), 1);
+    fs::write(root.join("formal/Main.lean"), custom_main).expect("spaced Main");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["compile", "--check"]));
+    assert!(text(root, "formal/Main.lean").contains(spaced_arm));
+
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("rm feature");
+    fs::remove_file(root.join("formal/Specs/Example.lean")).expect("rm Example");
+    fs::remove_file(root.join("formal/Specs/ExampleCheck.lean")).expect("rm ExampleCheck");
+    fs::remove_dir_all(root.join("tests")).expect("rm generated tests");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["compile", "--check"]));
+    let after = text(root, "formal/Main.lean");
+    assert!(after.contains("(inputJson : Json)"), "{after}");
+    assert!(after.contains(spaced_arm), "{after}");
+}
+
+const CUSTOM_MODULE: &str = "module\npublic import Lean.Data.Json\nnamespace Specs.Custom\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\npublic theorem sound : True := trivial\nend Specs.Custom\n";
+const EXAMPLE_ARM: &str = "| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson";
+
+#[test]
+fn legacy_main_keeps_a_route_reached_through_a_meta_import_bridge() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    fs::write(root.join("formal/Specs/Custom.lean"), CUSTOM_MODULE).expect("write Custom");
+    fs::write(
+        root.join("formal/Specs/Bridge.lean"),
+        "module\npublic meta import Specs.Custom\n",
+    )
+    .expect("write Bridge");
+    let arm = "| \"custom\" => Specs.Custom.evalWireJson inputJson";
+    let main = text(root, "formal/Main.lean")
+        .replacen("import Specs.Example\n", "import Specs.Bridge\n", 1)
+        .replacen(EXAMPLE_ARM, arm, 1);
+    fs::write(root.join("formal/Main.lean"), main).expect("write Main");
+    fs::remove_file(root.join("specs/01-example.feature")).expect("rm feature");
+    fs::remove_file(root.join("formal/Specs/Example.lean")).expect("rm Example");
+    fs::remove_file(root.join("formal/Specs/ExampleCheck.lean")).expect("rm ExampleCheck");
+    fs::remove_dir_all(root.join("tests")).expect("rm generated tests");
+
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    succeeded(&run(root, &["compile", "--check"]));
+    let after = text(root, "formal/Main.lean");
+    assert!(
+        after.contains(arm) && after.contains("import Specs.Bridge"),
+        "{after}"
+    );
+}
+
+#[test]
+fn module_migration_rejects_private_helpers_in_a_foreign_namespace() {
+    let project = setup(SIMPLE);
+    let root = project.path();
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let wire = text(root, "formal/Specs/OracleWire.lean").replacen(
+        "import Lean.Data.Json\n",
+        "module\npublic import Lean.Data.Json\npublic section\n",
+        1,
+    );
+    fs::write(root.join("formal/Specs/OracleWire.lean"), wire).expect("wire module");
+    fs::write(
+        root.join("formal/Specs/Custom.lean"),
+        format!("{CUSTOM_MODULE}\ndef Specs.External.hidden (j : Lean.Json) : Lean.Json := j\n"),
+    )
+    .expect("write Custom");
+    fs::write(
+        root.join("formal/Specs/Bridge.lean"),
+        "module\nimport all Specs.Custom\n",
+    )
+    .expect("write Bridge");
+    let main = format!(
+        "module\n{}",
+        text(root, "formal/Main.lean")
+            .replacen("import Lean.Data.Json\n", "public import Lean.Data.Json\n", 1)
+            .replacen("import Specs.Example\n", "import Specs.Example\nimport all Specs.Bridge\n", 1)
+            .replacen(EXAMPLE_ARM, &format!("{EXAMPLE_ARM}\n  | \"custom\" => Specs.Custom.evalWireJson (Specs.External.hidden inputJson)"), 1)
+            .replacen("\ndef main :", "\npublic def main :", 1)
+    );
+    fs::write(root.join("formal/Main.lean"), &main).expect("write Main");
+
+    let refused = run(root, &["compile", "--no-agents"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let message = error(&refused);
+    assert!(
+        message.contains("Specs.External.hidden") && message.contains("`public` first"),
+        "{message}"
+    );
+    assert_eq!(text(root, "formal/Main.lean"), main);
+}
+
+/// A classic project with `Alpha` evaluating to 11 and `Beta` to 22, whose oracle routes are
+/// rewritten by `routes`, and a suite that sends the route in `choice` and asserts the value.
+fn classic_two_spec_project(r: &Path) {
+    succeeded(&run(
+        r,
+        &[
+            "init",
+            "01-alpha",
+            "--bdd",
+            "--lang",
+            "python",
+            "--no-agents",
+        ],
+    ));
+    fs::remove_file(r.join("specs/01-alpha.feature.md")).expect("rm feature");
+    fs::remove_file(r.join("tests/test_01_alpha_oracle.py")).expect("rm harness");
+    for (name, value) in [("Alpha", 11), ("Beta", 22)] {
+        fs::write(
+            r.join(format!("formal/Specs/{name}.lean")),
+            format!("import Lean.Data.Json\nnamespace Specs.{name}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok (Lean.toJson ({value} : Nat))\ntheorem ok : True := trivial\nend Specs.{name}\n"),
+        )
+        .expect("spec module");
+        fs::write(
+            r.join(format!("formal/Specs/{name}Check.lean")),
+            format!("import Specs.{name}\n#print axioms Specs.{name}.ok\n"),
+        )
+        .expect("check module");
+    }
+    fs::write(
+        r.join("formal/Specs.lean"),
+        "import Specs.AlphaCheck\nimport Specs.BetaCheck\n",
+    )
+    .expect("aggregate");
+    let lakefile = text(r, "formal/lakefile.toml").replace(
+        "defaultTargets = [\"Specs\", \"bluffproof-oracle\"]",
+        "defaultTargets = [\"Specs\"]",
+    );
+    fs::write(r.join("formal/lakefile.toml"), lakefile).expect("lakefile");
+    fs::write(
+        r.join("suite.py"),
+        "import json, os, subprocess\nfrom pathlib import Path\nroute, expected = Path('choice').read_text().split()\nans = subprocess.run([os.environ['BLUFFPROOF_ORACLE_BIN']], input=''.join(json.dumps({'spec': route, 'input': i}) + '\\n' for i in range(100)), text=True, capture_output=True, check=True)\nassert ans.stdout.splitlines() == [expected] * 100, ans.stdout[:100]\n",
+    )
+    .expect("suite");
+}
+
+fn set_classic_routes(r: &Path, arms: &str, call: &str) {
+    let main = text(r, "formal/Main.lean");
+    let arm_start = main.find("  | \"").expect("first arm");
+    let arm_end = main.find("  | other =>").expect("catch-all arm");
+    let main = format!("{}{arms}{}", &main[..arm_start], &main[arm_end..]).replacen(
+        "import Specs.Alpha\n",
+        "import Specs.Alpha\nimport Specs.Beta\n",
+        1,
+    );
+    let call_at = main
+        .find("dispatchSpec slug inputJson")
+        .map_or(main.clone(), |_| {
+            main.replacen("dispatchSpec slug inputJson", call, 1)
+        });
+    fs::write(r.join("formal/Main.lean"), call_at).expect("Main");
+}
+
+fn classic_verify(r: &Path, choice: &str, suites: &str, spec: &str) -> Output {
+    fs::write(r.join("choice"), choice).expect("choice");
+    fs::write(r.join(".bluffproof.toml"), suites).expect("suites");
+    run_lean(
+        r,
+        &[
+            "verify",
+            "--spec",
+            spec,
+            "--suite",
+            "sample",
+            "--require-suites",
+            "--format",
+            "json",
+        ],
+    )
+}
+
+fn failure_excerpt(output: &Output) -> String {
+    let report: Value = serde_json::from_slice(&output.stdout).expect("verify JSON");
+    report["failureExcerpt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn classic_parity_runs_a_freshly_built_oracle_and_credits_only_proven_routes() {
+    let dir = tempfile::tempdir().expect("classic parity dir");
+    let r = dir.path();
+    if lean_environment(r).is_none() {
+        return;
+    }
+    classic_two_spec_project(r);
+    let scoped = "[suites.sample]\nspec = \"Alpha\"\ncommand = [\"python3\", \"suite.py\"]\n";
+    let unscoped = "[suites.sample]\ncommand = [\"python3\", \"suite.py\"]\n";
+    let alpha_to = |spec: &str| {
+        format!(
+            "  | \"first\" => Specs.{spec}.evalWireJson inputJson\n  | \"second\" => Specs.Beta.evalWireJson inputJson\n"
+        )
+    };
+
+    set_classic_routes(r, &alpha_to("Beta"), "dispatchSpec slug inputJson");
+    succeeded(&run_lean(r, &["verify", "--proof-only"]));
+    set_classic_routes(r, &alpha_to("Alpha"), "dispatchSpec slug inputJson");
+    let fresh = classic_verify(r, "first 11", scoped, "Alpha");
+    assert!(
+        fresh.status.success(),
+        "stale oracle ran: {}",
+        failure_excerpt(&fresh)
+    );
+
+    let unscoped_beta = classic_verify(r, "second 22", unscoped, "Alpha");
+    assert_eq!(unscoped_beta.status.code(), Some(1));
+    assert!(
+        failure_excerpt(&unscoped_beta).contains("spec \"Alpha\""),
+        "{}",
+        failure_excerpt(&unscoped_beta)
+    );
+
+    set_classic_routes(r, &alpha_to("Alpha"), "dispatchSpec slug.toLower inputJson");
+    let lowered = classic_verify(r, "first 11", scoped, "Alpha");
+    assert_eq!(lowered.status.code(), Some(1));
+    assert!(
+        failure_excerpt(&lowered).contains("passes the request's `spec` string"),
+        "{}",
+        failure_excerpt(&lowered)
+    );
+}
+
+#[test]
+fn compile_keeps_a_custom_route_reached_through_a_non_spec_module() {
+    let dir = tempfile::tempdir().expect("non-spec bridge dir");
+    let root = dir.path();
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    let w = |rel: &str, body: &str| fs::write(root.join(rel), body).expect("write");
+    w(
+        "formal/Specs/Custom.lean",
+        "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\ntheorem sound : True := trivial\nend Specs.Custom\n",
+    );
+    w(
+        "formal/Specs/CustomCheck.lean",
+        "import Specs.Custom\n#print axioms Specs.Custom.sound\n",
+    );
+    w("formal/Specs/Adapter.lean", "import Bridge\n");
+    w("formal/Specs/AdapterCheck.lean", "import Specs.Adapter\n");
+    w("formal/Bridge.lean", "import Specs.Custom\n");
+    w(
+        "formal/Specs.lean",
+        "import Specs.OracleWire\n\nimport Specs.Adapter\nimport Specs.AdapterCheck\nimport Specs.CustomCheck\n",
+    );
+    for rm in [
+        "specs/01-example.feature.md",
+        EXAMPLE_LEAN,
+        "formal/Specs/ExampleCheck.lean",
+    ] {
+        fs::remove_file(root.join(rm)).expect("rm generated");
+    }
+    fs::remove_dir_all(root.join("tests")).expect("rm harness");
+    let main = text(root, "formal/Main.lean")
+        .replacen("import Specs.Example\n", "import Specs.Adapter\n", 1)
+        .replacen(
+            "  | \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson\n",
+            "  | \"custom\" => Specs.Custom.evalWireJson inputJson\n",
+            1,
+        );
+    fs::write(root.join("formal/Main.lean"), &main).expect("Main");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert!(
+        text(root, "formal/Main.lean")
+            .contains("| \"custom\" => Specs.Custom.evalWireJson inputJson"),
+        "{}",
+        text(root, "formal/Main.lean")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn renumbering_a_harness_keeps_its_mode_and_extended_attributes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("renumber metadata dir");
+    let root = dir.path();
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    let old = root.join("tests/01_example_oracle.rs");
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let tagged = Command::new("xattr")
+        .args(["-w", "com.example.owner", "parity"])
+        .arg(&old)
+        .status()
+        .is_ok_and(|status| status.success());
+    fs::write(
+        root.join("specs/02-example.feature.md"),
+        text(root, "specs/01-example.feature.md").replace("@slug(01-example)", "@slug(02-example)"),
+    )
+    .expect("02 feature");
+    fs::remove_file(root.join("specs/01-example.feature.md")).expect("rm 01");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let new = root.join("tests/02_example_oracle.rs");
+    assert!(!old.exists());
+    assert_eq!(
+        fs::metadata(&new)
+            .expect("new harness")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    if tagged {
+        let value = Command::new("xattr")
+            .args(["-p", "com.example.owner"])
+            .arg(&new)
+            .output()
+            .expect("read xattr");
+        assert_eq!(String::from_utf8_lossy(&value.stdout).trim(), "parity");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn regenerating_a_file_with_an_acl_is_refused() {
+    let dir = tempfile::tempdir().expect("acl dir");
+    let root = dir.path();
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    let harness = root.join("tests/01_example_oracle.rs");
+    let acl = Command::new("/bin/chmod")
+        .args(["+a", "everyone deny delete"])
+        .arg(&harness)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !acl {
+        eprintln!("skipping ACL regression: chmod +a is unavailable");
+        return;
+    }
+    let before = fs::read(&harness).expect("harness");
+    fs::write(
+        root.join("specs/01-example.feature.md"),
+        text(root, "specs/01-example.feature.md").replace(" is 3", " is 7"),
+    )
+    .expect("edit feature");
+    let refused = run(root, &["compile", "--no-agents"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        error(&refused).contains("access control list"),
+        "{}",
+        error(&refused)
+    );
+    assert_eq!(fs::read(&harness).expect("harness after"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_no_op_compile_passes_under_a_file_size_limit_below_the_harness_size() {
+    let dir = tempfile::tempdir().expect("ulimit dir");
+    let root = dir.path();
+    succeeded(&run(
+        root,
+        &[
+            "init",
+            "01-example",
+            "--bdd",
+            "--lang",
+            "rust",
+            "--no-agents",
+        ],
+    ));
+    let size = fs::metadata(root.join("tests/01_example_oracle.rs"))
+        .expect("harness")
+        .len();
+    let blocks = 4;
+    assert!(size > blocks * 512, "harness is only {size} bytes");
+    let output = Command::new("/bin/sh")
+        .current_dir(root)
+        .args([
+            "-c",
+            &format!("ulimit -f {blocks}; exec \"$0\" compile --no-agents"),
+            env!("CARGO_BIN_EXE_bluffproof"),
+        ])
+        .output()
+        .expect("compile under ulimit");
+    succeeded(&output);
+}
+
+#[test]
+fn axiom_audit_accepts_private_root_qualified_and_sorry_named_theorems() {
+    let dir = tempfile::tempdir().expect("audit names dir");
+    let r = dir.path();
+    if lean_environment(r).is_none() {
+        return;
+    }
+    classic_two_spec_project(r);
+    fs::write(
+        r.join("formal/Specs/Basic.lean"),
+        "module\nnamespace Specs.Basic\ntheorem sound : True := trivial\ntheorem _root_.basicRootSound : True := trivial\ntheorem «foo sorryAx bar» : True := trivial\nend Specs.Basic\n",
+    )
+    .expect("module spec");
+    fs::write(
+        r.join("formal/Specs/BasicCheck.lean"),
+        "module\nimport all Specs.Basic\n#print axioms Specs.Basic.sound\n#print axioms basicRootSound\n#print axioms Specs.Basic.«foo sorryAx bar»\n",
+    )
+    .expect("module check");
+    fs::write(
+        r.join("formal/Specs.lean"),
+        "import Specs.AlphaCheck\nimport Specs.BetaCheck\nimport Specs.BasicCheck\n",
+    )
+    .expect("aggregate");
+    let output = run_lean(r, &["verify", "--proof-only", "--format", "json"]);
+    assert!(output.status.success(), "{}", failure_excerpt(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert_eq!(report["theoremsVerified"], 5, "{report}");
+}
+
+/// A zero-feature project whose generated Main routes `custom` to `Specs.Custom`.
+fn custom_route_project(root: &Path, custom: &str, arm: &str) {
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    for rm in [
+        "specs/01-example.feature.md",
+        EXAMPLE_LEAN,
+        "formal/Specs/ExampleCheck.lean",
+    ] {
+        fs::remove_file(root.join(rm)).expect("rm generated");
+    }
+    fs::remove_dir_all(root.join("tests")).expect("rm harness");
+    fs::write(root.join("formal/Specs/Custom.lean"), custom).expect("Custom");
+    fs::write(
+        root.join("formal/Specs.lean"),
+        "import Specs.OracleWire\nimport Specs.Custom\n",
+    )
+    .expect("aggregate");
+    let main = text(root, "formal/Main.lean")
+        .replacen("import Specs.Example\n", "import Specs.Custom\n", 1)
+        .replacen(
+            "  | \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson\n",
+            arm,
+            1,
+        );
+    fs::write(root.join("formal/Main.lean"), main).expect("Main");
+}
+
+const PLAIN_CUSTOM: &str = "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Custom\n";
+
+#[test]
+fn compile_never_renames_an_unused_input_binder_into_use() {
+    for arm in [
+        "  | \"custom\" => Specs.Custom.evalWireJson (inputJson := .null)\n",
+        "  | \"custom\" => do\n    for inputJson in [Json.null] do\n      let _ := inputJson\n    Specs.Custom.evalWireJson Json.null\n",
+        "  | \"custom\" => match (some Json.null, true) with\n    | (some inputJson, true) => Specs.Custom.evalWireJson inputJson\n    | _ => Specs.Custom.evalWireJson Json.null\n",
+    ] {
+        let dir = tempfile::tempdir().expect("binder dir");
+        let root = dir.path();
+        custom_route_project(root, PLAIN_CUSTOM, arm);
+        let main =
+            text(root, "formal/Main.lean").replacen("(inputJson : Json)", "(_inputJson : Json)", 1);
+        fs::write(root.join("formal/Main.lean"), &main).expect("unused binder");
+        succeeded(&run(root, &["compile", "--no-agents"]));
+        assert_eq!(text(root, "formal/Main.lean"), main, "{arm}");
+        succeeded(&run(root, &["compile", "--check"]));
+    }
+}
+
+#[test]
+fn module_migration_refuses_an_unqualified_private_helper() {
+    let dir = tempfile::tempdir().expect("migration dir");
+    let root = dir.path();
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    fs::write(
+        root.join("formal/Specs/Custom.lean"),
+        "module\npublic import Lean.Data.Json\nnamespace Specs.Custom\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Custom\n\ndef hiddenRoot (j : Lean.Json) : Lean.Json := j\n",
+    )
+    .expect("Custom");
+    let main = format!(
+        "module\n{}",
+        text(root, "formal/Main.lean")
+            .replacen(
+                "import Specs.Example\n",
+                "import Specs.Example\nimport all Specs.Custom\n",
+                1
+            )
+            .replacen(
+                "  | other =>",
+                "  | \"custom\" => Specs.Custom.evalWireJson (hiddenRoot inputJson)\n  | other =>",
+                1,
+            )
+    );
+    fs::write(root.join("formal/Main.lean"), &main).expect("module Main");
+    let refused = run(root, &["compile", "--no-agents"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        error(&refused).contains("mark hiddenRoot `public` first"),
+        "{}",
+        error(&refused)
+    );
+    assert_eq!(text(root, "formal/Main.lean"), main);
+}
+
+#[test]
+fn an_escaped_generated_route_literal_reads_as_its_value() {
+    let dir = tempfile::tempdir().expect("escaped route dir");
+    let root = dir.path();
+    succeeded(&run(root, &["init", "01-example", "--bdd", "--no-agents"]));
+    let main = text(root, "formal/Main.lean").replacen(
+        "| \"example\" | \"01-example\"",
+        "| \"e\\x78ample\" | \"01-example\"",
+        1,
+    );
+    fs::write(root.join("formal/Main.lean"), &main).expect("escaped Main");
+    succeeded(&run(root, &["compile", "--check"]));
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert_eq!(text(root, "formal/Main.lean"), main);
 }

@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Specs.OracleWire
 
 namespace Specs.TokenBucket
 
@@ -376,5 +377,35 @@ theorem runSteps_cons (cfg : Config) (st : BucketState) (r : Request) (rs : List
     runSteps cfg st (r :: rs) =
       ((runSteps cfg (step cfg st r).1 rs).1, (step cfg st r).2 :: (runSteps cfg (step cfg st r).1 rs).2) :=
   rfl
+
+section Wire
+open Specs.OracleWire
+
+private def validateKeys (j : Lean.Json) : Except String Unit := do
+  checkExactKeys "payload" ["config", "requests"] j
+  let cfgJson ← getObjField "payload" "config" j
+  checkExactKeys "config" ["capacity", "initialTokens", "refillPerMs", "initialTimeMs"] cfgJson
+  let reqsJson ← getObjField "payload" "requests" j
+  let reqElems ← getArrElems "requests" reqsJson
+  for (item, idx) in reqElems.zipIdx do
+    checkExactKeys s!"requests[{idx}]" ["requestId", "timestampMs", "cost"] item
+
+private def validateRequest (req : OracleRequest) : Except String Unit := do
+  checkSafeNat "config.capacity" req.config.capacity
+  checkSafeNat "config.initialTokens" req.config.initialTokens
+  checkSafeNat "config.refillPerMs" req.config.refillPerMs
+  checkSafeNat "config.initialTimeMs" req.config.initialTimeMs
+  for r in req.requests do
+    checkSafeNat "request.requestId" r.requestId
+    checkSafeNat "request.timestampMs" r.timestampMs
+    checkSafeNat "request.cost" r.cost
+
+def evalWireJson (j : Lean.Json) : Except String Lean.Json := do
+  validateKeys j
+  let req ← Lean.fromJson? (α := OracleRequest) j
+  validateRequest req
+  pure (Lean.toJson (evaluate req))
+
+end Wire
 
 end Specs.TokenBucket

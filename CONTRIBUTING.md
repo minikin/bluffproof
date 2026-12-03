@@ -57,8 +57,11 @@ just verify-examples  # or: mise run verify-examples
 | `verify-specs` | [scripts/verify-specs.sh](scripts/verify-specs.sh), which runs `bluffproof verify` on this repository: the five stages over all 36 specs and the Rust, TypeScript and Python suites |
 
 `verify-examples` builds the CLI and runs
-[scripts/verify-examples.sh](scripts/verify-examples.sh), which checks formatting, lints and
-`bluffproof verify --require-suites` in each of the three projects under `examples/`.
+[scripts/verify-examples.sh](scripts/verify-examples.sh), which runs
+`bluffproof verify --require-suites` in all four projects under `examples/`, plus
+`bluffproof compile --check` and `bluffproof agents --check` in `examples/bdd-rate-limit`,
+`cargo fmt --check` and `cargo clippy` in the Rust examples, and `tsc --noEmit` in the
+TypeScript example.
 
 CI, in [.github/workflows/ci.yml](.github/workflows/ci.yml), runs `fmt`, `lint` and `doc`,
 builds the CLI, runs the repository's own Action against it with `require-suites: "true"`,
@@ -114,12 +117,12 @@ implementation passes.
 
 | Path | What it is |
 |---|---|
-| `crates/bluffproof/` | CLI crate where `main.rs` parses arguments, `verify.rs` runs stages and `init`, `lean_audit.rs` audits Lean, `report.rs` renders reports and `config.rs` reads `.bluffproof.toml` |
+| `crates/bluffproof/` | CLI crate where `main.rs` parses arguments, `gherkin.rs` compiles features, `agents.rs` manages agent files and hooks, `verify.rs` runs stages and `init`, `lean_audit.rs` audits Lean, `report.rs` renders reports and `config.rs` reads `.bluffproof.toml` |
 | `formal/` | Lean 4 workspace holding `Specs/OracleWire.lean`, 36 spec modules, 36 check modules and `Main.lean`, which Lake builds into `bluffproof-oracle` |
 | `specs/` | One Markdown spec per corpus entry, indexed in [specs/README.md](specs/README.md) |
 | `src/`, `ts/`, `py/bluffproof_specs/` | Rust, TypeScript and Python implementations of the corpus, and their wire decoders |
 | `tests/` | Corpus differential suites, generators, oracle resolvers and shared fixtures |
-| `examples/` | Three standalone projects that test open-source packages against their own specs |
+| `examples/` | Four standalone projects that test open-source packages and features against their own specs |
 | `action.yml`, `actions/bluffproof/`, `scripts/action/` | The GitHub Action, its comment script and its installer |
 | `docs/` | User documentation, indexed in [docs/SUMMARY.md](docs/SUMMARY.md) |
 

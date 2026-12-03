@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes one spec, `01-clamp`, from a Gherkin feature to a passing
+This page takes one spec, `01-clamp`, from a Cucumber Markdown feature to a passing
 `bluffproof verify --require-suites` in a TypeScript, Python or Rust project, then plants a
 bug for the oracle to catch. It assumes `bluffproof` is installed. See
 [Install](install.md). TypeScript and Python projects do not need a Rust toolchain.
@@ -9,7 +9,7 @@ Each part of a spec has its own author and its own check.
 
 | Part | Written by | Checked by |
 |---|---|---|
-| `specs/01-clamp.feature` | You, in Gherkin | A reviewer |
+| `specs/01-clamp.feature.md` | You, in Gherkin written as Markdown | A reviewer |
 | Generated blocks in `formal/Specs/Clamp.lean` | `bluffproof compile` | `compile --check`, Lake Build for every scenario, and a replay of every scenario through the built oracle |
 | `evaluate` and the theorems in `formal/Specs/Clamp.lean` | You, or your coding agent | Lean's kernel, in the first four stages of `verify` |
 | `bluffproof-oracle` | Lake, from the Lean model | Trusted, like Lean's compiler and `formal/Main.lean` |
@@ -31,7 +31,7 @@ bluffproof init 01-clamp --bdd --lang ts
 it, and installs the agent files:
 
 ```text
-specs/01-clamp.feature            the starter feature
+specs/01-clamp.feature.md         the starter feature
 formal/Specs/Clamp.lean           generated types, decoder and example, a stub model and theorem
 formal/Specs/ClampCheck.lean      one #print axioms line per theorem
 formal/Main.lean                  reads JSON lines and routes "01-clamp" to Clamp.evalWireJson
@@ -66,59 +66,68 @@ This installs elan and the version pinned in `formal/lean-toolchain` into `.elan
 
 ## 3. Write the feature
 
-The starter feature specifies an identity function:
+The starter feature is Gherkin written as Markdown. It specifies an identity function:
 
-```gherkin
-@slug(01-clamp)
-Feature: Clamp
+```markdown
+`@slug(01-clamp)`
+# Feature: Clamp
 
-  Rule: The result equals the input value
+## Rule: The result equals the input value
 
-    Scenario: Identity round trip
-      Given value is 3
-      When the input is evaluated
-      Then result is 3
+### Scenario: Identity round trip
+
+- Given value is 3
+- When the input is evaluated
+- Then result is 3
 ```
 
-Replace the whole of `specs/01-clamp.feature` with the clamp:
+Replace the whole of `specs/01-clamp.feature.md` with the clamp:
 
-```gherkin
-@slug(01-clamp)
-Feature: Clamp a value into bounds
-  clamp(value, low, high) returns min(max(value, low), high).
+```markdown
+`@slug(01-clamp)`
+# Feature: Clamp a value into bounds
 
-  Rule: Result within bounds
+clamp(value, low, high) returns min(max(value, low), high).
 
-    Scenario: A value inside the bounds is unchanged
-      Given value is 5 and low is 2 and high is 10
-      When the value is clamped
-      Then result is 5
+## Rule: Result within bounds
 
-    Scenario Outline: A value outside the bounds moves to the nearest bound
-      Given value is <value>, low is <low>, high is <high>
-      When the value is clamped
-      Then result is <result>
+### Scenario: A value inside the bounds is unchanged
 
-      Examples:
-        | value            | low | high             | result           |
-        | 0                | 2   | 10               | 2                |
-        | 15               | 2   | 10               | 10               |
-        | 9007199254740991 | 0   | 9007199254740991 | 9007199254740991 |
+- Given value is 5 and low is 2 and high is 10
+- When the value is clamped
+- Then result is 5
 
-  Rule: High wins when the bounds cross
+### Scenario Outline: A value outside the bounds moves to the nearest bound
 
-    Scenario: A low bound above the high bound returns high
-      Given value is 0 and low is 8 and high is 0
-      When the value is clamped
-      Then result is 0
+- Given value is <value>, low is <low>, high is <high>
+- When the value is clamped
+- Then result is <result>
+
+#### Examples:
+
+| value            | low | high             | result           |
+| ---------------- | --- | ---------------- | ---------------- |
+| 0                | 2   | 10               | 2                |
+| 15               | 2   | 10               | 10               |
+| 9007199254740991 | 0   | 9007199254740991 | 9007199254740991 |
+
+## Rule: High wins when the bounds cross
+
+### Scenario: A low bound above the high bound returns high
+
+- Given value is 0 and low is 8 and high is 0
+- When the value is clamped
+- Then result is 0
 ```
 
-`Given` binds the input fields `value`, `low` and `high`, `Then` binds the output field
-`result`, and `When` is prose. Each `Rule:` becomes a theorem you prove for every input,
+Headings carry the keywords, `# Feature:`, `## Rule:` and `### Scenario:`, and each step is
+a list item. `Given` binds the input fields `value`, `low` and `high`, `Then` binds the
+output field `result`, and `When` is prose. Each `Rule:` becomes a theorem you prove for every input,
 and each scenario row becomes a concrete case. The second rule fixes the answer when `low`
 is above `high`, a case that implementations get wrong and unit tests skip.
 [Writing a spec](guides/writing-a-spec.md#gherkin-reference) lists every construct that
-`compile` accepts.
+`compile` accepts, and how each one looks in Markdown and in a classic Gherkin
+`specs/01-clamp.feature` file, which `compile` reads too.
 
 ## 4. Compile
 
@@ -462,11 +471,11 @@ printf '%s\n' \
 ## 10. Hand the next change to an agent
 
 `init` installed rules, a `bluffproof` skill and hooks for Claude Code, Codex and
-Antigravity. After you add a rule to `specs/01-clamp.feature`, a prompt such as this one is
+Antigravity. After you add a rule to `specs/01-clamp.feature.md`, a prompt such as this one is
 enough:
 
 ```text
-I added a rule to specs/01-clamp.feature. Run bluffproof compile, prove the new rule stub
+I added a rule to specs/01-clamp.feature.md. Run bluffproof compile, prove the new rule stub
 in formal/Specs/Clamp.lean without sorry, update src/clamp.ts if it disagrees, and finish
 with bluffproof verify --require-suites.
 ```
@@ -534,7 +543,8 @@ both against it.
 
 - [Coding agents](guides/agents.md) covers the installed hooks and prompts for new
   features, new rules and counterexamples.
-- [Writing a spec](guides/writing-a-spec.md) lists every Gherkin construct and covers
+- [Writing a spec](guides/writing-a-spec.md) lists every Gherkin construct in both file
+  formats and covers
   hand-written Lean models.
 - The [TypeScript](guides/typescript.md), [Python](guides/python.md) and
   [Rust](guides/rust.md) guides write a property test by hand with fast-check, Hypothesis

@@ -1,6 +1,8 @@
 # Writing a spec
 
-A spec starts as a Gherkin feature in `specs/`. `bluffproof compile` turns it into a Lean
+A spec starts as a Gherkin feature in `specs/`, written either as Cucumber Markdown in
+`specs/<slug>.feature.md` or as classic Gherkin in `specs/<slug>.feature`.
+`bluffproof compile` turns it into a Lean
 module with the wire types, a strict JSON decoder, one `example` per scenario and one
 theorem stub per rule, plus a parity test in your language. You write the model and the
 proofs, and connect the test to your code. This guide builds the rate limiter of
@@ -66,6 +68,44 @@ will prove about every input, not just the listed ones. Pick scenario values at 
 a rule names: zero, the exact capacity, and `9007199254740991`, the largest integer the
 wire accepts. [Gherkin reference](#gherkin-reference) lists every construct.
 
+The example keeps this feature as classic Gherkin. The same rules written as Cucumber
+Markdown, in `specs/01-rate-limit.feature.md`, put each keyword in a heading and each step
+in a list item:
+
+```markdown
+`@slug(01-rate-limit)`
+# Feature: Fixed-window rate limit
+
+Charge each accepted request against the current window.
+The caller supplies the limit, previous usage, and request cost.
+
+## Rule: Allow requests within the limit
+
+### Scenario: A request consumes the final token
+
+- Given limit is 10 and used is 8 and cost is 2
+- When the request is charged
+- Then allowed is true and rejected is false and remaining is 0
+
+### Scenario Outline: Decide requests at the capacity boundary
+
+- Given limit is <limit>, used is <used>, cost is <cost>
+- When the request is charged
+- Then allowed is <allowed>, rejected is <rejected>, remaining is <remaining>
+
+#### Examples:
+
+| limit            | used             | cost | allowed | rejected | remaining |
+| ---------------- | ---------------- | ---- | ------- | -------- | --------- |
+| 0                | 0                | 0    | true    | false    | 0         |
+| 0                | 0                | 1    | false   | true     | 0         |
+| 9007199254740991 | 9007199254740990 | 1    | true    | false    | 0         |
+| 9007199254740991 | 9007199254740990 | 2    | false   | true     | 1         |
+```
+
+The remaining rules convert the same way. Both formats compile to the same Lean module and
+parity test.
+
 ## 2. Scaffold and compile
 
 Save the feature as `specs/01-rate-limit.feature` in an empty directory, or in the root of
@@ -77,6 +117,9 @@ bluffproof toolchain --local
 ```
 
 `init` keeps the feature you wrote, because it never overwrites a file, and compiles it.
+With neither `specs/01-rate-limit.feature.md` nor `specs/01-rate-limit.feature` present,
+it writes a one-scenario `specs/01-rate-limit.feature.md` instead, which you replace with
+your rules.
 In a directory with no `Cargo.toml`, `package.json` or `pyproject.toml`, it first writes a
 minimal manifest for `--lang`. For Rust that is a package named `bdd-01-rate-limit`, with a
 `Cargo.lock` and an empty `src/lib.rs`. `toolchain --local` installs the Lean version
@@ -89,7 +132,11 @@ After every later change to a feature, run:
 bluffproof compile
 ```
 
-`compile` reads every `specs/*.feature`, or only the files you name, and writes these
+`compile` discovers every `specs/*.feature.md` and `specs/*.feature` file, ignoring prose
+`specs/*.md` files without `.feature` in their name. Explicit file paths passed to
+`compile` or `init --from` parse `.feature.md`, `.md` and `.markdown` as Cucumber Markdown
+and `.feature` as classic Gherkin, generate outputs only for the named files, and still
+check `specs/` siblings for slug and module collisions. Each compiled feature updates these
 files.
 
 | File | Contents |
@@ -112,7 +159,8 @@ generated ones. Anything else fails with
 two files. `compile` rewrites all three, except a `Main.lean` dispatch arm that it cannot
 parse, which it reports with the same message for you to remove.
 
-The slug comes from `@slug(<slug>)`, or from the file name without `.feature`. It must match
+The slug comes from `@slug(<slug>)`, or from the file name without `.feature.md` or
+`.feature`. It must match
 `[0-9a-z][0-9a-z_-]*` and be at most 80 characters. A leading number and separator are
 dropped for the Lean name, so `01-rate-limit` becomes `Specs.RateLimit`. A slug whose
 module name would be `OracleWire` or end in `Check` is reserved. The dispatch arm accepts
@@ -122,8 +170,9 @@ both forms:
 | "rate-limit" | "01-rate-limit" => Specs.RateLimit.evalWireJson inputJson
 ```
 
-Two features that map to the same module, parity test or route stop `compile` with an
-error.
+Two features that map to the same module, parity test or route stop `compile` and
+`verify` with an error. That includes `specs/01-rate-limit.feature.md` next to
+`specs/01-rate-limit.feature`, so keep one format per slug.
 
 `compile` writes a parity test for every manifest at the project root: Rust for
 `Cargo.toml`, TypeScript for `package.json` and Python for `pyproject.toml`. `--lang` adds
@@ -148,7 +197,7 @@ Without a `.bluffproof.toml`, `verify` runs the test with these commands:
   back to `node --test` on those files.
 - **Python:** `pytest`, from `.venv/bin` or `PATH`. It falls back to
   `python3 -m unittest discover -s tests -p "test_*_oracle.py"` only when
-  `.venv/bin/pytest` is absent, `specs/` holds a `.feature` file, and at least one
+  `.venv/bin/pytest` is absent, `specs/` holds a `.feature.md` or `.feature` file, and at least one
   `tests/*_oracle.py` file exists.
 
 `compile --check` writes nothing. It exits 1 with
@@ -457,9 +506,12 @@ new stub, then move the proof into it and delete the old theorem.
 
 ## Gherkin reference
 
-`compile` accepts this subset of Gherkin. Every error names the file and line, for
-example `error: specs/01-rate-limit.feature: line 18: Examples require a Scenario Outline`
-when `Examples:` follows a plain `Scenario:`.
+`compile` accepts this subset of Gherkin, in classic `.feature` files and in Cucumber
+Markdown `.feature.md` files. The tables below use the classic syntax, and
+[Cucumber Markdown](#cucumber-markdown) shows how each construct looks in Markdown. Every
+error names the file and line, for example
+`error: specs/01-rate-limit.feature: line 18: Examples require a Scenario Outline` when
+`Examples:` follows a plain `Scenario:`.
 
 | Construct | Meaning |
 |---|---|
@@ -550,10 +602,90 @@ Feature: Shipping quote
 `label : String`. The quoted label keeps its comma inside an inline binding, and the table
 cell needs no quotes.
 
+### Cucumber Markdown
+
+A `.feature.md` file holds the same constructs in Markdown syntax. Every structural
+keyword is a heading, every step is a list item, and a paragraph under `# Feature:` or
+`## Rule:` is a description.
+
+| Classic Gherkin | Cucumber Markdown |
+|---|---|
+| `@slug(<slug>)`, `@enum(<field>: <a>, <b>)` | The tag in inline code on its own line above `# Feature:`, such as `` `@slug(02-shipping-quote)` ``. A bare `@slug(...)` or `@enum(...)` line there works too. |
+| `Feature: <title>` | `# Feature: <title>` |
+| `Rule: <title>` | `## Rule: <title>` |
+| `Background:` | `### Background:` |
+| `Scenario: <title>` | `### Scenario: <title>` |
+| `Scenario Outline:`, `Scenario Template:` | `### Scenario Outline:`, `### Scenario Template:` |
+| `Examples:`, `Scenarios:` | `#### Examples:`, `#### Scenarios:`, followed by a GFM table whose header row is followed by a `\| --- \|` separator row |
+| `Given`, `When`, `Then`, `And`, `But`, `*` | A list item that starts with `-`, `*` or `+`, such as `- Given limit is 10`, `- And the parcel` or `- \* tracked` (escape `*` as `\*` when formatting with Prettier) |
+| DataTable | A GFM pipe table under the step: `\| field \| value \|`, a `\| --- \| --- \|` row and the bindings, or two-column rows without a separator row (include `\| --- \| --- \|` when using Prettier `--prose-wrap always`) |
+| JSON DocString | A fenced code block under the step, opened with ```` ```json ````, ```` ``` ```` or `~~~json` |
+| `# text` comment | `<!-- text -->`. A line that starts with `#` is a heading. Close an inline comment on the same line, while standalone `<!-- ... -->` blocks can span lines. |
+
+A `Rule:` or `Scenario:` line without its heading, or a line that starts with `Given`,
+`When`, `Then`, `And` or `But` without a list bullet, stops `compile` with an error, so a
+rule or scenario never turns into a description by accident. Start a description sentence
+with another word. In a `Scenario Outline`, `<col>` placeholders outside JSON code fences
+may also be written in inline code such as `` `<grams>` `` so Markdown previewers do not
+strip them as HTML tags.
+
+The shipping quote above, as `specs/02-shipping-quote.feature.md`:
+
+````markdown
+<!-- Prices follow the 2026 carrier contract. -->
+`@slug(02-shipping-quote)`
+`@enum(speed: standard, express)`
+# Feature: Shipping quote
+
+Price a parcel by its started kilograms and its delivery speed.
+
+### Background:
+
+- Given country is "DE"
+
+## Rule: Standard delivery costs 450 cents per started kilogram
+
+### Scenario: A parcel of exactly two kilograms
+
+- Given speed is standard
+- And the parcel
+  ```json
+  {"parcel": {"grams": 2000}}
+  ```
+- When the parcel is quoted
+- Then cents is 900 and label = "standard, tracked"
+
+## Rule: Express delivery doubles the standard price
+
+### Background:
+
+- Given speed is express
+
+### Scenario Outline: An express parcel of <grams> grams
+
+- Given the parcel
+  ```
+  {"parcel": {"grams": <grams>}}
+  ```
+- When the parcel is quoted
+- Then cents is <cents>
+- And the label
+  | field | value            |
+  | ----- | ---------------- |
+  | label | express, tracked |
+
+#### Examples:
+
+| grams | cents |
+| ----- | ----- |
+| 1     | 900   |
+| 1001  | 1800  |
+````
+
 ## Hand-written Lean modules
 
-Without `--bdd` or `--from`, `init` scaffolds a Markdown spec and a starter Lean module
-that `compile` never touches:
+Without `--bdd` or `--from`, `init` scaffolds a prose Markdown spec, `specs/<slug>.md`, and
+a starter Lean module that `compile` never touches:
 
 ```bash
 bluffproof init --name 01-rate-limit --lang rust

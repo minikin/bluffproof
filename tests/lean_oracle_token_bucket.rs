@@ -11,7 +11,10 @@ use oracle_support::query_raw_oracle;
 fn query_oracle(request: &OracleRequest) -> (String, OracleResponse) {
     let request_json = serde_json::to_string(request)
         .expect("OracleRequest serialization to NDJSON should never fail");
-    let trimmed = query_raw_oracle(&request_json);
+    // The envelope names the route, so `bluffproof verify` can credit the reply to TokenBucket.
+    let trimmed = query_raw_oracle(&format!(
+        r#"{{"spec":"token-bucket","input":{request_json}}}"#
+    ));
 
     let response: OracleResponse = serde_json::from_str(&trimmed).unwrap_or_else(|err| {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&trimmed)

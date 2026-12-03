@@ -64,14 +64,15 @@ Counterexample (Rust suite)
 ## Install
 
 The first release, `v0.1.0`, is not published yet, so crates.io, the release archives and
-the `@v1` Action tag do not exist. GitHub's `main` branch also lacks `compile`, `agents`,
-`hook` and `init --bdd`, which the Quick start uses, until they are merged. Until then,
-build the CLI with Rust 1.88 or newer from a local checkout of the branch that has them:
+the `@v1` Action tag do not exist. GitHub's `main` branch has `compile`, `agents`, `hook`
+and `init --bdd`, but it does not read Markdown features (`.feature.md`), which the Quick
+start uses, until that support is merged. Until then, build the CLI with Rust 1.88 or newer
+from a local checkout of the branch that has it:
 
 ```bash
 git clone https://github.com/minikin/bluffproof
 cd bluffproof
-git checkout <branch-or-commit>    # a revision with `bluffproof compile`
+git checkout <branch-or-commit>    # a revision that reads `.feature.md` files
 cargo install --locked --path crates/bluffproof
 ```
 
@@ -121,7 +122,8 @@ bluffproof toolchain --local
 
 ## Quick start
 
-Write the behavior as a Gherkin feature. `bluffproof compile` turns it into a Lean model
+Write the behavior as a Gherkin feature, either classic Gherkin in `specs/<slug>.feature` or
+Cucumber Markdown in `specs/<slug>.feature.md`. `bluffproof compile` turns it into a Lean model
 with a strict JSON decoder, one example per scenario that Lean checks as it builds, one theorem stub per
 `Rule:` and a parity test that runs 1,000 generated inputs against the compiled oracle. You
 or your coding agent then write the model, prove the rules and connect the test to the
@@ -182,8 +184,10 @@ bluffproof init --from specs/01-rate-limit.feature --lang rust   # or --lang ts,
 bluffproof toolchain --local
 ```
 
-`bluffproof init 01-rate-limit --bdd` starts from a one-scenario feature instead. Either
-way, `init` runs `compile`, which writes these files.
+`bluffproof init 01-rate-limit --bdd` starts from a one-scenario Cucumber Markdown feature,
+`specs/01-rate-limit.feature.md`, instead. There each keyword is a heading, such as
+`## Rule:` or `### Scenario:`, and each step a list item, such as `- Given cost is 2`.
+Either way, `init` runs `compile`, which writes these files.
 
 | Path | Contents |
 |---|---|
@@ -251,7 +255,8 @@ prove every rule without sorry, implement the limiter in src/lib.rs, connect
 tests/01_rate_limit_oracle.rs to it, and finish with bluffproof verify --require-suites.
 ```
 
-The feature stays yours. Before an agent edits an existing `specs/*.feature` file, the
+The feature stays yours. Before an agent edits an existing `specs/*.feature.md` or
+`specs/*.feature` file, the
 hooks ask for your approval in Claude Code and Antigravity and refuse the edit in Codex.
 They deny edits inside the generated Lean blocks, to `OracleWire.lean`, to the hook files
 and to the verification stamp, and, while `specs/` holds a feature, to `formal/Main.lean`,
@@ -272,11 +277,11 @@ and prompts for new features, new rules and counterexamples.
 [Getting started](docs/getting-started.md) builds a clamp the same way in TypeScript,
 Python or Rust and plants a bug for Oracle Parity to catch.
 [Writing a spec](docs/guides/writing-a-spec.md) lists every Gherkin construct that
-`compile` accepts.
+`compile` accepts, in both formats.
 
 ## Quick start by hand
 
-Without `--bdd` or `--from`, `init` scaffolds a Markdown spec and a starter Lean model that
+Without `--bdd` or `--from`, `init` scaffolds a prose Markdown spec and a starter Lean model that
 you write yourself, which suits a model with recursive state or types that Gherkin bindings
 cannot express. You write the rules in `specs/01-clamp.md` and model them in
 `formal/Specs/Clamp.lean`. `bluffproof verify` checks the Lean proofs, compiles the model

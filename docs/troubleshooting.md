@@ -32,8 +32,9 @@ string literals are ignored, so a match means the token is in code.
 could not find the end of a `/-` comment or a string in the file named before the message.
 
 **`Lean spec directory not found: <repo>/formal/Specs`.** `verify` runs from the nearest
-directory above the current one that holds `formal/lakefile.toml` or `.git`. Run it from
-inside the project, or scaffold `formal/` with `bluffproof init`.
+directory above the current one that holds `formal/lakefile.toml`, a regular `specs/`
+directory with at least one regular `.feature` or `.feature.md` file, or `.git`. Run it
+from inside the project, or scaffold `formal/` with `bluffproof init`.
 
 **`Spec discovery failed:` followed by `missing paired check module formal/Specs/FooCheck.lean`.**
 Every `.lean` file under `formal/Specs/` other than `OracleWire.lean` is treated as a spec
@@ -62,8 +63,9 @@ elaborator accepted, which is worth reporting to the Lean project with that modu
 `native_decide`. The scan forbids `native_decide` under `formal/` but skips
 `formal/.lake/`, so the axiom arrived through a Lake dependency.
 
-**`sorryAx detected in Lean axiom audit output`.** A proof depends on `sorry`, possibly
-through a definition in another module.
+**`theorem 'Specs.Foo.bar' uses disallowed axiom 'sorryAx'`.** A proof depends on `sorry`,
+possibly through a definition in another module. The audit reads the axiom list Lean prints
+for each theorem, so a theorem whose name merely contains `sorryAx` passes.
 
 **`forbidden runtime initializer, export, @[implemented_by], or @[extern] attribute on 'Specs.Foo.fast'`.**
 The compiled module carries `@[implemented_by]`, `@[extern]`, `@[export]`, `@[csimp]`,
@@ -77,7 +79,7 @@ An ordinary identifier named `init` outside an attribute is fine.
 
 **``formal/Specs/Clamp.lean is out of sync. Run `bluffproof compile`.``** `compile --check`
 and the Spec Discovery stage of `verify` print this when a generated block no longer
-matches `specs/01-clamp.feature`. Either the feature changed after the last compile, or
+matches `specs/01-clamp.feature.md`. Either the feature changed after the last compile, or
 someone edited a generated block by hand. Run `bluffproof compile`. To change a generated
 type, decoder or example, change the feature: `compile` overwrites the block on every run.
 The same message can name `formal/Specs/OracleWire.lean` or a parity test such as
@@ -97,13 +99,15 @@ per-manifest tests.
 **``reading <repo>/formal/Specs/Clamp.lean: No such file or directory (os error 2). Run `bluffproof compile`.``**
 A feature exists without its Lean module. `compile` creates it.
 
-**`specs/01-clamp.feature: line 12: <message>`.** The feature does not parse, or its
-bindings do not form one schema.
+**`specs/01-clamp.feature.md: line 12: <message>`.** The feature does not parse, or its
+bindings do not form one schema. A classic `specs/01-clamp.feature` reports the same
+messages.
 
 | Message | Fix |
 |---|---|
-| `expected Feature:` | Only comments and `@slug` or `@enum` tags may come before `Feature:` |
+| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug` or `@enum` tags may come before `Feature:` or `# Feature:` |
 | `Examples require a Scenario Outline` | Change the `Scenario:` above the table to `Scenario Outline:` |
+| `When steps do not take DataTable or JSON attachments` | Move the table or JSON block onto a `Given` or `Then` step |
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
 | `scenario requires at least one Then binding` | Give the scenario an output, such as `Then result is 5` |
 | `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling |
@@ -113,8 +117,15 @@ bindings do not form one schema.
 | `the same input has contradictory scenario outputs` | Two scenarios give one input two outputs. Fix the one that is wrong. |
 | `must be one of` | The value of an `@enum` field is not one of its variants |
 | `Background must precede scenarios and occur once per scope` | Move the `Background:` above the first scenario of the feature or of its `Rule:` |
+| `unterminated HTML comment` | Close `<!--` with `-->` on the same line when inline, or before the end of the file |
 
-[Writing a spec](guides/writing-a-spec.md#gherkin-reference) has the full grammar.
+In a `.feature.md` file, a `Rule:`, `Scenario:` or other keyword line without its Markdown
+heading, or a `Given`, `When`, `Then`, `And` or `But` step without a `-`, `*` or `+` list
+bullet, is an error rather than a description. Write `## Rule: <title>`, `### Scenario: <title>` and
+`- Given ...`. An `Examples:` table needs a `| --- |` separator row after its header row.
+
+[Writing a spec](guides/writing-a-spec.md#gherkin-reference) has the full grammar, and
+[Cucumber Markdown](guides/writing-a-spec.md#cucumber-markdown) the Markdown form.
 
 **`public theorem Specs.Clamp.rule_1_result_within_bounds has a tautological conclusion`.**
 Spec Discovery rejects a public theorem in a compiled module whose conclusion is `True` or
@@ -173,6 +184,15 @@ to rewrite. Restore the markers from version control, or move your model and pro
 delete the module and compile again. A module from an earlier release, with one
 `TYPES AND WIRE` block and a `mutual` block, is converted without this error.
 
+**`formal/Main.lean already uses a route for "01-clamp"`.** An arm for the same spec module
+serves a route the new arm needs, plus a route `compile` cannot account for, such as a
+hand-added `"99-clamp"`. `compile` drops an old generated arm only when its extra routes belong
+to a harness this compile retires, as in a renumber. Add the new slug to the arm or remove it.
+
+**`formal/Main.lean imports Specs.Clamp, whose source is outside formal/Specs`.** The module
+lives under another Lake source directory. `compile` keeps the import and its route, but
+Bluffproof reads spec modules only from `formal/Specs`.
+
 **`formal/Specs/Clamp.lean has generated regions inside a Lean comment, literal, or unexpected scope`.**
 A generated block sits in a comment, or inside a `namespace`, `section` or `mutual` block
 nested in `namespace Specs.Clamp`. Move the blocks back to the top level of
@@ -195,14 +215,58 @@ on each route and fails with `invalid-wire probe: expected a string error` when 
 is not `{"error":"<message>"}`. Check that the compiled `evaluate` answers each scenario
 well within the limit, and that `bluffproof compile --check` passes.
 
-**`multiple feature files share output path <repo>/formal/Specs/RateLimit.lean`** or
-**`multiple features share oracle route "rate-limit"`.** Two features map to the same
-module, parity test or slug, for example `01-rate-limit` and `02-rate-limit`. Give one a
-different `@slug`. **`reserved Lean module name OracleWire`** means a slug produces
-`OracleWire` or a module name ending in `Check`, which Bluffproof uses itself.
+**`multiple feature files share output path <repo>/formal/Specs/RateLimit.lean`**,
+**`multiple features share oracle route "rate-limit"`** or **`invalid feature slug "oracle-wire"`.**
+Two features map to the same module, parity test or slug, for example `01-rate-limit` and
+`02-rate-limit`, or `specs/01-rate-limit.feature.md` next to `specs/01-rate-limit.feature`.
+Give one a different `@slug`, or delete the copy in the format you do not use. `@slug(oracle-wire)`
+and `@slug(01-oracle-wire)` fail with `invalid feature slug`, while **`reserved Lean module name <Module>`**
+means a slug such as `oraclewire` or `01-example-check` maps to `OracleWire` or ends in `Check`.
 
-**`refusing to overwrite existing feature <repo>/specs/01-clamp.feature.`** `init --from`
-found a different feature at the target path. Compare the two and keep one.
+**`<repo>/formal/lakefile.lean overrides the generated <repo>/formal/lakefile.toml: Lake reads it first, so the oracle would not be the one Bluffproof generated. Remove it.`**
+With compiled features, the oracle must be the generated `bluffproof-oracle` built from
+`formal/Main.lean`. Delete `formal/lakefile.lean`, or move its settings into a project
+without compiled features.
+
+**`<repo>/formal/Main.lean calls Specs.Custom.evalWireJson, but no import chain through formal/Specs reaches Specs.Custom.`**
+`compile` keeps every custom route, even one it cannot trace, and `--check` then stops here.
+The scan follows imports between `formal/Specs` modules only, so a bridge module outside
+`Specs/` hides the target. Import the spec module directly in `formal/Main.lean`.
+
+**`<path> has an access control list, which regenerating it could drop.`** `compile` replaces
+a changed file through a staged copy that keeps its mode and extended attributes, but an ACL
+might not survive. Remove the ACL, run `compile`, then put it back.
+
+**`<path> has other hard links and its directory is not writable, so it cannot be replaced without changing them.`**
+In a read-only directory, `compile` can only rewrite a file in place, which would also change
+every other link to it. Make the directory writable or remove the extra links.
+
+**`changes committed, but these staged backups could not be removed:`** followed by paths.
+The new files are in place. The listed backups are copies of the old files that `compile`
+could not delete, so it exits 1. Delete them once you have checked the outputs.
+
+**`refusing symlinked specs directory <repo>/specs`** or **`refusing symlinked feature <repo>/specs/01-clamp.feature.md`.**
+Keep `specs/` and every feature file inside it as a regular directory and regular file in the
+repository, rather than a symbolic link. Both `compile` and `verify` require regular paths there.
+
+**``formal/Specs/Clamp.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/Clamp.lean, formal/Specs/ClampCheck.lean, and any generated parity test for Clamp under tests/, then run `bluffproof compile`.``**
+A compiled feature under `specs/` was deleted or given a new `@slug`, leaving its old
+generated module behind. Remove the retired `formal/Specs/<Module>.lean`,
+`formal/Specs/<Module>Check.lean`, and generated parity test under `tests/`, then run
+`bluffproof compile` to prune `formal/Specs.lean` and `formal/Main.lean`. If no compiled
+features remain, `bluffproof compile` keeps a fallback `formal/Main.lean` so `lake build`
+continues to succeed.
+
+**`no selected parity suite covers feature "02-other"`.** In a run without `--suite`, or
+with both `--spec` and `--suite` set, when `[suites]` is configured in `.bluffproof.toml`,
+every selected compiled feature needs a suite without `spec` or a suite whose `spec` matches
+that feature's slug.
+
+**`refusing to overwrite existing feature <repo>/specs/01-clamp.feature.md.`** `init --from`
+found a different feature at the target path. Compare the two and keep one. When the
+conflicting copy uses the other feature format under `specs/`, `init --from` fails with
+**`two feature paths for the same slug: <first> and <second>`** because `specs/` keeps a
+single feature format per `<slug>` filename.
 
 **``tests/01_clamp.oracle.test.ts is missing valid Bluffproof parity markers. Run `bluffproof compile --force-tests`.``**
 The file at the generated path lacks one of its four live marker lines,
@@ -220,7 +284,8 @@ These messages come from `bluffproof hook`, which the installed hooks run.
 [Coding agents](guides/agents.md) describes each event.
 
 **The agent asks ``Update the feature with human approval, then run `bluffproof compile`.``**
-The agent tried to change an existing `specs/*.feature` file. Claude Code asks you,
+The agent tried to change an existing `specs/*.feature.md` or `specs/*.feature` file.
+Claude Code asks you,
 Antigravity forces a prompt even for an action you allowed before, and Codex is denied.
 Approve it only when you agree with the change. To let an agent edit features for a whole
 session, `export BLUFFPROOF_ALLOW_SPEC_EDIT=1` in the shell before you start the agent. The
@@ -230,8 +295,8 @@ feature yourself never involves the hook.
 **``Edit the feature and run `bluffproof compile` to update generated Lean. Edit the model and proofs outside the generated regions.``**
 The edit would change a `-- BEGIN GENERATED` block, rewrite the module without its markers,
 or write to the module from a shell command. For a Codex `apply_patch` call it also means a
-hunk did not apply to the current file, or the patch added, deleted, moved or twice updated
-a module with markers. Change the feature for generated content. For `evaluate` and the
+hunk did not apply to the current file, or the patch added, moved or twice updated a module with
+markers, or deleted one that still has a matching feature in `specs/`. Change the feature for generated content. For `evaluate` and the
 theorems, use the agent's file edit tool or a single `apply_patch` update, which the hook
 checks block by block.
 
@@ -244,7 +309,8 @@ edit if one got through. A project without features keeps these files editable.
 
 **`Keep the shared OracleWire module intact.`, `Keep the Bluffproof lifecycle hook installed.`
 or `Keep the Bluffproof lifecycle hook installed and enabled.`** The agent tried to create
-or edit `formal/Specs/OracleWire.lean` or one of the hook and stamp files:
+or edit `formal/Specs/OracleWire.lean` or one of the hook and stamp files (including nested
+subdirectory copies of the five hook files):
 
 - `.agents/hooks/bluffproof-hook.sh`, `.agents/hooks.json`, `.claude/settings.json`,
   `.claude/settings.local.json` or `.codex/hooks.json`
@@ -284,7 +350,7 @@ once the files are quiet.
 `^(Bash|apply_patch)$`, so native patches go through `PreToolUse` like shell commands. The
 hook replays each hunk on `formal/Specs/*.lean` and allows edits to `evaluate` and the
 proofs. It denies a patch that changes a generated block, touches `OracleWire.lean` or a
-hook or stamp file, or edits an existing `specs/*.feature` without
+hook or stamp file, or edits an existing `specs/*.feature.md` or `specs/*.feature` without
 `BLUFFPROOF_ALLOW_SPEC_EDIT=1` in the shell that started Codex. The reason is on stderr.
 
 **The hooks never fire.** The wrapper allows every action when no `bluffproof` binary
@@ -369,10 +435,55 @@ feature. `compile --check` and `verify --proof-only` do not. Replace the adapter
 call to your implementation, as in
 [Getting started](getting-started.md#6-connect-the-parity-test).
 
-**`compiled Lean oracle binary not found at <repo>/formal/.lake/build/bin/bluffproof-oracle`.**
-`formal/lakefile.toml` must declare a `[[lean_exe]]` named `bluffproof-oracle` and list it
-in `defaultTargets`. `bluffproof doctor` reports `Oracle: no bluffproof-oracle or
-spec-oracle executable in formal/lakefile.toml` in that case.
+**``the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable``.**
+The effective Lake configuration needs a `[[lean_exe]]` named `bluffproof-oracle`, or the
+older `spec-oracle`. Lake reads `formal/lakefile.lean` before `formal/lakefile.toml`, and so
+does `verify`. `bluffproof doctor` reports `Oracle: no bluffproof-oracle or spec-oracle
+executable in formal/lakefile.toml` for the TOML case.
+
+**``the root module `Runner.Start` of the `bluffproof-oracle` executable has no source file at formal/Runner/Start.lean``**,
+or **``cannot resolve the `bluffproof-oracle` executable: `../src` leaves the Lake package directory``.** `verify` resolves the oracle's
+entry file from the package `srcDir`, the executable's `srcDir` and its `root`, and reads the
+oracle's routes from that file. Point `root` at the module Lake compiles, or keep `srcDir`
+inside `formal/`.
+
+**`` `lake build bluffproof-oracle` succeeded but its artifact <path> does not exist``.**
+`verify` runs the binary Lake wrote for the oracle target in this run, at
+`<buildDir>/<binDir>/<exeName>`. A `buildDir`, `binDir` or `exeName` that Lake reads from a
+place `verify` cannot see, such as a computed value in `lakefile.lean`, ends here.
+
+**`suite "sample" targets spec "Alpha", but no oracle route can be credited to a spec:`**
+followed by a reason. Classic parity counts a reply for a spec only when the route that
+produced it is proven to evaluate that spec. The reasons are:
+
+- ``no route table is reachable from `main` in formal/Main.lean``: no declaration that
+  `main` calls holds a `match` on string routes.
+- ``several declarations reachable from `main` in formal/Main.lean hold route tables``:
+  keep one dispatcher.
+- ``cannot prove that processPayload passes the request's `spec` string to dispatchSpec unchanged``:
+  the caller must bind the slug exactly as the generated `Main.lean` does,
+  `let specJson ← getObjField "envelope" "spec" j` and then `let slug ← specJson.getStr?`, and
+  pass `slug` straight to the dispatcher. A transformation such as `slug.toLower` is rejected,
+  because the route that matches is then not the route the suite sent.
+- ``the route table dispatchSpec is declared inside a namespace``: keep the dispatcher at the
+  root of the file, as the generated one is.
+- ``dispatchSpec does not take exactly a slug and an input``: the dispatcher takes the slug
+  and the input JSON and nothing else.
+- ``formal/Main.lean declares Specs.Alpha.evalWireJson under a Specs namespace``: the oracle
+  entry must not declare names under `Specs`, because such a name can stand in for a spec
+  module's entry point.
+
+**`suite "sample" targets spec "01-alpha", whose route in formal/Main.lean is not proven to evaluate exactly one spec module`.**
+The arm must be the generated call `Specs.<Module>.evalWireJson inputJson`, on the
+dispatcher's own input parameter. Custom helper dispatch is not credited: an arm that calls a
+helper, even one that only forwards to `Specs.<Module>.evalWireJson`, a local `let`, or a
+`match` in the arm leaves the route unproven. Call the spec's `evalWireJson` directly from the
+arm. Without `--spec`, a suite with no `spec` key counts only replies on proven routes.
+
+**`suite "sample" targets spec "Alpha" (Alpha), which has no oracle route proven to evaluate it in formal/Main.lean`.**
+No route is proven to reach that module. Under `--spec`, a suite without a `spec` key needs
+100 replies on proven routes for each selected classic module, and fails the same way when
+one has none.
 
 **`BLUFFPROOF_ORACLE_BIN does not exist: <path>`.** The variable is set in your
 environment and points at a missing file. Unset it, and `verify` uses the Lake build
@@ -479,3 +590,60 @@ summary either way.
 
 **`Bluffproof requires formal/lean-toolchain in the working directory to verify Lean proofs.`**
 Set `working-directory` to the directory that contains `formal/`.
+
+## Known limitations
+
+Each item below is a known gap that this release does not fix.
+
+### Agent hooks
+
+- `bash -c` and `eval` strings are not analysed.
+- Commands the analyser does not model, such as `rsync`, `tar -C`, `patch`, `gzip` and `trash`, are allowed when no protected path appears literally.
+- On a case-insensitive volume, `.claude/Settings.local.json` is not matched as `.claude/settings.local.json`.
+- Git tree rewrites are modelled unevenly: `checkout -f`, `checkout-index` and `pull --rebase` are not all treated alike.
+- Inputs with many `f(){` definitions or `git -C` options take slightly super-linear time.
+- The body of `git commit -F - <<EOF` is parsed as shell.
+- The words `bluffproof` and `target` in an unrelated command can trigger an ask.
+- A recursive copy that creates a new protected file is not caught.
+- `echo "$(cat <<'EOF' ... EOF)" | sh` is allowed.
+- Git subcommands other than `log`, `show`, `diff` and `status` are exempt from the unknown-program ask.
+
+### Oracle Parity
+
+- `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` overrides are trusted without checking which source built them.
+- Custom helper dispatch is not credited, by design. Only the generated `Specs.<Module>.evalWireJson inputJson` arm counts.
+- Imports through modules outside `Specs` are not followed.
+- A package relocated with `srcDir = "src"` is not fully supported.
+- A custom `buildDir` can fail the first run's build fingerprint.
+- `+Worker`-style and escaped root target names are not resolved.
+- Two executables that share an `exeName` are not detected.
+- A spec module under an alternate library `srcDir` is not found by parity.
+- `Specs` split across several Lake libraries is not supported.
+- A private helper reached through `import all` in module-mode dispatch is not followed.
+- A parenthesized `(slug)` argument to the dispatcher is not proven.
+- `doctor` reads only `lakefile.toml`, never `lakefile.lean`.
+- A Lake configuration error is reported without Lake's own message.
+
+### Axiom Audit
+
+- A private and a public theorem with the same name can have their axioms attributed to the wrong one, which can hide an axiom.
+
+### Compile transactions
+
+- On Linux, extended attributes are not copied to a rewritten file.
+- An error while reading an ACL is treated as no ACL.
+- Reserving a staged path is racy against another process creating it.
+- The size preflight does not count the source of a migrated harness.
+- A TypeScript harness with a UTF-16 byte order mark is not handled.
+
+### Markdown features
+
+These cases can drop a scenario without an error. Format `*.feature.md` files with Prettier, then check that the generated module has one `-- Rule N:` theorem per rule and one `-- Scenario:` example per scenario in the file.
+
+- An indented continuation line.
+- An HTML comment that should close a paragraph.
+- A blockquote right after a list.
+- An empty `##` heading.
+- A backtick in a fence info string.
+- An escaped `\<!--`.
+- Unicode whitespace in place of ASCII spaces.

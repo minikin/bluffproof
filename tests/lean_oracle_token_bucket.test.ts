@@ -217,7 +217,8 @@ class LeanOracleClient {
   }
 
   async evaluate(req: OracleRequest): Promise<OracleResponse> {
-    const line = await this.sendRawLine(JSON.stringify(req));
+    // The envelope names the route, so `bluffproof verify` can credit the reply to TokenBucket.
+    const line = await this.sendRawLine(JSON.stringify({ spec: "token-bucket", input: req }));
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);

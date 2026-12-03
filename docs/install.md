@@ -8,7 +8,7 @@ With the CLI installed as [the next section](#the-cli) describes, three commands
 project root take a TypeScript project from nothing to a checked setup:
 
 ```bash
-bluffproof init 01-clamp --bdd --lang ts    # a feature, its Lean module, agent files
+bluffproof init 01-clamp --bdd --lang ts    # a .feature.md, its Lean module, agent files
 bluffproof toolchain --local                # elan and the pinned Lean, into .elan/
 bluffproof doctor                           # Lean, Lake, config, oracle and suites
 ```
@@ -24,17 +24,16 @@ The first release, `v0.1.0`, is not published yet. Until it is, crates.io has no
 `bluffproof` package, `cargo binstall` and the archives below have nothing to download, and
 the `minikin/bluffproof@v1` Action tag does not exist.
 
-The `main` branch on GitHub does not carry `bluffproof compile`, `bluffproof agents`,
-`bluffproof hook` or `bluffproof init --bdd` yet. A CLI built from `main` does not know
-them, and the hook wrapper skips it. Until they are merged, build the
-CLI from a local checkout of the branch that has them, with Rust 1.88 or later:
+The `main` branch on GitHub carries `bluffproof compile`, `bluffproof agents`,
+`bluffproof hook` and `bluffproof init --bdd`, but not Markdown features. A CLI built from
+`main` does not read `.feature.md` files. Until that support is merged, build the CLI from a
+local checkout of the branch that has it, with Rust 1.88 or later:
 
 ```bash
 git clone https://github.com/minikin/bluffproof
 cd bluffproof
-git checkout <branch-or-commit>    # a revision with `bluffproof compile`
+git checkout <branch-or-commit>    # a revision that reads `.feature.md` files
 cargo install --locked --path crates/bluffproof
-bluffproof compile --help          # errors on a CLI built from main
 ```
 
 Inside a checkout, `just install-cli` or `mise run install-cli` runs the same
@@ -133,7 +132,7 @@ picks one suite per manifest at the project root.
 | `package.json` | `./node_modules/.bin/vitest run` | vitest is installed in `node_modules/.bin` or declared in `package.json`, or the fallback below does not apply |
 | `package.json` | `node --test tests/<name>.oracle.test.ts` for every generated TypeScript test | vitest is neither installed nor declared, and at least one `tests/*.oracle.test.ts` file exists |
 | `pyproject.toml` | `pytest`, from `.venv/bin` or `PATH` | `.venv/bin/pytest` exists, or the fallback below does not apply |
-| `pyproject.toml` | `python3 -m unittest discover -s tests -p test_*_oracle.py` | `.venv/bin/pytest` is absent, `specs/` holds a `.feature` file, and at least one `tests/*_oracle.py` file exists |
+| `pyproject.toml` | `python3 -m unittest discover -s tests -p test_*_oracle.py` | `.venv/bin/pytest` is absent, `specs/` holds a `.feature.md` or `.feature` file, and at least one `tests/*_oracle.py` file exists |
 
 When vitest is declared in `package.json` but `npm ci` has not run, `verify` and `doctor`
 report `./node_modules/.bin/vitest` as missing and tell you to run `npm ci`. The fallbacks let

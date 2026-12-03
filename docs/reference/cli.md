@@ -3,8 +3,8 @@
 | Command | Purpose |
 |---|---|
 | `bluffproof verify` | Run the Lean stages and the oracle parity suites |
-| `bluffproof init` | Scaffold a spec from a Gherkin feature or a Markdown document, with its Lean modules and a parity test |
-| `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature` |
+| `bluffproof init` | Scaffold a spec from a prose Markdown document or, with `--bdd` or `--from`, a Gherkin feature, with its Lean modules and a parity test |
+| `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md` and `specs/*.feature` |
 | `bluffproof agents` | Install or check the rules, skills and hooks for Claude Code, Codex and Antigravity |
 | `bluffproof hook` | Answer one lifecycle event from a coding agent |
 | `bluffproof toolchain` | Install the Lean toolchain pinned in `formal/lean-toolchain` |
@@ -19,7 +19,8 @@ Settings resolve in one order everywhere: a command-line flag overrides
 ## Project root
 
 `verify`, `toolchain` and `doctor` work on the nearest directory, starting from the current
-one and walking up, that contains `formal/lakefile.toml`, a `specs/` directory or `.git`.
+one and walking up, that contains `formal/lakefile.toml`, a regular `specs/` directory
+with at least one regular `.feature` or `.feature.md` file, or `.git`.
 `.bluffproof.toml`, `formal/`, `.elan/` and `.venv/` are all looked up there.
 
 `init`, `compile` and `agents` use the current directory when it holds
@@ -63,7 +64,7 @@ EXIT CODES
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--proof-only` | off | Run Forbidden Scan, Lake Build on the `Specs` library, Kernel Check and Axiom Audit. With compiled features in `specs/`, Lake also builds `bluffproof-oracle` and the scenario replay runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
+| `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With compiled features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
 | `--require-suites` | off, or `require_suites` from the config | Fail with exit 1 when no suite is selected. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
 | `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
@@ -81,7 +82,9 @@ Oracle Parity even when its tests pass:
   many suite-reported comparisons in `BLUFFPROOF_PARITY_REPORT` whose `actual` value
   `verify` matches against those replies. The comparisons must cover every scenario row and at least 16 distinct
   inputs, or every possible input when the schema has fewer. A suite with a `spec` key
-  covers that feature only.
+  covers that feature only. When compiled features are present, a run without `--suite`
+  must cover every selected feature across its suites, and under `--spec` a `--suite` run
+  must still cover the selected features.
 - Otherwise the suite needs at least 100 non-error replies in total.
 
 With compiled features, `verify` also refuses to start the suites while a generated parity
@@ -96,8 +99,10 @@ such a run passes on the Lean stages alone.
 and `verify` stops with `--suite requires at least one configured suite`. An unknown name
 stops it with `unknown suite "<name>"; configured suites: <list>`. Both exit with 2.
 
-`--spec` is unrelated to the `spec` key of a suite table. The flag filters Lean modules,
-and the key sets `BLUFFPROOF_SPEC` for one suite.
+`--spec` filters Lean modules, while the `spec` key of a suite table sets `BLUFFPROOF_SPEC`
+and scopes that suite to one feature. When `--suite` selects a suite whose `spec` names
+a compiled feature excluded by `--spec`, `verify` fails before running any suites. Without
+`--suite`, suites whose `spec` names an excluded feature are skipped.
 
 ### Output
 
@@ -247,17 +252,41 @@ USAGE
 
 | Flag | Effect |
 |---|---|
-| `--bdd` | Start from a Gherkin feature: write a one-scenario `specs/<slug>.feature` and run `compile` on it |
-| `--from <feature>` | Copy an existing feature to `specs/<slug>.feature` and run `compile` on it. See [Slug of a copied feature](#slug-of-a-copied-feature). |
+| `--bdd` | Start from a Gherkin feature: write a one-scenario Cucumber Markdown `specs/<slug>.feature.md` and run `compile` on it |
+| `--from <feature>` | Copy an existing feature to `specs/<slug>.feature.md` or `specs/<slug>.feature`, by its extension, and run `compile` on it. See [Slug of a copied feature](#slug-of-a-copied-feature). |
 | `--lang <lang>` | `rust`, `ts` or `python`. Picks the parity test, and the manifest to create when the project root has none. |
 | `--no-agents` | Skip the agent files that `init` otherwise installs, as `bluffproof agents` would |
 
 ### Gherkin scaffold
 
 With `--bdd` or `--from`, `init` writes the feature with the same never-overwrite rule as
-the Markdown path. `--bdd` keeps a `specs/<slug>.feature` that already exists and compiles
-it, so you can write the feature first. `--from` refuses to replace an existing
-`specs/<slug>.feature` that differs from the file it copies. When the project root has no `Cargo.toml`, `package.json` or
+the prose Markdown path. `bluffproof init 01-clamp --bdd` writes this starter as
+`specs/01-clamp.feature.md`:
+
+```markdown
+`@slug(01-clamp)`
+# Feature: Clamp
+
+## Rule: The result equals the input value
+
+### Scenario: Identity round trip
+
+- Given value is 3
+- When the input is evaluated
+- Then result is 3
+```
+
+It keeps a `specs/<slug>.feature.md` that already exists and compiles it, so you can write
+the feature first. When only a classic `specs/<slug>.feature` exists, `--bdd` keeps and
+compiles that file instead and writes no `.feature.md`.
+
+`--from` copies a source ending in `.feature.md`, `.md` or `.markdown` to
+`specs/<slug>.feature.md`, and one ending in `.feature` to `specs/<slug>.feature`. It
+refuses to replace an existing target that differs from the file it copies, and refuses to
+create one format while `specs/` already holds `<slug>` in the other, because `specs/`
+keeps a single feature format per `<slug>` filename.
+
+When the project root has no `Cargo.toml`, `package.json` or
 `pyproject.toml`, it writes a minimal one for `--lang`, with `Cargo.lock` and an empty
 `src/lib.rs` for Rust. Then it runs [compile](#compile) on the feature, which also
 installs the agent files. It prints nothing on success.
@@ -274,14 +303,15 @@ generated file.
 | Present | The same value | The `@slug` value |
 | Present | A different value | None. `init` exits 1 with `the requested slug differs from @slug(<slug>)`. |
 | Absent | Given | The argument, which overrides the source file name |
-| Absent | Omitted | The source file name without `.feature` |
+| Absent | Omitted | The source file name without `.feature.md`, `.feature.markdown`, `.feature`, `.md` or `.markdown` |
 
-The feature lands in `specs/<slug>.feature` either way.
+The feature lands in `specs/<slug>.feature.md` for Markdown inputs or
+`specs/<slug>.feature` for classic `.feature` inputs.
 
 ### Markdown scaffold
 
-Without `--bdd` or `--from`, `init` writes a Markdown spec and a hand-written starter Lean
-module that `compile` never touches. `--lang` defaults to `rust`. `ts` writes the starter test for vitest, `python` for pytest
+Without `--bdd` or `--from`, `init` writes a prose Markdown spec, `specs/<slug>.md`, and a
+hand-written starter Lean module that `compile` never touches. `--lang` defaults to `rust`. `ts` writes the starter test for vitest, `python` for pytest
 and `rust` for `cargo test`. Each starter test sends the 100 values 0 to 98 and
 `9007199254740991` to the oracle in one process and compares the replies with a starter
 `evaluate` that returns its input, which meets the 100-reply minimum of Oracle Parity. `init` writes the spec document, the Lean model and check
@@ -307,8 +337,9 @@ USAGE
   bluffproof compile [--check] [<feature>...] [--lang rust|ts|python] [--no-agents] [--force-tests]
 ```
 
-`compile` reads every `specs/*.feature` file in the project root, or only the files you
-name, and for each one:
+`compile` discovers every `specs/*.feature.md` and `specs/*.feature` file in the project
+root, or parses only the Gherkin feature files you name (treating `.feature.md`, `.md` and
+`.markdown` as Cucumber Markdown, and `.feature` as classic Gherkin), and for each one:
 
 - rewrites the `-- BEGIN GENERATED TYPES`, `-- BEGIN GENERATED WIRE` and
   `-- BEGIN GENERATED EXAMPLES` blocks of `formal/Specs/<Module>.lean`, or creates the
@@ -331,7 +362,7 @@ After the last feature it installs the agent files, as `bluffproof agents` would
 
 | Flag | Default | Effect |
 |---|---|---|
-| `<feature>` | every `specs/*.feature` | Compile only these files. Repeatable. |
+| `<feature>` | every `specs/*.feature.md` and `specs/*.feature` | Generate Lean, check and parity test files only for these features, while checking `specs/` siblings for slug and module collisions. Repeatable. |
 | `--check` | off | Write nothing. Exit 1 when anything that `compile` would write is out of date, as listed under [Checks](#checks). |
 | `--lang <lang>` | one test per root manifest, `rust` without one | Add a parity test in this language |
 | `--force-tests` | off | Replace whole parity tests from the template, including the `evaluate` you connected |
@@ -387,8 +418,14 @@ TypeScript for `package.json` and Python for `pyproject.toml`, and one for `--la
 - a `Rule:` has no distinct public theorem, as described in
   [Writing a spec](../guides/writing-a-spec.md#how-verify-checks-the-theorems)
 
+Two features that resolve to the same Lean module or oracle route, such as
+`specs/01-clamp.feature.md` and `specs/01-clamp.feature`, stop `compile`, `compile --check`
+and `verify`.
+
 A feature with a syntax or schema error stops the run with its path and line, as in
-`error: specs/01-rate-limit.feature: line 18: Examples require a Scenario Outline`. A
+`error: specs/01-rate-limit.feature: line 18: Examples require a Scenario Outline`. In a
+`.feature.md` file, a `Rule:` or `Scenario:` line without its heading and a step line such
+as `Given` or `And` without a list bullet are errors too. A
 module whose six generated marker lines were removed or reordered makes `compile` itself
 print ``formal/Specs/<Module>.lean is out of sync. Run `bluffproof compile`.``, and a block
 nested in another scope makes it print
@@ -429,7 +466,7 @@ writes the agent's decision to stdout. `--event` falls back to the payload's
 | Event | Effect |
 |---|---|
 | `SessionStart` | Records the session's baseline fingerprint in `formal/.lake/bluffproof-sessions.json`, keyed by the payload's session, conversation or thread id |
-| `PreToolUse` | Asks before an edit of an existing `specs/*.feature`, or refuses it for Codex. Denies edits to generated Lean blocks, `OracleWire.lean`, the hook wrapper, the hook settings files, the verification stamp and session files and the repository's own `bluffproof` builds, and git commands that skip or redirect hooks. While `specs/` holds a feature, it also denies edits to `formal/Main.lean`, `formal/Specs.lean` and `formal/lakefile.toml` with `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` Checks file tool edits, shell commands and Codex `apply_patch` calls, including the native payload with `tool_name: "apply_patch"` and the patch in `tool_input.command`. |
+| `PreToolUse` | Asks before an edit of an existing `specs/*.feature.md` or `specs/*.feature`, or refuses it for Codex. Denies edits to generated Lean blocks, `OracleWire.lean`, the hook wrapper, the hook settings files, the verification stamp and session files and the repository's own `bluffproof` builds, and git commands that skip or redirect hooks. While `specs/` holds a feature, it also denies edits to `formal/Main.lean`, `formal/Specs.lean` and `formal/lakefile.toml` with `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` Checks file tool edits, shell commands and Codex `apply_patch` calls, including the native payload with `tool_name: "apply_patch"` and the patch in `tool_input.command`. Asks, or refuses for Codex, when a shell command does something the hook does not model and could reach a protected file. |
 | `PostToolUse` | Reminds Claude Code and Codex to run `compile` after a feature edit, or `verify` after a Lean edit, and repeats the entrypoint message after an edit to a formal entrypoint |
 | `Stop` | Sends the agent back once with the `verify` command, unless a complete, passing `verify` has stamped the current files, or the verified paths have no uncommitted change and still match the session's baseline. With the hooks installed, a session without a baseline needs the stamp. |
 
