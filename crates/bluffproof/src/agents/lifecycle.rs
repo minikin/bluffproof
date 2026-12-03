@@ -181,6 +181,7 @@ enum Kind {
     Wire,
     Entrypoint,
     Hook,
+    Config,
 }
 
 fn is_shell_var_name(name: &str) -> bool {
@@ -616,6 +617,9 @@ fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
     {
         return Some(Kind::Hook);
     }
+    if relative == Path::new(".bluffproof.toml") {
+        return Some(Kind::Config);
+    }
     if [
         "formal/main.lean",
         "formal/specs.lean",
@@ -729,6 +733,23 @@ fn feature_edit_decision(agent: Agent) -> HookAction {
     ask_decision(agent, RUN_COMPILE)
 }
 
+// `.bluffproof.toml` can switch the hook's unsure answer to allow, so a change to it always asks,
+// whatever that setting says.
+const CONFIG_EDIT: &str = "Changing .bluffproof.toml changes how Bluffproof verifies this project and how this hook answers. Confirm the change.";
+
+fn config_edit_decision(agent: Agent) -> HookAction {
+    ask_decision(agent, CONFIG_EDIT)
+}
+
+fn unsure_decision(root: &Path, agent: Agent) -> HookAction {
+    match crate::config::Config::hook_unsure_action(root) {
+        crate::config::UnsureAction::Allow => {
+            HookAction::Json(allow_output(agent, Some(Event::PreToolUse)))
+        }
+        crate::config::UnsureAction::Ask => ask_decision(agent, UNSURE_EDIT),
+    }
+}
+
 fn is_patch_tool(name: &str) -> bool {
     matches!(name, "apply_patch" | "applypatch")
 }
@@ -776,12 +797,16 @@ fn pre_tool(root: &Path, cwd: &Path, agent: Agent, payload: &Value) -> HookActio
     }
     if let Some(target) = direct_target(input).and_then(|path| direct_path_kind(root, cwd, path))
         && (exists_or_symlink(&target.path)
-            || matches!(target.kind, Kind::Hook | Kind::Wire | Kind::Entrypoint))
+            || matches!(
+                target.kind,
+                Kind::Hook | Kind::Wire | Kind::Entrypoint | Kind::Config
+            ))
     {
         return match target.kind {
             Kind::Hook => decision(agent, "deny", HOOK_EDIT),
             Kind::Wire => decision(agent, "deny", WIRE_EDIT),
             Kind::Entrypoint => decision(agent, "deny", ENTRYPOINT_EDIT),
+            Kind::Config => config_edit_decision(agent),
             Kind::Lean if !direct_edit_preserves_generated(&target.path, input) => {
                 decision(agent, "deny", GENERATED_EDIT)
             }
@@ -841,6 +866,7 @@ fn shell_decision(
     } = *shell;
     doubt.gated |= analyzed.runs_script || analyzed.unseen_code;
     doubt.forced |= analyzed.lost;
+    let mut config_edit = false;
     let mut seen = std::collections::HashSet::new();
     let assigned = assigned_vars(&analyzed.statements);
     for stmt in &analyzed.statements {
@@ -895,6 +921,7 @@ fn shell_decision(
                     Some(Verdict::Deny(reason)) if firm => return decision(agent, "deny", reason),
                     Some(Verdict::Deny(_)) => doubt.forced = true,
                     Some(Verdict::Feature) => doubt.feature = true,
+                    Some(Verdict::Config) => config_edit = true,
                     None => {}
                 }
             }
@@ -907,6 +934,7 @@ fn shell_decision(
             }
             Some(Verdict::Deny(_)) => doubt.forced = true,
             Some(Verdict::Feature) => doubt.feature = true,
+            Some(Verdict::Config) => config_edit = true,
             None => {}
         }
     }
@@ -924,8 +952,10 @@ fn shell_decision(
     };
     if doubt.feature {
         feature_edit_decision(agent)
+    } else if config_edit || (mentions_config(command) && (doubt.forced || doubt.gated)) {
+        config_edit_decision(agent)
     } else if doubt.forced || (doubt.gated && reachable()) {
-        ask_decision(agent, UNSURE_EDIT)
+        unsure_decision(root, agent)
     } else {
         HookAction::Json(allow_output(agent, Some(Event::PreToolUse)))
     }
@@ -4320,6 +4350,13 @@ fn resolve_literal(root: &Path, dir: &Path, name: &str, budget: &Cell<usize>) ->
 enum Verdict {
     Deny(&'static str),
     Feature,
+    Config,
+}
+
+/// An unmodelled command that names the config could rewrite it, and the unsure setting must
+/// not be able to approve its own change.
+fn mentions_config(command: &str) -> bool {
+    command.to_lowercase().contains("bluffproof.toml")
 }
 
 const HOOK_EDIT: &str = "Keep the Bluffproof lifecycle hook installed.";
@@ -4343,6 +4380,7 @@ fn shell_verdict(
             }
         }
         Kind::Feature if exists_or_symlink(&target.path) && !approved => Some(Verdict::Feature),
+        Kind::Config => Some(Verdict::Config),
         _ => None,
     }
 }
@@ -5257,6 +5295,7 @@ fn patch_decision(
             match shell_verdict(root, op, &target, approved) {
                 Some(Verdict::Deny(reason)) => return Some(decision(agent, "deny", reason)),
                 Some(Verdict::Feature) => return Some(feature_edit_decision(agent)),
+                Some(Verdict::Config) => return Some(config_edit_decision(agent)),
                 None => {}
             }
         }
