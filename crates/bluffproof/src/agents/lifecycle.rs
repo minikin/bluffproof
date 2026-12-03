@@ -1,11 +1,13 @@
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 use serde_json::{Value, json};
 
@@ -581,7 +583,15 @@ fn direct_path_kind(root: &Path, cwd: &Path, name: &str) -> Option<ClassifiedTar
     literal_path_kind(root, &cwd.join(name))
 }
 
+/// Matches without regard to case, because on a case-insensitive volume
+/// `.claude/Settings.local.json` is `.claude/settings.local.json`. On a case-sensitive volume
+/// this can deny a distinct file, which is the safe side.
 fn classify_path(root: &Path, relative: &Path) -> Option<Kind> {
+    let folded = relative.to_string_lossy().to_lowercase();
+    classify_folded_path(root, Path::new(&folded))
+}
+
+fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
     const HOOK_ENDS_WITH: [&str; 5] = [
         super::WRAPPER_PATH,
         ".claude/settings.json",
@@ -607,8 +617,8 @@ fn classify_path(root: &Path, relative: &Path) -> Option<Kind> {
         return Some(Kind::Hook);
     }
     if [
-        "formal/Main.lean",
-        "formal/Specs.lean",
+        "formal/main.lean",
+        "formal/specs.lean",
         "formal/lakefile.toml",
     ]
     .iter()
@@ -624,11 +634,11 @@ fn classify_path(root: &Path, relative: &Path) -> Option<Kind> {
         {
             Some(Kind::Feature)
         }
-        "OracleWire.lean" if relative.parent() == Some(Path::new("formal/Specs")) => {
+        "oraclewire.lean" if relative.parent() == Some(Path::new("formal/specs")) => {
             Some(Kind::Wire)
         }
         _ if relative.extension().is_some_and(|ext| ext == "lean")
-            && relative.starts_with("formal/Specs") =>
+            && relative.starts_with("formal/specs") =>
         {
             Some(Kind::Lean)
         }
@@ -829,7 +839,8 @@ fn shell_decision(
         agent,
         approved,
     } = *shell;
-    doubt.gated |= analyzed.runs_script;
+    doubt.gated |= analyzed.runs_script || analyzed.unseen_code;
+    doubt.forced |= analyzed.lost;
     let mut seen = std::collections::HashSet::new();
     let assigned = assigned_vars(&analyzed.statements);
     for stmt in &analyzed.statements {
@@ -840,14 +851,25 @@ fn shell_decision(
                 "Keep the Bluffproof lifecycle hook installed and enabled.",
             );
         }
-        doubt.gated |= unmodelled_program(&stmt.words);
+        doubt.gated |= if stmt.inlined {
+            // The code was expanded with the hook's environment, not the command's assignments.
+            stmt.words
+                .iter()
+                .any(|word| uses_var(word.raw_str(), &assigned))
+        } else {
+            unmodelled_program(&stmt.words)
+        };
         doubt.forced |= names_protected_unmodelled(root, stmt, approved, &analyzed.walk_budget);
+        let mut bases = BaseCache::default();
         for operand in shell_operands(&stmt.words) {
-            doubt.gated |= std::iter::once(operand.raw)
-                .chain(operand.sources.iter().copied())
-                .chain(operand.bases.iter().copied())
-                .any(|raw| uses_var(raw, &assigned));
-            let plain = operand.sources.is_empty() && operand.bases.is_empty();
+            let (dir, base_vars) = bases.dir(&stmt.dir, operand.bases.as_ref(), &assigned);
+            doubt.gated |= base_vars
+                || std::iter::once(operand.raw)
+                    .chain(operand.sources.iter().copied())
+                    .any(|raw| uses_var(raw, &assigned));
+            let plain = operand.sources.is_empty()
+                && operand.bases.is_none()
+                && operand.op != ShellOp::Unseen;
             let key = (
                 stmt.dir.clone(),
                 stmt.uncertain,
@@ -858,13 +880,13 @@ fn shell_decision(
             if plain && !seen.insert(key) {
                 continue;
             }
-            let resolved = resolve_operand(
-                root,
-                &stmt.dir,
-                stmt.uncertain,
-                &operand,
-                &analyzed.walk_budget,
-            );
+            let resolved = match dir {
+                Some(dir) => {
+                    resolve_operand(root, &dir, stmt.uncertain, &operand, &analyzed.walk_budget)
+                }
+                None if operand.op == ShellOp::Unseen => Resolved::forced(),
+                None => Resolved::unknown(),
+            };
             doubt.gated |= resolved.unknown;
             doubt.forced |= resolved.forced;
             let firm = !resolved.approximate && !operand.soft;
@@ -889,12 +911,16 @@ fn shell_decision(
         }
     }
     let reachable = || {
-        mentions_protected(command)
+        mentions_strongly(command)
+            || (analyzed.runs_script && mentions_protected(command))
             || inside_protected_tree(root, cwd)
-            || analyzed
-                .statements
-                .iter()
-                .any(|stmt| inside_protected_tree(root, &stmt.dir))
+            || analyzed.statements.iter().enumerate().any(|(at, stmt)| {
+                let feeds_pipe = analyzed
+                    .statements
+                    .get(at + 1)
+                    .is_some_and(|next| next.piped && statement_acts(&next.words));
+                inside_protected_tree(root, &stmt.dir) || weakly_reaches(&stmt.words, feeds_pipe)
+            })
     };
     if doubt.feature {
         feature_edit_decision(agent)
@@ -909,6 +935,9 @@ fn shell_decision(
 enum ShellOp {
     Write,
     Remove,
+    /// Writes files whose names the hook cannot see under a directory, as `tar -x` and
+    /// `git pull` do. Any protected file there may be created or replaced.
+    Unseen,
 }
 
 fn can_delete_orphan_lean(root: &Path, target: &ClassifiedTarget) -> bool {
@@ -1275,6 +1304,11 @@ impl StatementScanner {
 }
 
 fn shell_statements_with_ends(command: &str) -> Vec<ScannedStmt> {
+    scan_statements(command).0
+}
+
+/// The statements of `command`, and whether it ends outside any quote, escape or substitution.
+fn scan_statements(command: &str) -> (Vec<ScannedStmt>, bool) {
     let mut sc = StatementScanner::new();
     let mut iter = command.char_indices().peekable();
     while let Some((idx, ch)) = iter.next() {
@@ -1298,10 +1332,17 @@ fn shell_statements_with_ends(command: &str) -> Vec<ScannedStmt> {
             iter.next_if(|&(_, next)| matches!(next, '>' | '|' | '&'));
             sc.push_redirect(">");
         } else if ch == '<' && next != Some('(') {
-            while iter.next_if(|&(_, next)| next == '<').is_some() {}
+            let mut extra = 0;
+            while iter.next_if(|&(_, next)| next == '<').is_some() {
+                extra += 1;
+            }
             let read_write = iter.next_if(|&(_, next)| next == '>').is_some();
             iter.next_if(|&(_, next)| next == '&');
-            sc.push_redirect(if read_write { ">" } else { "<" });
+            sc.push_redirect(match (read_write, extra) {
+                (true, _) => ">",
+                (false, 2) => "<<<",
+                (false, _) => "<",
+            });
         } else if ch == '#'
             && ((sc.word.is_empty() && sc.role == WordRole::Bare) || sc.raw.ends_with("=("))
         {
@@ -1314,6 +1355,7 @@ fn shell_statements_with_ends(command: &str) -> Vec<ScannedStmt> {
             sc.push_char(ch);
         }
     }
+    let closed = sc.quote.is_none() && !sc.escaped && sc.subst_depth == 0 && !sc.backtick;
     sc.end_statement(command.len());
     let tail = if sc.sep.fresh { sc.sep.last } else { Sep::Semi };
     let mut statements = sc.statements;
@@ -1323,7 +1365,7 @@ fn shell_statements_with_ends(command: &str) -> Vec<ScannedStmt> {
     if let Some(last) = statements.last_mut() {
         last.after = tail;
     }
-    statements
+    (statements, closed)
 }
 
 fn shell_statements(command: &str) -> Vec<Vec<Word>> {
@@ -1414,6 +1456,43 @@ struct DirState {
     blocks: Blocks,
 }
 
+/// A stack of depths that clones in constant time, so saving the block state at every subshell
+/// and heredoc stays linear however many function bodies are open. Popped entries stay in the
+/// shared arena and are only unlinked.
+#[derive(Clone, Default)]
+struct SharedStack {
+    arena: Rc<RefCell<Vec<(usize, usize)>>>,
+    /// One past the index of the top entry, or 0 when the stack is empty.
+    top: usize,
+}
+
+impl SharedStack {
+    fn push(&mut self, value: usize) {
+        let mut arena = self.arena.borrow_mut();
+        arena.push((value, self.top));
+        self.top = arena.len();
+    }
+
+    fn entry(&self) -> Option<(usize, usize)> {
+        let index = self.top.checked_sub(1)?;
+        self.arena.borrow().get(index).copied()
+    }
+
+    fn last(&self) -> Option<usize> {
+        self.entry().map(|(value, _)| value)
+    }
+
+    fn pop(&mut self) {
+        if let Some((_, below)) = self.entry() {
+            self.top = below;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.top == 0
+    }
+}
+
 /// Compound commands open at the current statement.
 #[derive(Clone, Default)]
 struct Blocks {
@@ -1421,7 +1500,7 @@ struct Blocks {
     control_depth: usize,
     brace_depth: usize,
     /// The brace depths at which function bodies opened.
-    function_braces: Vec<usize>,
+    function_braces: SharedStack,
     function_pending: bool,
 }
 
@@ -1438,7 +1517,7 @@ impl Blocks {
             Some("function") => self.function_pending = true,
             Some(name) if words.len() == 1 && name.ends_with('(') => self.function_pending = true,
             Some("}") => {
-                if self.function_braces.last() == Some(&self.brace_depth) {
+                if self.function_braces.last() == Some(self.brace_depth) {
                     self.function_braces.pop();
                 }
                 self.brace_depth = self.brace_depth.saturating_sub(1);
@@ -1581,6 +1660,10 @@ struct ShellStmt {
     /// The hook lost track of the working directory before this statement.
     uncertain: bool,
     words: Vec<Word>,
+    /// Its standard input comes from a pipe.
+    piped: bool,
+    /// It runs shell code given as arguments, which the hook read as statements of their own.
+    inlined: bool,
 }
 
 struct ShellPatch<'a> {
@@ -1595,12 +1678,21 @@ struct BodyTarget {
 }
 
 struct ShellAnalysis<'a> {
+    root: PathBuf,
+    /// The substitution depth of the command, which is above zero for code a shell runs from
+    /// its arguments.
+    base_depth: usize,
     statements: Vec<ShellStmt>,
     patches: Vec<ShellPatch<'a>>,
     body_targets: Vec<BodyTarget>,
     /// A heredoc feeds code that writes files to an interpreter, which the hook reads only for
     /// literal paths.
     runs_script: bool,
+    /// Code may run that the hook cannot read: a heredoc fed to a program the hook does not
+    /// know, or shell code whose text depends on an expansion the hook cannot resolve.
+    unseen_code: bool,
+    /// A shell runs code the hook cannot read: piped in, unparsable or nested too deep.
+    lost: bool,
     /// The last heredoc header line checked for an interpreter, as an absolute range, and the
     /// answer. Many heredocs can share one line, so each line is read once.
     header_line: Option<(Range<usize>, bool)>,
@@ -1648,9 +1740,11 @@ fn analyze_chunk_stmts<'a>(
         let stmt = ShellStmt {
             dir: stmt_dir,
             uncertain,
+            piped: stmt.before == Sep::Pipe,
+            inlined: false,
             words: stmt.words,
         };
-        push_statement(stmt, 0, out);
+        push_statement(stmt, out.base_depth, out);
     }
 }
 
@@ -1669,12 +1763,148 @@ fn push_patch_args(stmt: &ShellStmt, out: &mut ShellAnalysis<'_>) {
     }
 }
 
-fn push_statement(stmt: ShellStmt, depth: usize, out: &mut ShellAnalysis<'_>) {
+fn push_statement(mut stmt: ShellStmt, depth: usize, out: &mut ShellAnalysis<'_>) {
     push_patch_args(&stmt, out);
     for word in &stmt.words {
         push_substitution_statements(word.raw_str(), &stmt.dir, stmt.uncertain, depth, out);
     }
+    stmt.inlined = push_inline_shell(&stmt, depth, out);
     out.statements.push(stmt);
+}
+
+const POSIX_SHELLS: [&str; 6] = ["bash", "sh", "zsh", "dash", "ksh", "ash"];
+
+/// Shell code a statement runs from its arguments or its input.
+enum InlineShell<'w> {
+    None,
+    /// The words whose expanded texts, joined by spaces, are the code, as with `bash -c` and
+    /// `eval`.
+    Code(Vec<&'w Word>),
+    /// Code the hook cannot see, such as a script piped into a shell.
+    Hidden,
+}
+
+fn inline_shell(words: &[Word], mut piped: bool) -> InlineShell<'_> {
+    let (program, args) = shell_program(words);
+    let generated = |word: &Word| {
+        let raw = word.raw_str();
+        raw.starts_with("<(") || raw.contains("$(") || raw.contains('`')
+    };
+    let mut code = Vec::new();
+    let mut here_string = None;
+    let mut command_mode = false;
+    let mut stdin_mode = false;
+    let mut options = program != "eval";
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let text = arg.as_str();
+        i += 1;
+        if arg.is_redirection() {
+            let target = args.get(i).filter(|word| !word.is_redirection());
+            if text == "<<<" {
+                here_string = target;
+            } else if text == "<" {
+                piped |= target.is_some_and(&generated);
+            }
+            i += usize::from(target.is_some());
+        } else if options && matches!(text, "--" | "-") {
+            options = false;
+            stdin_mode |= text == "-";
+        } else if options && matches!(text, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file")
+        {
+            i += 1;
+        } else if options && text.len() > 1 && text.starts_with(['-', '+']) {
+            if !text.starts_with("--") {
+                command_mode |= text[1..].contains('c');
+                stdin_mode |= text[1..].contains('s');
+            }
+        } else {
+            options = false;
+            code.push(arg);
+        }
+    }
+    if program == "eval" {
+        return InlineShell::Code(code);
+    }
+    if !POSIX_SHELLS.contains(&program) {
+        return InlineShell::None;
+    }
+    if command_mode {
+        return code
+            .first()
+            .map_or(InlineShell::None, |script| InlineShell::Code(vec![*script]));
+    }
+    if !stdin_mode && code.first().is_some_and(|file| generated(file)) {
+        return InlineShell::Hidden;
+    }
+    let reads_stdin = stdin_mode
+        || code
+            .first()
+            .is_none_or(|file| matches!(file.as_str(), "/dev/stdin" | "/dev/fd/0"));
+    match (reads_stdin, here_string) {
+        (true, Some(word)) => InlineShell::Code(vec![word]),
+        (true, None) if piped => InlineShell::Hidden,
+        _ => InlineShell::None,
+    }
+}
+
+/// Reads the code a shell runs from its arguments as statements of their own, within the
+/// substitution depth and walk budgets. Returns whether the statement runs such code.
+fn push_inline_shell(stmt: &ShellStmt, depth: usize, out: &mut ShellAnalysis<'_>) -> bool {
+    let words = match inline_shell(&stmt.words, stmt.piped) {
+        InlineShell::None => return false,
+        InlineShell::Hidden => {
+            out.lost = true;
+            return true;
+        }
+        InlineShell::Code(words) => words,
+    };
+    let mut script = String::new();
+    for word in words {
+        match expand_shell_word(&stmt.dir, word.raw_str(), true) {
+            Some(expanded) if !expanded.flags.unresolved => {
+                if !script.is_empty() {
+                    script.push(' ');
+                }
+                script.push_str(&expanded.text);
+            }
+            _ => {
+                out.unseen_code = true;
+                return true;
+            }
+        }
+    }
+    if depth + 1 >= MAX_SHELL_EXPANSION_DEPTH || !scan_statements(&script).1 {
+        out.lost = true;
+        return true;
+    }
+    let root = out.root.clone();
+    let scope = ShellScope {
+        cwd: &stmt.dir,
+        uncertain: stmt.uncertain,
+        depth: depth + 1,
+        walk_budget: out.walk_budget.get(),
+    };
+    let inner = analyze_shell_at(&root, &scope, &script);
+    out.walk_budget.set(inner.walk_budget.get());
+    // The inner code inherits the pipe, so a shell in it may read the piped script.
+    out.lost |= stmt.piped
+        && inner
+            .statements
+            .iter()
+            .any(|inner| matches!(inline_shell(&inner.words, true), InlineShell::Hidden));
+    out.statements.extend(inner.statements);
+    out.patches
+        .extend(inner.patches.into_iter().map(|patch| ShellPatch {
+            dir: patch.dir,
+            uncertain: patch.uncertain,
+            text: Cow::Owned(patch.text.into_owned()),
+        }));
+    out.body_targets.extend(inner.body_targets);
+    out.runs_script |= inner.runs_script;
+    out.unseen_code |= inner.unseen_code;
+    out.lost |= inner.lost;
+    true
 }
 
 /// The scanner keeps `$(...)`, `<(...)`, `>(...)` and backticks inside one word, so the commands
@@ -1713,6 +1943,8 @@ fn push_substitution_statements(
             let stmt = ShellStmt {
                 dir: stmt_dir,
                 uncertain,
+                piped: stmt.before == Sep::Pipe,
+                inlined: false,
                 words: stmt.words,
             };
             push_statement(stmt, depth + 1, out);
@@ -1772,9 +2004,12 @@ fn push_flattened_statements(raw: &str, dir: &Path, uncertain: bool, out: &mut S
         let stmt = ShellStmt {
             uncertain: stmt_uncertain || stmt_dir != dir,
             dir: stmt_dir,
+            piped: stmt.before == Sep::Pipe,
+            inlined: false,
             words: stmt.words,
         };
         push_patch_args(&stmt, out);
+        out.lost |= !matches!(inline_shell(&stmt.words, stmt.piped), InlineShell::None);
         out.statements.push(stmt);
     }
 }
@@ -1965,6 +2200,16 @@ fn analyze_safe_patch_span<'a>(
     span.after_delim.unwrap_or(span.body_end).max(body_start)
 }
 
+/// The directory a heredoc body starts in. A program the hook does not know may run it from
+/// anywhere, so the body's relative paths are uncertain.
+fn foreign_body_dir(role: HeredocRole, mut dir: DirState, out: &mut ShellAnalysis<'_>) -> DirState {
+    if role == HeredocRole::Foreign {
+        dir.uncertain = true;
+        out.unseen_code = true;
+    }
+    dir
+}
+
 /// Reads a heredoc body as the commands it may run.
 fn analyze_heredoc_body<'a>(
     cmd: &'a str,
@@ -1982,18 +2227,19 @@ fn analyze_heredoc_body<'a>(
             ctx.cover(span);
             if !quoted {
                 let text = body.replace(['\'', '"'], " ");
+                let depth = ctx.out.base_depth;
                 push_substitution_statements(
                     &text,
                     &header_dir.path,
                     header_dir.uncertain,
-                    0,
+                    depth,
                     ctx.out,
                 );
             }
         }
         _ if ctx.depth >= MAX_HEREDOC_NESTING => {
             // Past the nesting limit, read the body as plain statements instead of skipping it.
-            let mut body_dir = header_dir;
+            let mut body_dir = foreign_body_dir(span.role, header_dir, ctx.out);
             analyze_chunk_stmts(
                 cmd,
                 ctx.base_off,
@@ -2016,7 +2262,7 @@ fn analyze_heredoc_body<'a>(
             if span.role == HeredocRole::DotSource {
                 analyze_shell_inner(body, dir, has_patch_override, &mut nested);
             } else {
-                let mut body_dir = header_dir;
+                let mut body_dir = foreign_body_dir(span.role, header_dir, nested.out);
                 analyze_shell_inner(body, &mut body_dir, has_patch_override, &mut nested);
                 let body_end = span.after_delim.unwrap_or(span.body_end);
                 nested.dir_checkpoints.push((
@@ -2168,17 +2414,46 @@ fn script_overrides_patch(command: &str) -> bool {
 }
 
 fn analyze_shell<'a>(root: &Path, cwd: &Path, command: &'a str) -> ShellAnalysis<'a> {
+    let scope = ShellScope {
+        cwd,
+        uncertain: false,
+        depth: 0,
+        walk_budget: MAX_OPERAND_WALK_ENTRIES,
+    };
+    analyze_shell_at(root, &scope, command)
+}
+
+/// Where a piece of shell code starts: its directory, whether that directory is certain, its
+/// substitution depth and the walk budget left.
+struct ShellScope<'p> {
+    cwd: &'p Path,
+    uncertain: bool,
+    depth: usize,
+    walk_budget: usize,
+}
+
+fn analyze_shell_at<'a>(
+    root: &Path,
+    scope: &ShellScope<'_>,
+    command: &'a str,
+) -> ShellAnalysis<'a> {
+    let cwd = scope.cwd;
     let mut dir = DirState::new(cwd.to_path_buf());
-    let mut dir_checkpoints = vec![(0usize, cwd.to_path_buf(), false)];
+    dir.uncertain = scope.uncertain;
+    let mut dir_checkpoints = vec![(0usize, cwd.to_path_buf(), scope.uncertain)];
     let mut covered = Vec::new();
     let mut body_bounds: [Vec<Range<usize>>; MAX_HEREDOC_NESTING + 1] = Default::default();
     let mut out = ShellAnalysis {
+        root: root.to_path_buf(),
+        base_depth: scope.depth,
         statements: Vec::new(),
         patches: Vec::new(),
         body_targets: Vec::new(),
         runs_script: false,
+        unseen_code: false,
+        lost: false,
         header_line: None,
-        walk_budget: Cell::new(MAX_OPERAND_WALK_ENTRIES),
+        walk_budget: Cell::new(scope.walk_budget),
     };
     let has_patch_override = script_overrides_patch(command);
     {
@@ -2216,8 +2491,27 @@ struct Operand<'w> {
     soft: bool,
     /// Sources that land inside `raw` when it names a directory, as in `cp a b dir/`.
     sources: Vec<&'w str>,
-    /// Directories `raw` is relative to, applied in order, as with `git -C dir`.
-    bases: Vec<&'w str>,
+    /// How the program lays out a directory source under `raw`.
+    layout: Layout,
+    /// Directories `raw` is relative to, applied in order, as with `git -C dir`. One statement's
+    /// operands share them, so many options and many paths stay linear.
+    bases: Option<Rc<[&'w str]>>,
+    /// An unseen write that stands down when this word names an existing path, as the first
+    /// word of `git checkout` does when it is a pathspec rather than a branch.
+    unless_path: Option<&'w str>,
+}
+
+/// Where a copy puts a directory source, which decides the paths its files land on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `cp`, `mv` and `install`: into an existing directory by name, else onto the destination.
+    /// `src/.` copies the contents, and so does `src/` for BSD `cp -R`.
+    Cp,
+    /// `rsync`: `src/` copies the contents and `src` copies by name, whether or not the
+    /// destination exists.
+    Rsync,
+    /// `ditto`: one directory source copies its contents onto the destination.
+    Ditto,
 }
 
 impl<'w> Operand<'w> {
@@ -2229,13 +2523,24 @@ impl<'w> Operand<'w> {
             recursive: false,
             soft: false,
             sources: Vec::new(),
-            bases: Vec::new(),
+            layout: Layout::Cp,
+            bases: None,
+            unless_path: None,
         }
     }
 
     fn recursive(mut self, recursive: bool) -> Self {
         self.recursive = recursive;
         self
+    }
+
+    fn soft(mut self) -> Self {
+        self.soft = true;
+        self
+    }
+
+    fn opaque(raw: &'w str) -> Self {
+        Self::new(ShellOp::Unseen, raw)
     }
 }
 
@@ -2278,14 +2583,26 @@ fn has_flag(args: &[Word], letters: &[char], long: &str) -> bool {
 fn copy_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>) {
     // `-S` takes a suffix on GNU but is a flag on BSD `install`, so the word after it stays an
     // operand. The destination is the last operand either way.
-    let paths = non_options(args, &["-t", "--suffix", "-m", "--mode", "-o", "-g"]);
+    let paths = non_options(
+        args,
+        &[
+            "-t",
+            "--target-directory",
+            "--suffix",
+            "-m",
+            "--mode",
+            "-o",
+            "-g",
+        ],
+    );
     let target_dir = args
         .windows(2)
         .find(|pair| pair[0].as_str() == "-t")
         .map(|pair| pair[1].raw_str())
         .or_else(|| {
-            args.iter()
-                .find_map(|arg| arg.raw_str().strip_prefix("--target-directory="))
+            long_option_values(args, "--target-directory")
+                .into_iter()
+                .next()
         });
     let (sources, dest) = match (target_dir, paths.split_last()) {
         (Some(dir), _) => (paths.as_slice(), Some(dir)),
@@ -2309,70 +2626,723 @@ fn copy_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>
         }));
     }
     if let Some(dest) = dest {
-        let recursive = program == "cp"
-            && (has_flag(args, &['r', 'R', 'a'], "--recursive")
-                || args.iter().any(|arg| arg.as_str() == "--archive"));
+        // `mv` carries a whole tree, so its files land as a recursive copy's do.
+        let recursive = program == "mv"
+            || (program == "cp"
+                && (has_flag(args, &['r', 'R', 'a'], "--recursive")
+                    || args.iter().any(|arg| arg.as_str() == "--archive")));
         let mut operand = Operand::new(ShellOp::Write, dest).recursive(recursive);
         operand.sources = sources.iter().map(|word| word.raw_str()).collect();
         out.push(operand);
     }
 }
 
-/// Whether a git subcommand rewrites the whole working tree, such as `git reset --hard`. The
-/// hook does not read patch files, so `git apply` and `git am` count as touching any file.
-fn git_rewrites_tree(sub: &str, sub_args: &[Word]) -> bool {
-    let flag = |names: &[&str]| sub_args.iter().any(|arg| names.contains(&arg.as_str()));
-    match sub {
-        "apply" => !flag(&["--check", "--stat", "--numstat", "--summary", "--cached"]),
-        "am" => true,
-        "reset" => flag(&["--hard", "--merge", "--keep"]),
-        "clean" => has_flag(sub_args, &['f'], "--force"),
-        "stash" => !non_options(sub_args, &["-m", "--message"])
-            .first()
-            .is_some_and(|action| {
-                matches!(
-                    action.as_str(),
-                    "list" | "show" | "branch" | "create" | "store"
-                )
-            }),
-        _ => false,
+fn ditto_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let paths = non_options(args, &["--arch", "--bom"]);
+    if let Some((dest, sources)) = paths.split_last()
+        && !sources.is_empty()
+    {
+        let mut operand = Operand::new(ShellOp::Write, dest.raw_str()).recursive(true);
+        operand.sources = sources.iter().map(|word| word.raw_str()).collect();
+        operand.layout = Layout::Ditto;
+        out.push(operand);
     }
 }
 
-fn git_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
-    let (sub, sub_args, _) = parse_git_args(args);
-    let bases: Vec<&str> = args
-        .windows(2)
-        .take_while(|pair| pair[0].as_str() != sub)
-        .filter(|pair| pair[0].as_str() == "-C")
-        .map(|pair| pair[1].raw_str())
-        .collect();
-    let flag = |name: &str| sub_args.iter().any(|arg| arg.as_str() == name);
-    let index_only = match sub {
-        "restore" => (flag("--staged") || flag("-S")) && !flag("--worktree") && !flag("-W"),
-        "rm" => flag("--cached"),
-        _ => false,
+/// Options of rsync that take a value as the next word.
+const RSYNC_VALUE_OPTIONS: [&str; 40] = [
+    "-e",
+    "-f",
+    "-T",
+    "-B",
+    "-M",
+    "--rsh",
+    "--rsync-path",
+    "--exclude",
+    "--include",
+    "--filter",
+    "--files-from",
+    "--exclude-from",
+    "--include-from",
+    "--temp-dir",
+    "--backup-dir",
+    "--partial-dir",
+    "--compare-dest",
+    "--copy-dest",
+    "--link-dest",
+    "--suffix",
+    "--chmod",
+    "--chown",
+    "--log-file",
+    "--log-file-format",
+    "--password-file",
+    "--port",
+    "--timeout",
+    "--contimeout",
+    "--bwlimit",
+    "--max-size",
+    "--min-size",
+    "--block-size",
+    "--modify-window",
+    "--out-format",
+    "--usermap",
+    "--groupmap",
+    "--write-batch",
+    "--only-write-batch",
+    "--read-batch",
+    "--remote-option",
+];
+
+/// The value attached to an option word after `prefix`, as in `--name=value` or `-ovalue`. The
+/// option is matched on the unquoted word, so `'--name=value'` counts too.
+fn attached_value<'w>(word: &'w Word, prefix: &str) -> Option<&'w str> {
+    if let Some(value) = word.raw_str().strip_prefix(prefix) {
+        return Some(value);
+    }
+    let value = word.as_str().strip_prefix(prefix)?;
+    // Quotes inside the option leave no raw slice for the value. The unquoted value stands for
+    // itself only when expanding it again changes nothing.
+    let plain = !value.contains(['$', '`', '\\', '\'', '"', '*', '?', '[', '{', '~', '!']);
+    Some(if plain { value } else { UNKNOWN_BASE })
+}
+
+/// The value of a long option given as `--name=value` or `--name value`.
+fn long_option_values<'w>(args: &'w [Word], name: &str) -> Vec<&'w str> {
+    let attached = format!("{name}=");
+    let mut values = Vec::new();
+    for (at, arg) in args.iter().enumerate() {
+        if let Some(value) = attached_value(arg, &attached) {
+            values.push(value);
+        } else if arg.as_str() == name
+            && let Some(next) = args.get(at + 1)
+        {
+            values.push(next.raw_str());
+        }
+    }
+    values
+}
+
+/// A path on another host, as in `host:dir` or `rsync://host/dir`, which a local write never
+/// reaches.
+fn remote_path(raw: &str) -> bool {
+    raw.contains("://")
+        || raw
+            .split_once(':')
+            .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+fn rsync_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let paths = non_options(args, &RSYNC_VALUE_OPTIONS);
+    let recursive = has_flag(args, &['r', 'a'], "--recursive")
+        || args.iter().any(|arg| arg.as_str() == "--archive");
+    let Some((dest, sources)) = paths.split_last() else {
+        return;
     };
-    let start = out.len();
-    if git_rewrites_tree(sub, sub_args) {
-        let mut operand = Operand::new(ShellOp::Write, ".").recursive(true);
-        operand.soft = true;
-        out.push(operand);
-    } else if !index_only && matches!(sub, "restore" | "checkout" | "rm" | "mv") {
-        let op = if sub == "rm" {
-            ShellOp::Remove
-        } else {
-            ShellOp::Write
-        };
-        let takes_value = ["-s", "--source", "-b", "-B", "--orphan", "--conflict"];
+    let sources: Vec<&str> = sources.iter().map(|word| word.raw_str()).collect();
+    if args
+        .iter()
+        .any(|arg| arg.as_str() == "--remove-source-files")
+    {
         out.extend(
-            non_options(sub_args, &takes_value)
-                .into_iter()
-                .map(|word| Operand::new(op, word.raw_str()).recursive(true)),
+            sources
+                .iter()
+                .filter(|raw| !remote_path(raw))
+                .map(|raw| Operand::new(ShellOp::Remove, raw).recursive(recursive)),
         );
+    }
+    for name in ["--log-file", "--write-batch", "--only-write-batch"] {
+        out.extend(
+            long_option_values(args, name)
+                .into_iter()
+                .map(|raw| Operand::new(ShellOp::Write, raw)),
+        );
+    }
+    for name in ["--backup-dir", "--temp-dir", "--partial-dir"] {
+        out.extend(
+            long_option_values(args, name)
+                .into_iter()
+                .map(Operand::opaque),
+        );
+    }
+    let dest = dest.raw_str();
+    if sources.is_empty() || remote_path(dest) {
+        return;
+    }
+    // A remote source, a renamed backup or a deletion pass writes names the hook cannot list.
+    let blind = sources.iter().any(|raw| remote_path(raw))
+        || args.iter().any(|arg| {
+            let text = arg.as_str();
+            text.starts_with("--delete") || text.starts_with("--suffix") || text == "-b"
+        });
+    if blind {
+        out.push(Operand::opaque(dest));
+    }
+    let mut operand = Operand::new(ShellOp::Write, dest).recursive(recursive);
+    operand.sources = sources
+        .into_iter()
+        .filter(|raw| !remote_path(raw))
+        .collect();
+    operand.layout = Layout::Rsync;
+    if !operand.sources.is_empty() {
+        out.push(operand);
+    }
+}
+
+/// What a `tar` command line asks for.
+#[derive(Default)]
+struct TarArgs<'w> {
+    mode: Option<char>,
+    files: Vec<&'w str>,
+    dirs: Vec<&'w str>,
+    operands: Vec<&'w str>,
+    remove_files: bool,
+    to_stdout: bool,
+    /// `-P` keeps leading `/` and `..` in member names, so extraction writes anywhere. GNU spells
+    /// it `--absolute-names` and bsdtar `--absolute-paths`.
+    absolute_names: bool,
+    /// Option letters still waiting for their value word, in order.
+    pending: std::collections::VecDeque<char>,
+}
+
+impl<'w> TarArgs<'w> {
+    const VALUE_LETTERS: &'static str = "fCbTXKNLgHIF";
+
+    fn parse(args: &'w [Word]) -> Self {
+        let mut tar = Self::default();
+        let mut after_redirect = false;
+        for (at, arg) in args.iter().enumerate() {
+            if std::mem::take(&mut after_redirect) {
+                continue;
+            }
+            if arg.is_redirection() {
+                after_redirect = true;
+                continue;
+            }
+            let text = arg.as_str();
+            let raw = arg.raw_str();
+            if let Some(letter) = tar.pending.pop_front() {
+                tar.value(letter, raw);
+            } else if let Some(name) = text.strip_prefix("--") {
+                let value = text
+                    .split_once('=')
+                    .and_then(|(option, _)| attached_value(arg, &format!("{option}=")));
+                tar.long_option(name, value);
+            } else if let Some(cluster) = text.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+                tar.cluster(cluster, true);
+            } else if at == 0 && tar.mode.is_none() {
+                // An old-style first word without a dash, as in `tar xzf a.tar`.
+                tar.cluster(text, false);
+            } else {
+                tar.operands.push(raw);
+            }
+        }
+        tar
+    }
+
+    fn value(&mut self, letter: char, value: &'w str) {
+        match letter {
+            'f' => self.files.push(value),
+            'C' => self.dirs.push(value),
+            _ => {}
+        }
+    }
+
+    fn long_option(&mut self, name: &str, value: Option<&'w str>) {
+        let letter = match name.split('=').next().unwrap_or("") {
+            "extract" | "get" => 'x',
+            "create" => 'c',
+            "append" => 'r',
+            "update" => 'u',
+            "catenate" | "concatenate" => 'A',
+            "delete" => 'd',
+            "list" => 't',
+            "remove-files" => {
+                self.remove_files = true;
+                return;
+            }
+            "to-stdout" => {
+                self.to_stdout = true;
+                return;
+            }
+            "absolute-names" | "absolute-paths" => {
+                self.absolute_names = true;
+                return;
+            }
+            "file" => 'f',
+            "directory" => 'C',
+            _ => return,
+        };
+        if !matches!(letter, 'f' | 'C') {
+            self.mode = Some(letter);
+        } else if let Some(value) = value {
+            self.value(letter, value);
+        } else {
+            self.pending.push_back(letter);
+        }
+    }
+
+    fn cluster(&mut self, cluster: &'w str, dashed: bool) {
+        for (index, letter) in cluster.char_indices() {
+            match letter {
+                'x' | 'c' | 'r' | 'u' | 'A' | 't' => self.mode = Some(letter),
+                'O' => self.to_stdout = true,
+                'P' => self.absolute_names = true,
+                _ => {}
+            }
+            if !Self::VALUE_LETTERS.contains(letter) {
+                continue;
+            }
+            let rest = &cluster[index + letter.len_utf8()..];
+            if dashed && !rest.is_empty() {
+                // `-fFILE` and `-Cdir` attach the value.
+                self.value(letter, rest);
+                return;
+            }
+            self.pending.push_back(letter);
+        }
+    }
+}
+
+/// `tar` writes the archive it creates and, when it extracts, member names it reads from the
+/// archive, under each `-C` directory.
+fn tar_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let TarArgs {
+        mode,
+        files,
+        dirs,
+        operands,
+        remove_files,
+        to_stdout,
+        absolute_names,
+        ..
+    } = TarArgs::parse(args);
+    let writes_archive = matches!(mode, Some('c' | 'r' | 'u' | 'A' | 'd'));
+    if writes_archive {
+        out.extend(
+            files
+                .iter()
+                .filter(|raw| **raw != "-" && !remote_path(raw))
+                .map(|raw| Operand::new(ShellOp::Write, raw)),
+        );
+    }
+    if remove_files {
+        out.extend(
+            operands
+                .iter()
+                .map(|raw| Operand::new(ShellOp::Remove, raw).recursive(true)),
+        );
+    }
+    if mode == Some('x') && !to_stdout {
+        if absolute_names {
+            out.push(Operand::opaque(UNKNOWN_BASE));
+        }
+        if dirs.is_empty() {
+            out.push(Operand::opaque("."));
+        } else {
+            out.extend(dirs.into_iter().map(Operand::opaque));
+        }
+    }
+}
+
+/// `patch` writes the file it is given, its `-o` output, or the files the diff names, which
+/// the hook does not read.
+fn patch_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let takes_value = [
+        "-i",
+        "-o",
+        "-d",
+        "-p",
+        "-B",
+        "-D",
+        "-F",
+        "-r",
+        "-V",
+        "-Y",
+        "-z",
+        "--input",
+        "--output",
+        "--directory",
+        "--strip",
+        "--prefix",
+        "--ifdef",
+        "--fuzz",
+        "--reject-file",
+        "--version-control",
+        "--basename-prefix",
+        "--suffix",
+        "--quoting-style",
+    ];
+    let value_of = |short: &str, long: &str| -> Vec<&'w str> {
+        let mut values = long_option_values(args, long);
+        values.extend(
+            args.windows(2)
+                .filter(|pair| pair[0].as_str() == short)
+                .map(|pair| pair[1].raw_str()),
+        );
+        values.extend(
+            args.iter()
+                .filter(|arg| !arg.as_str().starts_with("--"))
+                .filter_map(|arg| attached_value(arg, short))
+                .filter(|value| !value.is_empty()),
+        );
+        values
+    };
+    let outputs = value_of("-o", "--output");
+    let bases: Option<Rc<[&str]>> = value_of("-d", "--directory")
+        .last()
+        .map(|dir| Rc::from(vec![*dir]));
+    let start = out.len();
+    if !outputs.is_empty() {
+        out.extend(
+            outputs
+                .iter()
+                .filter(|raw| **raw != "-")
+                .map(|raw| Operand::new(ShellOp::Write, raw)),
+        );
+    } else if let Some(original) = non_options(args, &takes_value).first() {
+        out.push(Operand::new(ShellOp::Write, original.raw_str()));
+    } else {
+        out.push(Operand::opaque("."));
     }
     for operand in &mut out[start..] {
         operand.bases.clone_from(&bases);
+    }
+}
+
+/// `gzip` and `gunzip` replace each file with its compressed or decompressed form.
+fn gzip_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let flag = |letters: &[char], long: &str| has_flag(args, letters, long);
+    if flag(&['c', 'l', 't'], "--stdout")
+        || args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--to-stdout" | "--list" | "--test"))
+    {
+        return;
+    }
+    let decompress = program == "gunzip" || flag(&['d'], "--decompress");
+    let keep = flag(&['k'], "--keep");
+    let recursive = flag(&['r'], "--recursive");
+    let custom_suffix = args.iter().any(|arg| {
+        let text = arg.as_str();
+        text == "-S" || text.starts_with("--suffix")
+    });
+    // `-N` restores the name stored in the archive and `-S` changes the suffix, so the hook
+    // cannot tell the output name.
+    let blind = decompress && (custom_suffix || flag(&['N'], "--name"));
+    for word in non_options(args, &["-S", "--suffix"]) {
+        let raw = word.raw_str();
+        if blind {
+            let parent = raw.rfind('/').map_or(".", |at| &raw[..at.max(1)]);
+            out.push(Operand::opaque(parent));
+        } else if decompress {
+            let output = [".gz", ".z", ".tgz", ".taz", "-gz", "_z"]
+                .iter()
+                .find_map(|suffix| raw.strip_suffix(suffix))
+                .filter(|output| !output.is_empty());
+            if let Some(output) = output {
+                out.push(Operand::new(ShellOp::Write, output));
+            } else if recursive {
+                out.push(Operand::new(ShellOp::Write, raw).recursive(true).soft());
+            }
+        }
+        // Decompression removes only inputs with a compressed suffix, never a protected name.
+        if !keep && (!decompress || custom_suffix) {
+            out.push(Operand::new(ShellOp::Remove, raw).recursive(recursive));
+        }
+    }
+}
+
+/// Git subcommands that only read, or change the index, refs, objects, config reads or remotes,
+/// never files in the working tree.
+const GIT_SAFE: [&str; 52] = [
+    "",
+    "status",
+    "log",
+    "show",
+    "diff",
+    "add",
+    "commit",
+    "fetch",
+    "push",
+    "branch",
+    "tag",
+    "blame",
+    "annotate",
+    "grep",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "ls-remote",
+    "cat-file",
+    "describe",
+    "shortlog",
+    "reflog",
+    "show-ref",
+    "show-branch",
+    "for-each-ref",
+    "merge-base",
+    "name-rev",
+    "whatchanged",
+    "diff-tree",
+    "diff-index",
+    "diff-files",
+    "range-diff",
+    "cherry",
+    "count-objects",
+    "verify-commit",
+    "verify-tag",
+    "check-ignore",
+    "check-attr",
+    "check-ref-format",
+    "var",
+    "version",
+    "help",
+    "remote",
+    "init",
+    "hash-object",
+    "write-tree",
+    "update-index",
+    "update-ref",
+    "symbolic-ref",
+    "fsck",
+    "request-pull",
+];
+
+/// Stands for a working tree the hook cannot place, as with `--work-tree` or `GIT_DIR`.
+const UNKNOWN_BASE: &str = "$(unknown)";
+
+/// Subcommand words split at `--`, skipping redirections and the values of `takes_value`.
+fn split_at_dashdash<'w>(args: &'w [Word], takes_value: &[&str]) -> (Vec<&'w Word>, Vec<&'w Word>) {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut dashdash = false;
+    let mut skip = false;
+    for arg in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        let text = arg.as_str();
+        if arg.is_redirection() {
+            skip = true;
+        } else if dashdash {
+            after.push(arg);
+        } else if text == "--" {
+            dashdash = true;
+        } else if text.len() > 1 && text.starts_with('-') {
+            skip = takes_value.contains(&text);
+        } else {
+            before.push(arg);
+        }
+    }
+    (before, after)
+}
+
+fn paths<'w>(op: ShellOp, words: &[&'w Word], out: &mut Vec<Operand<'w>>) {
+    out.extend(
+        words
+            .iter()
+            .map(|word| Operand::new(op, word.raw_str()).recursive(true)),
+    );
+}
+
+/// What `git checkout` writes. Without `--`, a word that names an existing path is a pathspec,
+/// and otherwise it is a branch or commit, so the whole tree changes.
+fn git_checkout_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let (before, after) = split_at_dashdash(args, &["-b", "-B", "--orphan", "--conflict"]);
+    let flag = |names: &[&str]| args.iter().any(|arg| names.contains(&arg.as_str()));
+    if flag(&["-p", "--patch", "--pathspec-from-file"]) {
+        out.push(Operand::opaque("."));
+    } else if !after.is_empty() {
+        paths(ShellOp::Write, &after, out);
+    } else if let Some((first, _)) = before.split_first() {
+        paths(ShellOp::Write, &before, out);
+        let mut tree = Operand::opaque(".");
+        tree.unless_path = Some(first.raw_str());
+        out.push(tree);
+    } else if flag(&["-f", "--force", "-m", "--merge", "--orphan"]) {
+        out.push(Operand::opaque("."));
+    }
+}
+
+fn git_switch_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let takes_value = ["-c", "-C", "--create", "--force-create", "--conflict"];
+    let (before, _) = split_at_dashdash(args, &takes_value);
+    let rewrites = !before.is_empty()
+        || args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-" | "-f" | "--force" | "--discard-changes" | "-m" | "--merge" | "--orphan"
+            )
+        });
+    if rewrites {
+        out.push(Operand::opaque("."));
+    }
+}
+
+fn git_checkout_index_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let whole = args.iter().any(|arg| {
+        let text = arg.as_str();
+        matches!(text, "-a" | "--all" | "--stdin") || text.starts_with("--prefix")
+    });
+    if whole {
+        out.push(Operand::opaque("."));
+        return;
+    }
+    let (before, after) = split_at_dashdash(args, &[]);
+    paths(ShellOp::Write, &before, out);
+    paths(ShellOp::Write, &after, out);
+}
+
+fn git_worktree_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let words = non_options(args, &["-b", "-B", "--reason", "--expire"]);
+    let Some((action, rest)) = words.split_first() else {
+        return;
+    };
+    match action.as_str() {
+        "list" | "lock" | "unlock" | "prune" | "repair" => {}
+        "add" => out.extend(rest.first().map(|path| Operand::opaque(path.raw_str()))),
+        "remove" => paths(ShellOp::Remove, &rest[..rest.len().min(1)], out),
+        "move" => {
+            paths(ShellOp::Remove, &rest[..rest.len().min(1)], out);
+            // The new path receives the moved worktree's checkout.
+            out.extend(rest.get(1).map(|path| Operand::opaque(path.raw_str())));
+        }
+        _ => out.push(Operand::opaque(".")),
+    }
+}
+
+fn git_clone_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let takes_value = [
+        "-o",
+        "-b",
+        "-u",
+        "-c",
+        "--origin",
+        "--branch",
+        "--upload-pack",
+        "--template",
+        "--config",
+        "--depth",
+        "--reference",
+        "--separate-git-dir",
+        "--filter",
+        "--jobs",
+        "-j",
+    ];
+    let words = non_options(args, &takes_value);
+    let dest = words.get(1).map_or(".", |word| word.raw_str());
+    out.push(Operand::opaque(dest));
+}
+
+/// Paths a git subcommand writes or removes in the working tree. A subcommand that rewrites the
+/// tree as a whole, or one the hook does not know, writes anywhere in the repository.
+fn git_subcommand_operands<'w>(sub: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let flag = |names: &[&str]| args.iter().any(|arg| names.contains(&arg.as_str()));
+    // `diff`, `log` and `show` write their output to a file with `--output`.
+    out.extend(
+        long_option_values(args, "--output")
+            .into_iter()
+            .map(|raw| Operand::new(ShellOp::Write, raw)),
+    );
+    let tree = |out: &mut Vec<Operand<'w>>| out.push(Operand::opaque("."));
+    match sub {
+        _ if GIT_SAFE.contains(&sub) => {}
+        "config" => {
+            let reads = args.iter().any(|arg| {
+                let text = arg.as_str();
+                text.starts_with("--get") || matches!(text, "--list" | "-l" | "get" | "list")
+            });
+            if !reads {
+                tree(out);
+            }
+        }
+        "checkout" => git_checkout_operands(args, out),
+        "switch" => git_switch_operands(args, out),
+        "checkout-index" => git_checkout_index_operands(args, out),
+        "worktree" => git_worktree_operands(args, out),
+        "clone" => git_clone_operands(args, out),
+        "restore" => {
+            let index_only = flag(&["--staged", "-S"]) && !flag(&["--worktree", "-W"]);
+            if args
+                .iter()
+                .any(|arg| arg.as_str().starts_with("--pathspec-from-file"))
+            {
+                tree(out);
+            } else if !index_only {
+                let (before, after) = split_at_dashdash(args, &["-s", "--source", "--conflict"]);
+                paths(ShellOp::Write, &before, out);
+                paths(ShellOp::Write, &after, out);
+            }
+        }
+        "rm" if !flag(&["--cached"]) => {
+            paths(
+                ShellOp::Remove,
+                &non_options(args, &["--pathspec-from-file"]),
+                out,
+            );
+        }
+        "mv" => paths(ShellOp::Write, &non_options(args, &[]), out),
+        "reset" if flag(&["--hard", "--merge", "--keep"]) => tree(out),
+        "read-tree" if flag(&["-u"]) => tree(out),
+        "rm" | "reset" | "read-tree" => {}
+        "stash" => {
+            let action = non_options(args, &["-m", "--message"]);
+            let keeps_tree = action.first().is_some_and(|action| {
+                matches!(
+                    action.as_str(),
+                    "list" | "show" | "create" | "store" | "drop" | "clear"
+                )
+            });
+            if !keeps_tree {
+                tree(out);
+            }
+        }
+        "clean" => {
+            if has_flag(args, &['n'], "--dry-run") {
+                return;
+            }
+            let pathspecs = non_options(args, &["-e", "--exclude"]);
+            if pathspecs.is_empty() {
+                tree(out);
+            } else {
+                out.extend(pathspecs.iter().map(|word| {
+                    Operand::new(ShellOp::Remove, word.raw_str())
+                        .recursive(true)
+                        .soft()
+                }));
+            }
+        }
+        "apply" if flag(&["--check", "--stat", "--numstat", "--summary", "--cached"]) => {}
+        _ => tree(out),
+    }
+}
+
+fn git_operands<'w>(words: &'w [Word], args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let (sub, sub_args, _) = parse_git_args(args);
+    let globals = &args[..args.len() - sub_args.len()];
+    let mut bases: Vec<&str> = globals
+        .windows(2)
+        .filter(|pair| pair[0].as_str() == "-C")
+        .map(|pair| pair[1].raw_str())
+        .collect();
+    let foreign = globals.iter().any(|arg| {
+        let text = arg.as_str();
+        text.starts_with("--git-dir") || text.starts_with("--work-tree")
+    }) || words.iter().any(|word| {
+        let text = word.as_str();
+        text.starts_with("GIT_DIR=") || text.starts_with("GIT_WORK_TREE=")
+    });
+    if foreign {
+        bases.push(UNKNOWN_BASE);
+    }
+    let start = out.len();
+    git_subcommand_operands(sub, sub_args, out);
+    if !bases.is_empty() {
+        let shared: Rc<[&str]> = Rc::from(bases);
+        for operand in &mut out[start..] {
+            operand.bases = Some(Rc::clone(&shared));
+        }
     }
 }
 
@@ -2535,6 +3505,23 @@ fn shell_operands(words: &[Word]) -> Vec<Operand<'_>> {
             );
         }
         "cp" | "install" | "ln" | "mv" => copy_operands(program, args, &mut out),
+        "ditto" => ditto_operands(args, &mut out),
+        "rsync" => rsync_operands(args, &mut out),
+        "tar" | "gtar" | "bsdtar" => tar_operands(args, &mut out),
+        "patch" | "gpatch" => patch_operands(args, &mut out),
+        "gzip" | "gunzip" | "pigz" | "unpigz" => {
+            let program = if program == "unpigz" {
+                "gunzip"
+            } else {
+                program
+            };
+            gzip_operands(program, args, &mut out);
+        }
+        "trash" | "trash-put" => out.extend(
+            non_options(args, &[])
+                .into_iter()
+                .map(|word| Operand::new(ShellOp::Remove, word.raw_str()).recursive(true)),
+        ),
         "tee" | "touch" | "truncate" | "sponge" => out.extend(
             non_options(args, &["-s", "--size", "-r", "--reference", "-d", "-t"])
                 .into_iter()
@@ -2569,7 +3556,7 @@ fn shell_operands(words: &[Word]) -> Vec<Operand<'_>> {
                 .filter_map(|arg| arg.raw_str().strip_prefix("of="))
                 .map(|raw| Operand::new(ShellOp::Write, raw)),
         ),
-        "git" => git_operands(args, &mut out),
+        "git" => git_operands(words, args, &mut out),
         "python" | "python3" | "node" | "ruby" | "perl" | "awk"
             if args.iter().any(|arg| inline_script_writes(arg.as_str())) =>
         {
@@ -2593,7 +3580,7 @@ fn shell_operands(words: &[Word]) -> Vec<Operand<'_>> {
 
 /// Words in a command that suggest it can reach a protected file: the generated and specified
 /// trees, Lean and feature files, the wire module, entrypoints and hook files.
-const PROTECTED_TOKENS: [&str; 13] = [
+const PROTECTED_TOKENS: [&str; 11] = [
     "formal",
     "specs",
     ".lean",
@@ -2605,22 +3592,78 @@ const PROTECTED_TOKENS: [&str; 13] = [
     ".codex",
     "hooks",
     "settings",
-    "bluffproof",
-    "target",
 ];
+
+/// Words that name the hook binary and its build tree but are common in unrelated commands, so
+/// they count only as operands of a statement that writes or runs something.
+const WEAK_TOKENS: [&str; 2] = ["bluffproof", "target"];
+
+fn mentions_strongly(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    PROTECTED_TOKENS.iter().any(|token| lower.contains(token))
+}
 
 fn mentions_protected(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    PROTECTED_TOKENS.iter().any(|token| lower.contains(token))
+    PROTECTED_TOKENS
+        .iter()
+        .chain(&WEAK_TOKENS)
+        .any(|token| lower.contains(token))
+}
+
+/// Programs that only read or print, so their operands are never written or run.
+const READ_ONLY_PROGRAMS: [&str; 26] = [
+    "less", "more", "grep", "egrep", "fgrep", "rg", "wc", "diff", "cmp", "ls", "stat", "file",
+    "realpath", "readlink", "dirname", "basename", "tree", "du", "test", "[", "[[", "cd", "pushd",
+    "popd", "which", "type",
+];
+
+/// Whether a statement writes or runs something with its operands.
+fn statement_acts(words: &[Word]) -> bool {
+    let (program, args) = shell_program(words);
+    if program.is_empty() || READ_ONLY_PROGRAMS.contains(&program) {
+        return false;
+    }
+    if DATA_PROGRAMS.contains(&program) && !matches!(program, "tee" | "sort") {
+        return false;
+    }
+    if program == "git" {
+        let (sub, sub_args, _) = parse_git_args(args);
+        let mut operands = Vec::new();
+        git_subcommand_operands(sub, sub_args, &mut operands);
+        return !operands.is_empty();
+    }
+    true
+}
+
+/// Whether a weak token names a path the statement writes or runs: a redirection target, an
+/// assignment, or any non-option word of a statement that acts or feeds one that does.
+fn weakly_reaches(words: &[Word], feeds_pipe: bool) -> bool {
+    let weak = |word: &Word| {
+        let lower = word.raw_str().to_ascii_lowercase();
+        WEAK_TOKENS.iter().any(|token| lower.contains(token))
+    };
+    // What a statement pipes into one that acts, or assigns, may become another command's
+    // operand.
+    let acts = feeds_pipe || statement_acts(words);
+    let program_at = shell_program_word_index(words).unwrap_or(words.len());
+    words.iter().enumerate().any(|(at, word)| {
+        let redirected = at > 0 && words[at - 1].is_redirection();
+        let operand = acts && !word.is_redirection() && !word.as_str().starts_with('-');
+        (redirected || operand || at < program_at) && weak(word)
+    })
 }
 
 /// Whether `dir` lies in a tree that holds protected files, so any unknown path there could be
 /// one of them.
 fn inside_protected_tree(root: &Path, dir: &Path) -> bool {
     dir.strip_prefix(root).is_ok_and(|rel| {
-        ["formal", "specs", ".agents", ".claude", ".codex"]
-            .iter()
-            .any(|top| rel.starts_with(top))
+        rel.components().next().is_some_and(|top| {
+            let top = top.as_os_str().to_string_lossy();
+            ["formal", "specs", ".agents", ".claude", ".codex"]
+                .iter()
+                .any(|name| top.eq_ignore_ascii_case(name))
+        })
     })
 }
 
@@ -2650,6 +3693,7 @@ fn unmodelled_program(words: &[Word]) -> bool {
             args.iter().any(|arg| inline_script_writes(arg.as_str()))
         }
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => has_flag(args, &['c'], "-c"),
+        "git" => git_runs_configured_code(&words[..index], args),
         "curl" | "wget" => parse_download(program, args).remote_named,
         "find" => args.iter().any(|arg| {
             matches!(
@@ -2666,6 +3710,36 @@ fn unmodelled_program(words: &[Word]) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Environment variables that make git run a command or read other config.
+const GIT_CODE_ENV: [&str; 11] = [
+    "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "PAGER",
+    "EDITOR",
+    "VISUAL",
+];
+
+/// Whether config set on the command line or in the environment may make a git subcommand run
+/// a command, such as `-c core.pager=...` or `GIT_EXTERNAL_DIFF=...`.
+fn git_runs_configured_code(env: &[Word], args: &[Word]) -> bool {
+    let (_, sub_args, _) = parse_git_args(args);
+    let globals = &args[..args.len() - sub_args.len()];
+    globals.iter().any(|arg| {
+        let text = arg.as_str();
+        text.starts_with("-c") || text.starts_with("--config-env")
+    }) || env.iter().any(|word| {
+        word.as_str()
+            .split_once('=')
+            .is_some_and(|(name, _)| GIT_CODE_ENV.contains(&name) || name.starts_with("GIT_CONFIG"))
+    })
 }
 
 /// Programs whose writes `shell_operands` and `unmodelled_program` read, and programs that only
@@ -2902,6 +3976,61 @@ impl Resolved {
     }
 }
 
+/// Longest `-C` base the hook follows. Git rejects longer paths, and the bound keeps each
+/// operand's cost independent of how many `-C` options a command has.
+const MAX_BASE_PATH: usize = 4096;
+
+/// The directory `git -C` options lead to from `dir`, or `None` when the hook cannot tell.
+fn based_dir(dir: &Path, bases: &[&str]) -> Option<PathBuf> {
+    let mut base = dir.to_path_buf();
+    for raw in bases {
+        let expanded = expand_shell_word(&base, raw, true)?;
+        if expanded.flags.unresolved {
+            return None;
+        }
+        if !matches!(expanded.text.as_str(), "" | ".") {
+            base.push(expanded.text);
+        }
+        if base.as_os_str().len() > MAX_BASE_PATH {
+            return None;
+        }
+    }
+    Some(base)
+}
+
+/// Resolves the `-C` bases of a statement's operands once, since they all share them.
+#[derive(Default)]
+struct BaseCache<'w> {
+    bases: Option<Rc<[&'w str]>>,
+    dir: Option<PathBuf>,
+    uses_vars: bool,
+}
+
+impl<'w> BaseCache<'w> {
+    /// The operand's directory, or `None` when a base cannot be resolved, and whether a base
+    /// uses a variable the command assigns.
+    fn dir(
+        &mut self,
+        stmt_dir: &Path,
+        bases: Option<&Rc<[&'w str]>>,
+        assigned: &[&str],
+    ) -> (Option<PathBuf>, bool) {
+        let Some(bases) = bases else {
+            return (Some(stmt_dir.to_path_buf()), false);
+        };
+        if !self
+            .bases
+            .as_ref()
+            .is_some_and(|cached| Rc::ptr_eq(cached, bases))
+        {
+            self.bases = Some(Rc::clone(bases));
+            self.dir = based_dir(stmt_dir, bases);
+            self.uses_vars = bases.iter().any(|raw| uses_var(raw, assigned));
+        }
+        (self.dir.clone(), self.uses_vars)
+    }
+}
+
 fn resolve_operand(
     root: &Path,
     dir: &Path,
@@ -2912,14 +4041,9 @@ fn resolve_operand(
     if operand.literal {
         return resolve_literal(root, dir, operand.raw, budget);
     }
-    let mut base = dir.to_path_buf();
-    for raw in &operand.bases {
-        match expand_shell_word(&base, raw, true) {
-            Some(expanded) if !expanded.flags.unresolved => base.push(expanded.text),
-            _ => return Resolved::unknown(),
-        }
+    if operand.op == ShellOp::Unseen {
+        return resolve_opaque(root, dir, uncertain, operand);
     }
-    let dir = base.as_path();
     let Some(expanded) = expand_shell_word(dir, operand.raw, true) else {
         return Resolved::unknown();
     };
@@ -2959,6 +4083,37 @@ fn resolve_operand(
     resolve_path(root, dir, &dir.join(&text), operand, budget)
 }
 
+/// A directory that a program writes unknown names into. It is a question whenever the
+/// directory can reach the project, because any protected file could appear there.
+fn resolve_opaque(root: &Path, dir: &Path, uncertain: bool, operand: &Operand<'_>) -> Resolved {
+    let names_path = |raw: &str| {
+        expand_shell_word(dir, raw, false).is_some_and(|expanded| {
+            let flags = &expanded.flags;
+            !(flags.wildcard || flags.complex || expanded.text.is_empty())
+                && (!uncertain || Path::new(&expanded.text).is_absolute())
+                && exists_or_symlink(&dir.join(&expanded.text))
+        })
+    };
+    if operand.unless_path.is_some_and(names_path) {
+        return Resolved::default();
+    }
+    let Some(expanded) = expand_shell_word(dir, operand.raw, true) else {
+        return Resolved::forced();
+    };
+    let flags = &expanded.flags;
+    let relative = !Path::new(&expanded.text).is_absolute();
+    if flags.unresolved
+        || flags.wildcard
+        || flags.complex
+        || (uncertain && relative)
+        || reaches_project(root, &dir.join(&expanded.text))
+    {
+        Resolved::forced()
+    } else {
+        Resolved::default()
+    }
+}
+
 fn resolve_path(
     root: &Path,
     dir: &Path,
@@ -2972,11 +4127,12 @@ fn resolve_path(
             ..Resolved::default()
         };
     }
-    if !path.is_dir() {
-        return Resolved::default();
-    }
-    if !operand.sources.is_empty() {
+    let is_dir = path.is_dir();
+    if !operand.sources.is_empty() && (is_dir || operand.recursive) {
         return resolve_sources(root, dir, path, operand, budget);
+    }
+    if !is_dir {
+        return Resolved::default();
     }
     if operand.recursive {
         return collect_dir_descendants(root, path, budget).map_or_else(
@@ -2990,55 +4146,157 @@ fn resolve_path(
     Resolved::default()
 }
 
-/// Files that copies into the directory `path` land on. A recursive copy of a directory lands
-/// its whole tree, so each file it holds that the destination already has is a target.
+/// Where a copy puts one source under `dest`, by the program's layout.
+fn landings(operand: &Operand<'_>, text: &str, source: &Path, dest: &Path) -> Vec<PathBuf> {
+    let dest_is_dir = dest.is_dir();
+    let contents = text == "." || text.ends_with("/.");
+    let slash = text.ends_with('/');
+    let named = || Path::new(text).file_name().map(|name| dest.join(name));
+    match operand.layout {
+        Layout::Cp if contents || !dest_is_dir => vec![dest.to_path_buf()],
+        // BSD `cp -R src/ dst` copies the contents, GNU copies by name, so both count.
+        Layout::Cp => named()
+            .into_iter()
+            .chain((slash && operand.recursive).then(|| dest.to_path_buf()))
+            .collect(),
+        Layout::Rsync if slash || contents => vec![dest.to_path_buf()],
+        Layout::Rsync if !source.is_dir() && !dest_is_dir && !operand.raw.ends_with('/') => {
+            vec![dest.to_path_buf()]
+        }
+        Layout::Rsync => named().into_iter().collect(),
+        Layout::Ditto if operand.sources.len() == 1 && (source.is_dir() || unlisted(source)) => {
+            vec![dest.to_path_buf()]
+        }
+        Layout::Ditto if dest_is_dir => named().into_iter().collect(),
+        Layout::Ditto => vec![dest.to_path_buf()],
+    }
+}
+
+/// Files that copies into `dest` land on. A recursive copy carries the source's whole tree, so
+/// each path it maps onto counts, whether or not it exists yet.
 fn resolve_sources(
     root: &Path,
     dir: &Path,
-    path: &Path,
+    dest: &Path,
     operand: &Operand<'_>,
     budget: &Cell<usize>,
 ) -> Resolved {
     let mut resolved = Resolved::default();
     for source in &operand.sources {
-        let Some(text) = expand_shell_word(dir, source, true)
-            .filter(|expanded| {
-                !expanded.flags.unresolved && !expanded.flags.wildcard && !expanded.flags.complex
-            })
-            .map(|expanded| expanded.text)
-        else {
-            resolved.unknown = true;
-            continue;
+        let expanded = expand_shell_word(dir, source, true)
+            .filter(|expanded| !expanded.flags.unresolved && !expanded.flags.complex);
+        let texts = match expanded {
+            Some(expanded) if expanded.flags.wildcard => {
+                // The pattern may match other files by the time the command runs.
+                resolved.unknown = true;
+                let fixed = expanded
+                    .text
+                    .find(['*', '?', '['])
+                    .map_or(expanded.text.as_str(), |at| &expanded.text[..at]);
+                let fixed = fixed.rfind('/').map_or(".", |at| &fixed[..at.max(1)]);
+                if operand.recursive
+                    && unlisted(&dir.join(fixed))
+                    && holds_protected_tree(root, dest)
+                {
+                    resolved.forced = true;
+                }
+                let Some(paths) = glob_paths(None, dir, &expanded.text, budget) else {
+                    resolved.forced = true;
+                    continue;
+                };
+                paths
+                    .into_iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect()
+            }
+            Some(expanded) => vec![expanded.text],
+            None => {
+                // A source rsync cannot name may carry any tree into the project. Other copies
+                // keep the general question for a path the hook cannot work out.
+                if operand.layout == Layout::Rsync
+                    && operand.recursive
+                    && walk_reaches_project(root, dest)
+                {
+                    resolved.forced = true;
+                } else {
+                    resolved.unknown = true;
+                }
+                continue;
+            }
         };
-        // `cp -r src/. dest` copies the contents of `src`, not `src` itself.
-        let landing = if text == "." || text.ends_with("/.") {
-            path.to_path_buf()
-        } else if let Some(name) = Path::new(&text).file_name() {
-            path.join(name)
-        } else {
-            resolved.unknown = true;
-            continue;
-        };
-        resolved.targets.extend(literal_path_kind(root, &landing));
-        let source = dir.join(&text);
-        if !operand.recursive || !source.is_dir() || !landing.is_dir() {
-            continue;
+        for text in texts {
+            land_source(root, dir, dest, operand, &text, budget, &mut resolved);
         }
-        let Some(targets) = collect_dir_descendants(root, &landing, budget) else {
-            resolved.forced = true;
-            continue;
-        };
-        let landing = lexical_path(&landing);
-        resolved
-            .targets
-            .extend(targets.into_iter().filter(|target| {
-                target
-                    .lexical
-                    .strip_prefix(&landing)
-                    .is_ok_and(|rel| exists_or_symlink(&source.join(rel)))
-            }));
     }
     resolved
+}
+
+/// Whether the hook cannot list `path` now: it is missing or an unreadable directory.
+fn unlisted(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err() || (path.is_dir() && fs::read_dir(path).is_err())
+}
+
+fn land_source(
+    root: &Path,
+    dir: &Path,
+    dest: &Path,
+    operand: &Operand<'_>,
+    text: &str,
+    budget: &Cell<usize>,
+    resolved: &mut Resolved,
+) {
+    let source = dir.join(text);
+    let landings = landings(operand, text, &source, dest);
+    if landings.is_empty() {
+        resolved.unknown = true;
+    }
+    // An earlier statement can create the source, as `git clone` does, so a tree the hook
+    // cannot list now may carry any protected file.
+    let source_unlisted = unlisted(&source);
+    for landing in landings {
+        resolved.targets.extend(literal_path_kind(root, &landing));
+        if operand.recursive && source_unlisted && holds_protected_tree(root, &landing) {
+            resolved.forced = true;
+        }
+        if !operand.recursive || !source.is_dir() || !walk_reaches_project(root, &landing) {
+            continue;
+        }
+        match map_source_tree(root, &source, &landing, budget) {
+            Some(targets) => resolved.targets.extend(targets),
+            None => resolved.forced = true,
+        }
+    }
+}
+
+/// The paths a copy of the tree at `source` creates under `landing`, or `None` once the walk
+/// budget or depth runs out. Links are copied as links, so they are not followed.
+fn map_source_tree(
+    root: &Path,
+    source: &Path,
+    landing: &Path,
+    budget: &Cell<usize>,
+) -> Option<Vec<ClassifiedTarget>> {
+    let mut out = Vec::new();
+    let mut stack = vec![(source.to_path_buf(), landing.to_path_buf(), 0)];
+    while let Some((from, to, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&from) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !spend_walk_entry(budget) {
+                return None;
+            }
+            let mapped = to.join(entry.file_name());
+            out.extend(literal_path_kind(root, &mapped));
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if depth >= MAX_OPERAND_WALK_DEPTH {
+                    return None;
+                }
+                stack.push((entry.path(), mapped, depth + 1));
+            }
+        }
+    }
+    Some(out)
 }
 
 fn resolve_literal(root: &Path, dir: &Path, name: &str, budget: &Cell<usize>) -> Resolved {
@@ -3127,8 +4385,43 @@ enum HeredocRole {
     Data {
         quoted: bool,
     },
+    /// A program the hook does not know, which may run the body. It is read as shell from an
+    /// uncertain directory, so a write it names is a question rather than a denial.
+    Foreign,
     Other,
 }
+
+/// Programs that run their input, or a heredoc body, as code. Any other program reads a
+/// heredoc body as data.
+const HEREDOC_RUNNERS: [&str; 27] = [
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "ash",
+    "busybox",
+    "eval",
+    "xargs",
+    "source",
+    ".",
+    "parallel",
+    "ssh",
+    "su",
+    "at",
+    "batch",
+    "script",
+    "docker",
+    "podman",
+    "kubectl",
+    "chroot",
+    "nsenter",
+    "unshare",
+    "osascript",
+    "expect",
+    "tclsh",
+];
 
 /// Programs that only read a heredoc body, so its text never runs as shell.
 const DATA_PROGRAMS: [&str; 22] = [
@@ -3238,6 +4531,7 @@ fn classify_heredoc_header(
             Some(HeredocRole::Data { .. }) => HeredocRole::Data {
                 quoted: delim_quoted,
             },
+            Some(HeredocRole::Foreign) => HeredocRole::Foreign,
             _ => HeredocRole::Other,
         };
     }
@@ -3283,13 +4577,53 @@ fn classify_first_heredoc(
         }
     } else if matches!(raw_prog, "." | "source") {
         HeredocRole::DotSource
-    } else if DATA_PROGRAMS.contains(&raw_prog) && !st.line_feeds_program(command, op_pos) {
+    } else if raw_prog.contains(['$', '`'])
+        || HEREDOC_RUNNERS.contains(&bare_prog)
+        || INTERPRETERS.contains(&bare_prog)
+        || st.defined.contains(raw_prog)
+        || st.defined.contains(bare_prog)
+        || st.line_feeds_program(command, op_pos)
+    {
+        HeredocRole::Other
+    } else if bare_prog == "git" || DATA_PROGRAMS.contains(&bare_prog) {
         HeredocRole::Data {
             quoted: delim_quoted,
         }
     } else {
-        HeredocRole::Other
+        HeredocRole::Foreign
     }
+}
+
+/// Names the command defines as functions or aliases, which may run a heredoc they are fed
+/// whatever program they shadow. One pass, so the scan stays linear.
+fn defined_names(command: &str) -> HashSet<String> {
+    let bytes = command.as_bytes();
+    let name_char = |b: u8| !b.is_ascii_whitespace() && !b";|&()<>\"'`$={}".contains(&b);
+    let mut names = HashSet::new();
+    for (at, _) in command.match_indices('(') {
+        let after = command[at + 1..].trim_start_matches([' ', '\t']);
+        if !after.starts_with(')') {
+            continue;
+        }
+        let end = command[..at].trim_end_matches([' ', '\t']).len();
+        let start = bytes[..end]
+            .iter()
+            .rposition(|&b| !name_char(b))
+            .map_or(0, |pos| pos + 1);
+        if start < end {
+            names.insert(command[start..end].to_owned());
+        }
+    }
+    for keyword in ["function ", "alias "] {
+        for (at, _) in command.match_indices(keyword) {
+            let rest = command[at + keyword.len()..].trim_start();
+            let len = rest.bytes().take_while(|&b| name_char(b)).count();
+            if len > 0 {
+                names.insert(rest[..len].to_owned());
+            }
+        }
+    }
+    names
 }
 
 /// Splits a heredoc header at its innermost open `$(`, `<(`, `>(` or `(`, because the program
@@ -3425,6 +4759,8 @@ struct HeredocScanState {
     line_start: usize,
     /// Whether the line starting at the given offset pipes or substitutes into another program.
     feeds_line: Option<(usize, bool)>,
+    /// Functions and aliases the command defines.
+    defined: HashSet<String>,
 }
 
 impl HeredocScanState {
@@ -3448,6 +4784,7 @@ impl HeredocScanState {
             stmt_role: None,
             line_start: 0,
             feeds_line: None,
+            defined: HashSet::new(),
         }
     }
 
@@ -3681,6 +5018,9 @@ fn find_heredocs(command: &str, has_patch_override: bool) -> Vec<HeredocSpan> {
     let mut i = 0;
     let mut st = HeredocScanState::new();
     st.stmt_word_has_assign = true;
+    if command.contains("<<") {
+        st.defined = defined_names(command);
+    }
     while i < bytes.len() {
         let ch = bytes[i];
         if (st.quote != Some('\'') || st.ansi) && ch == b'\\' {
@@ -4078,10 +5418,26 @@ fn spend_walk_entry(budget: &Cell<usize>) -> bool {
 /// Whether a walk of `dir` can meet a protected file: it lies inside the project, or holds it.
 /// Directories such as `node_modules` and build outputs never hold one.
 fn walk_reaches_project(root: &Path, dir: &Path) -> bool {
-    if skip_operand_walk(dir) {
-        return false;
-    }
-    let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| lexical_path(path));
+    !skip_operand_walk(dir) && reaches_project(root, dir)
+}
+
+/// Whether `dir` lies in a tree that holds protected files, or holds the project itself.
+fn holds_protected_tree(root: &Path, dir: &Path) -> bool {
+    let canonical = |path: &Path| {
+        let lexical = lexical_path(path);
+        canonical_target(&lexical).unwrap_or(lexical)
+    };
+    let (root, dir) = (canonical(root), canonical(dir));
+    root.starts_with(&dir) || inside_protected_tree(&root, &dir)
+}
+
+/// Whether `dir` lies inside the project or holds it.
+fn reaches_project(root: &Path, dir: &Path) -> bool {
+    // A path that does not exist yet is placed by its nearest existing ancestor.
+    let canonical = |path: &Path| {
+        let lexical = lexical_path(path);
+        canonical_target(&lexical).unwrap_or(lexical)
+    };
     let (root, dir) = (canonical(root), canonical(dir));
     dir.starts_with(&root) || root.starts_with(&dir)
 }
@@ -4089,7 +5445,7 @@ fn walk_reaches_project(root: &Path, dir: &Path) -> bool {
 /// Paths matching a glob that may have wildcards in any component, or `None` once the walk
 /// budget runs out. Directories that cannot hold a project file are not listed.
 fn glob_paths(
-    root: &Path,
+    root: Option<&Path>,
     dir: &Path,
     pattern: &str,
     budget: &Cell<usize>,
@@ -4112,7 +5468,7 @@ fn glob_paths(
         }
         let mut next = Vec::new();
         for parent in &current {
-            if !walk_reaches_project(root, parent) {
+            if root.is_some_and(|root| !walk_reaches_project(root, parent)) {
                 continue;
             }
             let Ok(entries) = fs::read_dir(parent) else {
@@ -4149,7 +5505,7 @@ fn resolve_glob(root: &Path, dir: &Path, glob: &Glob<'_>, budget: &Cell<usize>) 
     } else {
         glob.text.to_owned()
     };
-    let Some(paths) = glob_paths(root, dir, &pattern, budget) else {
+    let Some(paths) = glob_paths(Some(root), dir, &pattern, budget) else {
         return Resolved::forced();
     };
     let mut resolved = Resolved {

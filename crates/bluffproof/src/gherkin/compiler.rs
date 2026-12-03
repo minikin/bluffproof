@@ -329,11 +329,16 @@ fn apply_planned_compile(planned: &PlannedCompile) -> Result<(), String> {
 }
 
 /// Largest file a transaction writes: new contents, plus the staged copy or recovery backup of
-/// each file it replaces.
+/// each file it replaces, plus the retired harness a renumbered harness is staged from.
 fn planned_write_size<'a>(
     planned: &'a PlannedCompile,
     extra: impl Iterator<Item = (&'a Path, &'a str)>,
 ) -> u64 {
+    let migrated_sources = planned
+        .metadata_from
+        .iter()
+        .filter(|(dest, _)| !exists_or_symlink(dest))
+        .map(|(_, source)| fs::metadata(source).map_or(0, |meta| meta.len()));
     let installation = planned
         .installation
         .iter()
@@ -350,6 +355,7 @@ fn planned_write_size<'a>(
             let existing = fs::metadata(path).map_or(0, |meta| meta.len());
             existing.max(content.len() as u64)
         })
+        .chain(migrated_sources)
         .max()
         .unwrap_or(0)
 }
@@ -496,7 +502,7 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
     check_orphan_marker_files(root, &all_modules)?;
 
     if opts.check {
-        check_entrypoint_imports(root, &all_modules)?;
+        check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)?;
         for feature in &features {
             let source = check_generated(root, feature, None, opts.language)?;
             let matched = bdd_theorem_rules(&source, &feature.module, &feature.rules)?;
@@ -769,80 +775,222 @@ fn write_temp_file_raw(temp: &Path, bytes: &[u8]) -> Result<(), std::io::Error> 
 /// and extended attributes, but not every platform carries the ACL over, and a silent loss of
 /// access rules is worse than an error.
 fn refuse_acl(path: &Path) -> Result<(), String> {
-    if has_acl(path) {
-        return Err(format!(
+    match has_acl(path) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
             "{} has an access control list, which regenerating it could drop. Remove the ACL, run the command again, then restore it.",
             path.display()
+        )),
+        Err(err) => Err(format!(
+            "cannot tell whether {} has an access control list ({err}), so it is left unchanged. Make it readable, then run the command again.",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn ls_output(program: &str, flags: &str, path: &Path) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new(program)
+        .arg(flags)
+        .arg(path)
+        .output()
+        .map_err(|err| format!("running {program}: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{program} {flags} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn has_acl(path: &Path) -> Result<bool, String> {
+    // `ls -lde` prints one line for the file and one more per ACL entry.
+    let out = ls_output("/bin/ls", "-lde", path)?;
+    Ok(out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count() > 1)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn has_acl(path: &Path) -> Result<bool, String> {
+    // GNU `ls -ld` marks a file with an ACL by a `+` after the mode bits.
+    let out = ls_output("ls", "-ld", path)?;
+    match out.get(10) {
+        Some(&mark) => Ok(mark == b'+'),
+        None => Err("ls -ld printed no mode string".to_owned()),
+    }
+}
+
+#[cfg(not(unix))]
+fn has_acl(_path: &Path) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Creates a fresh `.bluffproof-tx-*` file beside `target`. `create_new` fails on any existing
+/// entry, a symlink included, so a name another process took in the meantime is skipped rather
+/// than written through.
+fn create_staged_file(
+    target: &Path,
+    counter: &mut usize,
+) -> Result<(PathBuf, fs::File), std::io::Error> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    loop {
+        let candidate = parent.join(format!(".bluffproof-tx-{pid}-{counter}"));
+        *counter += 1;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn stage_new(target: &Path, counter: &mut usize, source: &str) -> Result<PathBuf, std::io::Error> {
+    let (staged, mut file) = create_staged_file(target, counter)?;
+    if let Err(err) = file
+        .write_all(source.as_bytes())
+        .and_then(|()| file.flush())
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    Ok(staged)
+}
+
+/// Stages `source` beside `target` with the mode and extended attributes of `original`, which a
+/// plain new file would drop.
+fn stage_replacement(
+    original: &Path,
+    target: &Path,
+    counter: &mut usize,
+    source: &str,
+    meta: &fs::Metadata,
+) -> Result<PathBuf, std::io::Error> {
+    let (staged, file) = create_staged_file(target, counter)?;
+    if let Err(err) = fill_replacement(original, &staged, file, source, meta) {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    Ok(staged)
+}
+
+// `fs::copy` drops extended attributes on Linux, so they are copied one by one instead.
+#[cfg(target_os = "linux")]
+fn fill_replacement(
+    original: &Path,
+    _staged: &Path,
+    mut file: fs::File,
+    source: &str,
+    meta: &fs::Metadata,
+) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    // Narrow the umask default to the original mode before the new contents land, keeping
+    // owner write until the attributes are copied.
+    let mut writable = meta.permissions();
+    writable.set_mode(writable.mode() | 0o200);
+    file.set_permissions(writable)?;
+    file.write_all(source.as_bytes())?;
+    file.flush()?;
+    copy_xattrs(original, &file)?;
+    file.set_permissions(meta.permissions())
+}
+
+// On macOS `fs::copy` carries extended attributes and ACLs (through `fcopyfile` with
+// `COPYFILE_ALL`), so the original is copied over the staged file before its contents change.
+#[cfg(not(target_os = "linux"))]
+fn fill_replacement(
+    original: &Path,
+    staged: &Path,
+    file: fs::File,
+    source: &str,
+    meta: &fs::Metadata,
+) -> Result<(), std::io::Error> {
+    drop(file);
+    fs::copy(original, staged)?;
+    let mut writable = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        writable.set_mode(writable.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    writable.set_readonly(false);
+    fs::set_permissions(staged, writable)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(staged)?;
+    file.write_all(source.as_bytes())?;
+    file.flush()?;
+    drop(file);
+    fs::set_permissions(staged, meta.permissions())
+}
+
+/// Copies every extended attribute of `original` to `staged`. An attribute that cannot be set is
+/// tolerated only when `staged` already holds the same value (as `security.selinux` often does).
+/// Failures are `ErrorKind::Other`, so a refused attribute never falls back to an in-place write.
+#[cfg(target_os = "linux")]
+fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error> {
+    use rustix::fs::{XattrFlags, fsetxattr};
+    let refuse = |what: String| std::io::Error::other(format!("{}: {what}", original.display()));
+    let source = fs::File::open(original)?;
+    let names = match xattr_names(&source) {
+        Ok(names) => names,
+        Err(rustix::io::Errno::NOTSUP) => return Ok(()),
+        Err(err) => {
+            return Err(refuse(format!(
+                "cannot list its extended attributes ({err})"
+            )));
+        }
+    };
+    for name in names.split(|&b| b == 0).filter(|name| !name.is_empty()) {
+        let label = String::from_utf8_lossy(name);
+        let value = xattr_value(&source, name)
+            .map_err(|err| refuse(format!("cannot read extended attribute {label} ({err})")))?;
+        if let Err(err) = fsetxattr(staged, name, &value, XattrFlags::empty())
+            && xattr_value(staged, name).ok().as_deref() != Some(value.as_slice())
+        {
+            return Err(refuse(format!(
+                "extended attribute {label} cannot be copied to the regenerated file ({err}). Remove the attribute, run the command again, then restore it."
+            )));
+        }
     }
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn has_acl(path: &Path) -> bool {
-    // `ls -lde` prints one line for the file and one more per ACL entry.
-    std::process::Command::new("/bin/ls")
-        .arg("-lde")
-        .arg(path)
-        .output()
-        .is_ok_and(|out| {
-            out.status.success()
-                && out
-                    .stdout
-                    .split(|&b| b == b'\n')
-                    .filter(|l| !l.is_empty())
-                    .count()
-                    > 1
-        })
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn has_acl(path: &Path) -> bool {
-    // GNU `ls -ld` marks a file with an ACL by a `+` after the mode bits.
-    std::process::Command::new("ls")
-        .arg("-ld")
-        .arg(path)
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.get(10) == Some(&b'+'))
-}
-
-#[cfg(not(unix))]
-fn has_acl(_path: &Path) -> bool {
-    false
-}
-
-// Copying the original first carries its extended attributes and ACLs (on macOS `fs::copy`
-// clones the file) to the replacement, which a fresh file would drop.
-fn stage_replacement(
-    original: &Path,
-    temp: &Path,
-    source: &str,
-    meta: &fs::Metadata,
-) -> Result<(), std::io::Error> {
-    let result = (|| {
-        fs::copy(original, temp)?;
-        let mut writable = meta.permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            writable.set_mode(writable.mode() | 0o200);
+#[cfg(target_os = "linux")]
+fn xattr_names(file: &fs::File) -> rustix::io::Result<Vec<u8>> {
+    loop {
+        let mut names = vec![0; rustix::fs::flistxattr_query(file)?];
+        match rustix::fs::flistxattr(file, &mut names[..]) {
+            Ok(len) => {
+                names.truncate(len);
+                return Ok(names);
+            }
+            Err(rustix::io::Errno::RANGE) => {}
+            Err(err) => return Err(err),
         }
-        #[cfg(not(unix))]
-        writable.set_readonly(false);
-        fs::set_permissions(temp, writable)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(temp)?;
-        file.write_all(source.as_bytes())?;
-        file.flush()?;
-        drop(file);
-        fs::set_permissions(temp, meta.permissions())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
     }
-    result
+}
+
+#[cfg(target_os = "linux")]
+fn xattr_value(file: &fs::File, name: &[u8]) -> rustix::io::Result<Vec<u8>> {
+    loop {
+        let mut value = vec![0; rustix::fs::fgetxattr_query(file, name)?];
+        match rustix::fs::fgetxattr(file, name, &mut value[..]) {
+            Ok(len) => {
+                value.truncate(len);
+                return Ok(value);
+            }
+            Err(rustix::io::Errno::RANGE) => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn rollback_single_op(op: RollbackOp) -> Result<(), String> {
@@ -980,14 +1128,13 @@ impl WriteTransaction {
         source: &str,
         template: Option<&Path>,
     ) -> Result<(), String> {
-        let temp_new = self.next_staged_path(path);
-        if let Some(template) = template {
+        let temp_new = if let Some(template) = template {
             refuse_acl(template)?;
             let meta = fs::metadata(template)
                 .map_err(|err| format!("reading {}: {err}", template.display()))?;
-            stage_replacement(template, &temp_new, source, &meta)
+            stage_replacement(template, path, &mut self.stage_counter, source, &meta)
         } else {
-            write_temp_file_raw(&temp_new, source.as_bytes())
+            stage_new(path, &mut self.stage_counter, source)
         }
         .map_err(|err| format!("writing {}: {err}", path.display()))?;
         if let Err(err) = fs::rename(&temp_new, path) {
@@ -1083,14 +1230,13 @@ impl WriteTransaction {
             return Err(format!("{} is not a regular file", path.display()));
         }
         refuse_acl(path)?;
-        let temp_new = self.next_staged_path(path);
-        match stage_replacement(path, &temp_new, source, &meta) {
-            Ok(()) => {}
+        let temp_new = match stage_replacement(path, path, &mut self.stage_counter, source, &meta) {
+            Ok(staged) => staged,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                 return self.write_in_place_fallback(path, source, &meta);
             }
             Err(err) => return Err(format!("writing {}: {err}", path.display())),
-        }
+        };
         let staged_orig = if self.seen.insert(path.to_path_buf()) {
             let staged_orig = self.next_staged_path(path);
             let hardlinked = fs::hard_link(path, &staged_orig).is_ok();
@@ -1481,8 +1627,11 @@ pub(crate) struct CheckedFeatures {
     pub(crate) type_ranges: BTreeMap<String, (usize, usize)>,
 }
 
+/// Checks the compiled features. `specs_root` is the `Specs` directory Lake builds the spec
+/// library from, `formal/Specs` unless a library `srcDir` moves it.
 pub(crate) fn verify_features(
     root: &Path,
+    specs_root: &Path,
     filter: Option<&str>,
     config_path: Option<&Path>,
 ) -> Result<CheckedFeatures, String> {
@@ -1512,7 +1661,7 @@ pub(crate) fn verify_features(
         .collect();
     check_oracle_routes(discovered.iter().map(FeatureSpec::identity))?;
     check_orphan_marker_files(root, &modules)?;
-    check_entrypoint_imports(root, &modules)?;
+    check_entrypoint_imports(root, specs_root, &modules)?;
     if !discovered.is_empty() {
         let wire = root.join("formal/Specs/OracleWire.lean");
         if read_optional(&wire)?.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
@@ -1588,15 +1737,19 @@ fn spec_module_exists(specs_root: &Path, fs_stem: &str) -> bool {
     false
 }
 
-pub(crate) fn classic_spec_stems(root: &Path, active_modules: &BTreeSet<String>) -> Vec<String> {
-    let specs_root = root.join("formal/Specs");
-    let Ok(files) = lean_files_in_dir(&specs_root) else {
+/// Hand-written spec stems under `specs_root`, the `Specs` directory Lake builds, which is not
+/// `formal/Specs` when a package or library sets `srcDir`.
+pub(crate) fn classic_spec_stems(
+    specs_root: &Path,
+    active_modules: &BTreeSet<String>,
+) -> Vec<String> {
+    let Ok(files) = lean_files_in_dir(specs_root) else {
         return Vec::new();
     };
     let all_stems: BTreeSet<String> = files
         .into_iter()
         .filter_map(|path| {
-            path.strip_prefix(&specs_root)
+            path.strip_prefix(specs_root)
                 .ok()?
                 .to_string_lossy()
                 .replace('\\', "/")
@@ -2044,19 +2197,24 @@ fn check_import_sources(
     Ok(())
 }
 
-fn check_entrypoint_imports(root: &Path, modules: &BTreeSet<String>) -> Result<(), String> {
+fn check_entrypoint_imports(
+    root: &Path,
+    specs_root: &Path,
+    modules: &BTreeSet<String>,
+) -> Result<(), String> {
     let formal_dir = root.join("formal");
-    let specs_root = formal_dir.join("Specs");
+    // `Specs.lean` sits beside the `Specs` directory, in the library's source directory.
+    let library_dir = specs_root.parent().unwrap_or(&formal_dir);
     let wire = specs_root.join("OracleWire.lean");
-    let spec_sources = load_spec_sources(&specs_root)?;
-    let specs_entry = load_specs_entry(&formal_dir)?;
+    let spec_sources = load_spec_sources(specs_root)?;
+    let specs_entry = load_specs_entry(library_dir)?;
     let empty_bypass = BTreeSet::new();
 
     let main = formal_dir.join("Main.lean");
     if let Some(main_raw) = read_optional(&main)? {
         let main_code = strip_lean_comments_and_literals(&main_raw)?;
         check_import_sources(
-            &specs_root,
+            specs_root,
             &main,
             collect_spec_imports(&main_raw, &main_code),
         )?;
@@ -2087,7 +2245,7 @@ fn check_entrypoint_imports(root: &Path, modules: &BTreeSet<String>) -> Result<(
                 .spec_imports
                 .iter()
                 .filter_map(|imp| imp.spec.as_ref())
-                .any(|spec| !specs_module_file(&specs_root, &spec.fs_stem).is_file())
+                .any(|spec| !specs_module_file(specs_root, &spec.fs_stem).is_file())
             {
                 return Err(out_of_sync(&main));
             }
@@ -2095,11 +2253,11 @@ fn check_entrypoint_imports(root: &Path, modules: &BTreeSet<String>) -> Result<(
             check_zero_feature_bdd_main(&main_raw, &main_code, &main)?;
         }
     }
-    let specs = formal_dir.join("Specs.lean");
+    let specs = library_dir.join("Specs.lean");
     if let Some(specs_raw) = read_optional(&specs)? {
         let specs_code = strip_lean_comments_and_literals(&specs_raw)?;
         check_import_sources(
-            &specs_root,
+            specs_root,
             &specs,
             collect_spec_imports(&specs_raw, &specs_code),
         )?;
@@ -3746,32 +3904,38 @@ fn sole_let_line(
     )
 }
 
-/// Whether `caller` binds `name` once, exactly as the generated oracle binds the request's
-/// `spec` string: `let specJson ← getObjField "envelope" "spec" j` and then
-/// `let name ← specJson.getStr?`, where `j` is a parameter the body never rebinds.
-fn binds_envelope_slug(entry: &EntryCode<'_>, caller: &TopDecl, name: &str) -> bool {
+/// The parameter `j` from which `caller` binds `name` once, exactly as the generated oracle binds
+/// the request's `spec` string: `let specJson ← getObjField "envelope" "spec" j` and then
+/// `let name ← specJson.getStr?`.
+fn envelope_slug_source(entry: &EntryCode<'_>, caller: &TopDecl, name: &str) -> Option<String> {
     let region = &entry.restored_all[caller.region.clone()];
     let tokens = code_subtokens(region, 0);
-    let Some(slug_line) = sole_let_line(entry, caller, &tokens, name) else {
-        return false;
-    };
-    let Some(spec_json) = slug_line
+    let slug_line = sole_let_line(entry, caller, &tokens, name)?;
+    let spec_json = slug_line
         .strip_prefix(&format!("let {name} ← "))
-        .and_then(|rest| rest.strip_suffix(".getStr?"))
-    else {
-        return false;
-    };
-    let Some(field_line) = sole_let_line(entry, caller, &tokens, spec_json) else {
-        return false;
-    };
+        .and_then(|rest| rest.strip_suffix(".getStr?"))?;
+    envelope_field_source(entry, caller, spec_json, "spec")
+}
+
+/// The parameter `j` from which `caller` binds `name` once, exactly as the generated oracle does:
+/// `let name ← getObjField "envelope" "<field>" j`, where the body never rebinds `j`.
+fn envelope_field_source(
+    entry: &EntryCode<'_>,
+    caller: &TopDecl,
+    name: &str,
+    field: &str,
+) -> Option<String> {
+    let region = &entry.restored_all[caller.region.clone()];
+    let tokens = code_subtokens(region, 0);
+    let field_line = sole_let_line(entry, caller, &tokens, name)?;
     let body = tokens
         .iter()
         .position(|tok| matches!(tok.kind, CodeTokKind::Assign))
         .unwrap_or(tokens.len());
-    explicit_params(region, &tokens).iter().any(|j| {
+    explicit_params(region, &tokens).into_iter().find(|j| {
         binder_positions(&tokens[body..], j).is_empty()
             && ["", "OracleWire.", "Specs.OracleWire."].iter().any(|ns| {
-                field_line == format!("let {spec_json} ← {ns}getObjField \"envelope\" \"spec\" {j}")
+                field_line == format!("let {name} ← {ns}getObjField \"envelope\" \"{field}\" {j}")
             })
     })
 }
@@ -3827,13 +3991,22 @@ fn dispatcher_input(
                 continue;
             }
             calls += 1;
-            let args: Option<Vec<String>> = (1..=index + 1)
-                .map(|offset| simple_ident(tokens.get(i + offset)))
-                .collect();
-            let passed = args.and_then(|args| args.last().cloned());
-            if !passed.is_some_and(|arg| binds_envelope_slug(entry, caller, &arg)) {
+            let args = call_args(region, &tokens, i, 2);
+            let slug_source = args[index]
+                .as_deref()
+                .and_then(|slug| envelope_slug_source(entry, caller, slug));
+            let Some(envelope) = slug_source else {
                 return Err(format!(
                     "cannot prove that {} passes the request's `spec` string to {name} unchanged",
+                    caller.qualified
+                ));
+            };
+            let input_source = args[1 - index]
+                .as_deref()
+                .and_then(|input| envelope_field_source(entry, caller, input, "input"));
+            if input_source.as_deref() != Some(envelope.as_str()) {
+                return Err(format!(
+                    "cannot prove that {} passes the request's `input` value to {name} unchanged",
                     caller.qualified
                 ));
             }
@@ -3845,10 +4018,88 @@ fn dispatcher_input(
     Ok(input.clone())
 }
 
+/// The `count` arguments of the call to `tokens[callee]`. An argument is `Some` when it is a plain
+/// identifier, bare or wrapped in parentheses only, followed by the next argument or, for the last
+/// one, by the end of the call: `(slug)` passes the same binding as `slug`, while `(f slug)`,
+/// `(slug).field` or `slug |>.f` pass something else. After the first argument that is not plain,
+/// every argument is `None`. Parentheses around the whole call are allowed. This checks the
+/// arguments only: what a caller does with the result, as in `match` or `<$>`, is not checked.
+fn call_args(
+    region: &str,
+    tokens: &[CodeTok<'_>],
+    callee: usize,
+    count: usize,
+) -> Vec<Option<String>> {
+    let is_paren = |tok: &CodeTok<'_>| {
+        matches!(tok.kind, CodeTokKind::Open) && region[tok.byte_offset..].starts_with('(')
+    };
+    let closes = |at: &mut usize, depth: usize| {
+        for _ in 0..depth {
+            if !tokens
+                .get(*at)
+                .is_some_and(|tok| matches!(tok.kind, CodeTokKind::Close))
+            {
+                return false;
+            }
+            *at += 1;
+        }
+        true
+    };
+    let plain_arg = |mut at: usize| {
+        let mut depth = 0;
+        while tokens.get(at).is_some_and(is_paren) {
+            depth += 1;
+            at += 1;
+        }
+        let name = simple_ident(tokens.get(at))?;
+        at += 1;
+        closes(&mut at, depth).then_some((name, at))
+    };
+    let outer = tokens[..callee]
+        .iter()
+        .rev()
+        .take_while(|tok| is_paren(tok))
+        .count();
+    let ends_call = |mut at: usize| {
+        if !closes(&mut at, outer) {
+            return false;
+        }
+        let last_line = at
+            .checked_sub(1)
+            .and_then(|prev| tokens.get(prev))
+            .map(|tok| tok.line);
+        tokens.get(at).is_none_or(|next| match next.kind {
+            CodeTokKind::Pipe | CodeTokKind::Semi => true,
+            CodeTokKind::Word(word) => Some(next.line) > last_line || word == "else",
+            _ => false,
+        })
+    };
+    let mut args = vec![None; count];
+    let mut at = callee + 1;
+    for (slot, arg) in args.iter_mut().enumerate() {
+        let Some((name, next)) = plain_arg(at) else {
+            break;
+        };
+        let follows = if slot + 1 < count {
+            tokens
+                .get(next)
+                .is_some_and(|tok| is_paren(tok) || matches!(tok.kind, CodeTokKind::Word(_)))
+        } else {
+            ends_call(next)
+        };
+        if !follows {
+            break;
+        }
+        *arg = Some(name);
+        at = next;
+    }
+    args
+}
+
 /// The spec module a route arm evaluates, when its right-hand side is the generated call
 /// `Specs.<Module>.evalWireJson <input>` on the dispatcher's own input parameter. Custom helpers
 /// are not credited, whatever they call.
-fn arm_owner(arm: &DispatchArm, input: &str) -> Option<String> {
+fn arm_owner(arm: &DispatchArm, input: &str) -> Option<SpecImport> {
     let mut words = Vec::new();
     for tok in code_subtokens(&arm.rhs_code, 0) {
         match tok.kind {
@@ -3863,9 +4114,148 @@ fn arm_owner(arm: &DispatchArm, input: &str) -> Option<String> {
     if !matches!(lean_name_parts(arg).as_slice(), [only] if only == input) {
         return None;
     }
-    split_eval_wire_ref(callee)
-        .map(|target| target.fs_stem)
-        .filter(|stem| stem != "OracleWire")
+    split_eval_wire_ref(callee).filter(|target| target.fs_stem != "OracleWire")
+}
+
+/// The spec sources and imports a route proof reads, taken from the `Specs` directory Lake builds.
+struct EntrySpecs {
+    sources: Vec<SpecSource>,
+    root_entry: Option<SpecsEntry>,
+    has_module: bool,
+    imports: Vec<HeaderImport>,
+}
+
+impl EntrySpecs {
+    fn load(specs_root: &Path, source: &str, stripped_all: &str) -> Result<Self, String> {
+        let (preamble, imports, _) = parse_header(source, stripped_all);
+        let root_entry = match specs_root.parent() {
+            Some(dir) => load_specs_entry(dir)?,
+            None => None,
+        };
+        Ok(Self {
+            sources: load_spec_sources(specs_root)?,
+            root_entry,
+            has_module: preamble.has_module,
+            imports,
+        })
+    }
+
+    fn reach(&self, imports: &[HeaderImport]) -> Result<ReachableSpecs, String> {
+        collect_pruning_reachability(
+            self.has_module,
+            imports,
+            self.root_entry.as_ref(),
+            &self.sources,
+        )
+    }
+
+    /// The first non-public declaration an arm names that only an `import all` makes visible,
+    /// with that import. Parity credits no route through such a declaration, whether it is a
+    /// private `evalWireJson` or another helper.
+    fn private_through_import_all(
+        &self,
+        arms: &[DispatchArm],
+    ) -> Result<Option<(String, String)>, String> {
+        if !self.has_module || !self.imports.iter().any(|imp| imp.has_all) {
+            return Ok(None);
+        }
+        let with_all = self.reach(&self.imports)?;
+        let plain: Vec<HeaderImport> = self
+            .imports
+            .iter()
+            .map(|imp| HeaderImport {
+                has_all: false,
+                ..imp.clone()
+            })
+            .collect();
+        let without_all = self.reach(&plain)?;
+        for arm in arms {
+            for tok in code_subtokens(&arm.rhs_code, 0) {
+                let CodeTokKind::Word(w) = tok.kind else {
+                    continue;
+                };
+                for decl in lean_ident_segments(w)
+                    .into_iter()
+                    .filter_map(spec_symbol_ref)
+                {
+                    if let Some(spec) = self.sources.iter().find(|spec| {
+                        symbol_accessible_with_reach(spec, &with_all, &decl)
+                            && !symbol_accessible_with_reach(spec, &without_all, &decl)
+                    }) {
+                        let import = find_blocking_import_all(
+                            &self.imports,
+                            self.root_entry.as_ref(),
+                            &spec.fs_stem,
+                        );
+                        return Ok(Some((decl, import)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Why no route of `entry` can be credited, when one of its proven arms calls a
+/// `Specs.<Module>.evalWireJson` that the entry does not reach through imports of `Specs` modules,
+/// or reaches only as a private declaration.
+fn unreached_eval_wire(
+    entry: &Path,
+    specs_root: &Path,
+    specs: &EntrySpecs,
+    arms: &[DispatchArm],
+    input: &str,
+) -> Result<Option<String>, String> {
+    if let Some((decl, import)) = specs.private_through_import_all(arms)? {
+        return Ok(Some(format!(
+            "{} reaches the private {decl} only through `{import}` in Lean `module` mode. Parity credits only a public `Specs.<Module>.evalWireJson`, never a private helper, so mark it `public` and use a plain import",
+            entry.display()
+        )));
+    }
+    let reachable = specs.reach(&specs.imports)?;
+    let outside: Vec<&str> = specs
+        .imports
+        .iter()
+        .filter(|imp| imp.spec.is_none() && !imp.is_root_specs)
+        .map(|imp| imp.module_path.as_str())
+        .filter(|module| {
+            !["Lean", "Std", "Init"]
+                .iter()
+                .any(|core| *module == *core || module.starts_with(&format!("{core}.")))
+        })
+        .collect();
+    for target in arms.iter().filter_map(|arm| arm_owner(arm, input)) {
+        // Only the module the name points at may answer for it: `Specs/Beta.lean` can declare
+        // `Specs.Alpha.evalWireJson`, which runs Beta's code under Alpha's name.
+        let owner = find_spec_source(&specs.sources, &target.fs_stem);
+        if owner.is_some_and(|owner| {
+            declares_eval_wire_target(
+                std::slice::from_ref(owner),
+                &reachable,
+                &BTreeSet::new(),
+                &target,
+                None,
+            )
+        }) {
+            continue;
+        }
+        let module = format_spec_module_name(&target.fs_stem);
+        let through = if outside.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Bluffproof does not follow imports of modules outside Specs ({}).",
+                outside.join(", ")
+            )
+        };
+        return Ok(Some(format!(
+            "{} routes to {module}.evalWireJson, but no import chain through {} reaches its declaration in {module} itself.{through} Declare it in {module} and import {module} directly in {}",
+            entry.display(),
+            specs_root.display(),
+            entry.display()
+        )));
+    }
+    Ok(None)
 }
 
 /// Maps each string route of the oracle entrypoint's dispatcher to the one spec module its arm
@@ -3873,7 +4263,15 @@ fn arm_owner(arm: &DispatchArm, input: &str) -> Option<String> {
 /// Routes are read only from the single dispatcher reachable from `main`, and only when the
 /// request's `spec` string reaches its `match` through the generated binding. Otherwise the map
 /// is empty and says why.
+#[cfg(test)]
 pub(crate) fn main_route_stems(root: &Path, entry: &Path) -> MainRouteMap {
+    oracle_route_stems(root, entry, &root.join("formal/Specs"))
+}
+
+/// Like `main_route_stems`, for an entry whose spec modules live in `specs_root`, the `Specs`
+/// directory Lake builds. A route is credited only when the entry reaches the public
+/// `Specs.<Module>.evalWireJson` it calls through imports of `Specs` modules in that directory.
+pub(crate) fn oracle_route_stems(root: &Path, entry: &Path, specs_root: &Path) -> MainRouteMap {
     let Ok(Some(source)) = read_optional(&root.join(entry)) else {
         return MainRouteMap::unproven(
             entry,
@@ -3949,13 +4347,25 @@ pub(crate) fn main_route_stems(root: &Path, entry: &Path) -> MainRouteMap {
             return MainRouteMap::unproven(entry, format!("{reason} in {}", entry.display()));
         }
     };
+    let specs_label = specs_root.strip_prefix(root).unwrap_or(specs_root);
+    if let Some(reason) = EntrySpecs::load(specs_root, &source, &stripped_all)
+        .and_then(|specs| unreached_eval_wire(entry, specs_label, &specs, &arms, &input))
+        .unwrap_or_else(|err| {
+            Some(format!(
+                "cannot read the spec modules {}: {err}",
+                specs_label.display()
+            ))
+        })
+    {
+        return MainRouteMap::unproven(entry, reason);
+    }
     let mut map = MainRouteMap {
         entry: entry.display().to_string(),
         routes: BTreeMap::new(),
         unproven: None,
     };
     for arm in arms {
-        let owner = arm_owner(&arm, &input);
+        let owner = arm_owner(&arm, &input).map(|target| target.fs_stem);
         for route in &arm.routes {
             map.routes.insert(route.clone(), owner.clone());
         }
@@ -5913,6 +6323,54 @@ mod tests {
     }
 
     #[test]
+    fn a_migrated_harness_source_counts_toward_the_size_preflight() {
+        let dir = tempfile::tempdir().expect("size dir");
+        let retired = dir.path().join("01_example_oracle.rs");
+        let renumbered = dir.path().join("02_example_oracle.rs");
+        fs::write(&retired, "x".repeat(9_000)).expect("retired");
+        let planned = PlannedCompile {
+            files: vec![(renumbered.clone(), "z".repeat(20))],
+            removals: vec![retired.clone()],
+            installation: None,
+            metadata_from: BTreeMap::from([(renumbered, retired)]),
+        };
+        assert_eq!(planned_write_size(&planned, std::iter::empty()), 9_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acl_that_cannot_be_read_refuses_the_write() {
+        let dir = tempfile::tempdir().expect("acl dir");
+        let err = refuse_acl(&dir.path().join("missing")).expect_err("unknown ACL is refused");
+        assert!(err.contains("cannot tell"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_never_writes_through_a_symlink_at_the_staged_name() {
+        let dir = tempfile::tempdir().expect("stage dir");
+        let original = dir.path().join("harness");
+        let victim = dir.path().join("victim");
+        fs::write(&original, "old").expect("harness");
+        fs::write(&victim, "victim").expect("victim");
+        let planted = dir
+            .path()
+            .join(format!(".bluffproof-tx-{}-0", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).expect("plant symlink");
+        let meta = fs::metadata(&original).expect("meta");
+        let staged = stage_replacement(&original, &original, &mut 0, "new", &meta).expect("staged");
+        assert_ne!(staged, planted);
+        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
+        assert!(
+            fs::symlink_metadata(&planted)
+                .expect("planted")
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
     fn owned_temp_dirs_never_reuse_an_existing_path() {
         let first = create_owned_temp_dir("owned-test").expect("first");
         let second = create_owned_temp_dir("owned-test").expect("second");
@@ -5970,7 +6428,7 @@ mod tests {
 
     const HEADER: &str =
         "import Lean.Data.Json\nimport Specs.Alpha\nimport Specs.Beta\nopen Lean\n";
-    const MAIN: &str = "def processPayload (j : Json) : Except String Json := do\n  let specJson ← getObjField \"envelope\" \"spec\" j\n  let slug ← specJson.getStr?\n  dispatchSpec slug j\n\ndef main : IO Unit := do\n  let _ := processPayload Json.null\n  pure ()\n";
+    const MAIN: &str = "def processPayload (j : Json) : Except String Json := do\n  let specJson ← getObjField \"envelope\" \"spec\" j\n  let slug ← specJson.getStr?\n  let inputJson ← getObjField \"envelope\" \"input\" j\n  dispatchSpec slug inputJson\n\ndef main : IO Unit := do\n  let _ := processPayload Json.null\n  pure ()\n";
 
     fn dispatcher(name: &str, arms: &str) -> String {
         format!(
@@ -6020,8 +6478,8 @@ mod tests {
         let both = format!(
             "{HEADER}{legacy}{current}{}",
             MAIN.replace(
-                "dispatchSpec slug j",
-                "let _ := dispatchLegacy slug j\n  dispatchCurrent slug j"
+                "dispatchSpec slug inputJson",
+                "let _ := dispatchLegacy slug inputJson\n  dispatchCurrent slug inputJson"
             )
         );
         fs::write(dir.path().join("formal/Main.lean"), both).expect("rewrite Main");
@@ -6040,14 +6498,14 @@ mod tests {
     fn a_transformed_request_slug_credits_no_route() {
         let arms = "  | \"Alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n";
         for call in [
-            "dispatchSpec slug.toLower j",
-            "dispatchSpec (slug.drop 3) j",
-            "let s := slug.toLower\n  dispatchSpec s j",
+            "dispatchSpec slug.toLower inputJson",
+            "dispatchSpec (slug.drop 3) inputJson",
+            "let s := slug.toLower\n  dispatchSpec s inputJson",
         ] {
             let source = format!(
                 "{HEADER}{}{}",
                 dispatcher("dispatchSpec", arms),
-                MAIN.replace("dispatchSpec slug j", call)
+                MAIN.replace("dispatchSpec slug inputJson", call)
             );
             let dir = project(&[("formal/Main.lean", &source)]);
             let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
@@ -6140,6 +6598,88 @@ mod tests {
             let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
             assert_eq!(route(&map, "alpha"), None, "{source}");
         }
+    }
+
+    #[test]
+    fn only_the_envelope_bindings_passed_unchanged_are_credited() {
+        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+        let with_call = |call: &str| {
+            format!(
+                "{HEADER}{}{}",
+                dispatcher("dispatchSpec", arms),
+                MAIN.replace("dispatchSpec slug inputJson", call)
+            )
+        };
+        let dir = project(&[]);
+        for call in [
+            "dispatchSpec slug inputJson",
+            "dispatchSpec (slug) (inputJson)",
+            "dispatchSpec ((slug)) inputJson",
+            "(dispatchSpec slug inputJson)",
+            "dispatchSpec slug\n    inputJson",
+        ] {
+            fs::write(dir.path().join("formal/Main.lean"), with_call(call)).expect("write Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert_eq!(
+                route(&map, "alpha").as_deref(),
+                Some("Alpha"),
+                "{call}: {:?}",
+                map.unproven
+            );
+        }
+        let spec = "`spec` string";
+        let input = "`input` value";
+        for (call, blamed) in [
+            ("dispatchSpec (slug).flipped inputJson", spec),
+            ("dispatchSpec (slug) |>.flipped inputJson", spec),
+            ("dispatchSpec (slug)[0] inputJson", spec),
+            ("dispatchSpec inputJson slug", spec),
+            ("dispatchSpec slug (inputJson).flipped", input),
+            ("dispatchSpec slug inputJson |>.map id", input),
+            ("dispatchSpec slug inputJson >>= pure", input),
+            ("(dispatchSpec slug inputJson).map id", input),
+            ("dispatchSpec slug Json.null", input),
+            ("dispatchSpec slug (Json.num 0)", input),
+            ("dispatchSpec slug j", input),
+            (
+                "let other ← getObjField \"envelope\" \"kind\" j\n  dispatchSpec slug other",
+                input,
+            ),
+            (
+                "let inputJson := Json.null\n  dispatchSpec slug inputJson",
+                input,
+            ),
+        ] {
+            fs::write(dir.path().join("formal/Main.lean"), with_call(call)).expect("write Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert_eq!(route(&map, "alpha"), None, "{call}: {:?}", map.routes);
+            let why = map.unproven.unwrap_or_default();
+            assert!(why.contains(blamed), "{call}: {why}");
+        }
+    }
+
+    #[test]
+    fn only_the_spec_module_that_owns_an_evaluator_answers_for_it() {
+        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+        let source = |header: &str| format!("{header}{}{MAIN}", dispatcher("dispatchSpec", arms));
+        let dir = project(&[]);
+        let specs = dir.path().join("formal/Specs");
+        let alpha_in_beta = "namespace Specs.Alpha\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n";
+        fs::write(specs.join("Beta.lean"), alpha_in_beta).expect("write Beta");
+        let beta_only = "import Lean.Data.Json\nimport Specs.Beta\nopen Lean\n";
+        fs::write(dir.path().join("formal/Main.lean"), source(beta_only)).expect("write Main");
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(route(&map, "alpha"), None, "{:?}", map.routes);
+        assert!(map.unproven.is_some(), "{:?}", map.routes);
+
+        fs::write(
+            specs.join("Alpha.lean"),
+            "namespace Specs.Alpha\nprivate def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n",
+        )
+        .expect("write private Alpha");
+        fs::write(dir.path().join("formal/Main.lean"), source(HEADER)).expect("write Main");
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(route(&map, "alpha"), None, "{:?}", map.routes);
     }
 
     #[test]

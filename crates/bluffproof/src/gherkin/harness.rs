@@ -149,6 +149,20 @@ fn has_raw_harness_marker(bytes: &[u8], language: InitLanguage) -> bool {
     })
 }
 
+/// Names the encoding a UTF-16 or UTF-32 byte order mark declares.
+fn wide_encoding(bytes: &[u8]) -> Option<&'static str> {
+    // The UTF-32LE mark starts with the UTF-16LE one, so it has to be tested first.
+    const MARKS: [(&[u8], &str); 4] = [
+        (&[0xFF, 0xFE, 0, 0], "UTF-32LE"),
+        (&[0, 0, 0xFE, 0xFF], "UTF-32BE"),
+        (&[0xFF, 0xFE], "UTF-16LE"),
+        (&[0xFE, 0xFF], "UTF-16BE"),
+    ];
+    MARKS
+        .into_iter()
+        .find_map(|(mark, name)| bytes.starts_with(mark).then_some(name))
+}
+
 pub(super) fn scan_retired_harnesses(
     root: &Path,
     active_slugs: &BTreeSet<&str>,
@@ -181,6 +195,12 @@ pub(super) fn scan_retired_harnesses(
             continue;
         }
         let bytes = fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+        if let Some(encoding) = wide_encoding(&bytes) {
+            return Err(format!(
+                "{} is encoded as {encoding}, which hides its parity markers. Convert it to UTF-8, then run the command again.",
+                path.display()
+            ));
+        }
         let live_comments = erase_code_spans_bytes(&bytes, language, false);
         if !has_raw_harness_marker(&live_comments, language) {
             continue;
@@ -819,6 +839,36 @@ mod tests {
         assert!(source[header].contains("const SLUG"));
         assert!(source[..footer.start].contains("fn user()"));
         assert!(source.starts_with(UTF8_BOM));
+    }
+
+    #[test]
+    fn wide_encoded_harnesses_are_refused_with_their_encoding() {
+        let body = "// BEGIN GENERATED PARITY HARNESS\nconst SLUG = '01-x';\n";
+        let utf16 =
+            |unit: fn(u16) -> [u8; 2]| -> Vec<u8> { body.encode_utf16().flat_map(unit).collect() };
+        let utf32 = |unit: fn(u32) -> [u8; 4]| -> Vec<u8> {
+            body.chars().flat_map(|c| unit(u32::from(c))).collect()
+        };
+        let cases: [(&[u8], Vec<u8>, &str); 4] = [
+            (&[0xFF, 0xFE, 0, 0], utf32(u32::to_le_bytes), "UTF-32LE"),
+            (&[0, 0, 0xFE, 0xFF], utf32(u32::to_be_bytes), "UTF-32BE"),
+            (&[0xFF, 0xFE], utf16(u16::to_le_bytes), "UTF-16LE"),
+            (&[0xFE, 0xFF], utf16(u16::to_be_bytes), "UTF-16BE"),
+        ];
+        for (bom, encoded, name) in cases {
+            let dir = tempfile::tempdir().expect("bom dir");
+            fs::create_dir(dir.path().join("tests")).expect("tests dir");
+            fs::write(
+                dir.path().join("tests/01_x.oracle.test.ts"),
+                [bom, encoded.as_slice()].concat(),
+            )
+            .expect("harness");
+            let Err(err) = scan_retired_harnesses(dir.path(), &BTreeSet::new()) else {
+                panic!("{name} harness was not refused");
+            };
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.contains("01_x.oracle.test.ts"), "{err}");
+        }
     }
 
     #[test]

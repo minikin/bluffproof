@@ -287,6 +287,14 @@ pub(crate) struct VerifyReport {
     pub(crate) bdd_scenarios: Option<GateStatus>,
     #[serde(default)]
     pub(crate) oracle_parity: GateStatus,
+    /// Set when parity ran an oracle named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`
+    /// instead of the one this run built, so its source was never checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) oracle_override: Option<String>,
+    /// Set when the override's bytes are not those of the oracle this run built, so a passing run
+    /// cannot stand for the checked source and its stamp is not complete.
+    #[serde(skip)]
+    pub(crate) oracle_override_unmatched: bool,
     pub(crate) failure_excerpt: Option<String>,
     pub(crate) specs: Vec<SpecReportEntry>,
     pub(crate) suites: Vec<SuiteReportEntry>,
@@ -394,6 +402,9 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         stage_label(corpus),
         stage_label(stages[4])
     );
+    if let Some(note) = &report.oracle_override {
+        let _ = writeln!(out, "  Parity oracle override: {note}");
+    }
     for suite in &report.suites {
         let icon = if suite.passed { "ok" } else { "FAIL" };
         let mut duration = format_duration(suite.duration_ms);
@@ -1385,12 +1396,15 @@ fn render_scorecard(report: &VerifyReport) -> String {
         group_digits(report.examples_verified)
     );
     let suites_passed = report.suites.iter().filter(|suite| suite.passed).count();
+    let mut evidence = suites_evidence(report);
+    if let Some(note) = &report.oracle_override {
+        let _ = write!(evidence, " · ⚠ oracle override {}", code(note, 300));
+    }
     let _ = writeln!(
         out,
-        "| **Differential suites** | **{} / {}** | {} |",
+        "| **Differential suites** | **{} / {}** | {evidence} |",
         group_digits(suites_passed),
         group_digits(report.suites.len()),
-        suites_evidence(report)
     );
     out
 }

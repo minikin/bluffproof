@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::verify::{is_valid_slug, strip_numeric_prefix, to_pascal_case};
-use markdown::{Fence, FenceOrigin, MdItem};
+use markdown::{FenceOrigin, MdItem};
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 type Fields = BTreeMap<String, KnownWireType>;
@@ -680,7 +680,10 @@ fn parse_markdown_line<'a>(
         if top_block && let Some(heading) = atx_heading(text) {
             return markdown_heading_clause(block, true, (line, heading));
         }
-        if section_heading(text) || step_keyword(text).is_some_and(|(keyword, _)| keyword != "*") {
+        if hidden_section_heading(text) {
+            return Err(error(line, HIDDEN_SECTION_HEADING));
+        }
+        if bare_gherkin_line(text) {
             return Err(error(line, MARKDOWN_SYNTAX));
         }
         if let Some(item) = bullet {
@@ -703,16 +706,16 @@ fn parse_markdown_line<'a>(
     if top_block && let Some(heading) = atx_heading(text) {
         return markdown_heading_clause(block, feature.title.is_some(), (line, heading));
     }
-    if section_heading(text) || step_keyword(text).is_some_and(|(keyword, _)| keyword != "*") {
+    if bare_gherkin_line(text) {
         return Err(error(line, MARKDOWN_SYNTAX));
     }
     if feature.title.is_none() {
         return Err(error(line, "expected # Feature:"));
     }
-    if let Some((fence, info)) = Fence::opening(text)
-        && fence.marker == b'`'
-        && info.contains('`')
-    {
+    if hidden_section_heading(text) {
+        return Err(error(line, HIDDEN_SECTION_HEADING));
+    }
+    if markdown::has_backtick_info(text) {
         return Err(error(
             line,
             "backticks are not allowed in a backtick fence info string",
@@ -805,19 +808,77 @@ fn parse_markdown_tags<'a>(
     Ok(())
 }
 
+/// `CommonMark` 4.2: only a space, a tab or the end of the line may follow the opening hashes.
 pub(super) fn atx_heading(text: &str) -> Option<&str> {
     let length = text.bytes().take_while(|&byte| byte == b'#').count();
     let body = &text[length..];
-    if !(1..=6).contains(&length) || !body.starts_with(char::is_whitespace) {
+    if !(1..=6).contains(&length) || !(body.is_empty() || body.starts_with([' ', '\t'])) {
         return None;
     }
-    let title = body.trim();
+    let title = markdown::trim_md(body);
     let before_hashes = title.trim_end_matches('#');
-    if before_hashes.is_empty() || before_hashes.ends_with(char::is_whitespace) {
-        Some(before_hashes.trim_end())
+    if before_hashes.is_empty() || before_hashes.ends_with([' ', '\t']) {
+        Some(markdown::trim_md(before_hashes))
     } else {
         Some(title)
     }
+}
+
+/// Whether a line that is not a top-level heading still reads as a Gherkin section heading once
+/// Unicode whitespace, blockquote markers and list markers are ignored. Such a line would
+/// otherwise compile to nothing, so it is rejected instead of dropped.
+fn hidden_section_heading(text: &str) -> bool {
+    let mut text = text.trim_start_matches(is_unicode_blank);
+    while let Some(rest) = text.strip_prefix('>').or_else(|| strip_list_marker(text)) {
+        text = rest.trim_start_matches(is_unicode_blank);
+    }
+    let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
+    (1..=6).contains(&hashes) && section_heading(text[hashes..].trim_matches(is_unicode_blank))
+}
+
+/// A Gherkin keyword line written as Markdown paragraph text. Unicode blanks around a section
+/// keyword do not exempt it: a setext underline makes the line a heading that keeps them.
+fn bare_gherkin_line(text: &str) -> bool {
+    section_heading(text.trim_matches(is_unicode_blank))
+        || step_keyword(text).is_some_and(|(keyword, _)| keyword != "*")
+}
+
+/// Unicode whitespace and the zero-width characters that render as nothing. `CommonMark` reads
+/// all of them as content, so a heading padded with one is not a keyword heading.
+fn is_unicode_blank(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+}
+
+/// The section keyword a heading opens with once Unicode blanks are ignored. The keyword must end
+/// at a colon, a blank or the end of the text, so `Rule-of-thumb` stays prose.
+fn heading_keyword(heading: &str) -> Option<&'static str> {
+    let text = heading.trim_start_matches(is_unicode_blank);
+    [
+        "Feature",
+        "Rule",
+        "Background",
+        "Scenario",
+        "Examples",
+        "Scenarios",
+    ]
+    .into_iter()
+    .find(|keyword| {
+        text.strip_prefix(keyword).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|ch| ch == ':' || is_unicode_blank(ch))
+        })
+    })
+}
+
+fn strip_list_marker(text: &str) -> Option<&str> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = if digits > 0 {
+        text[digits..].strip_prefix(['.', ')'])?
+    } else {
+        text.strip_prefix(['-', '*', '+'])?
+    };
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
 }
 
 pub(super) fn section_heading(text: &str) -> bool {
@@ -838,6 +899,9 @@ pub(super) fn section_heading(text: &str) -> bool {
 
 const MARKDOWN_SYNTAX: &str = "in .feature.md, prefix headings with '#' and steps with '-' or '*'";
 const EXPECTED_MARKDOWN_CLAUSE: &str = "expected a step, attachment, or section heading";
+const UNICODE_SPACE_HEADING: &str =
+    "a Gherkin section heading must use ASCII spaces around its keyword";
+const HIDDEN_SECTION_HEADING: &str = "a Gherkin section heading must be a top-level Markdown heading with ASCII spaces, not inside a paragraph, list item, or blockquote";
 
 fn markdown_heading_clause<'a>(
     block: &Block<'a>,
@@ -856,11 +920,17 @@ fn markdown_heading_clause<'a>(
         }
         return Ok(Some(heading));
     }
-    if matches!(
-        heading.split_whitespace().next(),
-        Some("Feature" | "Rule" | "Background" | "Scenario" | "Examples" | "Scenarios")
-    ) {
-        return Err(error(line, "Gherkin section headings require a colon"));
+    if heading_keyword(heading).is_some() {
+        let keyword_part = heading.split(':').next().unwrap_or(heading);
+        let message = if keyword_part
+            .chars()
+            .any(|ch| !matches!(ch, ' ' | '\t') && is_unicode_blank(ch))
+        {
+            UNICODE_SPACE_HEADING
+        } else {
+            "Gherkin section headings require a colon"
+        };
+        return Err(error(line, message));
     }
     if !has_feature {
         return Err(error(line, "expected # Feature:"));
@@ -2582,12 +2652,27 @@ tilde
 
     #[test]
     fn markdown_list_containment_comments_wildcard_escape_and_tags_hold() {
-        for nested_prose in [
+        // CommonMark 4.6: the line that closes a comment stays HTML, so it opens no fence.
+        let comment_fence = "# Feature: CommentFence4\n-   Note\n    <!--\n    comment\n    --> ```markdown\n    ## Rule: Injected\n    ```\n### Scenario: Real\n- Then a is 1\n";
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-nested"), comment_fence, Dialect::Markdown)
+                .expect_err("a heading after a comment-led line is nested in the item"),
+            error(6, HIDDEN_SECTION_HEADING)
+        );
+        for nested_heading in [
             "# Feature: HeadingInList\n- Prose\n\n  ## Rule: Nested\n\n### Scenario: Real\n- Then a is 1\n",
             "# Feature: OrdHeadingInList\n1. First\n\n   ## Rule: Nested\n\n### Scenario: Real\n- Then a is 1\n",
+        ] {
+            assert_eq!(
+                parse_feature_with_dialect(Some("01-nested"), nested_heading, Dialect::Markdown)
+                    .expect_err("a heading nested in a list item is not compiled"),
+                error(4, HIDDEN_SECTION_HEADING),
+                "{nested_heading}"
+            );
+        }
+        for nested_prose in [
             "# Feature: NestedProseBullet\n- Outer\n  - Given x is 1 is prose\n- \\* second note\n### Scenario: Real\n- Then a is 1\n",
             "# Feature: CommentTrail\n- Note\n  <!--\n  comment\n  --> text\n     ```markdown\n  ## Rule: Injected\n     ```\n### Scenario: Real\n- Then a is 1\n",
-            "# Feature: CommentFence4\n-   Note\n    <!--\n    comment\n    --> ```markdown\n    ## Rule: Injected\n    ```\n### Scenario: Real\n- Then a is 1\n",
             "# Feature: CommentReopen\n-   Note\n    <!--\n    one\n--> <!--\ntwo\n-->\n### Scenario: Real\n- Then a is 1\n",
         ] {
             let parsed =
@@ -2673,10 +2758,11 @@ closed
 ### Scenario: Real
 - Then a is 1
 ";
-        let list_parsed =
+        assert_eq!(
             parse_feature_with_dialect(Some("01-blc"), blank_in_list_comment, Dialect::Markdown)
-                .expect("ignore blank lines inside list HTML comment");
-        assert_eq!(list_parsed.rules, Vec::<String>::new());
+                .expect_err("blank lines inside a list HTML comment keep the list open"),
+            error(6, HIDDEN_SECTION_HEADING)
+        );
 
         let step_comment_fence = "\
 # Feature: StepCommentFence
@@ -2765,31 +2851,38 @@ closed
             );
         }
 
-        let desc_comments = "\
+        let inline_comment_item = "\
 # Feature: ListComments
 - <!-- inline comment -->
-
-  ## Rule: NestedRule
-
-  ### Scenario: NestedScenario
 
   ```json
   {}
   ```
 
-- <!--
-  multiline comment
-  -->
-
-  ## Rule: MultiNestedRule
+  ## Rule: NestedRule
 
 ### Scenario: Real
 - Then a is 1
 ";
-        let parsed = parse_feature_with_dialect(Some("01-lc"), desc_comments, Dialect::Markdown)
-            .expect("keep indented blocks inside comment-only list items");
-        assert_eq!(parsed.scenarios.len(), 1);
-        assert_eq!(parsed.scenarios[0].title, "Real");
+        let multiline_comment_item = "\
+# Feature: ListComments
+- <!--
+  multiline comment
+  -->
+
+  ### Scenario: NestedScenario
+
+### Scenario: Real
+- Then a is 1
+";
+        for (source, line) in [(inline_comment_item, 8), (multiline_comment_item, 6)] {
+            assert_eq!(
+                parse_feature_with_dialect(Some("01-lc"), source, Dialect::Markdown)
+                    .expect_err("keep indented blocks inside comment-only list items"),
+                error(line, HIDDEN_SECTION_HEADING),
+                "{source}"
+            );
+        }
 
         let bad_step_comment = "\
 # Feature: BadStep
@@ -2840,9 +2933,11 @@ closed
 ### Scenario: Real
 - Then a is 2
 ";
-        let f3 = parse_feature_with_dialect(Some("01-txt"), two_space_text, Dialect::Markdown)
-            .expect("2-space bullet keeps 2-space heading inside list item");
-        assert_eq!(f3.rules, Vec::<String>::new());
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-txt"), two_space_text, Dialect::Markdown)
+                .expect_err("2-space bullet keeps 2-space heading inside list item"),
+            error(4, HIDDEN_SECTION_HEADING)
+        );
 
         let five_space_code = "\
 # Feature: FiveSpaceCode
@@ -2951,9 +3046,11 @@ second line lazily continues
 ### Scenario: Real
 - Then a is 1
 ";
-        let feature = parse_feature_with_dialect(Some("01-lazy"), source, Dialect::Markdown)
-            .expect("lazy continuation");
-        assert!(feature.rules.is_empty(), "{:?}", feature.rules);
+        assert_eq!(
+            parse_feature_with_dialect(Some("01-lazy"), source, Dialect::Markdown)
+                .expect_err("lazy continuation keeps the heading inside the item"),
+            error(4, HIDDEN_SECTION_HEADING)
+        );
 
         let siblings = "\
 # Feature: Siblings
@@ -2966,5 +3063,351 @@ second line lazily continues
         let feature = parse_feature_with_dialect(Some("01-sib"), siblings, Dialect::Markdown)
             .expect("an ordered sibling is a new item, not a continuation");
         assert_eq!(feature.rules, ["Top"]);
+    }
+
+    const REAL_SCENARIO: &str = "### Scenario: Real\n- Given a is 2\n- Then x is 2\n";
+
+    fn parse_md(source: &str) -> Result<FeatureSpec, String> {
+        parse_feature_with_dialect(Some("01-cm"), source, Dialect::Markdown)
+    }
+
+    fn scenario_titles(feature: &FeatureSpec) -> Vec<&str> {
+        feature
+            .scenarios
+            .iter()
+            .map(|scenario| scenario.title.as_str())
+            .collect()
+    }
+
+    fn assert_hidden_heading(source: &str, line: usize) {
+        assert_eq!(
+            parse_md(source).expect_err("a hidden section heading must not pass"),
+            error(line, HIDDEN_SECTION_HEADING),
+            "{source:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_indented_line_continues_an_open_paragraph() {
+        // CommonMark 4.4: indented code cannot interrupt a paragraph.
+        assert_hidden_heading(
+            &format!("# Feature: Cont\nIntro\n    ### Scenario: Hidden\n{REAL_SCENARIO}"),
+            3,
+        );
+        // The continued paragraph keeps the item open for a later lazy line.
+        assert_hidden_heading(
+            &format!(
+                "# Feature: Cont\n- item\n      continued\nlazy\n  ### Scenario: Hidden\n{REAL_SCENARIO}"
+            ),
+            5,
+        );
+        // An ATX heading ends the paragraph, so an inline comment cannot span past it.
+        let open_comment = format!(
+            "# Feature: Cont\nIntro\n    <!-- multi\n### Scenario: Hidden\n- Given a is 1\n- Then x is 1\n-->\n{REAL_SCENARIO}"
+        );
+        assert_eq!(
+            parse_md(&open_comment).expect_err("a continuation line cannot open a block comment"),
+            error(3, "unterminated HTML comment")
+        );
+        let pipe_row = "# Feature: Pipe\n### Scenario: S\n- Then results\n      | a | b |\n";
+        assert_eq!(
+            parse_md(pipe_row).expect_err("an over-indented table row stays code"),
+            error(4, EXPECTED_MARKDOWN_CLAUSE)
+        );
+    }
+
+    #[test]
+    fn markdown_html_comment_block_closes_an_open_paragraph() {
+        // CommonMark 4.6: HTML block type 2 interrupts a paragraph.
+        let code =
+            format!("# Feature: Html\nIntro\n<!-- c -->\n    ### Scenario: Code\n{REAL_SCENARIO}");
+        let feature = parse_md(&code).expect("indented code after an HTML block");
+        assert_eq!(scenario_titles(&feature), ["Real"]);
+        assert_hidden_heading(
+            &format!(
+                "# Feature: Html\nIntro\n<!-- c -->\n2. item\n   ### Scenario: Hidden\n   - Given a is 1\n   - Then x is 1\n{REAL_SCENARIO}"
+            ),
+            5,
+        );
+    }
+
+    #[test]
+    fn markdown_blockquote_after_a_list_item_closes_the_list() {
+        let source = format!(
+            "# Feature: Quote\n- First item\n> quote\n  ### Scenario: Dropped\n  - Given a is 1\n  - Then x is 1\n{REAL_SCENARIO}"
+        );
+        let feature = parse_md(&source).expect("a blockquote is not a lazy continuation");
+        assert_eq!(scenario_titles(&feature), ["Dropped", "Real"]);
+        assert_eq!(feature.scenarios[0].input["a"], 1);
+    }
+
+    #[test]
+    fn markdown_empty_atx_heading_closes_the_list() {
+        for empty in ["##", "## ", "## ##", "#"] {
+            let source = format!(
+                "# Feature: Empty\n- First item\n{empty}\n  ### Scenario: Dropped\n  - Given a is 1\n  - Then x is 1\n{REAL_SCENARIO}"
+            );
+            let feature = parse_md(&source).expect("an empty heading is a heading");
+            assert_eq!(scenario_titles(&feature), ["Dropped", "Real"], "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_backtick_info_with_backtick_is_not_a_fence() {
+        assert_hidden_heading(
+            &format!(
+                "# Feature: Info\n- First item\n```a`b\n  ### Scenario: Hidden\n  - Given a is 1\n  - Then x is 1\n{REAL_SCENARIO}"
+            ),
+            4,
+        );
+    }
+
+    #[test]
+    fn markdown_escaped_comment_opener_is_text() {
+        let source = format!("# Feature: Escape\nUse \\<!-- literally\n{REAL_SCENARIO}");
+        let feature = parse_md(&source).expect("an escaped `<` does not open a comment");
+        assert_eq!(scenario_titles(&feature), ["Real"]);
+
+        let escaped_backslash =
+            format!("# Feature: Escape\nText \\\\<!--\n### Scenario: Hidden\n-->\n{REAL_SCENARIO}");
+        assert_eq!(
+            parse_md(&escaped_backslash).expect_err("an escaped backslash leaves `<!--` live"),
+            error(2, "unterminated HTML comment")
+        );
+    }
+
+    #[test]
+    fn markdown_unicode_whitespace_is_not_markdown_whitespace() {
+        for fake in [
+            "###\u{a0}Scenario: Fake",
+            "\u{a0}### Scenario: Fake",
+            "###\u{2003}Scenario: Fake",
+        ] {
+            assert_hidden_heading(
+                &format!("# Feature: Nbsp\n{fake}\n- Given a is 1\n- Then x is 1\n{REAL_SCENARIO}"),
+                2,
+            );
+        }
+        // A line holding only U+00A0 is not blank, so it lazily continues the item.
+        assert_hidden_heading(
+            &format!(
+                "# Feature: Nbsp\n- First item\n\u{a0}\n  ### Scenario: Hidden\n{REAL_SCENARIO}"
+            ),
+            4,
+        );
+    }
+
+    #[test]
+    fn markdown_section_headings_hidden_in_containers_are_rejected() {
+        for (source, line) in [
+            ("# Feature: Q\n> ### Scenario: Hidden\n", 2),
+            ("# Feature: Q\n- ### Scenario: Hidden\n", 2),
+            ("# Feature: Q\n1. ## Rule: Hidden\n", 2),
+            ("# Feature: Q\n- item\n  ## Rule: Hidden\n", 3),
+            ("# Feature: Q\n## Rule: R\n- > #### Scenario: Hidden\n", 3),
+        ] {
+            assert_hidden_heading(&format!("{source}{REAL_SCENARIO}"), line);
+        }
+    }
+
+    fn textual_scenario_headings(source: &str) -> usize {
+        source
+            .lines()
+            .filter(|line| {
+                let mut text = line.trim_start();
+                loop {
+                    let next = text
+                        .strip_prefix('>')
+                        .or_else(|| text.strip_prefix(['-', '*', '+']))
+                        .or_else(|| {
+                            let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+                            (digits > 0)
+                                .then(|| text[digits..].strip_prefix(['.', ')']))
+                                .flatten()
+                        });
+                    match next {
+                        Some(rest) => text = rest.trim_start(),
+                        None => break,
+                    }
+                }
+                let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
+                (1..=6).contains(&hashes) && text[hashes..].trim_start().starts_with("Scenario:")
+            })
+            .count()
+    }
+
+    #[test]
+    fn markdown_never_compiles_fewer_scenarios_than_headings_silently() {
+        let hidden = [
+            "Intro\n    ### Scenario: Hidden\n",
+            "- item\n      continued\nlazy\n  ### Scenario: Hidden\n",
+            "Intro\n<!-- c -->\n2. item\n   ### Scenario: Hidden\n",
+            "- First item\n> quote\n  ### Scenario: Dropped\n  - Given a is 1\n  - Then x is 1\n",
+            "- First item\n##\n  ### Scenario: Dropped\n  - Given a is 1\n  - Then x is 1\n",
+            "- First item\n```a`b\n  ### Scenario: Hidden\n",
+            "###\u{a0}Scenario: Fake\n- Given a is 1\n- Then x is 1\n",
+            "- First item\n\u{a0}\n  ### Scenario: Hidden\n",
+            "> ### Scenario: Hidden\n",
+            "- item\n  ### Scenario: Hidden\n",
+            "1. > ### Scenario: Hidden\n",
+            "Intro\n    <!-- multi\n### Scenario: Hidden\n- Given a is 1\n- Then x is 1\n-->\n",
+            "### \u{a0}Scenario: Lost\n",
+            "```<!-- ` -->\n### Scenario: Lost\n- Given a is 1\n- Then x is 1\n```\n",
+            "<!-- c --> ```\n### Scenario: Lost\n- Given a is 1\n- Then x is 1\n```\n",
+        ];
+        for prefix in hidden {
+            let source = format!("# Feature: Guard\n{prefix}{REAL_SCENARIO}");
+            if let Ok(feature) = parse_md(&source) {
+                assert_eq!(
+                    feature.scenarios.len(),
+                    textual_scenario_headings(&source),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_fence_is_classified_from_the_raw_line() {
+        let steps = "- Given a is 1\n- Then x is 1\n";
+        // Each opener is paragraph or HTML block text in CommonMark, so the scenario below it is
+        // visible and the later fence runs to the end of the file.
+        for opener in [
+            "```<!-- ` -->",
+            "``<!-- x -->`",
+            "<!-- c --> ```",
+            "<!-- c -->```",
+        ] {
+            let source =
+                format!("# Feature: Fence\n{opener}\n### Scenario: A\n{steps}```\n{REAL_SCENARIO}");
+            assert_eq!(
+                parse_md(&source).expect_err("a fence built by removing a comment must not pass"),
+                error(6, "unterminated code fence"),
+                "{source:?}"
+            );
+        }
+
+        // CommonMark closes the length-3 tilde fence on line 3, so Scenario A is visible.
+        let longer = format!(
+            "# Feature: Fence\n~~~<!-- x -->~\n~~~\n### Scenario: A\n{steps}~~~~\n{REAL_SCENARIO}"
+        );
+        assert_eq!(
+            parse_md(&longer).expect_err("a comment must not lengthen a fence"),
+            error(7, "unterminated code fence")
+        );
+
+        assert_hidden_heading(
+            &format!(
+                "# Feature: Fence\n- ```<!-- ` -->\n  ### Scenario: Hidden\n  ```\n{REAL_SCENARIO}"
+            ),
+            3,
+        );
+
+        let commented_info = "# Feature: Fence\n### Scenario: S\n- Given a is 1\n```json <!-- c -->\n{\"note\": 1}\n```\n- Then x is 1\n";
+        parse_md(commented_info).expect("a comment in a valid fence's info string is stripped");
+    }
+
+    #[test]
+    fn markdown_keyword_heading_with_unicode_space_is_rejected() {
+        for heading in [
+            "##  \u{a0}Rule: Named",
+            "## \u{a0}Rule: Named",
+            "## \u{2003}Rule: Named",
+            "## \u{200b}Rule: Named",
+            "## \u{feff}Rule: Named",
+            "## Rule\u{a0}: Named",
+            "## \u{a0}Background:",
+            "## \u{a0}Feature: Again",
+            "### \u{a0}Scenario: Lost",
+            "### \u{a0}Scenario Outline: Lost",
+            "### Scenario\u{a0}Outline: Lost",
+            "### \u{3000}Scenario Template: Lost",
+            "#### \u{a0}Examples:",
+            "#### \u{a0}Scenarios:",
+        ] {
+            let source = format!("# Feature: Space\n{heading}\n{REAL_SCENARIO}");
+            assert_eq!(
+                parse_md(&source).expect_err("a disguised keyword heading must not pass"),
+                error(2, UNICODE_SPACE_HEADING),
+                "{heading:?}"
+            );
+        }
+
+        for hidden in [
+            "> ### \u{200b}Scenario: Hidden",
+            "###\u{200b}Scenario: Hidden",
+        ] {
+            assert_hidden_heading(&format!("# Feature: Space\n{hidden}\n{REAL_SCENARIO}"), 2);
+        }
+
+        let in_outline = "# Feature: Space\n### Scenario Outline: O\n- Given a is <a>\n- Then x is <a>\n#### \u{a0}Examples:\n| a |\n| 1 |\n";
+        assert_eq!(
+            parse_md(in_outline).expect_err("a disguised Examples heading must not pass"),
+            error(5, UNICODE_SPACE_HEADING)
+        );
+
+        for prose in [
+            "## Rule-of-thumb notes",
+            "## Featured\u{a0}items",
+            "## \u{a0}Overview",
+            "## Backgrounder",
+        ] {
+            let source = format!("# Feature: Space\n{prose}\n{REAL_SCENARIO}");
+            let feature = parse_md(&source).expect("a prose heading stays prose");
+            assert_eq!(scenario_titles(&feature), ["Real"], "{prose:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_setext_keyword_heading_with_unicode_space_is_rejected() {
+        for (heading, underline) in [
+            ("\u{a0}Rule: Named", "---"),
+            ("\u{a0}Scenario: Lost", "==="),
+            ("\u{200b}Background:", "---"),
+        ] {
+            let source = format!("# Feature: Setext\n{heading}\n{underline}\n{REAL_SCENARIO}");
+            assert_eq!(
+                parse_md(&source).expect_err("a setext keyword heading must not pass"),
+                error(2, MARKDOWN_SYNTAX),
+                "{heading:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_step_items_with_unicode_space_are_steps_or_rejected() {
+        for item in [
+            "- \u{a0}Given a is 1",
+            "- Given\u{a0}a is 1",
+            "* \u{3000}Given a is 1",
+        ] {
+            let source = format!("# Feature: Steps\n### Scenario: S\n{item}\n- Then x is 1\n");
+            let feature = parse_md(&source).expect("a list item holding a step is a step");
+            assert_eq!(feature.scenarios[0].input["a"], 1, "{item:?}");
+        }
+        for (body, line, message) in [
+            (
+                "- \u{200b}Given a is 1\n- Then x is 1\n",
+                3,
+                "expected Given, When, Then, And, or But after list marker",
+            ),
+            (
+                "-\u{a0}Given a is 1\n- Then x is 1\n",
+                3,
+                EXPECTED_MARKDOWN_CLAUSE,
+            ),
+            (
+                "- Given a is 1\n\u{a0}- Then x is 1\n",
+                4,
+                EXPECTED_MARKDOWN_CLAUSE,
+            ),
+        ] {
+            let source = format!("# Feature: Steps\n### Scenario: S\n{body}");
+            assert_eq!(
+                parse_md(&source).expect_err("a disguised step must not pass"),
+                error(line, message),
+                "{body:?}"
+            );
+        }
     }
 }

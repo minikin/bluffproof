@@ -42,12 +42,15 @@ impl Fence {
             return None;
         }
         let length = text.bytes().take_while(|&byte| byte == marker).count();
-        (length >= 3).then(|| (Self { marker, length }, text[length..].trim()))
+        let info = trim_md(&text[length..]);
+        // CommonMark 4.5: a backtick fence's info string cannot contain a backtick.
+        (length >= 3 && !(marker == b'`' && info.contains('`')))
+            .then_some((Self { marker, length }, info))
     }
 
     pub(super) fn closes(self, text: &str) -> bool {
         let end = text.trim_start_matches(char::from(self.marker));
-        text.len() - end.len() >= self.length && end.trim().is_empty()
+        text.len() - end.len() >= self.length && trim_md(end).is_empty()
     }
 }
 
@@ -102,7 +105,7 @@ impl<'a> Scanner<'a> {
         if let Some(open) = self.fence.take() {
             return self.step_fence(line, raw, open);
         }
-        if raw.trim().is_empty() {
+        if trim_md(raw).is_empty() {
             if self.comment.is_some() {
                 return Ok(None);
             }
@@ -126,11 +129,16 @@ impl<'a> Scanner<'a> {
         pop_dedented(&mut self.list_stack, col);
         let active_base = active_list_base(&self.list_stack);
         if !was_in_comment && col - active_base > 3 {
+            // CommonMark 4.4: indented code cannot interrupt a paragraph. Pipe rows stay code so
+            // an over-indented table row is not read as part of the step above it.
+            if open_paragraph && !after_indent.starts_with('|') {
+                return self.step_lazy(line, raw);
+            }
             mark_list_content(&mut self.list_stack);
             self.paragraph = false;
             return Ok(Some(MdItem::Indented {
                 line,
-                text: after_indent.trim().to_owned(),
+                text: trim_md(after_indent).to_owned(),
             }));
         }
         if !was_in_comment
@@ -139,31 +147,41 @@ impl<'a> Scanner<'a> {
         {
             return self.step_list_item(line, after_indent, first);
         }
-        let starts_with_comment = was_in_comment || raw[byte_idx..].starts_with("<!--");
+        let starts_with_comment = was_in_comment || after_indent.starts_with("<!--");
+        if !was_in_comment && starts_with_comment {
+            // CommonMark 4.6: an HTML block of type 2 interrupts and closes the paragraph.
+            self.paragraph = false;
+        }
         let stripped = strip_html_comments(raw, line, &mut self.comment)?;
         mark_list_content(&mut self.list_stack);
-        if self.comment.is_some() && (was_in_comment || stripped.trim().is_empty()) {
+        if self.comment.is_some() && (was_in_comment || trim_md(&stripped).is_empty()) {
             return Ok((!was_in_comment).then_some(MdItem::Blank));
         }
-        if stripped.trim().is_empty() {
+        if trim_md(&stripped).is_empty() {
             return Ok(Some(MdItem::Blank));
         }
         // Preserve the original container indent before a closed multi-line comment when
         // checking whether the trailing content still sits inside the active list level.
-        let adjusted = if starts_with_comment {
-            Cow::Owned(format!("{}{}", &raw[..byte_idx], stripped.trim_start()))
+        let (adjusted, fence_source) = if starts_with_comment {
+            let adjusted = format!("{}{}", &raw[..byte_idx], trim_md_start(&stripped));
+            (Cow::Owned(adjusted), None)
         } else {
-            stripped
+            (stripped, Some(trim_md(after_indent)))
         };
-        Ok(self.step_visible(line, &adjusted))
+        self.step_visible(line, &adjusted, fence_source)
     }
 
     /// A paragraph continuation line below the list's content column stays inside the list
     /// item (`CommonMark` 5.2, lazy continuation), so the list stack is kept.
     fn step_lazy(&mut self, line: usize, raw: &str) -> Result<Option<MdItem>, String> {
         let stripped = strip_html_comments(raw, line, &mut self.comment)?;
+        // A continuation line cannot start an HTML block, and a later ATX heading would end the
+        // paragraph, so an unclosed inline comment here must not swallow the lines below it.
+        if self.comment.take().is_some() {
+            return Err(error(line, "unterminated HTML comment"));
+        }
         mark_list_content(&mut self.list_stack);
-        let text = stripped.trim();
+        let text = trim_md(&stripped);
         if text.is_empty() {
             return Ok(Some(MdItem::Blank));
         }
@@ -181,7 +199,7 @@ impl<'a> Scanner<'a> {
         raw: &str,
         mut open: OpenFence,
     ) -> Result<Option<MdItem>, String> {
-        let trimmed = raw.trim();
+        let trimmed = trim_md(raw);
         if trimmed.is_empty() {
             open.body.push((line, String::new()));
         } else {
@@ -203,41 +221,50 @@ impl<'a> Scanner<'a> {
         Ok(None)
     }
 
-    fn step_visible(&mut self, line: usize, stripped: &str) -> Option<MdItem> {
-        let trimmed = stripped.trim();
+    /// `fence_source` is the line before comment removal, or `None` when the line starts inside
+    /// or with an HTML comment, which `CommonMark` 4.6 reads as an HTML block and never a fence.
+    fn step_visible(
+        &mut self,
+        line: usize,
+        stripped: &str,
+        fence_source: Option<&str>,
+    ) -> Result<Option<MdItem>, String> {
+        let trimmed = trim_md(stripped);
         let (col_after, idx_after) = indent_columns(stripped);
         pop_dedented(&mut self.list_stack, col_after);
         let active_base = active_list_base(&self.list_stack);
         if col_after - active_base > 3 {
             self.paragraph = false;
-            return Some(MdItem::Indented {
+            return Ok(Some(MdItem::Indented {
                 line,
-                text: stripped[idx_after..].trim().to_owned(),
-            });
+                text: trim_md(&stripped[idx_after..]).to_owned(),
+            }));
         }
-        if let Some((fence, info)) = Fence::opening(trimmed)
-            && !(fence.marker == b'`' && info.contains('`'))
+        if let Some((fence, info)) = fence_source
+            .map(|raw| raw_fence(raw, line))
+            .transpose()?
+            .flatten()
         {
             self.fence = Some(OpenFence {
                 fence,
                 base: active_base,
                 line,
-                info: info.to_owned(),
+                info,
                 body: Vec::new(),
                 origin: FenceOrigin::Standalone,
             });
             self.paragraph = false;
-            return None;
+            return Ok(None);
         }
         // A setext underline turns the open paragraph into a heading, which closes it.
         self.paragraph =
             !(self.paragraph && is_setext_underline(trimmed)) && opens_paragraph(trimmed);
-        Some(MdItem::Line {
+        Ok(Some(MdItem::Line {
             line,
             top_block: self.list_stack.is_empty(),
             bullet: None,
             text: trimmed.to_owned(),
-        })
+        }))
     }
 
     fn step_list_item(
@@ -252,12 +279,12 @@ impl<'a> Scanner<'a> {
         mark_list_content(&mut self.list_stack);
         let mut levels = vec![ListLevel {
             content_col: first.content_col,
-            has_content: !first.item.trim().is_empty(),
+            has_content: !trim_md(first.item).is_empty(),
         }];
         let mut cur_item = first.item;
         let mut cur_col = first.content_col;
         let mut cur_indented = first.indented_code;
-        while !cur_indented && !cur_item.trim().is_empty() {
+        while !cur_indented && !trim_md(cur_item).is_empty() {
             let Some(next) = parse_list_marker(cur_item, cur_col) else {
                 break;
             };
@@ -266,7 +293,7 @@ impl<'a> Scanner<'a> {
             }
             levels.push(ListLevel {
                 content_col: next.content_col,
-                has_content: !next.item.trim().is_empty(),
+                has_content: !trim_md(next.item).is_empty(),
             });
             cur_col = next.content_col;
             cur_indented = next.indented_code;
@@ -280,14 +307,12 @@ impl<'a> Scanner<'a> {
                 line,
                 top_block,
                 bullet: None,
-                text: raw_after_indent.trim().to_owned(),
+                text: trim_md(raw_after_indent).to_owned(),
             }));
         }
         let stripped_item = strip_html_comments(cur_item, line, &mut self.comment)?;
-        let item = stripped_item.trim();
-        if let Some((fence, info)) = Fence::opening(item)
-            && !(fence.marker == b'`' && info.contains('`'))
-        {
+        let item = trim_md(&stripped_item);
+        if let Some((fence, info)) = raw_fence(trim_md(cur_item), line)? {
             mark_list_content(&mut self.list_stack);
             let origin = if depth == 1 && first.is_bullet && top_block {
                 FenceOrigin::Bullet
@@ -298,7 +323,7 @@ impl<'a> Scanner<'a> {
                 fence,
                 base: cur_col,
                 line,
-                info: info.to_owned(),
+                info,
                 body: Vec::new(),
                 origin,
             });
@@ -307,9 +332,9 @@ impl<'a> Scanner<'a> {
         let first_prefix = &first.item[..first.item.len() - cur_item.len()];
         let first_visible = format!("{first_prefix}{stripped_item}");
         let raw_prefix = &raw_after_indent[..raw_after_indent.len() - cur_item.len()];
-        let text = format!("{raw_prefix}{stripped_item}").trim().to_owned();
+        let text = trim_md(&format!("{raw_prefix}{stripped_item}")).to_owned();
         let bullet =
-            (first.is_bullet && top_block).then(|| normalize_bullet_step(first_visible.trim()));
+            (first.is_bullet && top_block).then(|| normalize_bullet_step(trim_md(&first_visible)));
         self.paragraph = opens_paragraph(item);
         Ok(Some(MdItem::Line {
             line,
@@ -320,9 +345,20 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// Classifies a fence opener from the line as written, because removing an HTML comment can
+/// drop a backtick from the info string or join marker runs into a fence `CommonMark` 4.5 never
+/// opens. The comment is removed from the info string only.
+fn raw_fence(raw: &str, line: usize) -> Result<Option<(Fence, String)>, String> {
+    let Some((fence, info)) = Fence::opening(raw) else {
+        return Ok(None);
+    };
+    let info = strip_html_comments(info, line, &mut None)?;
+    Ok(Some((fence, trim_md(&info).to_owned())))
+}
+
 fn normalize_bullet_step(raw_item: &str) -> String {
     if let Some(rest) = raw_item.strip_prefix("\\*")
-        && rest.starts_with(char::is_whitespace)
+        && rest.starts_with([' ', '\t'])
     {
         format!("*{rest}")
     } else {
@@ -399,7 +435,7 @@ impl ListMarker<'_> {
     /// `CommonMark` 5.2: an empty item, or an ordered item not starting at 1, cannot interrupt a
     /// paragraph.
     fn can_interrupt_paragraph(&self) -> bool {
-        self.starts_at_one && !self.item.trim().is_empty()
+        self.starts_at_one && !trim_md(self.item).is_empty()
     }
 }
 
@@ -412,7 +448,7 @@ fn opens_paragraph(text: &str) -> bool {
 
 fn is_setext_underline(text: &str) -> bool {
     let marker = text.bytes().next();
-    matches!(marker, Some(b'-' | b'=')) && text.trim_end().bytes().all(|byte| Some(byte) == marker)
+    matches!(marker, Some(b'-' | b'=')) && trim_md(text).bytes().all(|byte| Some(byte) == marker)
 }
 
 /// Whether a line that the open list item no longer contains starts a block of its own instead
@@ -428,11 +464,12 @@ fn starts_block_after_list_exit(stack: &[ListLevel], after_indent: &str, col: us
     if col - container_base > 3 {
         return false;
     }
-    let text = after_indent.trim_end();
+    let text = trim_md(after_indent);
     atx_heading(text).is_some()
         || is_thematic_break(text)
-        || Fence::opening(text.trim_start()).is_some()
+        || Fence::opening(text).is_some()
         || text.starts_with("<!--")
+        || text.starts_with('>')
         || text.starts_with('|')
         || parse_list_marker(after_indent, col).is_some()
 }
@@ -450,7 +487,7 @@ fn indent_columns(raw: &str) -> (usize, usize) {
 }
 
 fn parse_list_marker(after_indent: &str, col: usize) -> Option<ListMarker<'_>> {
-    if is_thematic_break(after_indent.trim_end()) {
+    if is_thematic_break(trim_md(after_indent)) {
         return None;
     }
     let bytes = after_indent.as_bytes();
@@ -473,7 +510,7 @@ fn parse_list_marker(after_indent: &str, col: usize) -> Option<ListMarker<'_>> {
             }
         };
     let rest = &after_indent[marker_len..];
-    if rest.trim().is_empty() {
+    if trim_md(rest).is_empty() {
         return Some(ListMarker {
             is_bullet,
             starts_at_one,
@@ -577,6 +614,20 @@ fn strip_html_comments<'a>(
             index += next;
             continue;
         }
+        // CommonMark 2.4: a backslash-escaped `<` cannot open a comment, and `\\` leaves the
+        // next `<` live.
+        if let Some(escaped) = rest.strip_prefix('\\') {
+            let step = if escaped.starts_with(|ch: char| ch.is_ascii_punctuation()) {
+                2
+            } else {
+                1
+            };
+            if changed {
+                visible.push_str(&rest[..step]);
+            }
+            index += step;
+            continue;
+        }
         if rest.starts_with('"')
             && let Some(end) = closing_quote(&rest[1..])
         {
@@ -604,7 +655,7 @@ fn strip_html_comments<'a>(
             // starts inside the opener.
             if let Some(end) = rest[2..].find("-->") {
                 index += 2 + end + 3;
-            } else if visible.trim().is_empty() {
+            } else if trim_md(&visible).is_empty() {
                 *comment = Some(line);
                 return Ok(Cow::Owned(visible));
             } else {
@@ -627,9 +678,28 @@ fn strip_html_comments<'a>(
 
 fn scan_comment_stop(rest: &str) -> Option<usize> {
     for (offset, &byte) in rest.as_bytes().iter().enumerate() {
-        if matches!(byte, b'"' | b'`') || (byte == b'<' && rest[offset..].starts_with("<!--")) {
+        if matches!(byte, b'"' | b'`' | b'\\')
+            || (byte == b'<' && rest[offset..].starts_with("<!--"))
+        {
             return Some(offset);
         }
     }
     None
+}
+
+/// `CommonMark` treats only space and tab as whitespace in block structure, so U+00A0 and other
+/// Unicode spaces stay part of the line content.
+pub(super) fn trim_md(text: &str) -> &str {
+    text.trim_matches([' ', '\t'])
+}
+
+fn trim_md_start(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t'])
+}
+
+/// A line that opens a backtick fence apart from a backtick in its info string, which
+/// `CommonMark` 4.5 reads as paragraph text instead.
+pub(super) fn has_backtick_info(text: &str) -> bool {
+    let ticks = text.bytes().take_while(|&byte| byte == b'`').count();
+    ticks >= 3 && text[ticks..].contains('`')
 }
