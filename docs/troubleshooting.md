@@ -43,7 +43,8 @@ module with no public theorems, a check module that only imports it is enough. O
 move the helpers into the spec module that uses them.
 
 **``missing `#print axioms Specs.Foo.bar` ``.** Add that line to `formal/Specs/FooCheck.lean`.
-If `bar` is a helper rather than a contract theorem, mark it `private`.
+If `bar` is a helper rather than a contract theorem, mark it `private`. The Axiom Audit
+still checks the axioms of a private theorem.
 
 **`no matching spec modules discovered under formal/Specs`.** `formal/Specs/` holds no spec
 modules, or `--spec` matched none. `--spec` is a case-insensitive substring of the module
@@ -65,7 +66,29 @@ elaborator accepted, which is worth reporting to the Lean project with that modu
 
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'sorryAx'`.** A proof depends on `sorry`,
 possibly through a definition in another module. The audit reads the axiom list Lean prints
-for each theorem, so a theorem whose name merely contains `sorryAx` passes.
+for each theorem, so a theorem whose name merely contains `sorryAx` passes. A `sorry` in a
+`private` helper theorem fails the same way.
+
+**`missing #print axioms output for theorem(s): Specs.Foo.bar (Specs.Foo)`.** The audit got no
+axiom list for each theorem named, shown with the module that declares it. It looks a theorem
+up only among its own module's declarations, so a name that the source scan read but Lean
+declared differently ends here. Check that the declaration in the source carries the name
+the theorem has after elaboration.
+
+**`ambiguous axiom audit: theorem 'Shared.sound' in Specs.Basic and theorem 'Shared.sound' in Specs.Other both resolve to '<name>'`.**
+Two audited theorems map to the same Lean constant, so the audit cannot tell whose axioms it
+read. Rename one of them.
+
+**`malformed audit line: <line>`.** The audit script printed an `ELAB_THM:`,
+`ELAB_PRIVATE_THM:` or `AXIOM_SOURCE:` line without a valid index and JSON-encoded name, and
+`verify` stops rather than guess which theorem it describes. Check that `lake` runs the
+toolchain pinned in `formal/lean-toolchain`, and report the line if it does.
+
+**`elaborated private theorem 'Shared.sound' in Specs.Basic is missing from the axiom audit`**
+or **`elaborated public theorem 'Specs.Foo.bar' in Specs.Foo is missing from audited Check coverage`.**
+The compiled module declares a theorem that the source scan did not find, such as
+`open Nat in private theorem Shared.sound ...` on one line, or one a macro produced. Start
+the declaration on its own line with `theorem` or `private theorem`.
 
 **`forbidden runtime initializer, export, @[implemented_by], or @[extern] attribute on 'Specs.Foo.fast'`.**
 The compiled module carries `@[implemented_by]`, `@[extern]`, `@[export]`, `@[csimp]`,
@@ -118,6 +141,9 @@ messages.
 | `must be one of` | The value of an `@enum` field is not one of its variants |
 | `Background must precede scenarios and occur once per scope` | Move the `Background:` above the first scenario of the feature or of its `Rule:` |
 | `unterminated HTML comment` | Close `<!--` with `-->` on the same line when inline, or before the end of the file |
+| `a Gherkin section heading must be a top-level Markdown heading with ASCII spaces, not inside a paragraph, list item, or blockquote` | A `## Rule:`, `### Scenario:` or other keyword heading sits in a list item, a blockquote or an indented paragraph continuation, or uses a no-break space after its `#` run. Move it to the start of its own line, after a blank line, with an ASCII space after the `#` run. |
+| `a Gherkin section heading must use ASCII spaces around its keyword` | A no-break space or another Unicode space stands next to the keyword, as in `### Scenario Outline:` typed with a no-break space. Retype the spaces. |
+| `a Gherkin keyword must not contain invisible characters` | A soft hyphen, zero-width space, word joiner, byte order mark or another invisible character sits inside or at the edge of a keyword, as in `Ru<U+00AD>le:`, so the line would read as prose. Retype the keyword. |
 
 In a `.feature.md` file, a `Rule:`, `Scenario:` or other keyword line without its Markdown
 heading, or a `Given`, `When`, `Then`, `And` or `But` step without a `-`, `*` or `+` list
@@ -170,7 +196,8 @@ The audit keeps `Specs.Clamp.evaluate` and `evalWireJson` opaque, so a proof tha
 `evaluate` does not rescue a vacuous statement. It unfolds the module's non-recursive helper
 definitions, so a `Prop` or `Bool` helper that is always true fails as a
 `tautological conclusion`. State the rule so that it constrains `evaluate` for every input
-the rule is about. Mark a helper lemma `private` to keep it out of the audit.
+the rule is about. Mark a helper lemma `private` to keep it out of this check. Its axioms
+are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**
 You added or renamed a public theorem in a compiled module after the last compile. `bluffproof compile` regenerates
@@ -233,13 +260,42 @@ without compiled features.
 The scan follows imports between `formal/Specs` modules only, so a bridge module outside
 `Specs/` hides the target. Import the spec module directly in `formal/Main.lean`.
 
-**`<path> has an access control list, which regenerating it could drop.`** `compile` replaces
-a changed file through a staged copy that keeps its mode and extended attributes, but an ACL
-might not survive. Remove the ACL, run `compile`, then put it back.
+**`<path> has an access control list, which regenerating it could drop. Remove the ACL, run the command again, then restore it.`**
+`compile` replaces a changed file through a staged copy that keeps its mode and extended
+attributes, but an ACL might not survive. Remove the ACL, run `compile`,
+then put it back.
+
+**`cannot tell whether <path> has an access control list (<error>), so it is left unchanged. Make it readable, then run the command again.`**
+`compile` could not read the file's ACL, so it does not replace the file. Fix the permissions
+that block the read.
+
+**`<path>: extended attribute <name> cannot be copied to the regenerated file (<error>). Remove the attribute, run the command again, then restore it.`**
+On Linux and macOS, `compile` copies every extended attribute to the staged file and refuses the write
+when one cannot be set, rather than drop it. `cannot list its extended attributes` and
+`cannot read extended attribute <name>` refuse the write the same way.
+
+**`<path> is encoded as UTF-16LE, which hides its parity markers. Convert it to UTF-8, then run the command again.`**
+A file under `tests/` named like a parity test, such as `tests/01_clamp.oracle.test.ts`, starts
+with a UTF-16 or UTF-32 byte order mark and carries generated parity markers. The message names
+the encoding. `compile` rewrites parity blocks in UTF-8 only, so save the file as UTF-8. A file
+in those encodings without markers is left alone.
+
+**`the file size limit (ulimit -f) is below the <n> bytes this command writes; raise it and retry`.**
+Before it writes anything, `compile` checks that the shell's file size limit allows its
+largest file, counting a harness it moves to a new name. Raise `ulimit -f`.
 
 **`<path> has other hard links and its directory is not writable, so it cannot be replaced without changing them.`**
 In a read-only directory, `compile` can only rewrite a file in place, which would also change
 every other link to it. Make the directory writable or remove the extra links.
+
+**`backing up <path>: a hard link to <path> failed and the file system has no rename that refuses to replace an existing name (<cause>), so the file is left unchanged. Move the project to a file system with hard links, then run the command again.`**
+`compile` backs up a file it replaces with a hard link, or else with a rename that never
+replaces another file. The file system supports neither, so `compile` stops before it
+changes anything. The same message starts with `removing <path>:` for a file it deletes.
+
+**`staged file <path> was replaced while it was being written, so the write stops. Check for another process writing in <dir>, then run the command again.`**
+Another process swapped the staged file for a different file or a link while `compile` filled
+it. Nothing is replaced. Find what writes in that directory and run `compile` again.
 
 **`changes committed, but these staged backups could not be removed:`** followed by paths.
 The new files are in place. The listed backups are copies of the old files that `compile`
@@ -438,8 +494,7 @@ call to your implementation, as in
 **``the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable``.**
 The effective Lake configuration needs a `[[lean_exe]]` named `bluffproof-oracle`, or the
 older `spec-oracle`. Lake reads `formal/lakefile.lean` before `formal/lakefile.toml`, and so
-does `verify`. `bluffproof doctor` reports `Oracle: no bluffproof-oracle or spec-oracle
-executable in formal/lakefile.toml` for the TOML case.
+do `verify` and `doctor`. `bluffproof doctor` prints the same message after `Oracle:`.
 
 **``the root module `Runner.Start` of the `bluffproof-oracle` executable has no source file at formal/Runner/Start.lean``**,
 or **``cannot resolve the `bluffproof-oracle` executable: `../src` leaves the Lake package directory``.** `verify` resolves the oracle's
@@ -464,11 +519,43 @@ produced it is proven to evaluate that spec. The reasons are:
   the caller must bind the slug exactly as the generated `Main.lean` does,
   `let specJson ← getObjField "envelope" "spec" j` and then `let slug ← specJson.getStr?`, and
   pass `slug` straight to the dispatcher. A transformation such as `slug.toLower` is rejected,
-  because the route that matches is then not the route the suite sent.
+  because the route that matches is then not the route the suite sent. Parentheses around the
+  argument are fine.
+- ``cannot prove that processPayload passes the request's `input` value to dispatchSpec unchanged``:
+  the second argument must be the binding from `getObjField "envelope" "input" j`, unchanged.
+  `Json.null`, another binding, a rebound `inputJson`, or a call such as `|>.map id` on the
+  dispatcher's result is rejected.
+- ``formal/Main.lean routes to Specs.Alpha.evalWireJson, but no import chain through formal/Specs reaches its declaration in Specs.Alpha itself.``:
+  another module declares `Specs.Alpha.evalWireJson`, or `Main.lean` reaches `Specs.Alpha`
+  only through a module outside `Specs`, which the message then names. Declare the evaluator
+  in `Specs.Alpha` and import `Specs.Alpha` directly in `Main.lean`.
+- ``formal/Main.lean reaches the private Specs.Alpha.evalWireJson only through `import all Specs.Alpha` in Lean `module` mode. Parity credits only a public `Specs.<Module>.evalWireJson`, never a private helper, so mark it `public` and use a plain import``:
+  the evaluator is private in a Lean `module` file.
 - ``the route table dispatchSpec is declared inside a namespace``: keep the dispatcher at the
   root of the file, as the generated one is.
 - ``dispatchSpec does not take exactly a slug and an input``: the dispatcher takes the slug
   and the input JSON and nothing else.
+- ``the body of dispatchSpec is not its route `match` alone, so parity cannot prove that it returns the evaluator's result unchanged``:
+  the dispatcher wraps, maps or rebinds the result of its `match`. Its body must be the
+  `match` on the slug and nothing else.
+- ``processPayload does not return the result of dispatchSpec as its own, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  a caller of the dispatcher changes or replaces its result before replying. Return the
+  dispatcher's result directly, as the generated `Main.lean` does.
+- ``processLine does not reply with the compressed result of processPayload, so parity cannot prove that each reply is the evaluator's result unchanged``
+  or ``loop does not print the result of processLine to standard output, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  `processLine` must answer `.ok out => out.compress` and the read loop must print its result with
+  `stdout.putStrLn`, as the generated `Main.lean` does. A wrapped or replaced result, an early
+  `return`, a shadowing `let`, or a print to stderr is rejected.
+  ``no declaration reachable from `main` replies with the result of processPayload`` and
+  ``no declaration reachable from `main` prints the result of processLine`` mean that part
+  is missing.
+- ``dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator in formal/Main.lean``:
+  every branch of the route `match` must be a generated arm,
+  `"slug" => Specs.<Module>.evalWireJson inputJson`, or the generated fallback that returns
+  `Except.error` with a string. A branch that returns a constant, calls a helper, or tests the
+  slug with `if` leaves every route unproven.
+- ``dispatchSpec matches "alpha" in more than one branch, so parity cannot prove which branch replies in formal/Main.lean``:
+  keep one branch per route.
 - ``formal/Main.lean declares Specs.Alpha.evalWireJson under a Specs namespace``: the oracle
   entry must not declare names under `Specs`, because such a name can stand in for a spec
   module's entry point.
@@ -477,7 +564,7 @@ produced it is proven to evaluate that spec. The reasons are:
 The arm must be the generated call `Specs.<Module>.evalWireJson inputJson`, on the
 dispatcher's own input parameter. Custom helper dispatch is not credited: an arm that calls a
 helper, even one that only forwards to `Specs.<Module>.evalWireJson`, a local `let`, or a
-`match` in the arm leaves the route unproven. Call the spec's `evalWireJson` directly from the
+`match` in the arm leaves every route unproven, through the branch error above. Call the spec's `evalWireJson` directly from the
 arm. Without `--spec`, a suite with no `spec` key counts only replies on proven routes.
 
 **`suite "sample" targets spec "Alpha" (Alpha), which has no oracle route proven to evaluate it in formal/Main.lean`.**
@@ -488,6 +575,37 @@ one has none.
 **`BLUFFPROOF_ORACLE_BIN does not exist: <path>`.** The variable is set in your
 environment and points at a missing file. Unset it, and `verify` uses the Lake build
 output.
+
+**`warning: Oracle Parity used BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`.**
+`BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` is set, so the suites ran that binary instead of
+the oracle Lake built. The report repeats the note as `Parity oracle override:` and in the
+JSON field `oracleOverride`. When the note adds
+`Its bytes differ from the oracle this run built, so the run is not recorded as complete verification`,
+the stamp has `"complete": false` and the Stop hook does not accept it. Unset the variable
+for a complete run.
+
+**`cannot read the effective Lake configuration in formal/ (Lake reads lakefile.lean before lakefile.toml):`**
+followed by `reading formal/lakefile.toml: <error>`, `invalid formal/lakefile.toml: <error>`
+or `` `lake translate-config toml` failed (exit status: 1): `` and Lake's own output. Fix the
+lakefile at the position Lake names.
+
+**``the `bluffproof-oracle` and `worker` executables share the executable name `bluffproof-oracle`, so parity cannot tell which one Lake wrote to `bluffproof-oracle`. Give each a distinct `exeName`.``**
+Two `[[lean_exe]]` targets build to the same file. Give the other one its own `exeName`.
+
+**`` `Specs` is split across several Lake libraries with different source directories (<a> and <b>). Parity supports one `Specs` source directory. ``**
+Two Lake libraries contribute `Specs.*` modules from different `srcDir`s. Keep every spec
+module in one source directory.
+
+**``Compiled features need the generated layout: `bluffproof compile` writes formal/Main.lean and formal/Specs, but this Lake configuration sets `srcDir` so Lake builds the oracle or Specs from another directory. Relocated sources are supported only for hand-written specs.``**
+`specs/` holds a feature, and the Lake configuration builds the oracle or `Specs` from
+another directory. Remove the `srcDir` settings, or keep that layout for hand-written specs
+only.
+
+**``the package buildDir `<dir>` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources.``**
+`verify` leaves the Lake artifacts in a custom `buildDir`'s output directories out of its
+before and after snapshots, so it refuses a `buildDir` that holds `.lean` files or a source
+directory. Move `buildDir` to its own directory. Other files under `buildDir`, such as a data
+file a suite reads, are still checked.
 
 **Missing JavaScript or Python test runner.** When `vitest` or `pytest` is missing,
 `verify` exits with one of these messages.
@@ -571,7 +689,7 @@ make `formal/.lake/` writable, and run `verify` again.
 table keys in `.bluffproof.toml` and are case-sensitive.
 
 **`invalid config <path>: TOML parse error at line 1, column 1`**, followed by
-``unknown field `requires_suites`, expected `require_suites` or `suites` ``. Unknown keys
+``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook` ``. Unknown keys
 are rejected so that a typo does not silently disable a setting. [Configuration](reference/config.md) lists every key.
 The top-level key is `require_suites`, with an underscore. The Action input is
 `require-suites`, with a hyphen.
@@ -597,53 +715,19 @@ Each item below is a known gap that this release does not fix.
 
 ### Agent hooks
 
-- `bash -c` and `eval` strings are not analysed.
-- Commands the analyser does not model, such as `rsync`, `tar -C`, `patch`, `gzip` and `trash`, are allowed when no protected path appears literally.
-- On a case-insensitive volume, `.claude/Settings.local.json` is not matched as `.claude/settings.local.json`.
-- Git tree rewrites are modelled unevenly: `checkout -f`, `checkout-index` and `pull --rebase` are not all treated alike.
-- Inputs with many `f(){` definitions or `git -C` options take slightly super-linear time.
-- The body of `git commit -F - <<EOF` is parsed as shell.
-- The words `bluffproof` and `target` in an unrelated command can trigger an ask.
-- A recursive copy that creates a new protected file is not caught.
-- `echo "$(cat <<'EOF' ... EOF)" | sh` is allowed.
-- Git subcommands other than `log`, `show`, `diff` and `status` are exempt from the unknown-program ask.
+- `bash -c "$X"` and `eval "$X"`, whose code the hook cannot see, are allowed unless the
+  command could reach a protected file, and then they ask.
 
 ### Oracle Parity
 
-- `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` overrides are trusted without checking which source built them.
-- Custom helper dispatch is not credited, by design. Only the generated `Specs.<Module>.evalWireJson inputJson` arm counts.
-- Imports through modules outside `Specs` are not followed.
-- A package relocated with `srcDir = "src"` is not fully supported.
-- A custom `buildDir` can fail the first run's build fingerprint.
-- `+Worker`-style and escaped root target names are not resolved.
-- Two executables that share an `exeName` are not detected.
-- A spec module under an alternate library `srcDir` is not found by parity.
-- `Specs` split across several Lake libraries is not supported.
-- A private helper reached through `import all` in module-mode dispatch is not followed.
-- A parenthesized `(slug)` argument to the dispatcher is not proven.
-- `doctor` reads only `lakefile.toml`, never `lakefile.lean`.
-- A Lake configuration error is reported without Lake's own message.
-
-### Axiom Audit
-
-- A private and a public theorem with the same name can have their axioms attributed to the wrong one, which can hide an axiom.
+- `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` overrides are not checked against the
+  sources that built them. `verify` warns, marks the report with `oracleOverride`, and
+  writes a complete stamp only when the override's bytes match the oracle it built.
+- Custom helper dispatch is not credited, by design. Only the generated
+  `Specs.<Module>.evalWireJson inputJson` arm counts.
 
 ### Compile transactions
 
-- On Linux, extended attributes are not copied to a rewritten file.
-- An error while reading an ACL is treated as no ACL.
-- Reserving a staged path is racy against another process creating it.
-- The size preflight does not count the source of a migrated harness.
-- A TypeScript harness with a UTF-16 byte order mark is not handled.
+- On Windows, the staged replacement is filled by a copy that opens the staging path again,
+  so a link placed there in between is followed.
 
-### Markdown features
-
-These cases can drop a scenario without an error. Format `*.feature.md` files with Prettier, then check that the generated module has one `-- Rule N:` theorem per rule and one `-- Scenario:` example per scenario in the file.
-
-- An indented continuation line.
-- An HTML comment that should close a paragraph.
-- A blockquote right after a list.
-- An empty `##` heading.
-- A backtick in a fence info string.
-- An escaped `\<!--`.
-- Unicode whitespace in place of ASCII spaces.

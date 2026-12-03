@@ -24,22 +24,18 @@ The first release, `v0.1.0`, is not published yet. Until it is, crates.io has no
 `bluffproof` package, `cargo binstall` and the archives below have nothing to download, and
 the `minikin/bluffproof@v1` Action tag does not exist.
 
-The `main` branch on GitHub carries `bluffproof compile`, `bluffproof agents`,
-`bluffproof hook` and `bluffproof init --bdd`, but not Markdown features. A CLI built from
-`main` does not read `.feature.md` files. Until that support is merged, build the CLI from a
-local checkout of the branch that has it, with Rust 1.88 or later:
+Build the CLI from a checkout of the `main` branch, which has every command and reads
+`.feature.md` files, with Rust 1.88 or later:
 
 ```bash
 git clone https://github.com/minikin/bluffproof
 cd bluffproof
-git checkout <branch-or-commit>    # a revision that reads `.feature.md` files
 cargo install --locked --path crates/bluffproof
 ```
 
 Inside a checkout, `just install-cli` or `mise run install-cli` runs the same
-`cargo install`. Once that revision is on GitHub, and until `v0.1.0` is tagged, Cargo can
-build it without a checkout. Pin the commit, so that every machine and CI run gets the same
-CLI:
+`cargo install`. Until `v0.1.0` is tagged, Cargo can also build a commit of `main` without
+a checkout. Pin the commit, so that every machine and CI run gets the same CLI:
 
 ```bash
 cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit> bluffproof

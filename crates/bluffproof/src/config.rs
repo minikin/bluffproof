@@ -10,6 +10,22 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Config {
     pub(crate) require_suites: Option<bool>,
     pub(crate) suites: Option<BTreeMap<String, SuiteConfig>>,
+    pub(crate) hook: Option<HookConfig>,
+}
+
+#[derive(Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HookConfig {
+    pub(crate) unsure: Option<UnsureAction>,
+}
+
+/// What the agent hook does with a command it cannot prove safe or unsafe.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum UnsureAction {
+    #[default]
+    Ask,
+    Allow,
 }
 
 #[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
@@ -64,5 +80,52 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// The hook's action for commands it cannot model. An unreadable or invalid config keeps
+    /// the default, so a broken file never loosens the hook.
+    pub(crate) fn hook_unsure_action(repo_root: &Path) -> UnsureAction {
+        match Self::load(repo_root, None) {
+            Ok(Some((_, config))) => config.hook.and_then(|hook| hook.unsure).unwrap_or_default(),
+            _ => UnsureAction::Ask,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_unsure_accepts_ask_and_allow_only() {
+        let allow = Config::parse("[hook]\nunsure = \"allow\"\n").expect("allow parses");
+        assert_eq!(
+            allow.hook.and_then(|hook| hook.unsure),
+            Some(UnsureAction::Allow)
+        );
+        let ask = Config::parse("[hook]\nunsure = \"ask\"\n").expect("ask parses");
+        assert_eq!(
+            ask.hook.and_then(|hook| hook.unsure),
+            Some(UnsureAction::Ask)
+        );
+        assert!(Config::parse("[hook]\nunsure = \"deny\"\n").is_err());
+        assert!(Config::parse("[hook]\nother = true\n").is_err());
+    }
+
+    #[test]
+    fn an_invalid_config_keeps_the_hook_asking() {
+        let root = tempfile::tempdir().expect("temp dir");
+        fs::write(
+            root.path().join(".bluffproof.toml"),
+            "[hook]\nunsure = \"allow\"\nbogus = 1\n",
+        )
+        .expect("write config");
+        assert_eq!(Config::hook_unsure_action(root.path()), UnsureAction::Ask);
+        fs::write(
+            root.path().join(".bluffproof.toml"),
+            "[hook]\nunsure = \"allow\"\n",
+        )
+        .expect("write config");
+        assert_eq!(Config::hook_unsure_action(root.path()), UnsureAction::Allow);
     }
 }

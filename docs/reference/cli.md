@@ -197,8 +197,8 @@ the suite output contains one, and the stage or suite log. See
 | `exit-code` | The process exit code |
 | `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit`, `Corpus` (the scenario replay), `Oracle Parity`, `Output` or `Stamp`. Empty on success. |
 | `specs` | Spec modules that passed the Lean stages |
-| `theorems` | Theorems audited |
-| `axiom-free` | Spec modules whose theorems use no axiom at all |
+| `theorems` | Public theorems audited |
+| `axiom-free` | Spec modules whose public and private theorems use no axiom at all |
 | `oracle-suites` | Suites that ran |
 | `failed-suites` | Suites that failed |
 | `report-path` | The `--output` path, or empty |
@@ -212,11 +212,12 @@ the suite output contains one, and the stage or suite log. See
 | `passed` | bool | Overall result |
 | `toolchain` | string | Contents of `formal/lean-toolchain` |
 | `specsTotal`, `specsPassed` | number | Spec modules discovered and passed |
-| `theoremsVerified`, `examplesVerified` | number | Audited theorems and `example` declarations |
+| `theoremsVerified`, `examplesVerified` | number | Audited public theorems and `example` declarations |
 | `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `oracleParity` | string | `pending`, `passed` or `failed` |
 | `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without compiled features or after an earlier stage failed. |
+| `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `failureExcerpt` | string or null | The log of the first failure |
-| `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed` per module |
+| `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, and `comparisonMode`: `suite_reported` for a compiled feature, with `suiteReportedComparisons` counting the report lines that matched the oracle, or `suite_assertions` when only the suite's own assertions compared the replies. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
@@ -506,7 +507,7 @@ Pinned Lean toolchain: leanprover/lean4:v4.36.0
   lake: available
   Toolchain: installed
   Config: /home/dev/app/.bluffproof.toml (valid)
-  Oracle: ready to build
+  Oracle: ready to build `bluffproof-oracle` from formal/Main.lean
   Suite python: program pytest is missing; install pytest in PATH or .venv/bin
   Suite rust: cargo test (/home/dev/app)
 ```
@@ -518,9 +519,13 @@ This run exits with 1.
 | `lean`, `lake` | The binaries are on the `PATH` that `verify` builds |
 | `Toolchain` | elan lists the pinned version as installed |
 | `Config` | `.bluffproof.toml`, or the `--config` file, parses |
-| `Oracle` | `built` with its path, `ready to build` when the lakefile declares `bluffproof-oracle` and its root module exists, or the problem |
+| `Oracle` | `built` with its path, `ready to build` with the target and its entry file when the Lake configuration declares the oracle executable and its root module exists, the override note when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` is set, or the problem |
 | `Suite <name>` | The working directory exists and the program is found |
 | `Parity suites` | Printed when no suite is selected, as `none selected` or `required but none selected` |
+
+`doctor` resolves the oracle the way `verify` does, from `formal/lakefile.lean` through
+`lake translate-config` when that file exists, else from `formal/lakefile.toml`. See
+[Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
 `doctor` exits 0 when everything is ready, 1 when the oracle, a suite or a required suite
 is not, and 2 when Lean, Lake or the pinned toolchain is missing or the config is invalid.

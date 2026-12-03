@@ -1,0 +1,4 @@
+[hook]
+# Allow commands the agent hook cannot model. Proven writes to protected files are still denied,
+# and any change to this file still asks.
+unsure = "allow"

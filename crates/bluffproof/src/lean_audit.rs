@@ -35,9 +35,34 @@ pub(crate) struct DiscoveredSpec {
     pub(crate) module_name: String,
     pub(crate) rel_path: String,
     pub(crate) theorems: Vec<String>,
+    /// Theorems declared `private`, `local` or `scoped`. No Check file can name them, so they
+    /// need no `#print axioms` line, but the audit still collects their axioms.
+    pub(crate) private_theorems: Vec<String>,
     pub(crate) example_count: usize,
-    /// The file starts with `module`, so its theorems are private unless marked `public`.
-    pub(crate) module_file: bool,
+}
+
+/// An audited theorem, keyed by its declaring module and the full name Lean prints for it. In a
+/// `module` file a theorem without `public` prints as a private name, not as its source name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AuditedTheorem {
+    pub(crate) module: String,
+    pub(crate) printed: String,
+}
+
+pub(crate) type AxiomAudit = BTreeMap<AuditedTheorem, Vec<String>>;
+
+/// The union of the axioms the audited theorems of `module` depend on.
+pub(crate) fn module_axioms(audit: &AxiomAudit, module: &str) -> BTreeSet<String> {
+    // Keys order by module first, and the empty printed name is the least key of a module.
+    let first = AuditedTheorem {
+        module: module.to_owned(),
+        printed: String::new(),
+    };
+    audit
+        .range(first..)
+        .take_while(|(key, _)| key.module == module)
+        .flat_map(|(_, axioms)| axioms.iter().cloned())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,9 +431,18 @@ fn is_authorized_main_loop(tokens: &[&str]) -> bool {
     valid_prefix && tokens.iter().filter(|&&tok| tok == "partial").count() == 1
 }
 
+#[cfg(test)]
 pub(crate) fn scan_forbidden_tokens(formal_dir: &Path) -> Result<(), String> {
+    scan_forbidden_tokens_with_main(formal_dir, &formal_dir.join("Main.lean"))
+}
+
+/// `main_path` is the oracle entry Lake builds, the one file allowed its stdio `partial` loop.
+/// It is `formal/src/Main.lean` when the package sets `srcDir = "src"`.
+pub(crate) fn scan_forbidden_tokens_with_main(
+    formal_dir: &Path,
+    main_path: &Path,
+) -> Result<(), String> {
     let files = collect_lean_files(formal_dir)?;
-    let main_path = formal_dir.join("Main.lean");
     let mut violations = Vec::new();
 
     for path in files {
@@ -710,7 +744,13 @@ pub(crate) fn discover_specs(
         let stripped = strip_lean_comments_and_literals(&content)
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let decl_code = restore_escaped_idents(&content, &stripped);
-        let (theorems, example_count) = extract_theorems_and_examples(&decl_code);
+        let declarations = scan_declarations(&decl_code);
+        let theorems: Vec<String> = declarations
+            .theorems
+            .into_iter()
+            .map(|decl| decl.name)
+            .collect();
+        let example_count = declarations.examples;
 
         let Some(check_path) = check_files.get(&stem) else {
             check_gaps.push(format!(
@@ -744,8 +784,8 @@ pub(crate) fn discover_specs(
             module_name,
             rel_path,
             theorems,
+            private_theorems: declarations.private_theorems,
             example_count,
-            module_file: decl_code.split_whitespace().next() == Some("module"),
         });
     }
 
@@ -777,10 +817,14 @@ enum DeclExpect {
 
 #[must_use]
 pub(crate) fn extract_theorems_and_examples(stripped: &str) -> (Vec<String>, usize) {
-    let (theorems, examples) = scan_declarations(stripped);
+    let declarations = scan_declarations(stripped);
     (
-        theorems.into_iter().map(|decl| decl.name).collect(),
-        examples,
+        declarations
+            .theorems
+            .into_iter()
+            .map(|decl| decl.name)
+            .collect(),
+        declarations.examples,
     )
 }
 
@@ -788,6 +832,7 @@ struct TheoremDecl {
     name: String,
     head_line: usize,
     name_offset: usize,
+    hidden: bool,
 }
 
 pub(crate) fn parse_lean_ident_segment(segment: &str) -> Option<&str> {
@@ -1071,7 +1116,14 @@ pub(crate) fn strip_lean_decl_suffix(token: &str) -> &str {
     token
 }
 
-fn scan_declarations(stripped: &str) -> (Vec<TheoremDecl>, usize) {
+/// The theorems and `example`s a source declares. `theorems` holds only the public ones.
+struct Declarations {
+    theorems: Vec<TheoremDecl>,
+    private_theorems: Vec<String>,
+    examples: usize,
+}
+
+fn scan_declarations(stripped: &str) -> Declarations {
     let mut scopes = Vec::new();
     let mut state = DeclExpect::Ready;
     let mut theorems = Vec::new();
@@ -1099,7 +1151,12 @@ fn scan_declarations(stripped: &str) -> (Vec<TheoremDecl>, usize) {
         }
         prev_end = tok_end;
     }
-    (theorems, example_count)
+    let (private, public): (Vec<_>, Vec<_>) = theorems.into_iter().partition(|decl| decl.hidden);
+    Declarations {
+        theorems: public,
+        private_theorems: private.into_iter().map(|decl| decl.name).collect(),
+        examples: example_count,
+    }
 }
 
 fn step_decl_token(
@@ -1126,12 +1183,13 @@ fn step_decl_token(
         }
         DeclExpect::TheoremName { hidden, head_line } => {
             let clean = strip_lean_decl_suffix(raw_word);
-            if !hidden && !clean.is_empty() {
+            if !clean.is_empty() {
                 let qualified = qualify_name(scopes, clean);
                 theorems.push(TheoremDecl {
                     name: canonical_lean_name(&qualified).unwrap_or(qualified),
                     head_line,
                     name_offset: word_offset,
+                    hidden,
                 });
             }
             DeclExpect::Ready
@@ -1264,7 +1322,7 @@ pub(crate) fn build_combined_axiom_check_script(
     out.push_str("\n#eval show Lean.Meta.MetaM Unit from do\n");
     out.push_str("  let env ← Lean.getEnv\n");
     out.push_str("  auditForbiddenModules env\n");
-    for spec in specs {
+    for (spec_idx, spec) in specs.iter().enumerate() {
         let wire_range = bdd_modules.get(&spec.module_name);
         if let Some((start, end)) = wire_range {
             let _ = writeln!(out, "  auditBddWire `{} {start} {end}", spec.module_name);
@@ -1284,8 +1342,9 @@ pub(crate) fn build_combined_axiom_check_script(
         out.push_str("            | some (.inductInfo _) | some (.ctorInfo _) => true\n");
         out.push_str("            | _ => let leaf := name.getString!; leaf.startsWith \"eq_\" || leaf.startsWith \"_\"\n");
         out.push_str("          if !isAuto then\n");
-        out.push_str(
-            "            IO.println s!\"ELAB_THM:{(Lean.Json.str (toString name)).compress}\"\n",
+        let _ = writeln!(
+            out,
+            "            IO.println s!\"ELAB_THM:{spec_idx}:{{(Lean.Json.str (toString name)).compress}}\""
         );
         if bdd {
             let _ = writeln!(
@@ -1294,45 +1353,118 @@ pub(crate) fn build_combined_axiom_check_script(
                 spec.module_name
             );
         }
+        // Discovery reads private theorems from the source, so a declaration it cannot see, such
+        // as `open X in private theorem ...` on one line, is reported here and must be audited.
+        let _ = write!(
+            out,
+            "      if Lean.isPrivateName name then
+        let user := (Lean.privateToUserName? name).getD name
+        if !user.isInternalDetail then
+          if let some (.thmInfo _) := env.find? name then
+            let isAuto := match env.find? name.getPrefix with
+              | some (.inductInfo _) | some (.ctorInfo _) => true
+              | _ => let leaf := name.getString!; leaf.startsWith \"eq_\" || leaf.startsWith \"_\"
+            if !isAuto then
+              IO.println s!\"ELAB_PRIVATE_THM:{spec_idx}:{{(Lean.Json.str (toString user)).compress}}\"
+"
+        );
     }
     out.push('\n');
-    for spec in specs {
-        for thm in &spec.theorems {
-            if spec.module_file {
-                push_private_aware_axioms(&mut out, &spec.module_name, thm);
-            } else {
-                out.push_str("#print axioms ");
-                out.push_str(thm);
-                out.push('\n');
-            }
-        }
+    for (idx, (module, theorem)) in audited_theorems(specs).enumerate() {
+        push_module_scoped_axioms(&mut out, idx, module, theorem);
     }
     out
 }
 
-/// In a `module` file a theorem without `public` gets a private name that a plain import cannot
-/// resolve, so `#print axioms` would fail. This prints the same line from the private name.
-fn push_private_aware_axioms(out: &mut String, module: &str, theorem: &str) {
+/// Every audited theorem with its declaring module, public and private, in the order the audit
+/// script prints them.
+fn audited_theorems(specs: &[DiscoveredSpec]) -> impl Iterator<Item = (&str, &str)> {
+    specs.iter().flat_map(|spec| {
+        spec.theorems
+            .iter()
+            .chain(&spec.private_theorems)
+            .map(|thm| (spec.module_name.as_str(), thm.as_str()))
+    })
+}
+
+/// Resolves `theorem` among the constants `module` itself declares, so a same-named theorem from
+/// another module cannot answer for it. A `module` file's theorem without `public` gets a private
+/// name that `#print axioms` cannot name from another file, so this prints the same line from
+/// the resolved constant, plus an `AXIOM_SOURCE` line tying audit index `idx` to that name.
+fn push_module_scoped_axioms(out: &mut String, idx: usize, module: &str, theorem: &str) {
     let _ = writeln!(
         out,
         "#eval show Lean.CoreM Unit from do
   let target := `{theorem}
   let env ← Lean.getEnv
-  let name := if env.contains target then target else Lean.Name.mkNum (`_private ++ `{module}) 0 ++ target
-  unless env.contains name do throwError m!\"unknown theorem {{target}}\"
+  let some modIdx := env.getModuleIdx? `{module}
+    | throwError m!\"module {module} is not imported\"
+  let found := env.header.moduleData[modIdx.toNat]!.constNames.filter fun name =>
+    (Lean.privateToUserName? name).getD name == target
+  let #[name] := found
+    | throwError m!\"theorem {{target}} resolves to {{found.size}} declarations in {module}: {{found.toList}}\"
+  IO.println s!\"AXIOM_SOURCE:{idx}:{{(Lean.Json.str (toString name)).compress}}\"
   let axs ← Lean.collectAxioms name
   if axs.isEmpty then
-    IO.println s!\"'{{target}}' does not depend on any axioms\"
+    IO.println s!\"'{{name}}' does not depend on any axioms\"
   else
-    IO.println s!\"'{{target}}' depends on axioms: {{axs.toList}}\""
+    IO.println s!\"'{{name}}' depends on axioms: {{axs.toList}}\""
     );
 }
 
 pub(crate) fn verify_axiom_output(
-    expected_theorems: &[String],
+    specs: &[DiscoveredSpec],
     output: &str,
-) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let expected_set: BTreeSet<&str> = expected_theorems.iter().map(String::as_str).collect();
+) -> Result<AxiomAudit, String> {
+    let sources = scan_audit_markers(specs, output)?;
+    let by_printed = axioms_by_printed_name(output)?;
+    let audited: Vec<(&str, &str)> = audited_theorems(specs).collect();
+    let mut owners: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    let mut audit = AxiomAudit::new();
+    let mut missing = Vec::new();
+    for (idx, &(module, theorem)) in audited.iter().enumerate() {
+        let Some(printed) = sources.get(&idx) else {
+            missing.push(format!("{theorem} ({module})"));
+            continue;
+        };
+        if let Some(&(other_module, other)) = owners.get(printed.as_str())
+            && (other_module, other) != (module, theorem)
+        {
+            return Err(format!(
+                "ambiguous axiom audit: theorem '{other}' in {other_module} and theorem \
+                 '{theorem}' in {module} both resolve to '{printed}'"
+            ));
+        }
+        owners.insert(printed.as_str(), (module, theorem));
+        let Some(axioms) = by_printed.get(printed) else {
+            missing.push(format!("{theorem} ({module})"));
+            continue;
+        };
+        audit.insert(
+            AuditedTheorem {
+                module: module.to_owned(),
+                printed: printed.clone(),
+            },
+            axioms.iter().cloned().collect(),
+        );
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing #print axioms output for theorem(s): {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(audit)
+}
+
+/// Rejects forbidden markers and unlisted elaborated theorems, and returns the name Lean printed
+/// for each audit index from its `AXIOM_SOURCE` line.
+fn scan_audit_markers(
+    specs: &[DiscoveredSpec],
+    output: &str,
+) -> Result<BTreeMap<usize, String>, String> {
+    let audited_count = audited_theorems(specs).count();
+    let mut sources = BTreeMap::new();
     for line in output.lines() {
         let trimmed_line = line.trim();
         for (prefix, label) in [
@@ -1357,52 +1489,79 @@ pub(crate) fn verify_axiom_output(
         if trimmed_line.starts_with("VACUOUS_THM:") || trimmed_line.starts_with("INVALID_WIRE:") {
             return Err(trimmed_line.into());
         }
-        if let Some(thm_name) = trimmed_line.strip_prefix("ELAB_THM:") {
-            // The script prints each name as a JSON string so an escaped name with a newline stays on one line.
-            let trimmed = thm_name.trim();
-            let decoded =
-                serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_owned());
+        if let Some(marker) = trimmed_line.strip_prefix("ELAB_THM:") {
+            let (spec_idx, decoded) = indexed_audit_name(marker, specs.len())
+                .ok_or_else(|| format!("malformed audit line: {trimmed_line}"))?;
+            let spec = &specs[spec_idx];
             let canonical = canonical_lean_name(&decoded).unwrap_or_else(|| decoded.clone());
-            if !expected_set.contains(canonical.as_str()) {
+            if !spec.theorems.contains(&canonical) {
                 return Err(format!(
-                    "elaborated public theorem '{decoded}' is missing from audited Check coverage"
+                    "elaborated public theorem '{decoded}' in {} is missing from audited Check coverage",
+                    spec.module_name
+                ));
+            }
+        }
+        if let Some(marker) = trimmed_line.strip_prefix("ELAB_PRIVATE_THM:") {
+            let (spec_idx, decoded) = indexed_audit_name(marker, specs.len())
+                .ok_or_else(|| format!("malformed audit line: {trimmed_line}"))?;
+            let spec = &specs[spec_idx];
+            let canonical = canonical_lean_name(&decoded).unwrap_or_else(|| decoded.clone());
+            // A `module` file lists theorems without `public` with the public ones, but Lean
+            // still gives them private names.
+            if !spec.private_theorems.contains(&canonical) && !spec.theorems.contains(&canonical) {
+                return Err(format!(
+                    "elaborated private theorem '{decoded}' in {} is missing from the axiom audit",
+                    spec.module_name
+                ));
+            }
+        }
+        if let Some(marker) = trimmed_line.strip_prefix("AXIOM_SOURCE:") {
+            let (idx, printed) = indexed_audit_name(marker, audited_count)
+                .ok_or_else(|| format!("malformed audit line: {trimmed_line}"))?;
+            if sources
+                .insert(idx, printed.clone())
+                .is_some_and(|earlier| earlier != printed)
+            {
+                return Err(format!(
+                    "audited theorem #{idx} resolved to more than one name"
                 ));
             }
         }
     }
+    Ok(sources)
+}
 
-    let parsed = parse_axiom_lines(output);
+/// Parses `<index>:<JSON string>`. The script prints each name as a JSON string so an escaped
+/// name with a newline stays on one line.
+fn indexed_audit_name(marker: &str, len: usize) -> Option<(usize, String)> {
+    let (idx, name) = marker.trim().split_once(':')?;
+    let idx = idx.parse::<usize>().ok().filter(|&idx| idx < len)?;
+    let name = serde_json::from_str::<String>(name).ok()?;
+    Some((idx, name))
+}
+
+/// The axioms each printed theorem name depends on. Any disallowed axiom fails the audit, whether
+/// or not its line belongs to an audited theorem.
+fn axioms_by_printed_name(output: &str) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let allowed: BTreeSet<&str> = ALLOWED_AXIOMS.into_iter().collect();
-    let mut by_theorem = BTreeMap::new();
-
-    for entry in parsed {
-        for ax in &entry.axioms {
-            if !allowed.contains(ax.as_str()) {
-                return Err(format!(
-                    "theorem '{}' uses disallowed axiom '{ax}'",
-                    entry.theorem
-                ));
-            }
+    let mut by_printed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in parse_axiom_lines(output) {
+        if let Some(ax) = entry
+            .axioms
+            .iter()
+            .find(|ax| !allowed.contains(ax.as_str()))
+        {
+            return Err(format!(
+                "theorem '{}' uses disallowed axiom '{ax}'",
+                entry.theorem
+            ));
         }
-        let canonical =
-            canonical_lean_name(&entry.theorem).unwrap_or_else(|| entry.theorem.clone());
-        by_theorem.insert(canonical, entry.axioms);
+        by_printed
+            .entry(entry.theorem)
+            .or_default()
+            .extend(entry.axioms);
     }
-
-    let mut missing = Vec::new();
-    for thm in expected_theorems {
-        if !by_theorem.contains_key(thm) {
-            missing.push(thm.clone());
-        }
-    }
-    if !missing.is_empty() {
-        return Err(format!(
-            "missing #print axioms output for theorem(s): {}",
-            missing.join(", ")
-        ));
-    }
-
-    Ok(by_theorem)
+    Ok(by_printed)
 }
 
 fn parse_axiom_lines(output: &str) -> Vec<ParsedTheoremAxioms> {
@@ -1502,7 +1661,7 @@ pub(crate) fn bdd_theorem_rules(
 ) -> Result<BTreeSet<usize>, String> {
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
-    let (theorems, _) = scan_declarations(&decl_code);
+    let theorems = scan_declarations(&decl_code).theorems;
     Ok(matched_rules(&annotations, module, rules, &theorems))
 }
 
@@ -1576,7 +1735,7 @@ pub(crate) fn check_bdd_theorems(
 ) -> Result<(), String> {
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
-    let (theorems, _) = scan_declarations(&decl_code);
+    let theorems = scan_declarations(&decl_code).theorems;
     require_bdd_rule_coverage(
         rules,
         &matched_rules(&annotations, module, rules, &theorems),
@@ -1716,34 +1875,169 @@ mod tests {
         assert_eq!(qualify_name(&scopes, "sound"), "Specs.Basic.sound");
     }
 
+    fn module_spec(module: &str, theorems: &[&str]) -> DiscoveredSpec {
+        DiscoveredSpec {
+            module_name: module.into(),
+            rel_path: format!("{}.lean", module.replace('.', "/")),
+            theorems: theorems.iter().map(|&thm| thm.to_owned()).collect(),
+            private_theorems: Vec::new(),
+            example_count: 0,
+        }
+    }
+
+    fn demo_specs(theorems: &[&str]) -> Vec<DiscoveredSpec> {
+        vec![module_spec("Specs.Demo", theorems)]
+    }
+
+    /// The `AXIOM_SOURCE` line the audit script prints for audit index `idx`.
+    fn source_line(idx: usize, printed: &str) -> String {
+        let json = serde_json::to_string(printed).expect("encode printed name");
+        format!("AXIOM_SOURCE:{idx}:{json}\n")
+    }
+
+    fn audit_key(module: &str, printed: &str) -> AuditedTheorem {
+        AuditedTheorem {
+            module: module.into(),
+            printed: printed.into(),
+        }
+    }
+
     #[test]
     fn a_theorem_named_after_sorry_ax_is_judged_by_its_axioms() {
-        let name = "Specs.Demo.«foo sorryAx bar»".to_owned();
-        let clean = format!("'{name}' does not depend on any axioms\n");
-        verify_axiom_output(std::slice::from_ref(&name), &clean).expect("no axioms used");
-        let dirty = format!("'{name}' depends on axioms: [sorryAx]\n");
-        let err = verify_axiom_output(&[name], &dirty).expect_err("sorryAx used");
+        let name = "Specs.Demo.«foo sorryAx bar»";
+        let specs = demo_specs(&[name]);
+        let clean = format!(
+            "{}'{name}' does not depend on any axioms\n",
+            source_line(0, name)
+        );
+        verify_axiom_output(&specs, &clean).expect("no axioms used");
+        let dirty = format!(
+            "{}'{name}' depends on axioms: [sorryAx]\n",
+            source_line(0, name)
+        );
+        let err = verify_axiom_output(&specs, &dirty).expect_err("sorryAx used");
         assert!(err.contains("disallowed axiom 'sorryAx'"), "{err}");
     }
 
     #[test]
-    fn module_file_theorems_are_audited_through_their_private_name() {
-        let spec = DiscoveredSpec {
-            module_name: "Specs.Basic".into(),
-            rel_path: "Specs/Basic.lean".into(),
-            theorems: vec!["Specs.Basic.sound".into()],
-            example_count: 0,
-            module_file: true,
-        };
+    fn theorems_resolve_among_their_own_module_constants() {
+        let spec = module_spec("Specs.Basic", &["Specs.Basic.sound"]);
         let script = build_combined_axiom_check_script(&[spec], &BTreeMap::new());
-        assert!(
-            !script.contains("#print axioms Specs.Basic.sound"),
-            "{script}"
+        assert!(!script.contains("#print axioms"), "{script}");
+        assert!(!script.contains("_private"), "{script}");
+        assert!(script.contains("getModuleIdx? `Specs.Basic"), "{script}");
+        assert!(script.contains("AXIOM_SOURCE:0:"), "{script}");
+    }
+
+    #[test]
+    fn two_theorems_resolving_to_one_printed_name_fail_the_audit() {
+        let specs = [
+            module_spec("Specs.Basic", &["Shared.sound"]),
+            module_spec("Specs.Other", &["Shared.sound"]),
+        ];
+        let output = format!(
+            "{}{}'Shared.sound' does not depend on any axioms\n",
+            source_line(0, "Shared.sound"),
+            source_line(1, "Shared.sound"),
         );
-        assert!(
-            script.contains("Lean.Name.mkNum (`_private ++ `Specs.Basic) 0 ++ target"),
-            "{script}"
+        let err = verify_axiom_output(&specs, &output).expect_err("ambiguous audit must fail");
+        assert!(err.contains("ambiguous axiom audit"), "{err}");
+        assert!(err.contains("Specs.Basic"), "{err}");
+        assert!(err.contains("Specs.Other"), "{err}");
+    }
+
+    #[test]
+    fn audit_index_lines_must_name_an_audited_theorem_once() {
+        let specs = demo_specs(&["Specs.Demo.a"]);
+        let clean = "'Specs.Demo.a' does not depend on any axioms\n'Specs.Demo.b' does not depend on any axioms\n";
+        for (markers, expected) in [
+            (source_line(1, "Specs.Demo.a"), "malformed audit line"),
+            (
+                String::from("AXIOM_SOURCE:0:Specs.Demo.a\n"),
+                "malformed audit line",
+            ),
+            (
+                format!(
+                    "{}{}",
+                    source_line(0, "Specs.Demo.a"),
+                    source_line(0, "Specs.Demo.b")
+                ),
+                "resolved to more than one name",
+            ),
+            (
+                String::from("ELAB_THM:1:\"Specs.Demo.a\"\n"),
+                "malformed audit line",
+            ),
+        ] {
+            let output = format!("{markers}{clean}");
+            let err = verify_axiom_output(&specs, &output).expect_err("bad marker must fail");
+            assert!(err.contains(expected), "{markers}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_elaborated_theorem_is_covered_only_by_its_own_module() {
+        let specs = [
+            module_spec("Specs.Basic", &["Shared.sound"]),
+            module_spec("Specs.Other", &[]),
+        ];
+        let output = format!(
+            "ELAB_THM:1:\"Shared.sound\"\n{}'_private.Specs.Basic.0.Shared.sound' does not depend on any axioms\n",
+            source_line(0, "_private.Specs.Basic.0.Shared.sound"),
         );
+        let err = verify_axiom_output(&specs, &output).expect_err("unlisted in Specs.Other");
+        assert!(
+            err.contains("'Shared.sound' in Specs.Other is missing"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn module_axioms_unions_only_that_modules_theorems() {
+        let audit = AxiomAudit::from([
+            (
+                audit_key("Specs.Basic", "Shared.sound"),
+                vec!["propext".into()],
+            ),
+            (
+                audit_key("Specs.Basic", "Shared.other"),
+                vec!["Quot.sound".into(), "propext".into()],
+            ),
+            (audit_key("Specs.Other", "Shared.sound"), Vec::new()),
+        ]);
+        assert_eq!(
+            module_axioms(&audit, "Specs.Basic"),
+            BTreeSet::from(["Quot.sound".to_owned(), "propext".to_owned()])
+        );
+        assert!(module_axioms(&audit, "Specs.Other").is_empty());
+    }
+
+    #[test]
+    fn module_axioms_keeps_modules_sharing_a_name_prefix_apart() {
+        let audit = AxiomAudit::from([
+            (audit_key("Specs", "Root.thm"), vec!["Root.ax".into()]),
+            (audit_key("Specs.A", ""), vec!["A.empty".into()]),
+            (audit_key("Specs.A", "A.thm"), vec!["propext".into()]),
+            (
+                audit_key("Specs.A.B", "AB.nested"),
+                vec!["Nested.ax".into()],
+            ),
+            (audit_key("Specs.AB", "A.thm"), vec!["Quot.sound".into()]),
+            (
+                audit_key("Specs.AB", "AB.thm"),
+                vec!["Classical.choice".into()],
+            ),
+        ]);
+        assert_eq!(
+            module_axioms(&audit, "Specs.A"),
+            BTreeSet::from(["A.empty".to_owned(), "propext".to_owned()])
+        );
+        assert_eq!(
+            module_axioms(&audit, "Specs.AB"),
+            BTreeSet::from(["Classical.choice".to_owned(), "Quot.sound".to_owned()])
+        );
+        assert!(module_axioms(&audit, "Specs.").is_empty());
+        assert!(module_axioms(&audit, "Specs.AC").is_empty());
     }
 
     fn temp_formal_dir(tag: &str) -> PathBuf {
@@ -1898,12 +2192,7 @@ end Specs.RoundFive
         use std::process::Stdio;
 
         let lean = local_lean;
-        if !lean()
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
-            eprintln!("skipping runtime attribute audit because Lean is unavailable");
+        if !lean_available() {
             return;
         }
         let project = tempfile::tempdir().expect("create formal fixture");
@@ -1926,17 +2215,11 @@ end Specs.RoundFive
                 .expect("compile attribute fixture");
             assert!(compiled.status.success(), "{compiled:?}");
         }
-        let theorem = "Specs.RoundFive.simplifiedFixture".to_owned();
-        let script = build_combined_axiom_check_script(
-            &[DiscoveredSpec {
-                module_name: "Specs.RoundFive".into(),
-                rel_path: "Specs/RoundFive.lean".into(),
-                theorems: vec![theorem.clone()],
-                example_count: 0,
-                module_file: false,
-            }],
-            &BTreeMap::new(),
-        );
+        let specs = [module_spec(
+            "Specs.RoundFive",
+            &["Specs.RoundFive.simplifiedFixture"],
+        )];
+        let script = build_combined_axiom_check_script(&specs, &BTreeMap::new());
         let mut audit = lean()
             .arg("--stdin")
             .env("LEAN_PATH", project.path())
@@ -1981,7 +2264,254 @@ end Specs.RoundFive
             !stdout.contains("FORBIDDEN_UNSAFE:Specs.RoundFive.Phase.ctorIdx"),
             "{stdout}"
         );
-        assert!(verify_axiom_output(&[theorem], &stdout).is_err());
+        assert!(verify_axiom_output(&specs, &stdout).is_err());
+    }
+
+    /// Whether a missing Lean toolchain fails a test instead of skipping it, so CI cannot report
+    /// a Lean regression as passed because the runner had no `lean`.
+    fn missing_lean_is_fatal(ci: Option<&OsStr>) -> bool {
+        ci.is_some_and(|value| !value.is_empty() && value != "false" && value != "0")
+    }
+
+    fn lean_available() -> bool {
+        let available = local_lean()
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !available {
+            assert!(
+                !missing_lean_is_fatal(std::env::var_os("CI").as_deref()),
+                "Lean is unavailable, and CI requires the Lean toolchain"
+            );
+            eprintln!("skipping Lean fixture test because Lean is unavailable");
+        }
+        available
+    }
+
+    #[test]
+    fn a_missing_lean_toolchain_fails_only_under_ci() {
+        assert!(!missing_lean_is_fatal(None));
+        assert!(!missing_lean_is_fatal(Some(OsStr::new(""))));
+        assert!(!missing_lean_is_fatal(Some(OsStr::new("false"))));
+        assert!(missing_lean_is_fatal(Some(OsStr::new("true"))));
+    }
+
+    /// Compiles `modules` (module name, source) in order and returns what each compile printed.
+    fn compile_lean_fixture(root: &Path, modules: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut printed = BTreeMap::new();
+        for (module, contents) in modules {
+            let source = root.join(format!("{}.lean", module.replace('.', "/")));
+            if let Some(parent) = source.parent() {
+                fs::create_dir_all(parent).expect("create module directory");
+            }
+            fs::write(&source, contents).expect("write Lean fixture");
+            let compiled = local_lean()
+                .arg("-R")
+                .arg(root)
+                .arg("-o")
+                .arg(source.with_extension("olean"))
+                .env("LEAN_PATH", root)
+                .arg(&source)
+                .output()
+                .expect("compile Lean fixture");
+            assert!(compiled.status.success(), "{compiled:?}");
+            printed.insert(
+                (*module).to_owned(),
+                String::from_utf8_lossy(&compiled.stdout).into_owned(),
+            );
+        }
+        printed
+    }
+
+    fn run_combined_audit(root: &Path, specs: &[DiscoveredSpec]) -> String {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let script = build_combined_axiom_check_script(specs, &BTreeMap::new());
+        let mut audit = local_lean()
+            .arg("--stdin")
+            .env("LEAN_PATH", root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run combined audit");
+        audit
+            .stdin
+            .take()
+            .expect("audit stdin")
+            .write_all(script.as_bytes())
+            .expect("write audit script");
+        let output = audit.wait_with_output().expect("audit finishes");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    const PUBLIC_SHARED_SOUND: &str =
+        "module\n\npublic theorem Shared.sound (n : Nat) : n + 0 = n := rfl\n";
+
+    #[test]
+    fn a_private_theorem_keeps_its_axioms_when_a_public_one_shares_its_name() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let basic = "module\n\ntheorem Shared.sound (a b : Prop) (h : a ↔ b) : a = b := propext h\n\
+                     #print axioms Shared.sound\n";
+        let printed = compile_lean_fixture(
+            project.path(),
+            &[("Specs.Basic", basic), ("Specs.Other", PUBLIC_SHARED_SOUND)],
+        );
+        let specs = [
+            module_spec("Specs.Basic", &["Shared.sound"]),
+            module_spec("Specs.Other", &["Shared.sound"]),
+        ];
+        let stdout = run_combined_audit(project.path(), &specs);
+        let lean_line = printed["Specs.Basic"].trim();
+        let private_name = lean_line
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix("' depends on axioms: [propext]"))
+            .unwrap_or_else(|| panic!("unexpected Lean output: {lean_line}"));
+        assert_ne!(private_name, "Shared.sound");
+        assert!(stdout.lines().any(|line| line == lean_line), "{stdout}");
+        let audit = verify_axiom_output(&specs, &stdout).expect("propext is allowed");
+        assert_eq!(
+            audit[&audit_key("Specs.Basic", private_name)],
+            ["propext"],
+            "{stdout}"
+        );
+        assert_eq!(
+            audit[&audit_key("Specs.Other", "Shared.sound")],
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            module_axioms(&audit, "Specs.Basic"),
+            BTreeSet::from(["propext".to_owned()])
+        );
+        assert!(module_axioms(&audit, "Specs.Other").is_empty());
+    }
+
+    #[test]
+    fn a_private_sorry_cannot_hide_behind_a_public_theorem_with_its_name() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let basic = "module\n\ntheorem Shared.sound (n : Nat) : n + 0 = n + 1 := sorry\n";
+        compile_lean_fixture(
+            project.path(),
+            &[("Specs.Basic", basic), ("Specs.Other", PUBLIC_SHARED_SOUND)],
+        );
+        let specs = [
+            module_spec("Specs.Basic", &["Shared.sound"]),
+            module_spec("Specs.Other", &["Shared.sound"]),
+        ];
+        let stdout = run_combined_audit(project.path(), &specs);
+        let err = verify_axiom_output(&specs, &stdout).expect_err("sorryAx must fail");
+        assert!(err.contains("disallowed axiom 'sorryAx'"), "{err}");
+    }
+
+    fn private_spec(module: &str, private: &[&str]) -> DiscoveredSpec {
+        DiscoveredSpec {
+            private_theorems: private.iter().map(|&thm| thm.to_owned()).collect(),
+            ..module_spec(module, &[])
+        }
+    }
+
+    #[test]
+    fn discovery_audits_explicit_private_theorems_without_check_coverage() {
+        let root = temp_formal_dir("private-discovery");
+        fs::write(
+            root.join("Specs/Basic.lean"),
+            "namespace Specs.Basic\nprivate theorem helper : True := trivial\n\
+             theorem sound : True := helper\nend Specs.Basic\n",
+        )
+        .expect("write spec");
+        fs::write(
+            root.join("Specs/BasicCheck.lean"),
+            "import Specs.Basic\n#print axioms Specs.Basic.sound\n",
+        )
+        .expect("write check");
+        let specs = discover_specs(&root, &root.join("Specs"), None).expect("discover");
+        assert_eq!(specs[0].theorems, ["Specs.Basic.sound"]);
+        assert_eq!(specs[0].private_theorems, ["Specs.Basic.helper"]);
+        let script = build_combined_axiom_check_script(&specs, &BTreeMap::new());
+        assert!(
+            script.contains("let target := `Specs.Basic.helper"),
+            "{script}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_explicit_private_theorem_reports_its_axioms_beside_a_public_namesake() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let basic = "private theorem Shared.sound (a b : Prop) (h : a ↔ b) : a = b := propext h\n";
+        let other = "theorem Shared.sound (n : Nat) : n + 0 = n := rfl\n";
+        compile_lean_fixture(
+            project.path(),
+            &[("Specs.Basic", basic), ("Specs.Other", other)],
+        );
+        let specs = [
+            private_spec("Specs.Basic", &["Shared.sound"]),
+            module_spec("Specs.Other", &["Shared.sound"]),
+        ];
+        let stdout = run_combined_audit(project.path(), &specs);
+        let audit = verify_axiom_output(&specs, &stdout).expect("propext is allowed");
+        assert_eq!(
+            module_axioms(&audit, "Specs.Basic"),
+            BTreeSet::from(["propext".to_owned()]),
+            "{stdout}"
+        );
+        assert!(module_axioms(&audit, "Specs.Other").is_empty(), "{stdout}");
+    }
+
+    #[test]
+    fn an_explicit_private_sorry_fails_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let basic = "private theorem Shared.sound (n : Nat) : n + 0 = n + 1 := sorry\n";
+        let other = "theorem Shared.sound (n : Nat) : n + 0 = n := rfl\n";
+        compile_lean_fixture(
+            project.path(),
+            &[("Specs.Basic", basic), ("Specs.Other", other)],
+        );
+        let specs = [
+            private_spec("Specs.Basic", &["Shared.sound"]),
+            module_spec("Specs.Other", &["Shared.sound"]),
+        ];
+        let stdout = run_combined_audit(project.path(), &specs);
+        let err = verify_axiom_output(&specs, &stdout).expect_err("sorryAx must fail");
+        assert!(err.contains("disallowed axiom 'sorryAx'"), "{err}");
+    }
+
+    #[test]
+    fn a_theorem_another_module_declares_does_not_answer_for_its_module() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let basic = "module\n\ntheorem Shared.other : True := trivial\n";
+        compile_lean_fixture(
+            project.path(),
+            &[("Specs.Basic", basic), ("Specs.Other", PUBLIC_SHARED_SOUND)],
+        );
+        let specs = [DiscoveredSpec {
+            private_theorems: vec!["Shared.other".into()],
+            ..module_spec("Specs.Basic", &["Shared.sound"])
+        }];
+        let stdout = run_combined_audit(project.path(), &specs);
+        assert!(stdout.contains("resolves to 0 declarations"), "{stdout}");
+        let err = verify_axiom_output(&specs, &stdout).expect_err("unresolved theorem must fail");
+        assert!(err.contains("Shared.sound (Specs.Basic)"), "{err}");
     }
 
     #[test]
@@ -2068,41 +2598,53 @@ end Specs.Demo
 
     #[test]
     fn axiom_parser_handles_primed_names_multiline_and_elaborated_cross_check() {
-        let output = "\
-ELAB_THM:Specs.Demo.init'
-ELAB_THM:Specs.Demo.step_ok
-info: Specs/Check.lean:3:0: 'Specs.Demo.init'' does not depend on any axioms
+        let output = format!(
+            "\
+ELAB_THM:0:\"Specs.Demo.init'\"
+ELAB_THM:0:\"Specs.Demo.step_ok\"
+{}{}info: Specs/Check.lean:3:0: 'Specs.Demo.init'' does not depend on any axioms
 info: Specs/Check.lean:4:0: 'Specs.Demo.step_ok' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-";
-        let expected = vec![
-            String::from("Specs.Demo.init'"),
-            String::from("Specs.Demo.step_ok"),
-        ];
-        let parsed = verify_axiom_output(&expected, output).expect("standard axioms pass");
-        assert_eq!(parsed["Specs.Demo.init'"], Vec::<String>::new());
+",
+            source_line(0, "Specs.Demo.init'"),
+            source_line(1, "Specs.Demo.step_ok"),
+        );
+        let specs = demo_specs(&["Specs.Demo.init'", "Specs.Demo.step_ok"]);
+        let parsed = verify_axiom_output(&specs, &output).expect("standard axioms pass");
+        assert_eq!(
+            parsed[&audit_key("Specs.Demo", "Specs.Demo.init'")],
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parsed[&audit_key("Specs.Demo", "Specs.Demo.step_ok")],
+            ["Classical.choice", "Quot.sound", "propext"]
+        );
 
-        let unprinted = format!("ELAB_THM:Specs.Demo.hidden_bug\n{output}");
-        let err = verify_axiom_output(&expected, &unprinted)
+        let unprinted = format!("ELAB_THM:0:\"Specs.Demo.hidden_bug\"\n{output}");
+        let err = verify_axiom_output(&specs, &unprinted)
             .expect_err("unaudited elaborated theorem must fail");
         assert!(err.contains("hidden_bug"));
     }
 
     #[test]
     fn axiom_parser_rejects_sorry_ax_and_missing_theorems() {
+        let specs = demo_specs(&["Specs.Demo.a"]);
         let bad = "'Specs.Demo.a' depends on axioms: [propext, sorryAx]\n";
-        let err = verify_axiom_output(&[String::from("Specs.Demo.a")], bad)
-            .expect_err("sorryAx must fail");
+        let err = verify_axiom_output(&specs, bad).expect_err("sorryAx must fail");
         assert!(err.contains("sorryAx"));
 
-        let missing = "'Specs.Demo.a' does not depend on any axioms\n";
-        let err = verify_axiom_output(
-            &[String::from("Specs.Demo.a"), String::from("Specs.Demo.b")],
-            missing,
-        )
-        .expect_err("missing theorem must fail");
-        assert!(err.contains("Specs.Demo.b"));
+        let missing = format!(
+            "{}'Specs.Demo.a' does not depend on any axioms\n",
+            source_line(0, "Specs.Demo.a")
+        );
+        let err = verify_axiom_output(&demo_specs(&["Specs.Demo.a", "Specs.Demo.b"]), &missing)
+            .expect_err("missing theorem must fail");
+        assert!(err.contains("Specs.Demo.b (Specs.Demo)"), "{err}");
+
+        let unprinted = source_line(0, "Specs.Demo.a");
+        let err = verify_axiom_output(&specs, &unprinted).expect_err("no axiom line must fail");
+        assert!(err.contains("Specs.Demo.a (Specs.Demo)"), "{err}");
 
         for tag in [
             "FORBIDDEN_ATTR:Specs.Demo.evaluate",
@@ -2110,9 +2652,12 @@ info: Specs/Check.lean:4:0: 'Specs.Demo.step_ok' depends on axioms: [propext,
             "FORBIDDEN_OPAQUE:Specs.Demo.hidden",
             "FORBIDDEN_UNSAFE:Specs.Demo.escape",
         ] {
-            let out = format!("{tag}\n'Specs.Demo.a' does not depend on any axioms\n");
-            let err = verify_axiom_output(&[String::from("Specs.Demo.a")], &out)
-                .expect_err("elaborated forbidden item must fail");
+            let out = format!(
+                "{tag}\n{}'Specs.Demo.a' does not depend on any axioms\n",
+                source_line(0, "Specs.Demo.a")
+            );
+            let err =
+                verify_axiom_output(&specs, &out).expect_err("elaborated forbidden item must fail");
             assert!(err.contains("Specs.Demo."));
         }
     }
@@ -2143,20 +2688,36 @@ info: Specs/Check.lean:4:0: 'Specs.Demo.step_ok' depends on axioms: [propext,
     #[test]
     fn axiom_parser_handles_unicode_guillemets_and_inner_apostrophes() {
         let thm_uni = "Specs.Demo.«证明»";
-        let out_uni = format!("'{thm_uni}' does not depend on any axioms\n");
-        let parsed = verify_axiom_output(&[thm_uni.to_owned()], &out_uni)
+        let out_uni = format!(
+            "{}'{thm_uni}' does not depend on any axioms\n",
+            source_line(0, thm_uni)
+        );
+        let parsed = verify_axiom_output(&demo_specs(&[thm_uni]), &out_uni)
             .expect("Unicode guillemet theorem should pass");
-        assert_eq!(parsed[thm_uni], Vec::<String>::new());
+        assert_eq!(
+            parsed[&audit_key("Specs.Demo", thm_uni)],
+            Vec::<String>::new()
+        );
 
         let tricky = "Specs.Demo.«x' does not depend on any axioms»";
-        let out_tricky = format!("'{tricky}' depends on axioms: [propext, sorryAx]\n");
-        let err = verify_axiom_output(&[tricky.to_owned()], &out_tricky)
+        let specs = demo_specs(&[tricky]);
+        let out_tricky = format!(
+            "{}'{tricky}' depends on axioms: [propext, sorryAx]\n",
+            source_line(0, tricky)
+        );
+        let err = verify_axiom_output(&specs, &out_tricky)
             .expect_err("inner apostrophe inside guillemets must not hide sorryAx");
         assert!(err.contains("sorryAx"), "{err}");
 
-        let clean_tricky = format!("'{tricky}' does not depend on any axioms\n");
-        let parsed_clean = verify_axiom_output(&[tricky.to_owned()], &clean_tricky)
+        let clean_tricky = format!(
+            "{}'{tricky}' does not depend on any axioms\n",
+            source_line(0, tricky)
+        );
+        let parsed_clean = verify_axiom_output(&specs, &clean_tricky)
             .expect("inner apostrophe clean theorem should pass");
-        assert_eq!(parsed_clean[tricky], Vec::<String>::new());
+        assert_eq!(
+            parsed_clean[&audit_key("Specs.Demo", tricky)],
+            Vec::<String>::new()
+        );
     }
 }

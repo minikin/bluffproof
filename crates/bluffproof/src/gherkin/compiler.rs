@@ -329,11 +329,16 @@ fn apply_planned_compile(planned: &PlannedCompile) -> Result<(), String> {
 }
 
 /// Largest file a transaction writes: new contents, plus the staged copy or recovery backup of
-/// each file it replaces.
+/// each file it replaces, plus the retired harness a renumbered harness is staged from.
 fn planned_write_size<'a>(
     planned: &'a PlannedCompile,
     extra: impl Iterator<Item = (&'a Path, &'a str)>,
 ) -> u64 {
+    let migrated_sources = planned
+        .metadata_from
+        .iter()
+        .filter(|(dest, _)| !exists_or_symlink(dest))
+        .map(|(_, source)| fs::metadata(source).map_or(0, |meta| meta.len()));
     let installation = planned
         .installation
         .iter()
@@ -350,6 +355,7 @@ fn planned_write_size<'a>(
             let existing = fs::metadata(path).map_or(0, |meta| meta.len());
             existing.max(content.len() as u64)
         })
+        .chain(migrated_sources)
         .max()
         .unwrap_or(0)
 }
@@ -496,7 +502,7 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
     check_orphan_marker_files(root, &all_modules)?;
 
     if opts.check {
-        check_entrypoint_imports(root, &all_modules)?;
+        check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)?;
         for feature in &features {
             let source = check_generated(root, feature, None, opts.language)?;
             let matched = bdd_theorem_rules(&source, &feature.module, &feature.rules)?;
@@ -769,80 +775,315 @@ fn write_temp_file_raw(temp: &Path, bytes: &[u8]) -> Result<(), std::io::Error> 
 /// and extended attributes, but not every platform carries the ACL over, and a silent loss of
 /// access rules is worse than an error.
 fn refuse_acl(path: &Path) -> Result<(), String> {
-    if has_acl(path) {
-        return Err(format!(
+    match has_acl(path) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
             "{} has an access control list, which regenerating it could drop. Remove the ACL, run the command again, then restore it.",
             path.display()
+        )),
+        Err(err) => Err(format!(
+            "cannot tell whether {} has an access control list ({err}), so it is left unchanged. Make it readable, then run the command again.",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ls_output(program: &str, flags: &str, path: &Path) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new(program)
+        .arg(flags)
+        .arg(path)
+        .output()
+        .map_err(|err| format!("running {program}: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{program} {flags} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn has_acl(path: &Path) -> Result<bool, String> {
+    // `ls -lde` prints one line for the file and one more per ACL entry.
+    let out = ls_output("/bin/ls", "-lde", path)?;
+    Ok(out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count() > 1)
+}
+
+// uutils `ls`, the default on Ubuntu 26.04, marks any extended attribute with `+`, so Linux
+// reads the attribute names the kernel stores ACLs under instead.
+#[cfg(target_os = "linux")]
+fn has_acl(path: &Path) -> Result<bool, String> {
+    const ACL_NAMES: [&[u8]; 4] = [
+        b"system.posix_acl_access",
+        b"system.posix_acl_default",
+        b"system.nfs4_acl",
+        b"system.richacl",
+    ];
+    let file = fs::File::open(path).map_err(|err| err.to_string())?;
+    match xattr_names(&file) {
+        Ok(names) => Ok(names
+            .split(|&byte| byte == 0)
+            .any(|name| ACL_NAMES.contains(&name))),
+        Err(rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn has_acl(path: &Path) -> Result<bool, String> {
+    // `ls -ld` marks a file with an ACL by a `+` after the mode bits.
+    let out = ls_output("ls", "-ld", path)?;
+    match out.get(10) {
+        Some(&mark) => Ok(mark == b'+'),
+        None => Err("ls -ld printed no mode string".to_owned()),
+    }
+}
+
+#[cfg(not(unix))]
+fn has_acl(_path: &Path) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Creates a fresh `.bluffproof-tx-*` file beside `target`. `create_new` fails on any existing
+/// entry, a symlink included, so a name another process took in the meantime is skipped rather
+/// than written through.
+fn create_staged_file(
+    target: &Path,
+    counter: &mut usize,
+) -> Result<(PathBuf, fs::File), std::io::Error> {
+    loop {
+        let candidate = staged_name(target, counter);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Renames `from` to `to` in one call that fails with `AlreadyExists` when `to` exists, so a file
+/// another process put there is never replaced.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+        .map_err(|err| no_replace_rename_error(from, err))
+}
+
+/// `renameat2` answers `EINVAL` on a file system without `RENAME_NOREPLACE` (`ENOSYS` on an old
+/// kernel), `renameatx_np` answers `ENOTSUP`. The named error is `Unsupported`, never
+/// `AlreadyExists`, which the caller retries with the next name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn no_replace_rename_error(from: &Path, err: rustix::io::Errno) -> std::io::Error {
+    use rustix::io::Errno;
+    match err {
+        Errno::INVAL | Errno::NOTSUP | Errno::NOSYS => no_replace_rename_unsupported(from, err),
+        other => other.into(),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_no_replace(from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(no_replace_rename_unsupported(
+        from,
+        "not available on this platform",
+    ))
+}
+
+fn no_replace_rename_unsupported(from: &Path, cause: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "a hard link to {} failed and the file system has no rename that refuses to replace an existing name ({cause}), so the file is left unchanged. Move the project to a file system with hard links, then run the command again.",
+            from.display()
+        ),
+    )
+}
+
+fn staged_name(target: &Path, counter: &mut usize) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = parent.join(format!(".bluffproof-tx-{}-{counter}", std::process::id()));
+    *counter += 1;
+    name
+}
+
+fn stage_new(target: &Path, counter: &mut usize, source: &str) -> Result<PathBuf, std::io::Error> {
+    let (staged, mut file) = create_staged_file(target, counter)?;
+    if let Err(err) = file
+        .write_all(source.as_bytes())
+        .and_then(|()| file.flush())
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    Ok(staged)
+}
+
+/// Stages `source` beside `target` with the mode and extended attributes of `original`, which a
+/// plain new file would drop.
+fn stage_replacement(
+    original: &Path,
+    target: &Path,
+    counter: &mut usize,
+    source: &str,
+    meta: &fs::Metadata,
+) -> Result<PathBuf, std::io::Error> {
+    let (staged, file) = create_staged_file(target, counter)?;
+    if let Err(err) = fill_replacement(original, &staged, file, source, meta, || {}) {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    Ok(staged)
+}
+
+/// Fills the staged file only through `file`, the handle `create_new` returned, and carries the
+/// mode and extended attributes of `original` over descriptors. Nothing reopens the staged path,
+/// so a symlink swapped in there is never followed. ACLs are not copied: every caller refuses a
+/// file with an ACL first (`refuse_acl`).
+#[cfg(unix)]
+fn fill_replacement(
+    original: &Path,
+    staged: &Path,
+    mut file: fs::File,
+    source: &str,
+    meta: &fs::Metadata,
+    created: impl FnOnce(),
+) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    created();
+    // Narrow the umask default to the original mode before the new contents land, keeping
+    // owner write until the attributes are copied.
+    let mut writable = meta.permissions();
+    writable.set_mode(writable.mode() | 0o200);
+    file.set_permissions(writable)?;
+    file.write_all(source.as_bytes())?;
+    file.flush()?;
+    copy_xattrs(original, &file)?;
+    file.set_permissions(meta.permissions())?;
+    ensure_staged_identity(staged, &file)
+}
+
+/// Fails with `ErrorKind::Other`, never `PermissionDenied`, so a swapped staged path stops the
+/// transaction instead of falling back to an in-place write.
+#[cfg(unix)]
+fn ensure_staged_identity(staged: &Path, file: &fs::File) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    let on_disk = match fs::symlink_metadata(staged) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if on_disk.is_some_and(|meta| {
+        meta.file_type().is_file() && meta.dev() == held.dev() && meta.ino() == held.ino()
+    }) {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "staged file {} was replaced while it was being written, so the write stops. Check for another process writing in {}, then run the command again.",
+        staged.display(),
+        staged.parent().unwrap_or_else(|| Path::new(".")).display()
+    )))
+}
+
+#[cfg(not(unix))]
+fn fill_replacement(
+    original: &Path,
+    staged: &Path,
+    file: fs::File,
+    source: &str,
+    meta: &fs::Metadata,
+    created: impl FnOnce(),
+) -> Result<(), std::io::Error> {
+    drop(file);
+    created();
+    fs::copy(original, staged)?;
+    let mut writable = meta.permissions();
+    writable.set_readonly(false);
+    fs::set_permissions(staged, writable)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(staged)?;
+    file.write_all(source.as_bytes())?;
+    file.flush()?;
+    drop(file);
+    fs::set_permissions(staged, meta.permissions())
+}
+
+/// Copies every extended attribute of `original` to `staged`. An attribute that cannot be set is
+/// tolerated only when `staged` already holds the same value (as `security.selinux` often does).
+/// Failures are `ErrorKind::Other`, so a refused attribute never falls back to an in-place write.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error> {
+    use rustix::fs::{XattrFlags, fsetxattr};
+    let refuse = |what: String| std::io::Error::other(format!("{}: {what}", original.display()));
+    let source = fs::File::open(original)?;
+    let names = match xattr_names(&source) {
+        Ok(names) => names,
+        Err(rustix::io::Errno::NOTSUP) => return Ok(()),
+        Err(err) => {
+            return Err(refuse(format!(
+                "cannot list its extended attributes ({err})"
+            )));
+        }
+    };
+    for name in names.split(|&b| b == 0).filter(|name| !name.is_empty()) {
+        let label = String::from_utf8_lossy(name);
+        let value = xattr_value(&source, name)
+            .map_err(|err| refuse(format!("cannot read extended attribute {label} ({err})")))?;
+        if let Err(err) = fsetxattr(staged, name, &value, XattrFlags::empty())
+            && xattr_value(staged, name).ok().as_deref() != Some(value.as_slice())
+        {
+            return Err(refuse(format!(
+                "extended attribute {label} cannot be copied to the regenerated file ({err}). Remove the attribute, run the command again, then restore it."
+            )));
+        }
     }
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn has_acl(path: &Path) -> bool {
-    // `ls -lde` prints one line for the file and one more per ACL entry.
-    std::process::Command::new("/bin/ls")
-        .arg("-lde")
-        .arg(path)
-        .output()
-        .is_ok_and(|out| {
-            out.status.success()
-                && out
-                    .stdout
-                    .split(|&b| b == b'\n')
-                    .filter(|l| !l.is_empty())
-                    .count()
-                    > 1
-        })
+// rustix has no extended attribute calls on the other Unix systems, and `fs::copy` never carried
+// them there either.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn copy_xattrs(_original: &Path, _staged: &fs::File) -> Result<(), std::io::Error> {
+    Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn has_acl(path: &Path) -> bool {
-    // GNU `ls -ld` marks a file with an ACL by a `+` after the mode bits.
-    std::process::Command::new("ls")
-        .arg("-ld")
-        .arg(path)
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.get(10) == Some(&b'+'))
-}
-
-#[cfg(not(unix))]
-fn has_acl(_path: &Path) -> bool {
-    false
-}
-
-// Copying the original first carries its extended attributes and ACLs (on macOS `fs::copy`
-// clones the file) to the replacement, which a fresh file would drop.
-fn stage_replacement(
-    original: &Path,
-    temp: &Path,
-    source: &str,
-    meta: &fs::Metadata,
-) -> Result<(), std::io::Error> {
-    let result = (|| {
-        fs::copy(original, temp)?;
-        let mut writable = meta.permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            writable.set_mode(writable.mode() | 0o200);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn xattr_names(file: &fs::File) -> rustix::io::Result<Vec<u8>> {
+    loop {
+        let mut names = vec![0; rustix::fs::flistxattr_query(file)?];
+        match rustix::fs::flistxattr(file, &mut names[..]) {
+            Ok(len) => {
+                names.truncate(len);
+                return Ok(names);
+            }
+            Err(rustix::io::Errno::RANGE) => {}
+            Err(err) => return Err(err),
         }
-        #[cfg(not(unix))]
-        writable.set_readonly(false);
-        fs::set_permissions(temp, writable)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(temp)?;
-        file.write_all(source.as_bytes())?;
-        file.flush()?;
-        drop(file);
-        fs::set_permissions(temp, meta.permissions())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
     }
-    result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn xattr_value(file: &fs::File, name: &[u8]) -> rustix::io::Result<Vec<u8>> {
+    loop {
+        let mut value = vec![0; rustix::fs::fgetxattr_query(file, name)?];
+        match rustix::fs::fgetxattr(file, name, &mut value[..]) {
+            Ok(len) => {
+                value.truncate(len);
+                return Ok(value);
+            }
+            Err(rustix::io::Errno::RANGE) => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn rollback_single_op(op: RollbackOp) -> Result<(), String> {
@@ -980,14 +1221,13 @@ impl WriteTransaction {
         source: &str,
         template: Option<&Path>,
     ) -> Result<(), String> {
-        let temp_new = self.next_staged_path(path);
-        if let Some(template) = template {
+        let temp_new = if let Some(template) = template {
             refuse_acl(template)?;
             let meta = fs::metadata(template)
                 .map_err(|err| format!("reading {}: {err}", template.display()))?;
-            stage_replacement(template, &temp_new, source, &meta)
+            stage_replacement(template, path, &mut self.stage_counter, source, &meta)
         } else {
-            write_temp_file_raw(&temp_new, source.as_bytes())
+            stage_new(path, &mut self.stage_counter, source)
         }
         .map_err(|err| format!("writing {}: {err}", path.display()))?;
         if let Err(err) = fs::rename(&temp_new, path) {
@@ -1083,22 +1323,26 @@ impl WriteTransaction {
             return Err(format!("{} is not a regular file", path.display()));
         }
         refuse_acl(path)?;
-        let temp_new = self.next_staged_path(path);
-        match stage_replacement(path, &temp_new, source, &meta) {
-            Ok(()) => {}
+        let temp_new = match stage_replacement(path, path, &mut self.stage_counter, source, &meta) {
+            Ok(staged) => staged,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                 return self.write_in_place_fallback(path, source, &meta);
             }
             Err(err) => return Err(format!("writing {}: {err}", path.display())),
-        }
+        };
         let staged_orig = if self.seen.insert(path.to_path_buf()) {
-            let staged_orig = self.next_staged_path(path);
-            let hardlinked = fs::hard_link(path, &staged_orig).is_ok();
-            if !hardlinked && let Err(err) = fs::rename(path, &staged_orig) {
-                let _ = fs::remove_file(&temp_new);
-                return Err(format!("backing up {}: {err}", path.display()));
+            match self.backup_original_with(
+                path,
+                |from, to| fs::hard_link(from, to),
+                rename_no_replace,
+            ) {
+                Ok(staged) => Some(staged),
+                Err(err) => {
+                    let _ = fs::remove_file(&temp_new);
+                    self.seen.remove(path);
+                    return Err(format!("backing up {}: {err}", path.display()));
+                }
             }
-            Some((staged_orig, hardlinked))
         } else {
             None
         };
@@ -1123,15 +1367,31 @@ impl WriteTransaction {
         Ok(())
     }
 
-    fn next_staged_path(&mut self, path: &Path) -> PathBuf {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let pid = std::process::id();
+    /// Links `path` to a fresh `.bluffproof-tx-*` name beside it, and reports whether it was
+    /// linked (`path` stays) or moved. `hard_link` never replaces an entry, so a name another
+    /// process took is skipped. Without hard links, `path` is moved with a rename that refuses an
+    /// existing name, and a taken name is skipped the same way. Where no such rename exists the
+    /// backup fails, never falling back to a rename that could replace another file.
+    fn backup_original_with(
+        &mut self,
+        path: &Path,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+        rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<(PathBuf, bool)> {
         loop {
-            let idx = self.stage_counter;
-            self.stage_counter += 1;
-            let candidate = parent.join(format!(".bluffproof-tx-{pid}-{idx}"));
-            if !exists_or_symlink(&candidate) {
-                return candidate;
+            let candidate = staged_name(path, &mut self.stage_counter);
+            match link(path, &candidate) {
+                Ok(()) => return Ok((candidate, true)),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => break,
+            }
+        }
+        loop {
+            let candidate = staged_name(path, &mut self.stage_counter);
+            match rename(path, &candidate) {
+                Ok(()) => return Ok((candidate, false)),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
             }
         }
     }
@@ -1145,9 +1405,15 @@ impl WriteTransaction {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!("{} is not a regular file", path.display()));
         }
-        // Stage retired files via same-directory rename so rollback preserves hard links and xattrs.
-        let staged = self.next_staged_path(path);
-        fs::rename(path, &staged).map_err(|err| format!("removing {}: {err}", path.display()))?;
+        // Stage retired files under a same-directory name that keeps the inode, so rollback
+        // preserves hard links and xattrs.
+        let (staged, linked) = self
+            .backup_original_with(path, |from, to| fs::hard_link(from, to), rename_no_replace)
+            .map_err(|err| format!("removing {}: {err}", path.display()))?;
+        if linked && let Err(err) = fs::remove_file(path) {
+            let _ = fs::remove_file(&staged);
+            return Err(format!("removing {}: {err}", path.display()));
+        }
         self.ops.push(RollbackOp::StagedRemoval {
             original: path.to_path_buf(),
             staged,
@@ -1481,8 +1747,11 @@ pub(crate) struct CheckedFeatures {
     pub(crate) type_ranges: BTreeMap<String, (usize, usize)>,
 }
 
+/// Checks the compiled features. `specs_root` is the `Specs` directory Lake builds the spec
+/// library from, `formal/Specs` unless a library `srcDir` moves it.
 pub(crate) fn verify_features(
     root: &Path,
+    specs_root: &Path,
     filter: Option<&str>,
     config_path: Option<&Path>,
 ) -> Result<CheckedFeatures, String> {
@@ -1512,7 +1781,7 @@ pub(crate) fn verify_features(
         .collect();
     check_oracle_routes(discovered.iter().map(FeatureSpec::identity))?;
     check_orphan_marker_files(root, &modules)?;
-    check_entrypoint_imports(root, &modules)?;
+    check_entrypoint_imports(root, specs_root, &modules)?;
     if !discovered.is_empty() {
         let wire = root.join("formal/Specs/OracleWire.lean");
         if read_optional(&wire)?.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
@@ -1588,15 +1857,19 @@ fn spec_module_exists(specs_root: &Path, fs_stem: &str) -> bool {
     false
 }
 
-pub(crate) fn classic_spec_stems(root: &Path, active_modules: &BTreeSet<String>) -> Vec<String> {
-    let specs_root = root.join("formal/Specs");
-    let Ok(files) = lean_files_in_dir(&specs_root) else {
+/// Hand-written spec stems under `specs_root`, the `Specs` directory Lake builds, which is not
+/// `formal/Specs` when a package or library sets `srcDir`.
+pub(crate) fn classic_spec_stems(
+    specs_root: &Path,
+    active_modules: &BTreeSet<String>,
+) -> Vec<String> {
+    let Ok(files) = lean_files_in_dir(specs_root) else {
         return Vec::new();
     };
     let all_stems: BTreeSet<String> = files
         .into_iter()
         .filter_map(|path| {
-            path.strip_prefix(&specs_root)
+            path.strip_prefix(specs_root)
                 .ok()?
                 .to_string_lossy()
                 .replace('\\', "/")
@@ -2044,19 +2317,24 @@ fn check_import_sources(
     Ok(())
 }
 
-fn check_entrypoint_imports(root: &Path, modules: &BTreeSet<String>) -> Result<(), String> {
+fn check_entrypoint_imports(
+    root: &Path,
+    specs_root: &Path,
+    modules: &BTreeSet<String>,
+) -> Result<(), String> {
     let formal_dir = root.join("formal");
-    let specs_root = formal_dir.join("Specs");
+    // `Specs.lean` sits beside the `Specs` directory, in the library's source directory.
+    let library_dir = specs_root.parent().unwrap_or(&formal_dir);
     let wire = specs_root.join("OracleWire.lean");
-    let spec_sources = load_spec_sources(&specs_root)?;
-    let specs_entry = load_specs_entry(&formal_dir)?;
+    let spec_sources = load_spec_sources(specs_root)?;
+    let specs_entry = load_specs_entry(library_dir)?;
     let empty_bypass = BTreeSet::new();
 
     let main = formal_dir.join("Main.lean");
     if let Some(main_raw) = read_optional(&main)? {
         let main_code = strip_lean_comments_and_literals(&main_raw)?;
         check_import_sources(
-            &specs_root,
+            specs_root,
             &main,
             collect_spec_imports(&main_raw, &main_code),
         )?;
@@ -2087,7 +2365,7 @@ fn check_entrypoint_imports(root: &Path, modules: &BTreeSet<String>) -> Result<(
                 .spec_imports
                 .iter()
                 .filter_map(|imp| imp.spec.as_ref())
-                .any(|spec| !specs_module_file(&specs_root, &spec.fs_stem).is_file())
+                .any(|spec| !specs_module_file(specs_root, &spec.fs_stem).is_file())
             {
                 return Err(out_of_sync(&main));
             }
@@ -2095,11 +2373,11 @@ fn check_entrypoint_imports(root: &Path, modules: &BTreeSet<String>) -> Result<(
             check_zero_feature_bdd_main(&main_raw, &main_code, &main)?;
         }
     }
-    let specs = formal_dir.join("Specs.lean");
+    let specs = library_dir.join("Specs.lean");
     if let Some(specs_raw) = read_optional(&specs)? {
         let specs_code = strip_lean_comments_and_literals(&specs_raw)?;
         check_import_sources(
-            &specs_root,
+            specs_root,
             &specs,
             collect_spec_imports(&specs_raw, &specs_code),
         )?;
@@ -3189,6 +3467,14 @@ fn parse_dispatch_arms(
     parse_arms_from(source, stripped_all, comments_only, &restored_all, start)
 }
 
+/// A route table: the scrutinee and string-route arms of a `match`, and the offset of that
+/// `match` keyword.
+struct RouteTable {
+    scrutinee: String,
+    arms: Vec<DispatchArm>,
+    match_offset: usize,
+}
+
 /// String-route arms of the first `match <ident> with` inside `region` that parses as a route
 /// table. Other matches in the same declaration, such as one on a parse result, are skipped.
 fn parse_route_arms_in(
@@ -3197,7 +3483,7 @@ fn parse_route_arms_in(
     comments_only: &str,
     restored_all: &str,
     region: &Range<usize>,
-) -> Option<(String, Vec<DispatchArm>)> {
+) -> Option<RouteTable> {
     lean_code_tokens_with_offsets(source, restored_all)
         .windows(3)
         .filter(|w| region.contains(&w[0].0) && w[0].2 == "match" && w[2].2 == "with")
@@ -3206,7 +3492,11 @@ fn parse_route_arms_in(
             parse_arms_from(source, stripped_all, comments_only, restored_all, w[2].1)
                 .map(|(arms, _)| arms)
                 .filter(|arms| !arms.is_empty())
-                .map(|arms| (scrutinee, arms))
+                .map(|arms| RouteTable {
+                    scrutinee,
+                    arms,
+                    match_offset: w[0].0,
+                })
         })
 }
 
@@ -3746,46 +4036,54 @@ fn sole_let_line(
     )
 }
 
-/// Whether `caller` binds `name` once, exactly as the generated oracle binds the request's
-/// `spec` string: `let specJson ← getObjField "envelope" "spec" j` and then
-/// `let name ← specJson.getStr?`, where `j` is a parameter the body never rebinds.
-fn binds_envelope_slug(entry: &EntryCode<'_>, caller: &TopDecl, name: &str) -> bool {
+/// The parameter `j` from which `caller` binds `name` once, exactly as the generated oracle binds
+/// the request's `spec` string: `let specJson ← getObjField "envelope" "spec" j` and then
+/// `let name ← specJson.getStr?`.
+fn envelope_slug_source(entry: &EntryCode<'_>, caller: &TopDecl, name: &str) -> Option<String> {
     let region = &entry.restored_all[caller.region.clone()];
     let tokens = code_subtokens(region, 0);
-    let Some(slug_line) = sole_let_line(entry, caller, &tokens, name) else {
-        return false;
-    };
-    let Some(spec_json) = slug_line
+    let slug_line = sole_let_line(entry, caller, &tokens, name)?;
+    let spec_json = slug_line
         .strip_prefix(&format!("let {name} ← "))
-        .and_then(|rest| rest.strip_suffix(".getStr?"))
-    else {
-        return false;
-    };
-    let Some(field_line) = sole_let_line(entry, caller, &tokens, spec_json) else {
-        return false;
-    };
+        .and_then(|rest| rest.strip_suffix(".getStr?"))?;
+    envelope_field_source(entry, caller, spec_json, "spec")
+}
+
+/// The parameter `j` from which `caller` binds `name` once, exactly as the generated oracle does:
+/// `let name ← getObjField "envelope" "<field>" j`, where the body never rebinds `j`.
+fn envelope_field_source(
+    entry: &EntryCode<'_>,
+    caller: &TopDecl,
+    name: &str,
+    field: &str,
+) -> Option<String> {
+    let region = &entry.restored_all[caller.region.clone()];
+    let tokens = code_subtokens(region, 0);
+    let field_line = sole_let_line(entry, caller, &tokens, name)?;
     let body = tokens
         .iter()
         .position(|tok| matches!(tok.kind, CodeTokKind::Assign))
         .unwrap_or(tokens.len());
-    explicit_params(region, &tokens).iter().any(|j| {
+    explicit_params(region, &tokens).into_iter().find(|j| {
         binder_positions(&tokens[body..], j).is_empty()
             && ["", "OracleWire.", "Specs.OracleWire."].iter().any(|ns| {
-                field_line == format!("let {spec_json} ← {ns}getObjField \"envelope\" \"spec\" {j}")
+                field_line == format!("let {name} ← {ns}getObjField \"envelope\" \"{field}\" {j}")
             })
     })
 }
 
 /// Checks that the dispatcher is the generated one: a root declaration with two explicit
-/// parameters, whose route `match` scrutinizes the one every caller binds to the request's
-/// `spec` string as the generated oracle does. Returns the other parameter, the request input.
+/// parameters, whose body is the route `match` on the one every caller binds to the request's
+/// `spec` string as the generated oracle does, and whose result every caller returns unchanged.
+/// Returns the other parameter, the request input.
 fn dispatcher_input(
     entry: &EntryCode<'_>,
     reachable: &[&TopDecl],
     names: &BTreeSet<String>,
     dispatcher: &TopDecl,
-    scrutinee: &str,
+    table: &RouteTable,
 ) -> Result<String, String> {
+    let scrutinee = table.scrutinee.as_str();
     let name = &dispatcher.qualified;
     if !dispatcher.namespace.is_empty() {
         return Err(format!(
@@ -3815,6 +4113,15 @@ fn dispatcher_input(
     {
         return Err(format!("{name} rebinds {rebound} before its route `match`"));
     }
+    let body_is_route_match = tokens.get(body + 1).is_some_and(|tok| {
+        matches!(tok.kind, CodeTokKind::Word("match"))
+            && dispatcher.region.start + tok.byte_offset == table.match_offset
+    });
+    if !body_is_route_match {
+        return Err(format!(
+            "the body of {name} is not its route `match` alone, so parity cannot prove that it returns the evaluator's result unchanged"
+        ));
+    }
     let mut calls = 0;
     for caller in reachable.iter().filter(|decl| decl.qualified != *name) {
         let region = &entry.restored_all[caller.region.clone()];
@@ -3827,13 +4134,28 @@ fn dispatcher_input(
                 continue;
             }
             calls += 1;
-            let args: Option<Vec<String>> = (1..=index + 1)
-                .map(|offset| simple_ident(tokens.get(i + offset)))
-                .collect();
-            let passed = args.and_then(|args| args.last().cloned());
-            if !passed.is_some_and(|arg| binds_envelope_slug(entry, caller, &arg)) {
+            let args = call_args(region, &tokens, i, 2);
+            let slug_source = args[index]
+                .as_deref()
+                .and_then(|slug| envelope_slug_source(entry, caller, slug));
+            let Some(envelope) = slug_source else {
                 return Err(format!(
                     "cannot prove that {} passes the request's `spec` string to {name} unchanged",
+                    caller.qualified
+                ));
+            };
+            let input_source = args[1 - index]
+                .as_deref()
+                .and_then(|input| envelope_field_source(entry, caller, input, "input"));
+            if input_source.as_deref() != Some(envelope.as_str()) {
+                return Err(format!(
+                    "cannot prove that {} passes the request's `input` value to {name} unchanged",
+                    caller.qualified
+                ));
+            }
+            if !call_is_decl_result(region, &tokens, i, 2) {
+                return Err(format!(
+                    "{} does not return the result of {name} as its own, so parity cannot prove that each reply is the evaluator's result unchanged",
                     caller.qualified
                 ));
             }
@@ -3845,10 +4167,621 @@ fn dispatcher_input(
     Ok(input.clone())
 }
 
+/// A reachable declaration that names a target declaration, a call or a function value alike.
+struct Reference<'a> {
+    decl: &'a TopDecl,
+    tokens: Vec<CodeTok<'a>>,
+    found: Vec<usize>,
+    /// Whether every name found can only be the target. A name that another declaration could
+    /// also resolve to, such as one in an enclosing namespace, proves nothing about the target.
+    unique: bool,
+}
+
+/// Each reachable declaration that names `target`. The name `target` declares in its own
+/// header is not a reference.
+fn references<'a>(
+    entry: &EntryCode<'a>,
+    reachable: &[&'a TopDecl],
+    names: &BTreeSet<String>,
+    target: &str,
+) -> Vec<Reference<'a>> {
+    reachable
+        .iter()
+        .filter_map(|decl| {
+            let tokens = code_subtokens(&entry.restored_all[decl.region.clone()], 0);
+            let mut unique = true;
+            let mut found: Vec<usize> = tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, tok)| {
+                    let CodeTokKind::Word(word) = tok.kind else {
+                        return false;
+                    };
+                    let candidates = decl_candidates(word, &decl.namespace, names);
+                    let is_target = candidates.iter().any(|name| *name == target);
+                    unique &= !is_target || candidates.len() == 1;
+                    is_target
+                })
+                .map(|(at, _)| at)
+                .collect();
+            if decl.qualified == target && !found.is_empty() {
+                found.remove(0);
+            }
+            (!found.is_empty()).then_some(Reference {
+                decl,
+                tokens,
+                found,
+                unique,
+            })
+        })
+        .collect()
+}
+
+/// Checks the reply path of the generated oracle after the dispatcher: each declaration that
+/// returns the dispatcher's result, `processPayload`, is named only by the generated
+/// `processLine`, which replies with the compressed `.ok` value, and each `processLine` is named
+/// only where the loop prints its result to standard output.
+fn reply_path(
+    entry: &EntryCode<'_>,
+    reachable: &[&TopDecl],
+    names: &BTreeSet<String>,
+    dispatcher: &TopDecl,
+) -> Result<(), String> {
+    let payloads: Vec<&TopDecl> = references(entry, reachable, names, &dispatcher.qualified)
+        .into_iter()
+        .map(|reference| reference.decl)
+        .filter(|decl| decl.qualified != dispatcher.qualified)
+        .collect();
+    for payload in payloads {
+        let name = &payload.qualified;
+        let callers = references(entry, reachable, names, name);
+        if callers.is_empty() {
+            return Err(format!(
+                "no declaration reachable from `main` replies with the result of {name}"
+            ));
+        }
+        for caller in callers {
+            let line = caller.decl;
+            let region = &entry.restored_all[line.region.clone()];
+            let proven = match caller.found[..] {
+                [call] => caller.unique && is_compressed_reply(region, &caller.tokens, call),
+                _ => false,
+            };
+            if !proven {
+                return Err(no_compressed_reply(&line.qualified, name));
+            }
+            let printers = references(entry, reachable, names, &line.qualified);
+            if printers.is_empty() {
+                return Err(format!(
+                    "no declaration reachable from `main` prints the result of {}",
+                    line.qualified
+                ));
+            }
+            for printer in printers {
+                let prints = printer.unique
+                    && printer.found.iter().all(|&at| {
+                        printed_stream(&printer.tokens, at).is_some_and(|stream| {
+                            writes_to_stdout(
+                                entry,
+                                reachable,
+                                names,
+                                printer.decl,
+                                &stream,
+                                &mut BTreeSet::new(),
+                            )
+                        })
+                    });
+                if !prints {
+                    return Err(format!(
+                        "{} does not print the result of {} to standard output, so parity cannot prove that each reply is the evaluator's result unchanged",
+                        printer.decl.qualified, line.qualified
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn no_compressed_reply(caller: &str, payload: &str) -> String {
+    format!(
+        "{caller} does not reply with the compressed result of {payload}, so parity cannot prove that each reply is the evaluator's result unchanged"
+    )
+}
+
+/// Whether the declaration `tokens` is the generated `processLine` around its one reference at
+/// `call`, read from the layout:
+///
+/// ```text
+/// let outcome : Except String Json := do
+///   <statements without `return`>
+///   <call> j
+/// match outcome with
+/// | Except.ok out => out.compress
+/// | Except.error msg => <error reply>
+/// ```
+fn is_compressed_reply(region: &str, tokens: &[CodeTok<'_>], call: usize) -> bool {
+    let word_at = |at: usize| match tokens.get(at).map(|tok| tok.kind) {
+        Some(CodeTokKind::Word(word)) => Some(word),
+        _ => None,
+    };
+    let Some(body) = tokens
+        .iter()
+        .position(|tok| matches!(tok.kind, CodeTokKind::Assign))
+    else {
+        return false;
+    };
+    let let_at = body + 1;
+    let Some(outcome) =
+        simple_ident(tokens.get(let_at + 1)).filter(|_| is_word(tokens.get(let_at), "let"))
+    else {
+        return false;
+    };
+    let mut at = let_at + 2;
+    if matches!(tokens.get(at).map(|tok| tok.kind), Some(CodeTokKind::Colon)) {
+        at += 1;
+        while word_at(at).is_some() {
+            at += 1;
+        }
+    }
+    let assigns = tokens.get(at).is_some_and(|tok| {
+        matches!(tok.kind, CodeTokKind::Assign) && region[tok.byte_offset..].starts_with(":=")
+    });
+    if !assigns || !is_word(tokens.get(at + 1), "do") {
+        return false;
+    }
+    let first = at + 2;
+    let let_tok = tokens[let_at];
+    let Some(match_at) = (first..tokens.len())
+        .find(|&i| tokens[i].line > let_tok.line && tokens[i].col <= let_tok.col)
+    else {
+        return false;
+    };
+    let block = &tokens[first..match_at];
+    let ends_with_call = call >= first
+        && match_at == call + 2
+        && simple_ident(tokens.get(call + 1)).is_some()
+        && tokens[call + 1].line == tokens[call].line
+        && tokens[call].col == tokens[first].col
+        && (call == first
+            || ends_statement(&tokens[call - 1]) && tokens[call - 1].line < tokens[call].line);
+    let returns_early = block
+        .iter()
+        .any(|tok| matches!(tok.kind, CodeTokKind::Word("return")));
+    if !ends_with_call || returns_early || binder_positions(tokens, &outcome).len() != 1 {
+        return false;
+    }
+    if tokens[match_at].col != let_tok.col
+        || !is_word(tokens.get(match_at), "match")
+        || !is_word(tokens.get(match_at + 1), &outcome)
+        || !is_word(tokens.get(match_at + 2), "with")
+    {
+        return false;
+    }
+    replies_with_compressed_ok(tokens, match_at + 3)
+}
+
+/// Whether the `match` arms from `arms_at` to the end of `tokens` are exactly
+/// `| Except.ok out => out.compress` and an `| Except.error msg =>` arm, in either order.
+fn replies_with_compressed_ok(tokens: &[CodeTok<'_>], arms_at: usize) -> bool {
+    let word_at = |at: usize| match tokens.get(at).map(|tok| tok.kind) {
+        Some(CodeTokKind::Word(word)) => Some(word),
+        _ => None,
+    };
+    let Some(pipe) = tokens
+        .get(arms_at)
+        .filter(|tok| matches!(tok.kind, CodeTokKind::Pipe))
+    else {
+        return false;
+    };
+    let mut starts: Vec<usize> = (arms_at..tokens.len())
+        .filter(|&i| {
+            matches!(tokens[i].kind, CodeTokKind::Pipe)
+                && tokens[i].col == pipe.col
+                && (i == arms_at || tokens[i - 1].line < tokens[i].line)
+        })
+        .collect();
+    starts.push(tokens.len());
+    // The constructor and the binder it names, after the arm's `|`.
+    let pattern = |arm: usize, ctor: &str| {
+        let qualified = format!("Except.{ctor}");
+        if word_at(arm + 1) == Some(qualified.as_str()) {
+            Some(arm + 2)
+        } else if matches!(
+            tokens.get(arm + 1).map(|tok| tok.kind),
+            Some(CodeTokKind::Op("."))
+        ) && word_at(arm + 2) == Some(ctor)
+        {
+            Some(arm + 3)
+        } else {
+            None
+        }
+        .filter(|&binder| {
+            matches!(
+                tokens.get(binder + 1).map(|tok| tok.kind),
+                Some(CodeTokKind::Arrow)
+            )
+        })
+    };
+    let ok_arm = |arm: usize, end: usize| {
+        pattern(arm, "ok").is_some_and(|binder| {
+            simple_ident(tokens.get(binder)).is_some_and(|out| {
+                end == binder + 3 && word_at(binder + 2) == Some(format!("{out}.compress").as_str())
+            })
+        })
+    };
+    let error_arm = |arm: usize| pattern(arm, "error").is_some();
+    match starts[..] {
+        [a, b, end] => (ok_arm(a, b) && error_arm(b)) || (error_arm(a) && ok_arm(b, end)),
+        _ => false,
+    }
+}
+
+/// Whether a line ending in `tok` cannot continue onto the next line at the same column. Lean
+/// reads a term left open by `else`, `<|`, `<*` or `=>` on from the next line, even at the
+/// column of the `do` statements, so such a line and the next one are a single statement.
+fn ends_statement(tok: &CodeTok<'_>) -> bool {
+    match tok.kind {
+        CodeTokKind::Word(word) => !is_lean_keyword(word),
+        CodeTokKind::Close => true,
+        _ => false,
+    }
+}
+
+/// The stream `s` when the reference at `at` is the whole statement `s.putStrLn (<name> x)`.
+fn printed_stream(tokens: &[CodeTok<'_>], at: usize) -> Option<String> {
+    let put = at.checked_sub(2)?;
+    let CodeTokKind::Word(word) = tokens[put].kind else {
+        return None;
+    };
+    let stream = word.strip_suffix(".putStrLn")?;
+    let paren = matches!(tokens[put + 1].kind, CodeTokKind::Open);
+    let closes = tokens
+        .get(at + 2)
+        .is_some_and(|tok| matches!(tok.kind, CodeTokKind::Close));
+    let starts_line = put == 0 || tokens[put - 1].line < tokens[put].line;
+    let ends_line = tokens
+        .get(at + 3)
+        .is_none_or(|next| next.line > tokens[at + 2].line);
+    let simple = matches!(lean_name_parts(stream).as_slice(), [only] if !is_lean_keyword(only));
+    let whole = simple
+        && paren
+        && closes
+        && starts_line
+        && ends_line
+        && simple_ident(tokens.get(at + 1)).is_some()
+        && tokens[at + 1].line == tokens[put].line;
+    whole.then(|| stream.to_owned())
+}
+
+/// Whether `stream` in `decl` is the process's standard output: bound once by
+/// `let stream ← IO.getStdout`, or a parameter that every call of `decl` passes such a stream.
+/// A recursive call that passes the parameter on is assumed to keep it.
+fn writes_to_stdout(
+    entry: &EntryCode<'_>,
+    reachable: &[&TopDecl],
+    names: &BTreeSet<String>,
+    decl: &TopDecl,
+    stream: &str,
+    visiting: &mut BTreeSet<(String, String)>,
+) -> bool {
+    if !visiting.insert((decl.qualified.clone(), stream.to_owned())) {
+        return true;
+    }
+    let region = &entry.restored_all[decl.region.clone()];
+    let tokens = code_subtokens(region, 0);
+    let body = tokens
+        .iter()
+        .position(|tok| matches!(tok.kind, CodeTokKind::Assign))
+        .unwrap_or(tokens.len());
+    match binder_positions(&tokens[body..], stream).len() {
+        0 => {}
+        1 => {
+            return sole_let_line(entry, decl, &tokens, stream)
+                .is_some_and(|line| line == format!("let {stream} ← IO.getStdout"));
+        }
+        _ => return false,
+    }
+    let params = explicit_params(region, &tokens);
+    let Some(index) = params.iter().position(|param| param == stream) else {
+        return false;
+    };
+    let callers = references(entry, reachable, names, &decl.qualified);
+    !callers.is_empty()
+        && callers.into_iter().all(|caller| {
+            let region = &entry.restored_all[caller.decl.region.clone()];
+            caller.unique
+                && caller.found.into_iter().all(|at| {
+                    call_args(region, &caller.tokens, at, params.len())[index]
+                        .as_deref()
+                        .is_some_and(|passed| {
+                            writes_to_stdout(entry, reachable, names, caller.decl, passed, visiting)
+                        })
+                })
+        })
+}
+
+/// Whether the call to `tokens[callee]` with `count` plain arguments is the whole result of the
+/// declaration `tokens` come from. The call must sit in tail position, read from the layout: the
+/// last statement of a `do` block, a `then` or `else` branch, or a `match` arm, each in turn in
+/// tail position, up to the body. After the call only the closing branches of those constructs
+/// (`else`, another arm) and the next top-level command may follow. Anything that could use the
+/// result, such as `match`, `<$>`, `>>=`, `|>.`, a wrapping call, a binding, a later statement or
+/// a `return`, fails. Branches that never reach the call are not checked.
+fn call_is_decl_result(region: &str, tokens: &[CodeTok<'_>], callee: usize, count: usize) -> bool {
+    let is_paren = |at: usize| {
+        tokens.get(at).is_some_and(|tok| {
+            matches!(tok.kind, CodeTokKind::Open) && region[tok.byte_offset..].starts_with('(')
+        })
+    };
+    let is_close = |at: usize| {
+        tokens
+            .get(at)
+            .is_some_and(|tok| matches!(tok.kind, CodeTokKind::Close))
+    };
+    let outer = (0..callee).rev().take_while(|&at| is_paren(at)).count();
+    let start = callee - outer;
+    let mut end = callee + 1;
+    for _ in 0..count {
+        let mut depth = 0;
+        while is_paren(end) {
+            depth += 1;
+            end += 1;
+        }
+        if simple_ident(tokens.get(end)).is_none() {
+            return false;
+        }
+        end += 1;
+        for _ in 0..depth {
+            if !is_close(end) {
+                return false;
+            }
+            end += 1;
+        }
+    }
+    for _ in 0..outer {
+        if !is_close(end) {
+            return false;
+        }
+        end += 1;
+    }
+    let Some(body) = tokens
+        .iter()
+        .position(|tok| matches!(tok.kind, CodeTokKind::Assign))
+    else {
+        return false;
+    };
+    let returns_early = tokens
+        .iter()
+        .any(|tok| matches!(tok.kind, CodeTokKind::Word("return")));
+    if start <= body || returns_early {
+        return false;
+    }
+    let mut depth = 0_i32;
+    for tok in &tokens[body + 1..start] {
+        match tok.kind {
+            CodeTokKind::Open => depth += 1,
+            CodeTokKind::Close => depth -= 1,
+            _ => {}
+        }
+    }
+    depth == 0 && nothing_follows_tail(tokens, start, end) && tail_chain(tokens, body, start)
+}
+
+fn line_first(tokens: &[CodeTok<'_>], at: usize) -> bool {
+    at == 0 || tokens[at - 1].line < tokens[at].line
+}
+
+/// Whether only the branches that close the constructs around the tail span `start..end` follow
+/// it: each later line that starts at or left of the innermost open column is an `else` or a
+/// `match` arm, until the next top-level command in column 0.
+fn nothing_follows_tail(tokens: &[CodeTok<'_>], start: usize, end: usize) -> bool {
+    let mut open_col = tokens[start].col;
+    for (offset, tok) in tokens[end..].iter().enumerate() {
+        let at = end + offset;
+        let first = line_first(tokens, at);
+        if offset == 0 && (!first || tok.col > open_col) {
+            return false;
+        }
+        if !first || tok.col > open_col {
+            continue;
+        }
+        match tok.kind {
+            CodeTokKind::Word(_) | CodeTokKind::Op(_) if tok.col == 0 => {
+                return matches!(tok.kind, CodeTokKind::Word(_))
+                    || matches!(tok.kind, CodeTokKind::Op(op) if op.starts_with('@'));
+            }
+            CodeTokKind::Word("else") | CodeTokKind::Pipe => open_col = tok.col,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether the expression that starts at `tokens[head]` is the declaration's result: walks out
+/// through the blocks and branches that hold it until it reaches the body `:=` at `body`.
+fn tail_chain(tokens: &[CodeTok<'_>], body: usize, mut head: usize) -> bool {
+    let word = |at: usize, wanted: &str| {
+        tokens
+            .get(at)
+            .is_some_and(|tok| matches!(tok.kind, CodeTokKind::Word(w) if w == wanted))
+    };
+    let line_start = |at: usize| (0..=at).rev().find(|&i| line_first(tokens, i)).unwrap_or(0);
+    // The `if` an `else` at the start of its line closes: the nearest earlier line that starts in
+    // the same column with `if`, past `else if` lines of the same chain.
+    let if_of_else = |at: usize| {
+        let col = tokens[at].col;
+        (0..at)
+            .rev()
+            .filter(|&i| line_first(tokens, i) && tokens[i].col <= col)
+            .find(|&i| !(tokens[i].col == col && word(i, "else")))
+            .filter(|&i| tokens[i].col == col && word(i, "if"))
+    };
+    loop {
+        let Some(prev) = head.checked_sub(1) else {
+            return false;
+        };
+        let opener = if tokens[prev].line == tokens[head].line {
+            prev
+        } else {
+            let col = tokens[head].col;
+            let mut first = head;
+            for at in (0..head).rev().filter(|&at| line_first(tokens, at)) {
+                match tokens[at].col.cmp(&col) {
+                    std::cmp::Ordering::Greater => {}
+                    std::cmp::Ordering::Equal => first = at,
+                    std::cmp::Ordering::Less => break,
+                }
+            }
+            if head != first {
+                // A statement continues onto the next line after an operator, a binder or a
+                // keyword, so only a word or a closing bracket ends the one before.
+                let ends_statement = match tokens[prev].kind {
+                    CodeTokKind::Word(w) => !lean_name_parts(w)
+                        .first()
+                        .is_some_and(|part| is_lean_keyword(part)),
+                    CodeTokKind::Close => true,
+                    _ => false,
+                };
+                if !ends_statement {
+                    return false;
+                }
+            }
+            let Some(opener) = first.checked_sub(1) else {
+                return false;
+            };
+            opener
+        };
+        head = match tokens[opener].kind {
+            CodeTokKind::Assign => return opener == body,
+            CodeTokKind::Word("do") => {
+                if opener == body + 1 {
+                    return true;
+                }
+                opener
+            }
+            CodeTokKind::Word("then") => {
+                let at = line_start(opener);
+                if word(at, "if") {
+                    at
+                } else if word(at, "else") {
+                    match if_of_else(at) {
+                        Some(found) => found,
+                        None => return false,
+                    }
+                } else {
+                    return false;
+                }
+            }
+            CodeTokKind::Word("else") if line_first(tokens, opener) => match if_of_else(opener) {
+                Some(found) => found,
+                None => return false,
+            },
+            CodeTokKind::Arrow => {
+                let arm = line_start(opener);
+                if !matches!(tokens[arm].kind, CodeTokKind::Pipe) {
+                    return false;
+                }
+                let col = tokens[arm].col;
+                let found = (0..arm)
+                    .rev()
+                    .filter(|&i| line_first(tokens, i) && tokens[i].col <= col)
+                    .find(|&i| {
+                        !(tokens[i].col == col && matches!(tokens[i].kind, CodeTokKind::Pipe))
+                    })
+                    .filter(|&i| word(i, "match"));
+                match found {
+                    Some(found) => found,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+    }
+}
+
+/// The `count` arguments of the call to `tokens[callee]`. An argument is `Some` when it is a plain
+/// identifier, bare or wrapped in parentheses only, followed by the next argument or, for the last
+/// one, by the end of the call: `(slug)` passes the same binding as `slug`, while `(f slug)`,
+/// `(slug).field` or `slug |>.f` pass something else. After the first argument that is not plain,
+/// every argument is `None`. Parentheses around the whole call are allowed. This checks the
+/// arguments only. `call_is_decl_result` checks what the caller does with the result.
+fn call_args(
+    region: &str,
+    tokens: &[CodeTok<'_>],
+    callee: usize,
+    count: usize,
+) -> Vec<Option<String>> {
+    let is_paren = |tok: &CodeTok<'_>| {
+        matches!(tok.kind, CodeTokKind::Open) && region[tok.byte_offset..].starts_with('(')
+    };
+    let closes = |at: &mut usize, depth: usize| {
+        for _ in 0..depth {
+            if !tokens
+                .get(*at)
+                .is_some_and(|tok| matches!(tok.kind, CodeTokKind::Close))
+            {
+                return false;
+            }
+            *at += 1;
+        }
+        true
+    };
+    let plain_arg = |mut at: usize| {
+        let mut depth = 0;
+        while tokens.get(at).is_some_and(is_paren) {
+            depth += 1;
+            at += 1;
+        }
+        let name = simple_ident(tokens.get(at))?;
+        at += 1;
+        closes(&mut at, depth).then_some((name, at))
+    };
+    let outer = tokens[..callee]
+        .iter()
+        .rev()
+        .take_while(|tok| is_paren(tok))
+        .count();
+    let ends_call = |mut at: usize| {
+        if !closes(&mut at, outer) {
+            return false;
+        }
+        let last_line = at
+            .checked_sub(1)
+            .and_then(|prev| tokens.get(prev))
+            .map(|tok| tok.line);
+        tokens.get(at).is_none_or(|next| match next.kind {
+            CodeTokKind::Pipe | CodeTokKind::Semi => true,
+            CodeTokKind::Word(word) => Some(next.line) > last_line || word == "else",
+            _ => false,
+        })
+    };
+    let mut args = vec![None; count];
+    let mut at = callee + 1;
+    for (slot, arg) in args.iter_mut().enumerate() {
+        let Some((name, next)) = plain_arg(at) else {
+            break;
+        };
+        let follows = if slot + 1 < count {
+            tokens
+                .get(next)
+                .is_some_and(|tok| is_paren(tok) || matches!(tok.kind, CodeTokKind::Word(_)))
+        } else {
+            ends_call(next)
+        };
+        if !follows {
+            break;
+        }
+        *arg = Some(name);
+        at = next;
+    }
+    args
+}
+
 /// The spec module a route arm evaluates, when its right-hand side is the generated call
 /// `Specs.<Module>.evalWireJson <input>` on the dispatcher's own input parameter. Custom helpers
 /// are not credited, whatever they call.
-fn arm_owner(arm: &DispatchArm, input: &str) -> Option<String> {
+fn arm_owner(arm: &DispatchArm, input: &str) -> Option<SpecImport> {
     let mut words = Vec::new();
     for tok in code_subtokens(&arm.rhs_code, 0) {
         match tok.kind {
@@ -3863,9 +4796,260 @@ fn arm_owner(arm: &DispatchArm, input: &str) -> Option<String> {
     if !matches!(lean_name_parts(arg).as_slice(), [only] if only == input) {
         return None;
     }
-    split_eval_wire_ref(callee)
-        .map(|target| target.fs_stem)
-        .filter(|stem| stem != "OracleWire")
+    split_eval_wire_ref(callee).filter(|target| target.fs_stem != "OracleWire")
+}
+
+/// Checks every branch of the route `match`, not only the arms parity credits: each string arm
+/// must be the generated evaluator call, no route may appear in two arms, and the catch-all must
+/// be the generated unknown-route error. Lean runs the first arm that matches, so a constant arm
+/// or catch-all could otherwise answer a request that the credited arm never sees.
+fn check_route_branches(
+    entry: &EntryCode<'_>,
+    dispatcher: &TopDecl,
+    table: &RouteTable,
+    input: &str,
+) -> Result<(), String> {
+    let name = &dispatcher.qualified;
+    let not_a_route = || {
+        format!(
+            "{name} has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator"
+        )
+    };
+    let mut seen = BTreeSet::new();
+    for arm in &table.arms {
+        if arm_owner(arm, input).is_none() {
+            return Err(not_a_route());
+        }
+        if let Some(route) = arm.routes.iter().find(|route| !seen.insert(route.as_str())) {
+            return Err(format!(
+                "{name} matches {route:?} in more than one branch, so parity cannot prove which branch replies"
+            ));
+        }
+    }
+    let fallback_start = table
+        .arms
+        .last()
+        .map_or(table.match_offset, |arm| arm.span.end);
+    let fallback = entry
+        .with_literals
+        .get(fallback_start..dispatcher.region.end)
+        .unwrap_or_default();
+    if split_next_decl_header(fallback).is_some_and(is_unknown_route_error) {
+        Ok(())
+    } else {
+        Err(not_a_route())
+    }
+}
+
+/// The catch-all arm without the start of the next declaration. A declaration region ends at
+/// the next `def` keyword, so it also holds that declaration's modifiers and attributes, such as
+/// the `private` before the generated `processPayload`. Anything else after the arm stays in it.
+fn split_next_decl_header(fallback: &str) -> Option<&str> {
+    let first_line = fallback.find('\n').map_or(fallback.len(), |at| at + 1);
+    let header = fallback[first_line..]
+        .match_indices('\n')
+        .map(|(at, _)| first_line + at + 1)
+        .chain(std::iter::once(first_line))
+        .filter(|&at| fallback[at..].starts_with(|ch: char| !ch.is_whitespace()))
+        .min()
+        .unwrap_or(fallback.len());
+    let is_header_line = |line: &str| {
+        let line = line.trim();
+        (line.starts_with("@[") && line.ends_with(']'))
+            || line.split_whitespace().all(|word| {
+                matches!(
+                    word,
+                    "private" | "protected" | "partial" | "noncomputable" | "unsafe" | "nonrec"
+                )
+            })
+    };
+    fallback[header..]
+        .lines()
+        .all(is_header_line)
+        .then(|| &fallback[..header])
+}
+
+/// Whether `arm` is the catch-all the generator writes, up to its message:
+/// `| other => Except.error s!"unknown spec '{other}'"`, or a `_` pattern and a plain string.
+fn is_unknown_route_error(arm: &str) -> bool {
+    let Some((pattern, reply)) = arm
+        .trim()
+        .strip_prefix('|')
+        .and_then(|a| a.split_once("=>"))
+    else {
+        return false;
+    };
+    let pattern = pattern.trim();
+    if pattern != "_"
+        && simple_ident(code_subtokens(pattern, 0).first()).as_deref() != Some(pattern)
+    {
+        return false;
+    }
+    let Some(message) = reply.trim().strip_prefix("Except.error") else {
+        return false;
+    };
+    if !message.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let message = message.trim_start();
+    if let Some(body) = message
+        .strip_prefix("s!\"")
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        // Holes may hold only a plain name, so no hole can hide a nested string or a call.
+        return !body.contains(['"', '\\'])
+            && body.split('{').skip(1).all(|hole| {
+                hole.split_once('}').is_some_and(|(name, _)| {
+                    simple_ident(code_subtokens(name, 0).first()).as_deref() == Some(name)
+                })
+            })
+            && body.matches('{').count() == body.matches('}').count();
+    }
+    message
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .is_some_and(|body| decode_lean_string(body).is_some())
+}
+
+/// The spec sources and imports a route proof reads, taken from the `Specs` directory Lake builds.
+struct EntrySpecs {
+    sources: Vec<SpecSource>,
+    root_entry: Option<SpecsEntry>,
+    has_module: bool,
+    imports: Vec<HeaderImport>,
+}
+
+impl EntrySpecs {
+    fn load(specs_root: &Path, source: &str, stripped_all: &str) -> Result<Self, String> {
+        let (preamble, imports, _) = parse_header(source, stripped_all);
+        let root_entry = match specs_root.parent() {
+            Some(dir) => load_specs_entry(dir)?,
+            None => None,
+        };
+        Ok(Self {
+            sources: load_spec_sources(specs_root)?,
+            root_entry,
+            has_module: preamble.has_module,
+            imports,
+        })
+    }
+
+    fn reach(&self, imports: &[HeaderImport]) -> Result<ReachableSpecs, String> {
+        collect_pruning_reachability(
+            self.has_module,
+            imports,
+            self.root_entry.as_ref(),
+            &self.sources,
+        )
+    }
+
+    /// The first non-public declaration an arm names that only an `import all` makes visible,
+    /// with that import. Parity credits no route through such a declaration, whether it is a
+    /// private `evalWireJson` or another helper.
+    fn private_through_import_all(
+        &self,
+        arms: &[DispatchArm],
+    ) -> Result<Option<(String, String)>, String> {
+        if !self.has_module || !self.imports.iter().any(|imp| imp.has_all) {
+            return Ok(None);
+        }
+        let with_all = self.reach(&self.imports)?;
+        let plain: Vec<HeaderImport> = self
+            .imports
+            .iter()
+            .map(|imp| HeaderImport {
+                has_all: false,
+                ..imp.clone()
+            })
+            .collect();
+        let without_all = self.reach(&plain)?;
+        for arm in arms {
+            for tok in code_subtokens(&arm.rhs_code, 0) {
+                let CodeTokKind::Word(w) = tok.kind else {
+                    continue;
+                };
+                for decl in lean_ident_segments(w)
+                    .into_iter()
+                    .filter_map(spec_symbol_ref)
+                {
+                    if let Some(spec) = self.sources.iter().find(|spec| {
+                        symbol_accessible_with_reach(spec, &with_all, &decl)
+                            && !symbol_accessible_with_reach(spec, &without_all, &decl)
+                    }) {
+                        let import = find_blocking_import_all(
+                            &self.imports,
+                            self.root_entry.as_ref(),
+                            &spec.fs_stem,
+                        );
+                        return Ok(Some((decl, import)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Why no route of `entry` can be credited, when one of its proven arms calls a
+/// `Specs.<Module>.evalWireJson` that the entry does not reach through imports of `Specs` modules,
+/// or reaches only as a private declaration.
+fn unreached_eval_wire(
+    entry: &Path,
+    specs_root: &Path,
+    specs: &EntrySpecs,
+    arms: &[DispatchArm],
+    input: &str,
+) -> Result<Option<String>, String> {
+    if let Some((decl, import)) = specs.private_through_import_all(arms)? {
+        return Ok(Some(format!(
+            "{} reaches the private {decl} only through `{import}` in Lean `module` mode. Parity credits only a public `Specs.<Module>.evalWireJson`, never a private helper, so mark it `public` and use a plain import",
+            entry.display()
+        )));
+    }
+    let reachable = specs.reach(&specs.imports)?;
+    let outside: Vec<&str> = specs
+        .imports
+        .iter()
+        .filter(|imp| imp.spec.is_none() && !imp.is_root_specs)
+        .map(|imp| imp.module_path.as_str())
+        .filter(|module| {
+            !["Lean", "Std", "Init"]
+                .iter()
+                .any(|core| *module == *core || module.starts_with(&format!("{core}.")))
+        })
+        .collect();
+    for target in arms.iter().filter_map(|arm| arm_owner(arm, input)) {
+        // Only the module the name points at may answer for it: `Specs/Beta.lean` can declare
+        // `Specs.Alpha.evalWireJson`, which runs Beta's code under Alpha's name.
+        let owner = find_spec_source(&specs.sources, &target.fs_stem);
+        if owner.is_some_and(|owner| {
+            declares_eval_wire_target(
+                std::slice::from_ref(owner),
+                &reachable,
+                &BTreeSet::new(),
+                &target,
+                None,
+            )
+        }) {
+            continue;
+        }
+        let module = format_spec_module_name(&target.fs_stem);
+        let through = if outside.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Bluffproof does not follow imports of modules outside Specs ({}).",
+                outside.join(", ")
+            )
+        };
+        return Ok(Some(format!(
+            "{} routes to {module}.evalWireJson, but no import chain through {} reaches its declaration in {module} itself.{through} Declare it in {module} and import {module} directly in {}",
+            entry.display(),
+            specs_root.display(),
+            entry.display()
+        )));
+    }
+    Ok(None)
 }
 
 /// Maps each string route of the oracle entrypoint's dispatcher to the one spec module its arm
@@ -3873,7 +5057,30 @@ fn arm_owner(arm: &DispatchArm, input: &str) -> Option<String> {
 /// Routes are read only from the single dispatcher reachable from `main`, and only when the
 /// request's `spec` string reaches its `match` through the generated binding. Otherwise the map
 /// is empty and says why.
+#[cfg(test)]
 pub(crate) fn main_route_stems(root: &Path, entry: &Path) -> MainRouteMap {
+    oracle_route_stems(root, entry, &root.join("formal/Specs"))
+}
+
+/// The one route table reachable from `main`. None, or several, leave every route unproven.
+fn single_route_table<T>(mut tables: impl Iterator<Item = T>, entry: &Path) -> Result<T, String> {
+    match (tables.next(), tables.next()) {
+        (Some(found), None) => Ok(found),
+        (None, _) => Err(format!(
+            "no route table is reachable from `main` in {}",
+            entry.display()
+        )),
+        (Some(_), Some(_)) => Err(format!(
+            "several declarations reachable from `main` in {} hold route tables",
+            entry.display()
+        )),
+    }
+}
+
+/// Like `main_route_stems`, for an entry whose spec modules live in `specs_root`, the `Specs`
+/// directory Lake builds. A route is credited only when the entry reaches the public
+/// `Specs.<Module>.evalWireJson` it calls through imports of `Specs` modules in that directory.
+pub(crate) fn oracle_route_stems(root: &Path, entry: &Path, specs_root: &Path) -> MainRouteMap {
     let Ok(Some(source)) = read_optional(&root.join(entry)) else {
         return MainRouteMap::unproven(
             entry,
@@ -3908,7 +5115,7 @@ pub(crate) fn main_route_stems(root: &Path, entry: &Path) -> MainRouteMap {
     }
     let names: BTreeSet<String> = decls.iter().map(|decl| decl.qualified.clone()).collect();
     let reachable = reachable_from_main(&decls, &names);
-    let mut tables = reachable.iter().filter_map(|decl| {
+    let tables = reachable.iter().filter_map(|decl| {
         parse_route_arms_in(
             &source,
             &stripped_all,
@@ -3918,44 +5125,44 @@ pub(crate) fn main_route_stems(root: &Path, entry: &Path) -> MainRouteMap {
         )
         .map(|table| (*decl, table))
     });
-    let (dispatcher, (scrutinee, arms)) = match (tables.next(), tables.next()) {
-        (Some(found), None) => found,
-        (None, _) => {
-            return MainRouteMap::unproven(
-                entry,
-                format!(
-                    "no route table is reachable from `main` in {}",
-                    entry.display()
-                ),
-            );
-        }
-        (Some(_), Some(_)) => {
-            return MainRouteMap::unproven(
-                entry,
-                format!(
-                    "several declarations reachable from `main` in {} hold route tables",
-                    entry.display()
-                ),
-            );
-        }
+    let (dispatcher, table) = match single_route_table(tables, entry) {
+        Ok(found) => found,
+        Err(reason) => return MainRouteMap::unproven(entry, reason),
     };
     let code = EntryCode {
         with_literals: &comments_only,
         restored_all: &restored_all,
     };
-    let input = match dispatcher_input(&code, &reachable, &names, dispatcher, &scrutinee) {
+    let input = match dispatcher_input(&code, &reachable, &names, dispatcher, &table)
+        .and_then(|input| reply_path(&code, &reachable, &names, dispatcher).map(|()| input))
+    {
         Ok(input) => input,
         Err(reason) => {
             return MainRouteMap::unproven(entry, format!("{reason} in {}", entry.display()));
         }
     };
+    let specs_label = specs_root.strip_prefix(root).unwrap_or(specs_root);
+    if let Some(reason) = EntrySpecs::load(specs_root, &source, &stripped_all)
+        .and_then(|specs| unreached_eval_wire(entry, specs_label, &specs, &table.arms, &input))
+        .unwrap_or_else(|err| {
+            Some(format!(
+                "cannot read the spec modules {}: {err}",
+                specs_label.display()
+            ))
+        })
+    {
+        return MainRouteMap::unproven(entry, reason);
+    }
+    if let Err(reason) = check_route_branches(&code, dispatcher, &table, &input) {
+        return MainRouteMap::unproven(entry, format!("{reason} in {}", entry.display()));
+    }
     let mut map = MainRouteMap {
         entry: entry.display().to_string(),
         routes: BTreeMap::new(),
         unproven: None,
     };
-    for arm in arms {
-        let owner = arm_owner(&arm, &input);
+    for arm in table.arms {
+        let owner = arm_owner(&arm, &input).map(|target| target.fs_stem);
         for route in &arm.routes {
             map.routes.insert(route.clone(), owner.clone());
         }
@@ -5913,6 +7120,239 @@ mod tests {
     }
 
     #[test]
+    fn a_migrated_harness_source_counts_toward_the_size_preflight() {
+        let dir = tempfile::tempdir().expect("size dir");
+        let retired = dir.path().join("01_example_oracle.rs");
+        let renumbered = dir.path().join("02_example_oracle.rs");
+        fs::write(&retired, "x".repeat(9_000)).expect("retired");
+        let planned = PlannedCompile {
+            files: vec![(renumbered.clone(), "z".repeat(20))],
+            removals: vec![retired.clone()],
+            installation: None,
+            metadata_from: BTreeMap::from([(renumbered, retired)]),
+        };
+        assert_eq!(planned_write_size(&planned, std::iter::empty()), 9_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acl_that_cannot_be_read_refuses_the_write() {
+        let dir = tempfile::tempdir().expect("acl dir");
+        let err = refuse_acl(&dir.path().join("missing")).expect_err("unknown ACL is refused");
+        assert!(err.contains("cannot tell"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_never_writes_through_a_symlink_at_the_staged_name() {
+        let dir = tempfile::tempdir().expect("stage dir");
+        let original = dir.path().join("harness");
+        let victim = dir.path().join("victim");
+        fs::write(&original, "old").expect("harness");
+        fs::write(&victim, "victim").expect("victim");
+        let planted = dir
+            .path()
+            .join(format!(".bluffproof-tx-{}-0", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).expect("plant symlink");
+        let meta = fs::metadata(&original).expect("meta");
+        let staged = stage_replacement(&original, &original, &mut 0, "new", &meta).expect("staged");
+        assert_ne!(staged, planted);
+        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
+        assert!(
+            fs::symlink_metadata(&planted)
+                .expect("planted")
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filling_a_replacement_refuses_a_staged_path_swapped_for_a_symlink() {
+        let dir = tempfile::tempdir().expect("swap dir");
+        let original = dir.path().join("harness");
+        let victim = dir.path().join("victim");
+        fs::write(&original, "old").expect("harness");
+        fs::write(&victim, "victim").expect("victim");
+        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
+        fs::remove_file(&staged).expect("unlink staged");
+        std::os::unix::fs::symlink(&victim, &staged).expect("plant symlink");
+        let meta = fs::metadata(&original).expect("meta");
+        let err = fill_replacement(&original, &staged, file, "new", &meta, || {})
+            .expect_err("a swapped staged path is refused");
+        assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+        assert!(err.to_string().contains("was replaced"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filling_a_replacement_never_follows_a_symlink_swapped_in_after_creation() {
+        let dir = tempfile::tempdir().expect("swap dir");
+        let original = dir.path().join("harness");
+        let victim = dir.path().join("victim");
+        fs::write(&original, "old").expect("harness");
+        fs::write(&victim, "victim").expect("victim");
+        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
+        let meta = fs::metadata(&original).expect("meta");
+        let err = fill_replacement(&original, &staged, file, "new", &meta, || {
+            fs::remove_file(&staged).expect("unlink staged");
+            std::os::unix::fs::symlink(&victim, &staged).expect("plant symlink");
+        })
+        .expect_err("a swapped staged path is refused");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
+        assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+        assert!(err.to_string().contains("was replaced"), "{err}");
+    }
+
+    fn no_hard_links(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(ErrorKind::Unsupported, "no hard links"))
+    }
+
+    #[test]
+    fn a_backup_without_hard_links_never_replaces_a_file_put_at_its_name() {
+        let dir = tempfile::tempdir().expect("nolink race dir");
+        let target = dir.path().join("harness");
+        fs::write(&target, "old").expect("harness");
+        let taken = std::cell::RefCell::new(None);
+        let mut tx = WriteTransaction::default();
+        let (staged, hardlinked) = tx
+            .backup_original_with(&target, no_hard_links, |from, to| {
+                if taken.borrow().is_none() {
+                    fs::write(to, "foreign")?;
+                    *taken.borrow_mut() = Some(to.to_path_buf());
+                }
+                rename_no_replace(from, to)
+            })
+            .expect("backup");
+        let taken = taken.into_inner().expect("the race ran");
+        assert_eq!(fs::read_to_string(&taken).expect("foreign"), "foreign");
+        assert!(!hardlinked);
+        assert_ne!(staged, taken);
+        assert_eq!(fs::read_to_string(&staged).expect("backup"), "old");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_backup_without_hard_links_never_leaves_a_placeholder_behind() {
+        let dir = tempfile::tempdir().expect("nolink fail dir");
+        let target = dir.path().join("harness");
+        fs::write(&target, "old").expect("harness");
+        let mut tx = WriteTransaction::default();
+        tx.backup_original_with(&target, no_hard_links, |_, _| {
+            Err(std::io::Error::new(ErrorKind::Unsupported, "no rename"))
+        })
+        .expect_err("backup fails");
+        assert_eq!(fs::read_to_string(&target).expect("kept"), "old");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [target.file_name().expect("name")]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_file_system_without_a_no_replace_rename_fails_with_a_named_error() {
+        use rustix::io::Errno;
+        let from = Path::new("harness");
+        for errno in [Errno::INVAL, Errno::NOTSUP, Errno::NOSYS] {
+            let err = no_replace_rename_error(from, errno);
+            assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+            assert!(
+                err.to_string()
+                    .contains("no rename that refuses to replace an existing name"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            no_replace_rename_error(from, Errno::EXIST).kind(),
+            ErrorKind::AlreadyExists
+        );
+    }
+
+    /// Plays another process that takes the first backup name between the pick and the link.
+    fn racing_link(
+        taken: &std::cell::RefCell<Option<PathBuf>>,
+        from: &Path,
+        to: &Path,
+    ) -> std::io::Result<()> {
+        if taken.borrow().is_none() {
+            fs::write(to, "foreign")?;
+            *taken.borrow_mut() = Some(to.to_path_buf());
+        }
+        fs::hard_link(from, to)
+    }
+
+    #[test]
+    fn a_backup_name_another_process_takes_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("backup dir");
+        let target = dir.path().join("harness");
+        fs::write(&target, "old").expect("harness");
+        let taken = std::cell::RefCell::new(None);
+        let mut tx = WriteTransaction::default();
+        let (staged, hardlinked) = tx
+            .backup_original_with(
+                &target,
+                |from, to| racing_link(&taken, from, to),
+                rename_no_replace,
+            )
+            .expect("backup");
+        let taken = taken.into_inner().expect("the race ran");
+        assert_ne!(staged, taken);
+        assert_eq!(fs::read_to_string(&taken).expect("foreign"), "foreign");
+        assert_eq!(fs::read_to_string(&staged).expect("backup"), "old");
+        assert!(hardlinked);
+        assert_eq!(fs::read_to_string(&target).expect("kept"), "old");
+    }
+
+    #[test]
+    fn a_removed_file_comes_back_on_rollback_without_stray_staged_names() {
+        let dir = tempfile::tempdir().expect("removal dir");
+        let target = dir.path().join("01_example_oracle.rs");
+        fs::write(&target, "old").expect("harness");
+        let mut tx = WriteTransaction::default();
+        tx.remove_file(&target).expect("remove");
+        assert!(!target.exists());
+        assert_eq!(tx.rollback(), Vec::<String>::new());
+        assert_eq!(fs::read_to_string(&target).expect("restored"), "old");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [target.file_name().expect("name")]);
+    }
+
+    #[test]
+    fn a_backup_without_hard_links_claims_a_fresh_name_first() {
+        let dir = tempfile::tempdir().expect("nolink dir");
+        let target = dir.path().join("harness");
+        fs::write(&target, "old").expect("harness");
+        let planted = dir
+            .path()
+            .join(format!(".bluffproof-tx-{}-1", std::process::id()));
+        let mut tx = WriteTransaction::default();
+        let (staged, hardlinked) = tx
+            .backup_original_with(
+                &target,
+                |_, _| {
+                    if !exists_or_symlink(&planted) {
+                        fs::write(&planted, "foreign")?;
+                    }
+                    Err(std::io::Error::new(ErrorKind::Unsupported, "no hard links"))
+                },
+                rename_no_replace,
+            )
+            .expect("backup");
+        assert!(!hardlinked);
+        assert_ne!(staged, planted);
+        assert_eq!(fs::read_to_string(&planted).expect("foreign"), "foreign");
+        assert_eq!(fs::read_to_string(&staged).expect("backup"), "old");
+        assert!(!target.exists());
+    }
+
+    #[test]
     fn owned_temp_dirs_never_reuse_an_existing_path() {
         let first = create_owned_temp_dir("owned-test").expect("first");
         let second = create_owned_temp_dir("owned-test").expect("second");
@@ -5970,7 +7410,35 @@ mod tests {
 
     const HEADER: &str =
         "import Lean.Data.Json\nimport Specs.Alpha\nimport Specs.Beta\nopen Lean\n";
-    const MAIN: &str = "def processPayload (j : Json) : Except String Json := do\n  let specJson ← getObjField \"envelope\" \"spec\" j\n  let slug ← specJson.getStr?\n  dispatchSpec slug j\n\ndef main : IO Unit := do\n  let _ := processPayload Json.null\n  pure ()\n";
+    const MAIN: &str = r#"def processPayload (j : Json) : Except String Json := do
+  let specJson ← getObjField "envelope" "spec" j
+  let slug ← specJson.getStr?
+  let inputJson ← getObjField "envelope" "input" j
+  dispatchSpec slug inputJson
+
+private def processLine (line : String) : String :=
+  let outcome : Except String Json := do
+    let j ← Json.parse line
+    processPayload j
+  match outcome with
+  | Except.ok out => out.compress
+  | Except.error msg => (Json.mkObj [("error", toJson msg)]).compress
+
+private partial def loop (stdin stdout : IO.FS.Stream) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then
+    pure ()
+  else
+    let trimmed := line.trimAscii.toString
+    stdout.putStrLn (processLine trimmed)
+    stdout.flush
+    loop stdin stdout
+
+def main : IO Unit := do
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  loop stdin stdout
+"#;
 
     fn dispatcher(name: &str, arms: &str) -> String {
         format!(
@@ -6020,8 +7488,8 @@ mod tests {
         let both = format!(
             "{HEADER}{legacy}{current}{}",
             MAIN.replace(
-                "dispatchSpec slug j",
-                "let _ := dispatchLegacy slug j\n  dispatchCurrent slug j"
+                "dispatchSpec slug inputJson",
+                "let _ := dispatchLegacy slug inputJson\n  dispatchCurrent slug inputJson"
             )
         );
         fs::write(dir.path().join("formal/Main.lean"), both).expect("rewrite Main");
@@ -6040,14 +7508,14 @@ mod tests {
     fn a_transformed_request_slug_credits_no_route() {
         let arms = "  | \"Alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n";
         for call in [
-            "dispatchSpec slug.toLower j",
-            "dispatchSpec (slug.drop 3) j",
-            "let s := slug.toLower\n  dispatchSpec s j",
+            "dispatchSpec slug.toLower inputJson",
+            "dispatchSpec (slug.drop 3) inputJson",
+            "let s := slug.toLower\n  dispatchSpec s inputJson",
         ] {
             let source = format!(
                 "{HEADER}{}{}",
                 dispatcher("dispatchSpec", arms),
-                MAIN.replace("dispatchSpec slug j", call)
+                MAIN.replace("dispatchSpec slug inputJson", call)
             );
             let dir = project(&[("formal/Main.lean", &source)]);
             let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
@@ -6070,7 +7538,7 @@ mod tests {
         );
         let dir = project(&[("formal/Main.lean", &opened)]);
         let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(map.routes.get("alpha"), Some(&None));
+        assert_not_a_route(&map);
 
         let alpha = "def helper (j : Json) := Specs.Alpha.evalWireJson j\n\n";
         let shadowed = format!(
@@ -6082,7 +7550,7 @@ mod tests {
         );
         fs::write(dir.path().join("formal/Main.lean"), shadowed).expect("rewrite Main");
         let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(map.routes.get("custom"), Some(&None));
+        assert_not_a_route(&map);
     }
 
     #[test]
@@ -6106,8 +7574,97 @@ mod tests {
         let source = format!("{HEADER}{helper}{}{MAIN}", dispatcher("dispatchSpec", arms));
         let dir = project(&[("formal/Main.lean", &source)]);
         let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(map.routes.get("01-alpha"), Some(&None));
-        assert_eq!(route(&map, "alpha").as_deref(), Some("Beta"));
+        assert_not_a_route(&map);
+    }
+
+    fn assert_not_a_route(map: &MainRouteMap) {
+        assert!(map.routes.is_empty(), "{:?}", map.routes);
+        assert_eq!(
+            map.unproven.as_deref(),
+            Some(
+                "dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator in formal/Main.lean"
+            )
+        );
+    }
+
+    #[test]
+    fn every_branch_of_the_route_match_must_reach_an_evaluator_or_the_unknown_route_error() {
+        let alpha = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+        let with_branches = |arms: &str, fallback: &str| {
+            let table = dispatcher("dispatchSpec", arms).replace(
+                "  | other => Except.error s!\"unknown '{other}'\"",
+                fallback,
+            );
+            format!("{HEADER}{table}{MAIN}")
+        };
+        let generated = "  | other => Except.error s!\"unknown spec '{other}'\"";
+        let dir = project(&[]);
+        let main = dir.path().join("formal/Main.lean");
+        for fallback in [
+            generated,
+            "  | _ => Except.error \"unknown\"",
+            "  | other =>\n    Except.error s!\"no route {other} here\"",
+        ] {
+            fs::write(&main, with_branches(alpha, fallback)).expect("write Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert_eq!(map.unproven, None, "{fallback}");
+            assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"), "{fallback}");
+        }
+        let next_header = with_branches(alpha, generated).replace(
+            "\ndef processPayload",
+            "\n@[inline]\nprivate def processPayload",
+        );
+        fs::write(&main, next_header).expect("write Main");
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(
+            route(&map, "alpha").as_deref(),
+            Some("Alpha"),
+            "{:?}",
+            map.unproven
+        );
+        let constant = "  | \"alpha\" => .ok (Json.mkObj [(\"result\", 5)])\n";
+        for (arms, fallback) in [
+            (&format!("{constant}{alpha}")[..], generated),
+            (&format!("{alpha}  | \"x\" => .ok Json.null\n"), generated),
+            (alpha, "  | _ => .ok (Json.mkObj [(\"result\", 5)])"),
+            (alpha, "  | _ => Except.ok Json.null"),
+            (
+                alpha,
+                "  | other => if other == \"beta\" then .ok Json.null else Except.error \"unknown\"",
+            ),
+            (
+                alpha,
+                "  | other => Except.error s!\"{other}\" <|> .ok Json.null",
+            ),
+            (
+                alpha,
+                "  | other => Except.error s!\"{(Json.null).compress}\"",
+            ),
+            (
+                alpha,
+                "  | other => Except.error \"x\"\n  where helper := 5",
+            ),
+            (alpha, "  | _ => Except.error \"x\"\n<|> .ok Json.null"),
+        ] {
+            fs::write(&main, with_branches(arms, fallback)).expect("write Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert_not_a_route(&map);
+        }
+        for arms in [
+            format!("  | \"alpha\" | \"x\" => Specs.Beta.evalWireJson inputJson\n{alpha}"),
+            format!("{alpha}  | \"\\x61lpha\" => Specs.Beta.evalWireJson inputJson\n"),
+        ] {
+            fs::write(&main, with_branches(&arms, generated)).expect("write Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert!(map.routes.is_empty(), "{arms}: {:?}", map.routes);
+            assert_eq!(
+                map.unproven.as_deref(),
+                Some(
+                    "dispatchSpec matches \"alpha\" in more than one branch, so parity cannot prove which branch replies in formal/Main.lean"
+                ),
+                "{arms}"
+            );
+        }
     }
 
     #[test]
@@ -6139,6 +7696,189 @@ mod tests {
             fs::write(dir.path().join("formal/Main.lean"), &source).expect("rewrite Main");
             let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
             assert_eq!(route(&map, "alpha"), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn only_the_envelope_bindings_passed_unchanged_are_credited() {
+        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+        let with_call = |call: &str| {
+            format!(
+                "{HEADER}{}{}",
+                dispatcher("dispatchSpec", arms),
+                MAIN.replace("dispatchSpec slug inputJson", call)
+            )
+        };
+        let dir = project(&[]);
+        for call in [
+            "dispatchSpec slug inputJson",
+            "dispatchSpec (slug) (inputJson)",
+            "dispatchSpec ((slug)) inputJson",
+            "(dispatchSpec slug inputJson)",
+            "dispatchSpec slug\n    inputJson",
+        ] {
+            fs::write(dir.path().join("formal/Main.lean"), with_call(call)).expect("write Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert_eq!(
+                route(&map, "alpha").as_deref(),
+                Some("Alpha"),
+                "{call}: {:?}",
+                map.unproven
+            );
+        }
+        let spec = "`spec` string";
+        let input = "`input` value";
+        for (call, blamed) in [
+            ("dispatchSpec (slug).flipped inputJson", spec),
+            ("dispatchSpec (slug) |>.flipped inputJson", spec),
+            ("dispatchSpec (slug)[0] inputJson", spec),
+            ("dispatchSpec inputJson slug", spec),
+            ("dispatchSpec slug (inputJson).flipped", input),
+            ("dispatchSpec slug inputJson |>.map id", input),
+            ("dispatchSpec slug inputJson >>= pure", input),
+            ("(dispatchSpec slug inputJson).map id", input),
+            ("dispatchSpec slug Json.null", input),
+            ("dispatchSpec slug (Json.num 0)", input),
+            ("dispatchSpec slug j", input),
+            (
+                "let other ← getObjField \"envelope\" \"kind\" j\n  dispatchSpec slug other",
+                input,
+            ),
+            (
+                "let inputJson := Json.null\n  dispatchSpec slug inputJson",
+                input,
+            ),
+        ] {
+            fs::write(dir.path().join("formal/Main.lean"), with_call(call)).expect("write Main");
+            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+            assert_eq!(route(&map, "alpha"), None, "{call}: {:?}", map.routes);
+            let why = map.unproven.unwrap_or_default();
+            assert!(why.contains(blamed), "{call}: {why}");
+        }
+    }
+
+    #[test]
+    fn only_the_spec_module_that_owns_an_evaluator_answers_for_it() {
+        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+        let source = |header: &str| format!("{header}{}{MAIN}", dispatcher("dispatchSpec", arms));
+        let dir = project(&[]);
+        let specs = dir.path().join("formal/Specs");
+        let alpha_in_beta = "namespace Specs.Alpha\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n";
+        fs::write(specs.join("Beta.lean"), alpha_in_beta).expect("write Beta");
+        let beta_only = "import Lean.Data.Json\nimport Specs.Beta\nopen Lean\n";
+        fs::write(dir.path().join("formal/Main.lean"), source(beta_only)).expect("write Main");
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(route(&map, "alpha"), None, "{:?}", map.routes);
+        assert!(map.unproven.is_some(), "{:?}", map.routes);
+
+        fs::write(
+            specs.join("Alpha.lean"),
+            "namespace Specs.Alpha\nprivate def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n",
+        )
+        .expect("write private Alpha");
+        fs::write(dir.path().join("formal/Main.lean"), source(HEADER)).expect("write Main");
+        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
+        assert_eq!(route(&map, "alpha"), None, "{:?}", map.routes);
+    }
+
+    #[test]
+    fn routes_are_credited_only_when_main_prints_the_compressed_dispatcher_result() {
+        let source = |main: &str| {
+            format!(
+                "{HEADER}{}{main}",
+                dispatcher(
+                    "dispatchSpec",
+                    "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n"
+                )
+            )
+        };
+        let dir = project(&[("formal/Main.lean", &source(MAIN))]);
+        let read = |main: &str| {
+            fs::write(dir.path().join("formal/Main.lean"), source(main)).expect("write Main");
+            main_route_stems(dir.path(), Path::new("formal/Main.lean"))
+        };
+        for credited in [
+            MAIN.to_owned(),
+            MAIN.replace("Except.ok out", ".ok out")
+                .replace("Except.error msg", ".error msg"),
+        ] {
+            let map = read(&credited);
+            assert_eq!(
+                route(&map, "alpha").as_deref(),
+                Some("Alpha"),
+                "{:?}",
+                map.unproven
+            );
+        }
+        let no_reply = "processLine does not reply with the compressed result of processPayload, so parity cannot prove";
+        let no_print = "loop does not print the result of processLine to standard output, so parity cannot prove";
+        for (from, to, why) in [
+            (
+                "  | Except.ok out => out.compress",
+                "  | Except.ok _ => Json.null.compress",
+                no_reply,
+            ),
+            (
+                "  | Except.ok out => out.compress",
+                "  | Except.ok out => (Json.arr #[out]).compress",
+                no_reply,
+            ),
+            (
+                "    processPayload j\n",
+                "    if line.isEmpty then return Json.null\n    processPayload j\n",
+                no_reply,
+            ),
+            (
+                "    let j ← Json.parse line\n",
+                "    let processPayload := fun (_ : Json) => (pure Json.null : Except String Json)\n    let j ← Json.parse line\n",
+                no_reply,
+            ),
+            (
+                "    processPayload j\n",
+                "    pure Json.null <*\n    processPayload j\n",
+                no_reply,
+            ),
+            (
+                "    processPayload j\n",
+                "    if line.isEmpty then pure Json.null else\n    processPayload j\n",
+                no_reply,
+            ),
+            (
+                "private def processLine",
+                "namespace Shadow\ndef processPayload (_ : Json) : Except String Json := .ok Json.null\nend Shadow\n\nopen Shadow in\nprivate def processLine",
+                no_reply,
+            ),
+            (
+                "    processPayload j\n  match outcome with\n  | Except.ok out => out.compress\n  | Except.error msg => (Json.mkObj [(\"error\", toJson msg)]).compress\n",
+                "    Json.parse line\n  match outcome >>= processPayload with\n  | Except.ok out => out.compress\n  | Except.error msg => (Json.mkObj [(\"error\", toJson msg)]).compress\n",
+                no_reply,
+            ),
+            (
+                "  let stdin ← IO.getStdin\n",
+                "  let _ := processPayload Json.null\n  let stdin ← IO.getStdin\n",
+                "main does not reply with the compressed result of processPayload",
+            ),
+            (
+                "    stdout.putStrLn (processLine trimmed)\n",
+                "    let _ := processLine trimmed\n    stdout.putStrLn \"{}\"\n",
+                no_print,
+            ),
+            (
+                "  let stdout ← IO.getStdout\n",
+                "  let stdout ← IO.getStderr\n",
+                no_print,
+            ),
+            (
+                "    loop stdin stdout\n\ndef",
+                "    loop stdin stdin\n\ndef",
+                no_print,
+            ),
+        ] {
+            assert!(MAIN.contains(from), "{from}");
+            let map = read(&MAIN.replacen(from, to, 1));
+            assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
+            let reason = map.unproven.unwrap_or_default();
+            assert!(reason.contains(why), "{to}: {reason}");
         }
     }
 

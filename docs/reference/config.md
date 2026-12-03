@@ -2,7 +2,8 @@
 
 `bluffproof verify` and `bluffproof doctor` read `.bluffproof.toml` from the
 [project root](cli.md#project-root), the nearest directory at or above the current one that
-holds `formal/lakefile.toml` or `.git`. `--config <path>` reads another file instead. The
+holds `formal/lakefile.toml`, a `specs/` directory with a `.feature` or `.feature.md` file,
+or `.git`. `--config <path>` reads another file instead. The
 file is optional: without it, suites are detected from manifests.
 
 A command-line flag overrides the file, and the file overrides the built-in default.
@@ -41,6 +42,8 @@ env = { RUST_BACKTRACE = "1" }
 | `cwd` | string | the config file's directory | Working directory, resolved relative to the directory holding the config file (relative segments such as `..` are allowed). Absolute paths are rejected. |
 | `spec` | string | none | Exported to the suite as `BLUFFPROOF_SPEC`, for a harness that serves several specs and picks the `spec` slug of its wire requests from the environment. |
 | `env` | table of strings | none | Extra environment variables for the suite. |
+| `[hook]` | table | none | Settings for the agent hook. |
+| `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](../guides/agents.md#allowing-commands-the-hook-cannot-model). |
 
 `require_suites` is spelt with an underscore. The GitHub Action input is `require-suites`.
 
@@ -72,6 +75,13 @@ one suite for each it finds, in this order:
 | `package.json` | `TypeScript` | `./node_modules/.bin/vitest run` |
 | `pyproject.toml` | `Python` | `pytest` |
 
+When vitest is neither in `node_modules/.bin` nor declared in `package.json`, the
+TypeScript suite runs the generated `tests/*.oracle.test.ts` files with `node --test`
+instead. When `.venv/bin/pytest` is absent and `specs/` holds a feature, the Python suite
+runs `python3 -m unittest discover -s tests -p test_*_oracle.py`. Each fallback applies
+only when such generated tests exist. [Install](../install.md#test-runners) has the
+details.
+
 Every suite runs in the project root. Manifests in subdirectories are not detected. A
 monorepo whose tests live below the root needs `[suites]` tables with `cwd`. The
 [TypeScript](../guides/typescript.md#where-the-suite-runs),
@@ -94,7 +104,8 @@ All of these exit with 2 and report `Config` as the failed stage.
 
 | Message | Cause |
 |---|---|
-| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected `require_suites` or `suites` `` | A misspelt or unsupported key |
+| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook` `` | A misspelt or unsupported key |
+| ``invalid config <path>: TOML parse error at line 2, column 10`` and ``unknown variant `deny`, expected `ask` or `allow` `` | `unsure` set to anything else |
 | `invalid config <path>: suite "web" must have a non-empty command` | `command = []` or an empty first element |
 | `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |
 | `cannot read config <path>: No such file or directory (os error 2)` | `--config` names a missing file |

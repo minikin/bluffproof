@@ -64,19 +64,17 @@ Counterexample (Rust suite)
 ## Install
 
 The first release, `v0.1.0`, is not published yet, so crates.io, the release archives and
-the `@v1` Action tag do not exist. GitHub's `main` branch has `compile`, `agents`, `hook`
-and `init --bdd`, but it does not read Markdown features (`.feature.md`), which the Quick
-start uses, until that support is merged. Until then, build the CLI with Rust 1.88 or newer
-from a local checkout of the branch that has it:
+the `@v1` Action tag do not exist. Until then, build the CLI with Rust 1.88 or newer from a
+checkout of GitHub's `main` branch, which reads the Markdown features (`.feature.md`) that
+the Quick start uses:
 
 ```bash
 git clone https://github.com/minikin/bluffproof
 cd bluffproof
-git checkout <branch-or-commit>    # a revision that reads `.feature.md` files
 cargo install --locked --path crates/bluffproof
 ```
 
-Once that revision is on GitHub, and before the release tag, install it by commit with
+Before the release tag, you can also install a commit of `main` with
 `cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit> bluffproof`,
 and pin the Action to the same commit. [Install](docs/install.md#before-the-first-release)
 has the details.
@@ -669,7 +667,7 @@ every field.
 
 ## Reading the report
 
-The first line counts spec modules, audited theorems and `example` declarations, and names
+The first line counts spec modules, public theorems and `example` declarations, and names
 the toolchain. The `Proofs | Corpus | Parity` line groups the five stages.
 
 | Field | Stages |
@@ -748,7 +746,8 @@ outputs and recipes.
 The Lean stages establish that each model's theorems hold under Lean's kernel and the
 three standard axioms (`propext`, `Classical.choice`, `Quot.sound`), with no `sorry`,
 `axiom`, `opaque`, `unsafe`, `@[implemented_by]` or `@[extern]` in the path. The paired
-`formal/Specs/<Name>Check.lean` lists every theorem for the Axiom Audit.
+`formal/Specs/<Name>Check.lean` lists every public theorem for the Axiom Audit, which also
+checks the private ones.
 
 Your implementation is tested, not proven: Oracle Parity covers the inputs your generators
 produce, checked by the assertions in your test suite. `formal/Main.lean` and

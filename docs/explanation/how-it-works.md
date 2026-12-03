@@ -62,8 +62,9 @@ Every violation is reported as `<path>:<line>: forbidden '<keyword>'`.
 Before Lake runs, `verify` lists the spec modules. Every `formal/Specs/<Name>.lean` other
 than `OracleWire.lean` is a spec module and needs a paired `formal/Specs/<Name>Check.lean`
 holding one `#print axioms` line per public theorem. A theorem marked `private`, `local` or
-`scoped` is exempt. Discovery counts the theorems and `example` declarations it finds, which
-are the numbers in the report header.
+`scoped` needs no line there, but the Axiom Audit still checks it. Discovery counts the
+public theorems and the `example` declarations it finds, which are the numbers in the
+report header.
 
 For each compiled `.feature.md` or `.feature` file, discovery also checks that the
 generated Lean and parity test
@@ -91,14 +92,22 @@ parallel. A proof that the elaborator accepted but the kernel rejects fails this
 
 ### Axiom Audit
 
-`verify` builds one Lean script that imports every spec module, runs `#print axioms` for
-every theorem it discovered, and inspects each declaration in the compiled environment. The
-stage fails when:
+`verify` builds one Lean script that imports every spec module, collects the axioms of
+every theorem it discovered, public and private, and inspects each declaration in the
+compiled environment. It resolves each theorem among the constants its own module declares,
+so a private `Shared.sound` in `Specs.Basic` and a public `Shared.sound` in `Specs.Other`
+are audited separately. The axioms of private theorems appear in the module's `axioms` in
+the JSON report. The stage fails when:
 
 - a theorem depends on an axiom other than `propext`, `Classical.choice` or `Quot.sound`.
-  A `sorry` shows up here as `sorryAx`.
-- a theorem is missing from the `#print axioms` output.
-- the compiled module holds a public theorem that discovery did not find in the source.
+  A `sorry` shows up here as `sorryAx`, also in a private helper.
+- a theorem is missing from the audit output, reported as
+  `missing #print axioms output for theorem(s): <theorem> (<module>)`.
+- two audited theorems resolve to the same Lean constant, reported as
+  `ambiguous axiom audit: theorem '<a>' in <module> and theorem '<b>' in <module> both resolve to '<name>'`.
+- a line of the script's output does not parse, reported as `malformed audit line: <line>`.
+- the compiled module holds a public theorem that discovery did not find in the source, or a
+  private theorem it did not find, such as `open Nat in private theorem ...` on one line.
 - a declaration carries `@[implemented_by]`, `@[extern]`, `@[export]` or `@[csimp]`, is a
   regular or builtin initializer, or is an `axiom`, an `opaque` constant or `unsafe`. This
   catches declarations that a macro produced and the token scan could not see.
@@ -133,26 +142,65 @@ JSON values on the wire, within the time limit. A failure stops the run under `C
 ### Oracle Parity
 
 `verify` reads the Lake configuration that Lake itself uses, `formal/lakefile.lean` before
-`formal/lakefile.toml`, and resolves the oracle executable from it: `bluffproof-oracle`, or
-the older `spec-oracle`, with its entry file from the package `srcDir`, the executable's
-`srcDir` and its `root`. Lake Build builds every declared library and executable, so the
-oracle binary at `<buildDir>/<binDir>/<exeName>` is always the one built from the current
-sources. `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`, when set, replaces that binary. Any
-part of the target that `verify` cannot resolve fails Oracle Parity.
+`formal/lakefile.toml`. It turns a `lakefile.lean` into TOML with `lake translate-config`,
+and when Lake fails, the error starts with
+`cannot read the effective Lake configuration in formal/ (Lake reads lakefile.lean before lakefile.toml)`
+and ends with Lake's own message. `doctor` reads the configuration the same way. From it
+`verify` resolves the oracle executable: `bluffproof-oracle`, or the older `spec-oracle`,
+with its entry file from the package `srcDir`, the executable's `srcDir` and its `root`.
+Escaped names and roots such as `«bluffproof-oracle»` and `«Oracle.Main»`, and other
+executables with names such as `+Worker`, resolve too. Two executables that share an
+`exeName` fail with
+``the `<a>` and `<b>` executables share the executable name `<exe>`, so parity cannot tell which one Lake wrote to `<exe>`. Give each a distinct `exeName`.``
+Lake Build builds every declared library and executable, so the oracle binary at
+`<buildDir>/<binDir>/<exeName>` is always the one built from the current sources. Any part
+of the target that `verify` cannot resolve fails Oracle Parity.
+
+The spec modules live under `Specs` in one source directory, which can be the package
+`srcDir`, such as `src`, or the `srcDir` of another library that holds `Specs`. A `Specs`
+split across Lake libraries with different source directories fails with
+`` `Specs` is split across several Lake libraries with different source directories (<a> and <b>). Parity supports one `Specs` source directory. ``
+A relocated `srcDir` works for hand-written specs only. `bluffproof compile` always writes
+`formal/Main.lean` and `formal/Specs`, so with compiled features such a configuration fails
+with `Compiled features need the generated layout: ...`.
+
+`BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`, when set, replaces the built binary.
+Bluffproof did not build an override and cannot tell which source did, so `verify` prints
+`warning: Oracle Parity used BLUFFPROOF_ORACLE_BIN=<path>, source not checked: ...` on
+stderr, adds the note to the report as `Parity oracle override:` and to the JSON report as
+`oracleOverride`. When the override's bytes differ from the oracle the run built, the note
+says so, and the run's verification stamp has `"complete": false`.
 
 Replies count for a classic spec only on routes proven to evaluate it. `verify` reads the
-single route table reachable from `main` in the entry file, checks that the request's
-`spec` string reaches its `match` through the generated binding, and credits a route to a
-module only when its arm is the generated call `Specs.<Module>.evalWireJson inputJson`.
-Custom helper dispatch is not credited. A suite that targets an unproven route fails instead
-of counting replies another spec produced. A suite without a `spec` key counts only replies
+single route table reachable from `main` in the entry file and credits a route to a module
+only when all of these hold:
+
+- the dispatcher call passes exactly the bindings that read the envelope's `spec` and
+  `input` fields, unchanged. `dispatchSpec slug inputJson` counts, with or without
+  parentheses around either argument. `dispatchSpec inputJson slug`,
+  `dispatchSpec slug Json.null` and `dispatchSpec slug inputJson |>.map id` fail with
+  ``cannot prove that <entry> passes the request's `spec` string to <name> unchanged``, or
+  the same message about the `input` value.
+- the arm is the generated call `Specs.<Module>.evalWireJson inputJson`. Custom helper
+  dispatch is not credited.
+- `Specs.<Module>.evalWireJson` is declared in `Specs.<Module>` itself, not in another spec
+  module that uses its name, and the entry file reaches that module through imports inside
+  `Specs`. An import chain through another module, such as `Oracle.Bridge`, fails with a
+  message that names it.
+- in a Lean `module` file, the evaluator is public. A private one reached through
+  `import all` fails with a message that names the import.
+
+A suite that targets an unproven route fails with
+`suite "<name>" targets spec "<spec>", but no oracle route can be credited to a spec: <reason>`
+instead of counting replies another spec produced. A suite without a `spec` key counts only replies
 on proven routes. Under `--spec`, it needs 100 of them for each selected classic module, and
 every selected classic module needs a suite.
 
 `verify` then runs each test suite with
 `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` pointing at a small shell shim in a temporary
 directory. The shim records every request and reply, so `verify` can count the non-error
-JSON replies per spec. It also sets `BLUFFPROOF_PARITY_REPORT` to a file where generated
+JSON replies per spec. It exits with the oracle's exit code, and when a signal ends the oracle,
+the shim ends with the same signal, so a suite sees a crash as a crash. It also sets `BLUFFPROOF_PARITY_REPORT` to a file where generated
 parity tests append one JSON line per comparison,
 `{"spec":"<slug>","input":<input>,"actual":<actual>}`. The suite's `evaluate` adapter
 reports `actual`, so the adapter is part of the trusted test harness: `verify` can check
