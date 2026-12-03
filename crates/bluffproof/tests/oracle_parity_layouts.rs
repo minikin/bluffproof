@@ -61,7 +61,10 @@ def processPayload (j : Json) : Except String Json := do
   dispatchSpec (slug) inputJson
 
 def reply (line : String) : String :=
-  match Json.parse line >>= processPayload with
+  let outcome : Except String Json := do
+    let j ← Json.parse line
+    processPayload j
+  match outcome with
   | .ok out => out.compress
   | .error msg => (Json.mkObj [("error", toJson msg)]).compress
 
@@ -70,18 +73,20 @@ partial def loop (stdin stdout : IO.FS.Stream) : IO Unit := do
   if line.isEmpty then
     pure ()
   else
-    stdout.putStrLn (reply line.trimAscii.toString)
+    let trimmed := line.trimAscii.toString
+    stdout.putStrLn (reply trimmed)
     stdout.flush
     loop stdin stdout
 
 def main : IO Unit := do
-  loop (← IO.getStdin) (← IO.getStdout)
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  loop stdin stdout
 "#;
 
 // Scratch files go to a fresh temp directory: a file written inside the project would change
-// the verification inputs mid-run. Replies are read through a pipe because the oracle shim
-// copies them with a background `tee`: a plain `> file` redirection returns when the oracle
-// exits and can read the file before that copy finishes.
+// the verification inputs mid-run. The plain `> file` redirection reads the replies as soon as
+// the oracle exits, so it also checks that the oracle shim has written them all by then.
 const PARITY_SUITE: &str = r#"set -eu
 scratch=$(mktemp -d)
 i=0
@@ -89,7 +94,7 @@ while [ "$i" -lt 120 ]; do
   printf '{"spec":"alpha","input":{"n":%d}}\n' "$i" >> "$scratch/requests"
   i=$((i + 1))
 done
-"$BLUFFPROOF_ORACLE_BIN" < "$scratch/requests" | cat > "$scratch/replies"
+"$BLUFFPROOF_ORACLE_BIN" < "$scratch/requests" > "$scratch/replies"
 [ "$(wc -l < "$scratch/replies")" -eq 120 ]
 if grep -q error "$scratch/replies"; then exit 1; fi
 rm -r "$scratch"
@@ -281,6 +286,40 @@ fn an_evaluator_declared_by_another_spec_module_is_not_credited() {
 }
 
 #[test]
+fn a_dispatcher_branch_that_can_answer_without_the_evaluator_is_not_credited() {
+    let constant = ".ok (Json.mkObj [(\"result\", 5)])";
+    let generated = "  | other => Except.error s!\"unknown spec '{other}'\"";
+    let alpha = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+    for (arms, fallback) in [
+        (
+            format!("{alpha}  | \"x\" => {constant}\n"),
+            generated.to_owned(),
+        ),
+        (alpha.to_owned(), format!("  | _ => {constant}")),
+        (
+            alpha.to_owned(),
+            format!("  | other => if other == \"x\" then {constant} else Except.error \"unknown\""),
+        ),
+    ] {
+        let oracle = ORACLE.replace(&format!("{alpha}{generated}"), &format!("{arms}{fallback}"));
+        assert_ne!(oracle, ORACLE);
+        let project = toml_project(".", &[("Alpha", ALPHA)], &oracle);
+        let Some((ok, json)) = verify(project.path(), None, &[]) else {
+            return;
+        };
+        assert!(!ok, "{oracle}\n{json:#}");
+        assert_eq!(json["oracleParity"], "failed", "{json:#}");
+        let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+        assert!(
+            excerpt.contains(
+                "dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator"
+            ),
+            "{oracle}\n{json:#}"
+        );
+    }
+}
+
+#[test]
 fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     let project = toml_project(".", &[("Alpha", ALPHA)], ORACLE);
     let root = project.path();
@@ -322,4 +361,55 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     let (ok, json) = verify(root, Some(&built), &[]).expect("toolchain");
     assert!(ok, "{json:#}");
     assert_eq!(stamp(root)["complete"], true, "{json:#}");
+}
+
+/// A `lake` that logs each invocation, answers `translate-config` with a minimal configuration
+/// and fails everything else.
+#[cfg(unix)]
+const LOGGING_LAKE: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$BLUFFPROOF_TEST_LAKE_LOG"
+if [ "$1" = "translate-config" ]; then
+  printf 'name = "formal"\n[[lean_exe]]\nname = "bluffproof-oracle"\nroot = "Main"\n' > "$3"
+  exit 0
+fi
+echo "fake lake: $*" >&2
+exit 1
+"#;
+
+#[cfg(unix)]
+#[test]
+fn verify_translates_a_lakefile_lean_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    fs::create_dir(root.join(".git")).expect("mark the project root");
+    write(&root.join("formal/lakefile.lean"), LAKEFILE);
+    write(
+        &root.join("formal/Main.lean"),
+        "def main : IO Unit := pure ()\n",
+    );
+    let lake = root.join(".elan/bin/lake");
+    write(&lake, LOGGING_LAKE);
+    fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).expect("make lake executable");
+    let logs = tempfile::tempdir().expect("log directory");
+    let log = logs.path().join("lake.log");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+        .current_dir(root)
+        .env_remove("ELAN_HOME")
+        .env("BLUFFPROOF_TEST_LAKE_LOG", &log)
+        .args(["verify", "--format", "json"])
+        .output()
+        .expect("run verify");
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|call| call.starts_with("translate-config"))
+            .count(),
+        1,
+        "{calls}\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }

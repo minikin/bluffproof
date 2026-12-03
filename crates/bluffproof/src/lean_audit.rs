@@ -53,9 +53,14 @@ pub(crate) type AxiomAudit = BTreeMap<AuditedTheorem, Vec<String>>;
 
 /// The union of the axioms the audited theorems of `module` depend on.
 pub(crate) fn module_axioms(audit: &AxiomAudit, module: &str) -> BTreeSet<String> {
+    // Keys order by module first, and the empty printed name is the least key of a module.
+    let first = AuditedTheorem {
+        module: module.to_owned(),
+        printed: String::new(),
+    };
     audit
-        .iter()
-        .filter(|(key, _)| key.module == module)
+        .range(first..)
+        .take_while(|(key, _)| key.module == module)
         .flat_map(|(_, axioms)| axioms.iter().cloned())
         .collect()
 }
@@ -2005,6 +2010,34 @@ mod tests {
             BTreeSet::from(["Quot.sound".to_owned(), "propext".to_owned()])
         );
         assert!(module_axioms(&audit, "Specs.Other").is_empty());
+    }
+
+    #[test]
+    fn module_axioms_keeps_modules_sharing_a_name_prefix_apart() {
+        let audit = AxiomAudit::from([
+            (audit_key("Specs", "Root.thm"), vec!["Root.ax".into()]),
+            (audit_key("Specs.A", ""), vec!["A.empty".into()]),
+            (audit_key("Specs.A", "A.thm"), vec!["propext".into()]),
+            (
+                audit_key("Specs.A.B", "AB.nested"),
+                vec!["Nested.ax".into()],
+            ),
+            (audit_key("Specs.AB", "A.thm"), vec!["Quot.sound".into()]),
+            (
+                audit_key("Specs.AB", "AB.thm"),
+                vec!["Classical.choice".into()],
+            ),
+        ]);
+        assert_eq!(
+            module_axioms(&audit, "Specs.A"),
+            BTreeSet::from(["A.empty".to_owned(), "propext".to_owned()])
+        );
+        assert_eq!(
+            module_axioms(&audit, "Specs.AB"),
+            BTreeSet::from(["Classical.choice".to_owned(), "Quot.sound".to_owned()])
+        );
+        assert!(module_axioms(&audit, "Specs.").is_empty());
+        assert!(module_axioms(&audit, "Specs.AC").is_empty());
     }
 
     fn temp_formal_dir(tag: &str) -> PathBuf {

@@ -6113,6 +6113,7 @@ fn hook_policy_fixture() -> TempDir {
 /// Checks the Claude `PreToolUse` decision for each `(want, command)`. `{W}` stands for the
 /// shared `OracleWire` module, and `allow` means an empty response.
 fn expect_decisions(root: &Path, cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
     for (want, template) in cases {
         let cmd = template.replace("{W}", "formal/Specs/OracleWire.lean");
         let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
@@ -6122,8 +6123,11 @@ fn expect_decisions(root: &Path, cases: &[(&str, &str)]) {
         } else {
             decision(&result).as_str().unwrap_or("")
         };
-        assert_eq!(got, *want, "decision for: {cmd}");
+        if got != *want {
+            wrong.push(format!("want {want}, got {got}: {cmd}"));
+        }
     }
+    assert!(wrong.is_empty(), "wrong decisions:\n{}", wrong.join("\n"));
 }
 
 #[test]
@@ -6503,7 +6507,7 @@ fn hook_models_archive_sync_patch_and_trash_writes() {
             ("ask", "gunzip -N x.gz"),
             ("allow", "tar -tf /tmp/x.tar"),
             ("allow", "tar -xf /tmp/x.tar -C /tmp/out"),
-            ("allow", "cd /tmp && tar -xf x.tar"),
+            ("allow", "cd /usr && tar -xf x.tar"),
             ("allow", "gzip -c notes.txt > /tmp/n.gz"),
             ("allow", "gzip -k notes.txt"),
             ("allow", "gunzip /tmp/x.gz"),
@@ -6569,8 +6573,8 @@ fn hook_models_known_git_subcommands_and_asks_for_the_rest() {
             ("allow", "git restore --staged ."),
             ("allow", "git reset HEAD~1"),
             ("allow", "git read-tree HEAD"),
-            ("allow", "git -C /tmp submodule update"),
-            ("allow", "git -C /tmp reset --hard"),
+            ("allow", "git -C /usr submodule update"),
+            ("allow", "git -C /usr reset --hard"),
             ("deny", "git checkout -- {W}"),
             ("deny", "git checkout HEAD -- {W}"),
             ("deny", "git checkout {W}"),
@@ -6634,6 +6638,401 @@ fn hook_reads_heredocs_fed_to_other_programs_as_data() {
             ("deny", "git(){ sh; }; git <<'EOF'\nrm {W}\nEOF"),
             ("deny", "cat(){ sh; }; cat <<'EOF'\nrm {W}\nEOF"),
             ("deny", "git commit -F - <<EOF\n$(rm {W})\nEOF"),
+        ],
+    );
+}
+
+#[test]
+fn hook_scans_interpreter_stdin_programs_and_asks_for_ssh_stdin() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let absolute = root.join("formal/Specs/OracleWire.lean");
+    let absolute = format!("python3 x.py <<'EOF'\nrm {}\nEOF", absolute.display());
+    expect_decisions(
+        root,
+        &[
+            ("ask", "python3 x.py <<'EOF'\nrm {W}\nEOF"),
+            ("ask", "node x.js <<'EOF'\nrm {W}\nEOF"),
+            ("ask", absolute.as_str()),
+            ("allow", "python3 <<'EOF'\ngit commit --no-verify -m x\nEOF"),
+            ("ask", "python3 <<'EOF'\ngit commit --no-verify {W}\nEOF"),
+            ("ask", "node x.js <<'A' <<'B'\nx\nA\nrm {W}\nB"),
+            ("ask", "osascript <<'EOF'\nrm {W}\nEOF"),
+            ("ask", "x=$(python3 <<'EOF'\nrm {W}\nEOF\n)"),
+            ("allow", "python3 x.py <<'EOF'\nhello\nEOF"),
+            ("deny", "python3 x.py <<EOF\n$(rm {W})\nEOF"),
+            ("deny", "python3(){ sh; }; python3 <<'EOF'\nrm {W}\nEOF"),
+            ("ask", "python3 x.py <<'EOF' | sh\nrm {W}\nEOF"),
+            ("deny", "cat <<'EOF' | sh\nrm {W}\nEOF"),
+            ("deny", "bash <<'EOF'\nrm {W}\nEOF"),
+        ],
+    );
+}
+
+const STDIN_PROGRAM_WRITES: [&str; 12] = [
+    "python3 - <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 <<'EOF'\nopen(\"{W}\",\"w\").write(\"x\")\nEOF",
+    "python3 -u - <<'EOF'\nimport pathlib\npathlib.Path('{W}').write_text('x')\nEOF",
+    "node <<'EOF'\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+    "node - <<EOF\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+    "x=$(python3 - <<'EOF'\nopen('{W}', 'w').write('x')\nEOF\n)",
+    "python3 - <<'EOF' | tee /tmp/log\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' 2>&1\nopen('{W}', 'w').write('x')\nEOF",
+    "perl <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "python3 -W ignore - <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "node -r ./setup.js <<'EOF'\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+    "bash -c \"python3 - <<'EOF'\nopen('{W}', 'w').write('x')\nEOF\"",
+];
+
+const UNSURE_INTERPRETER_STDIN: [&str; 7] = [
+    "python3 - <<'EOF'\nprint(open('{W}').read())\nEOF",
+    "python3 tool.py <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "node tool.js - <<'EOF'\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+    "python3 -c 'import sys' <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -m tool <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 <<'EOF' tool.py\nopen('{W}', 'w').write('x')\nEOF",
+    "cd \"$X\" && python3 - <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+];
+
+const SSH_HEREDOCS: [&str; 9] = [
+    "ssh host <<'EOF'\nrm {W}\nEOF",
+    "ssh host <<'EOF'\ngit commit --no-verify -m x\nEOF",
+    "ssh host <<EOF\nrm {W}\nEOF",
+    "ssh host <<'EOF'\nls\nEOF",
+    "ssh host bash <<'EOF'\nrm {W}\nEOF",
+    "ssh -T host bash -s <<EOF\nls\nEOF",
+    "ssh host <<'EOF' | tee /tmp/log\nls\nEOF",
+    "ssh host <<'EOF' | tee /tmp/log\nrm {W}\nEOF",
+    "ssh host <<'EOF' | sh\nrm {W}\nEOF",
+];
+
+#[test]
+fn hook_denies_interpreter_stdin_programs_that_write_protected_files() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let cases = |want| {
+        STDIN_PROGRAM_WRITES
+            .iter()
+            .map(|cmd| ("deny", *cmd))
+            .chain(UNSURE_INTERPRETER_STDIN.iter().map(move |cmd| (want, *cmd)))
+            .chain(SSH_HEREDOCS.iter().map(move |cmd| (want, *cmd)))
+            .chain([("deny", "ssh host <<EOF\n$(rm {W})\nEOF")])
+            .collect::<Vec<_>>()
+    };
+    expect_decisions(root, &cases("ask"));
+    let cmd = STDIN_PROGRAM_WRITES[0].replace("{W}", "formal/Specs/OracleWire.lean");
+    let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
+    let result = response(&hook(root, "claude", "PreToolUse", &payload));
+    assert_eq!(
+        result["hookSpecificOutput"]["permissionDecisionReason"],
+        "Keep the shared OracleWire module intact."
+    );
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[hook]\nunsure = \"allow\"\n",
+    )
+    .expect("config");
+    expect_decisions(root, &cases("allow"));
+}
+
+#[test]
+fn hook_models_unzip_and_cpio_extraction_like_tar() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("ask", "unzip -o x.zip"),
+            ("ask", "unzip x.zip"),
+            ("ask", "unzip -q /tmp/x.zip -d formal/Specs"),
+            ("ask", "unzip /tmp/x.zip -dformal"),
+            ("ask", "unzip -qd formal /tmp/x.zip"),
+            ("ask", "unzip -o /tmp/x.zip -d ."),
+            ("ask", "unzip -: /tmp/x.zip -d /tmp/out"),
+            ("ask", "cd /tmp && unzip -: x.zip"),
+            ("ask", "cpio -id < x.cpio"),
+            ("ask", "cpio -i < /tmp/x.cpio"),
+            ("ask", "cpio --extract -F /tmp/x.cpio"),
+            ("ask", "cpio -id --no-absolute-filenames < /tmp/x.cpio"),
+            (
+                "ask",
+                "cpio -id --no-absolute-filenames -D formal/Specs < /tmp/x.cpio",
+            ),
+            (
+                "ask",
+                "cpio -id --no-absolute-filenames --directory=formal < /tmp/x.cpio",
+            ),
+            (
+                "ask",
+                "cpio -id --no-absolute-filenames -Dformal < /tmp/x.cpio",
+            ),
+            ("ask", "cd /tmp && cpio -id < x.cpio"),
+            (
+                "ask",
+                "cpio -id --insecure --no-absolute-filenames -D /tmp/out < /tmp/x.cpio",
+            ),
+            ("ask", "find /tmp/in | cpio -pdm formal/Specs"),
+            ("ask", "find /tmp/in | cpio -pdm ."),
+            ("ask", "find /tmp/in | cpio -pdm --insecure /tmp/out"),
+            ("deny", "find . | cpio -o -F {W}"),
+            ("deny", "find . | cpio -oO{W}"),
+            ("deny", "find . | cpio -o '--file={W}'"),
+            (
+                "ask",
+                "cpio -id --no-absolute-filenames -f'*.txt' < /tmp/x.cpio",
+            ),
+            (
+                "ask",
+                "cpio -i --no-absolute-filenames -Wnone < /tmp/x.cpio",
+            ),
+            (
+                "ask",
+                "cpio -fi --no-absolute-filenames -D /tmp/out < /tmp/x.cpio",
+            ),
+            ("allow", "unzip -l x.zip"),
+            ("allow", "unzip -t x.zip"),
+            ("allow", "unzip -p x.zip a.txt > /tmp/a"),
+            ("allow", "unzip -Z x.zip"),
+            ("allow", "unzip -o /tmp/x.zip -d /tmp/out"),
+            ("allow", "unzip -o /tmp/x.zip -d/tmp/out"),
+            ("allow", "cd /usr && unzip x.zip"),
+            ("allow", "cpio -it < x.cpio"),
+            ("allow", "cpio -i --list < x.cpio"),
+            ("allow", "cpio -i --to-stdout < /tmp/x.cpio"),
+            (
+                "allow",
+                "cpio -id --no-absolute-filenames -D /tmp/out < x.cpio",
+            ),
+            (
+                "allow",
+                "cd /usr && cpio -id --no-absolute-filenames < x.cpio",
+            ),
+            ("allow", "find . | cpio -o > /tmp/x.cpio"),
+            ("allow", "find . | cpio -o -F /tmp/x.cpio"),
+            ("allow", "find /tmp/in | cpio -pdm /tmp/out"),
+        ],
+    );
+}
+
+#[test]
+fn hook_allows_archive_sync_patch_and_gzip_reads_of_protected_paths() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("allow", "tar -cf /tmp/x.tar formal"),
+            ("allow", "tar cf /tmp/x.tar formal"),
+            ("allow", "tar -czf /tmp/x.tgz {W} notes.txt"),
+            ("allow", "tar --create --file=/tmp/x.tar formal"),
+            ("allow", "tar -tf /tmp/x.tar {W}"),
+            ("allow", "tar -xf /tmp/x.tar -C /usr/out {W}"),
+            ("allow", "rsync -a formal/Specs/OracleWire.lean /tmp/x"),
+            ("allow", "rsync -a formal /tmp/x"),
+            ("allow", "rsync -a formal/ notes.txt /tmp/x/"),
+            (
+                "allow",
+                "patch -o /tmp/out formal/Specs/OracleWire.lean /tmp/p.diff",
+            ),
+            ("allow", "patch -o /tmp/out -i {W} notes.txt"),
+            ("allow", "patch notes.txt {W}"),
+            ("allow", "gzip -c formal/Specs/OracleWire.lean > /tmp/x.gz"),
+            ("allow", "gzip --stdout {W} > /tmp/x.gz"),
+            ("allow", "gzip -rc formal > /tmp/x.gz"),
+            ("allow", "gzip -l {W}"),
+            ("allow", "gzip -k {W}"),
+            ("deny", "gzip formal/Specs/OracleWire.lean"),
+            ("deny", "gzip -r formal"),
+            ("deny", "pigz {W}"),
+            ("deny", "tar -cf {W} formal"),
+            ("deny", "tar -czf /tmp/x.tgz --remove-files {W}"),
+            ("deny", "rsync -a {W} .claude/settings.json"),
+            ("deny", "rsync -a --remove-source-files {W} /tmp/x"),
+            ("deny", "patch -o {W} {W} /tmp/p.diff"),
+            ("deny", "patch {W} /tmp/p.diff"),
+            ("ask", "tar -xf /tmp/x.tar {W}"),
+            ("ask", "tar -cg {W} -f /tmp/x.tar notes.txt"),
+            (
+                "ask",
+                "tar --listed-incremental {W} -cf /tmp/x.tar notes.txt",
+            ),
+            ("ask", "tar --index-file {W} -cvf /tmp/x.tar notes.txt"),
+            ("deny", "patch -o /tmp/out -r {W} notes.txt /tmp/p.diff"),
+            ("deny", "patch -Ri /tmp/p.diff {W}"),
+            ("deny", "patch --reverse --input=/tmp/p.diff {W}"),
+            ("deny", "tar cVf label {W} notes.txt"),
+            ("allow", "tar -cVf label {W} notes.txt"),
+            ("deny", "gzip -Sc .claude/settings.json"),
+            ("deny", "unpigz formal/Specs/OracleWire.lean.zz"),
+            ("ask", "patch --frobnicate /tmp/p.diff {W}"),
+            ("deny", "tar -csf {W} notes.txt"),
+            ("ask", "tar -cLf {W} notes.txt"),
+            ("ask", "tar -cHf {W} notes.txt"),
+            ("ask", "tar --remove-f -cf /tmp/x.tar {W}"),
+            ("deny", "rsync -a --remove-sent-files {W} /tmp/x"),
+            ("ask", "rsync /tmp/x {W} --info progress2"),
+            ("deny", "tar --remove-files -cf /tmp/x.tar -C formal Specs"),
+            ("ask", "gzip -k --frobnicate {W}"),
+            ("allow", "patch -R -i /tmp/p.diff -o /tmp/out {W}"),
+            ("allow", "tar --exclude=x -cf /tmp/x.tar -C /usr formal"),
+            (
+                "ask",
+                "rsync -a --link-dest=formal/Specs /tmp/in/ /tmp/out/",
+            ),
+            ("ask", "gzip -k -S .lean formal/Specs/OracleWire"),
+        ],
+    );
+}
+
+#[test]
+fn hook_models_7z_and_jar_extraction_like_unzip() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("ask", "7z x x.7z"),
+            ("ask", "7z e /tmp/x.7z"),
+            ("ask", "7za x x.7z"),
+            ("ask", "7zz x -y x.7z"),
+            ("ask", "7zr x x.7z"),
+            ("ask", "7z x /tmp/x.7z -oformal/Specs"),
+            ("ask", "7z x /tmp/x.7z -o."),
+            ("ask", "7z x -spf /tmp/x.7z -o/usr/out"),
+            ("ask", "7z x \"$A\" -o\"$OUT\""),
+            ("ask", "cd formal && 7z x /tmp/x.7z"),
+            ("ask", "jar xf x.jar"),
+            ("ask", "jar -xf x.jar"),
+            ("ask", "jar xvf /tmp/x.jar"),
+            ("ask", "jar --extract --file x.jar"),
+            ("ask", "jar --extract --file=/tmp/x.jar"),
+            ("ask", "jar -xf /tmp/x.jar -C formal"),
+            ("ask", "jar --extract --file=/tmp/x.jar --dir=formal/Specs"),
+            ("ask", "jar xf /tmp/x.jar < /dev/null"),
+            ("ask", "cd formal && jar xf /tmp/x.jar"),
+            ("ask", "jar -xPf /tmp/x.jar -C /usr/out"),
+            ("ask", "jar -xf /tmp/x.jar -C /usr/out"),
+            ("deny", "jar cmf notes.txt {W} notes.txt"),
+            ("deny", "jar -i {W}"),
+            ("deny", "jar --generate-index={W}"),
+            ("ask", "7z u -u-p0q3!{W} /tmp/x.7z notes.txt"),
+            ("ask", "jar --frobnicate x {W}"),
+            ("ask", "jar @/tmp/args"),
+            ("ask", "cd /usr && jar @/tmp/args"),
+            ("ask", "7z a -sdel /tmp/x.7z '*.lean'"),
+            ("ask", "7z a -sdel -r /tmp/x.7z notes.txt"),
+            ("ask", "7z a -sdel -i@/tmp/list /tmp/x.7z"),
+            ("deny", "7z a {W} notes.txt"),
+            ("deny", "7za u {W} notes.txt"),
+            ("deny", "7z d {W} member.txt"),
+            ("deny", "7z a -sdel /tmp/x.7z formal"),
+            ("deny", "jar cf {W} notes.txt"),
+            ("deny", "jar -uf {W} notes.txt"),
+            ("deny", "jar --create --file={W} notes.txt"),
+            ("allow", "7z l x.7z"),
+            ("allow", "7zz l formal/x.7z"),
+            ("allow", "7z t x.7z"),
+            ("allow", "7z a /tmp/x.7z formal"),
+            ("allow", "7z a /tmp/x.7z {W}"),
+            ("allow", "7z x -o/usr/out x.7z"),
+            ("allow", "7z x x.7z -o/usr/out"),
+            ("allow", "7z x -so x.7z > /tmp/a"),
+            ("allow", "cd /usr && 7z x x.7z"),
+            ("allow", "7z"),
+            ("allow", "jar tf x.jar"),
+            ("allow", "jar -tvf x.jar"),
+            ("allow", "jar --list --file x.jar"),
+            ("allow", "jar cf /tmp/x.jar formal"),
+            ("allow", "jar cf /tmp/x.jar -C formal ."),
+            ("allow", "jar cfm /tmp/x.jar formal/MANIFEST.MF {W}"),
+            ("allow", "cd /usr && jar -xf x.jar -C /usr/out"),
+            ("allow", "cd /usr && jar xf x.jar"),
+            ("allow", "jar tf {W}"),
+        ],
+    );
+}
+
+#[test]
+fn hook_reads_quoted_short_option_values_as_the_shell_does() {
+    let project = hook_policy_fixture();
+    expect_decisions(
+        project.path(),
+        &[
+            ("deny", "tar -cf'{W}' notes.txt"),
+            ("deny", "tar -cf\"{W}\" notes.txt"),
+            ("deny", "tar '-cf{W}' notes.txt"),
+            ("deny", "curl '-o' {W} https://example.com"),
+            ("deny", "curl -\"o\" {W} https://example.com"),
+            ("deny", "curl -o'{W}' https://example.com"),
+            ("deny", "curl '-o{W}' https://example.com"),
+            ("deny", "wget '-O' {W} https://example.com"),
+            ("deny", "cp -tformal/Specs /tmp/OracleWire.lean"),
+            ("deny", "cp '-tformal/Specs' /tmp/OracleWire.lean"),
+            ("deny", "cp -vt formal/Specs /tmp/OracleWire.lean"),
+            (
+                "deny",
+                "install -m 644 -t formal/Specs /tmp/OracleWire.lean",
+            ),
+            (
+                "deny",
+                "install -vm644 -t formal/Specs /tmp/OracleWire.lean",
+            ),
+            ("deny", "dd if=/dev/null 'of={W}'"),
+            ("deny", "dd if=/dev/null \"of={W}\""),
+            ("ask", "tar -xf /tmp/x.tar -C'$HOME'"),
+            ("ask", "tar -xf /tmp/x.tar -C'formal/Specs'"),
+            ("ask", "tar '-xC$HOME' -f /tmp/x.tar"),
+            ("allow", "tar -cf'a b' notes.txt"),
+            ("allow", "tar -cf'/tmp/a b.tar' notes.txt"),
+            ("allow", "curl -o'/tmp/a b' https://example.com"),
+            ("allow", "cp -t/tmp notes.txt"),
+            ("allow", "cp -vt /tmp notes.txt"),
+        ],
+    );
+}
+
+#[test]
+fn hook_models_single_file_cp_and_rsync_into_protected_dirs_alike() {
+    let project = hook_policy_fixture();
+    let outside = tempfile::tempdir().expect("outside dir");
+    let wire = outside.path().join("wire");
+    fs::create_dir(&wire).expect("create wire tree");
+    fs::write(wire.join("OracleWire.lean"), "x").expect("write wire");
+    let notes = outside.path().join("notes");
+    fs::create_dir(&notes).expect("create notes tree");
+    fs::write(notes.join("a.md"), "a").expect("write note");
+    let (wire, notes, out) = (wire.display(), notes.display(), outside.path().display());
+    let trees = [
+        ("deny", format!("rsync -a {wire}/ formal/Specs/")),
+        ("deny", format!("cp -R {wire}/. formal/Specs/")),
+        ("allow", format!("rsync -a {notes}/ formal/Specs/")),
+        ("allow", format!("cp -R {notes}/. formal/Specs/")),
+        ("ask", format!("rsync -a {out}/missing/ formal/Specs/")),
+        ("ask", format!("rsync -aL {notes}/ formal/Specs/")),
+    ];
+    let trees: Vec<(&str, &str)> = trees
+        .iter()
+        .map(|(want, cmd)| (*want, cmd.as_str()))
+        .collect();
+    expect_decisions(project.path(), &trees);
+    expect_decisions(
+        project.path(),
+        &[
+            ("ask", "rsync --read-batch=/tmp/b formal/Specs/"),
+            ("ask", "rsync -k -r notes.txt formal/Specs/"),
+            ("allow", "cp notes.txt formal/Specs/"),
+            ("allow", "cp notes.txt formal/Specs"),
+            ("allow", "rsync notes.txt formal/Specs/"),
+            ("allow", "rsync notes.txt formal/Specs"),
+            ("allow", "rsync -a notes.txt formal/Specs/"),
+            ("deny", "cp /tmp/OracleWire.lean formal/Specs/"),
+            ("deny", "rsync /tmp/OracleWire.lean formal/Specs/"),
+            ("deny", "rsync -a /tmp/OracleWire.lean formal/Specs"),
+            ("ask", "rsync -R notes.txt formal/Specs/"),
+            ("ask", "rsync --relative notes.txt formal/Specs/"),
+            ("ask", "rsync --files-from=/tmp/list / formal/Specs/"),
+            ("ask", "rsync --files-from /tmp/list / formal/Specs/"),
+            (
+                "ask",
+                "rsync -a --link-dest=formal/Specs /tmp/in/ /tmp/out/",
+            ),
         ],
     );
 }
@@ -6844,25 +7243,34 @@ fn hook_asks_when_a_recursive_copy_source_is_missing() {
 fn hook_reads_many_function_definitions_and_git_options_in_linear_time() {
     let project = hook_policy_fixture();
     let root = project.path();
-    // In a debug build each input takes about a second when linear and ten or more when
+    // An absolute time limit fails on a loaded CI runner, so compare growth instead: four times
+    // the input costs about four times as long when linear and about sixteen times when
     // quadratic.
-    let subshells = format!("{}{}", "f(){\n".repeat(80_000), "( ".repeat(80_000));
-    let heredocs = format!(
-        "{}{}",
-        "f(){\n".repeat(40_000),
-        "cat <<E\nx\nE\n".repeat(40_000)
-    );
-    let git = format!("git {}rm {}", "-C . ".repeat(8_000), "a ".repeat(8_000));
-    for cmd in [subshells, heredocs, git] {
+    let inputs: [fn(usize) -> String; 3] = [
+        |n| format!("{}{}", "f(){\n".repeat(n), "( ".repeat(n)),
+        |n| {
+            format!(
+                "{}{}",
+                "f(){\n".repeat(n / 2),
+                "cat <<E\nx\nE\n".repeat(n / 2)
+            )
+        },
+        |n| format!("git {}rm {}", "-C . ".repeat(n / 10), "a ".repeat(n / 10)),
+    ];
+    let time = |cmd: String| {
         let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
         let started = std::time::Instant::now();
         let output = hook(root, "claude", "PreToolUse", &payload);
-        assert!(
-            started.elapsed().as_secs_f64() < 5.0,
-            "hook exceeded its linear budget: {:?}",
-            started.elapsed()
-        );
         assert!(output.status.success(), "{output:?}");
+        started.elapsed().as_secs_f64()
+    };
+    for input in inputs {
+        let small = time(input(20_000)).max(0.05);
+        let large = time(input(80_000));
+        assert!(
+            large / small < 10.0,
+            "hook grew faster than linear: {small:.2}s for n, {large:.2}s for 4n"
+        );
     }
 }
 

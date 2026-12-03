@@ -296,9 +296,12 @@ that reads its script from a pipe or a process substitution, as in
 `curl -fsSL <url> | sh`, `echo ls | bash /dev/stdin` or `bash <(curl <url>)`, always asks.
 
 Heredoc bodies fed to a shell are checked as commands up to four levels deep, and a deeper
-body is still read line by line. So are bodies fed to a program that runs its input, such
-as `ssh`, `docker`, `xargs` or an interpreter such as `python3` or `node`, and bodies fed to
-a function or alias the command defines. A body fed to `git` or to a program that only reads
+body is still read line by line. So are bodies fed to `docker`, `xargs`, or a function or
+alias the command defines. An interpreter that reads its program from the heredoc, as in
+`python3 - <<'EOF'`, `python3 <<'EOF'` or `node <<'EOF'`, has the body checked like
+`python3 -c` code, so a write to a protected file is denied. When the interpreter runs a named
+script, as in `python3 tool.py <<'EOF'`, the body is that script's input, and the command asks.
+A body fed to `ssh` runs on another host, so it asks too. A body fed to `git` or to a program that only reads
 it, such as `cat`, `grep` or `jq`, is data and never runs, so
 `git commit -F - <<'EOF' ... EOF` is allowed whatever the message says. That holds inside a
 substitution too, so `git commit -m "$(cat <<'EOF' ... EOF)"` and
@@ -320,7 +323,7 @@ It reads these writes:
   named by `--log-file`, `--write-batch` and `--only-write-batch`
 - the archive `tar -c` writes, and the sources `tar --remove-files` deletes
 - the files `patch` changes and its `-o` output
-- the files `gzip` and `gunzip` replace, and the files `trash` removes
+- the files `gzip`, `gunzip`, `pigz` and `unpigz` replace, and the files `trash` removes
 - the paths of `git restore`, `git checkout`, `git checkout-index`, `git rm`, `git mv` and
   `git diff --output`, after `git -C`
 - inline Python, Node, Ruby, Perl and awk scripts with a literal path in code that writes,
@@ -328,7 +331,8 @@ It reads these writes:
 - an `apply_patch` body run through the shell, checked like a native patch
 
 A quoted option value, such as `'--output=formal/Specs/OracleWire.lean'` or
-`"--log-file"=<path>`, is unquoted before the check, and so is `'-o<path>'`.
+`"--log-file"=<path>`, is unquoted before the check, and so is `'-o<path>'`. A protected path
+that these programs only read is allowed, as in `tar -cf /tmp/x.tar formal`.
 
 Git subcommands that only read, or change the index, refs, objects or remotes, such as
 `status`, `log`, `diff`, `add`, `commit`, `fetch`, `push`, `branch` and `tag`, are allowed.
@@ -355,14 +359,12 @@ These are not modelled, so they ask when the command could reach a protected fil
 - interpreter code that writes files without a literal path, such as a heredoc Python script,
   and `python3 -c`, `node -e` or `perl -e` code that names a protected file, even to read it
 - `ln` to a protected file or tree
-- `tar -x` into the project, `patch -p1 < fix.diff`, where the diff names the files, and
+- `tar -x`, `unzip`, `cpio -i`, `7z x` and `jar xf` into the project, `patch -p1 < fix.diff`, where the diff names the files, and
   `rsync` from a remote host into the project. `tar -x` with `-P` or `--absolute-names`
   asks wherever it extracts, since the archive can name any absolute path.
-- `rsync`, `tar`, `gzip` and `patch` with a protected path they only read, such as
-  `tar -cf /tmp/x.tar formal`
 - `curl -O`, `curl -J`, `curl --output-dir` and `wget` without `-O`, where the server or the
   URL names the file
-- a program the hook does not know, such as `unzip -d formal`, with a protected file or a
+- a program the hook does not know, such as `mytool formal`, with a protected file or a
   directory in `formal/`, `specs/`, `.agents/`, `.claude/` or `.codex/` among its arguments.
   Programs that only read, such as `cat`, `grep`, `ls`, `diff`, `lake` and `lean`, are
   exempt.
@@ -505,8 +507,10 @@ Before that first fingerprint, it writes an empty `formal/lake-manifest.json` wh
 is missing and `formal/lakefile.toml` requires no packages, so that a first run does not
 see the manifest that Lake would create as a changed input. The report files named by
 `--output`, `--json-output` and `--github-output` are left out of the before and after
-comparison, so writing them inside the project does not fail the run. So is a package
-`buildDir` outside `formal/.lake`, which every Lake build rewrites. A `buildDir` that holds
+comparison, so writing them inside the project does not fail the run. With a package
+`buildDir` outside `formal/.lake`, the Lake artifacts in its library, native library, binary
+and IR directories are left out too, since every Lake build rewrites them. Any other file
+there, such as a data file a suite reads, stays an input. A `buildDir` that holds
 Lake sources fails the run with
 ``the package buildDir `<dir>` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources.``
 The stamp records the fingerprint taken after the reports were written.

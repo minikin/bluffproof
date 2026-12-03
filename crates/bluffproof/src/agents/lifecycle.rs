@@ -87,8 +87,7 @@ pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
         .map_or_else(|| cwd.to_path_buf(), |path| cwd.join(path));
     let directory = fs::canonicalize(&directory).unwrap_or(directory);
     let root = find_repo_root(&directory);
-    let has_spec_project =
-        root.join("formal/lakefile.toml").is_file() || root.join("specs").is_dir();
+    let has_spec_project = crate::verify::has_formal_lakefile(&root) || root.join("specs").is_dir();
     let wrapper_root = if !has_spec_project && event == Some(Event::PreToolUse) {
         directory
             .ancestors()
@@ -927,16 +926,10 @@ fn shell_decision(
             }
         }
     }
-    for body in &analyzed.body_targets {
-        match shell_verdict(root, ShellOp::Write, &body.target, approved) {
-            Some(Verdict::Deny(reason)) if !body.uncertain => {
-                return decision(agent, "deny", reason);
-            }
-            Some(Verdict::Deny(_)) => doubt.forced = true,
-            Some(Verdict::Feature) => doubt.feature = true,
-            Some(Verdict::Config) => config_edit = true,
-            None => {}
-        }
+    if let Some(reason) =
+        heredoc_program_verdicts(root, analyzed, approved, &mut doubt, &mut config_edit)
+    {
+        return decision(agent, "deny", reason);
     }
     let reachable = || {
         mentions_strongly(command)
@@ -959,6 +952,32 @@ fn shell_decision(
     } else {
         HookAction::Json(allow_output(agent, Some(Event::PreToolUse)))
     }
+}
+
+/// Weighs the literal writes found in heredoc programs. A proven one from a program read on
+/// stdin returns its deny reason. Any other protected one only raises the unsure answer.
+fn heredoc_program_verdicts(
+    root: &Path,
+    analyzed: &ShellAnalysis<'_>,
+    approved: bool,
+    doubt: &mut Doubt,
+    config_edit: &mut bool,
+) -> Option<&'static str> {
+    let proven = analyzed
+        .stdin_code_targets
+        .iter()
+        .map(|target| (true, target));
+    let soft = analyzed.body_targets.iter().map(|target| (false, target));
+    for (firm, target) in proven.chain(soft) {
+        match shell_verdict(root, ShellOp::Write, target, approved) {
+            Some(Verdict::Deny(reason)) if firm => return Some(reason),
+            Some(Verdict::Deny(_)) => doubt.forced = true,
+            Some(Verdict::Feature) => doubt.feature = true,
+            Some(Verdict::Config) => *config_edit = true,
+            None => {}
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -986,18 +1005,28 @@ fn bypasses_hooks(words: &[Word]) -> bool {
     if program != "git" {
         return false;
     }
-    let (command, args, hook_override) = parse_git_args(args);
-    if hook_override {
+    let git = parse_git_args(args);
+    if git.hook_override {
         return true;
     }
-    match command {
-        "commit" => commit_skips_hooks(args),
-        "config" => hook_config_write(args),
+    match git.sub {
+        "commit" => commit_skips_hooks(git.sub_args),
+        "config" => hook_config_write(git.sub_args),
         _ => false,
     }
 }
 
-fn parse_git_args(mut args: &[Word]) -> (&str, &[Word], bool) {
+/// A git command line split at its subcommand.
+struct GitArgs<'w> {
+    sub: &'w str,
+    /// Options before the subcommand, such as `-C dir` and `-c name=value`.
+    globals: &'w [Word],
+    sub_args: &'w [Word],
+    /// A global option sets `core.hooksPath`.
+    hook_override: bool,
+}
+
+fn parse_git_args(args: &[Word]) -> GitArgs<'_> {
     let mut hook_override = false;
     let hook_path = |value: &str| {
         value
@@ -1005,29 +1034,38 @@ fn parse_git_args(mut args: &[Word]) -> (&str, &[Word], bool) {
             .next()
             .is_some_and(|key| key.eq_ignore_ascii_case("core.hooksPath"))
     };
-    while let Some((arg, rest)) = args.split_first() {
+    let mut at = 0;
+    while let Some(arg) = args.get(at) {
         let text = arg.as_str();
         if !text.starts_with('-') {
-            return (text, rest, hook_override);
+            return GitArgs {
+                sub: text,
+                globals: &args[..at],
+                sub_args: &args[at + 1..],
+                hook_override,
+            };
         }
+        let value = args.get(at + 1);
         if matches!(text, "-c" | "--config-env") {
-            hook_override |= rest.first().is_some_and(|value| hook_path(value.as_str()));
+            hook_override |= value.is_some_and(|value| hook_path(value.as_str()));
         } else if let Some(value) = text
             .strip_prefix("--config-env=")
             .or_else(|| text.strip_prefix("-c"))
         {
             hook_override |= hook_path(value);
         }
-        args = if matches!(
+        let takes_value = matches!(
             text,
             "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-        ) {
-            rest.get(1..).unwrap_or_default()
-        } else {
-            rest
-        };
+        );
+        at = (at + 1 + usize::from(takes_value)).min(args.len());
     }
-    ("", &[], hook_override)
+    GitArgs {
+        sub: "",
+        globals: args,
+        sub_args: &[],
+        hook_override,
+    }
 }
 
 fn commit_skips_hooks(args: &[Word]) -> bool {
@@ -1702,11 +1740,6 @@ struct ShellPatch<'a> {
     text: Cow<'a, str>,
 }
 
-struct BodyTarget {
-    target: ClassifiedTarget,
-    uncertain: bool,
-}
-
 struct ShellAnalysis<'a> {
     root: PathBuf,
     /// The substitution depth of the command, which is above zero for code a shell runs from
@@ -1714,14 +1747,21 @@ struct ShellAnalysis<'a> {
     base_depth: usize,
     statements: Vec<ShellStmt>,
     patches: Vec<ShellPatch<'a>>,
-    body_targets: Vec<BodyTarget>,
+    /// Literal paths that heredoc text near an interpreter writes, when the body may be data for
+    /// a named script or its directory is uncertain. They raise a question, never a denial.
+    body_targets: Vec<ClassifiedTarget>,
+    /// Literal paths that a program read from a heredoc writes, as in `python3 - <<'EOF'`. The
+    /// body is the program, so these are read like `python3 -c` code and a protected one is
+    /// denied.
+    stdin_code_targets: Vec<ClassifiedTarget>,
     /// A heredoc feeds code that writes files to an interpreter, which the hook reads only for
     /// literal paths.
     runs_script: bool,
     /// Code may run that the hook cannot read: a heredoc fed to a program the hook does not
     /// know, or shell code whose text depends on an expansion the hook cannot resolve.
     unseen_code: bool,
-    /// A shell runs code the hook cannot read: piped in, unparsable or nested too deep.
+    /// A shell runs code the hook cannot read: piped in, unparsable, nested too deep, or sent to
+    /// another host as an `ssh` heredoc. The answer is the unsure one whatever the command names.
     lost: bool,
     /// The last heredoc header line checked for an interpreter, as an absolute range, and the
     /// answer. Many heredocs can share one line, so each line is read once.
@@ -1931,6 +1971,7 @@ fn push_inline_shell(stmt: &ShellStmt, depth: usize, out: &mut ShellAnalysis<'_>
             text: Cow::Owned(patch.text.into_owned()),
         }));
     out.body_targets.extend(inner.body_targets);
+    out.stdin_code_targets.extend(inner.stdin_code_targets);
     out.runs_script |= inner.runs_script;
     out.unseen_code |= inner.unseen_code;
     out.lost |= inner.lost;
@@ -1993,19 +2034,25 @@ fn without_data_heredocs<'b>(
     out: &mut ShellAnalysis<'_>,
 ) -> Cow<'b, str> {
     let spans = find_heredocs(body, false);
-    if !spans
-        .iter()
-        .any(|span| matches!(span.role, HeredocRole::Data { .. }))
-    {
+    if !spans.iter().any(|span| span.role.unrun_body().is_some()) {
         return Cow::Borrowed(body);
     }
     let mut kept = String::with_capacity(body.len());
     let mut cursor = 0;
     for span in spans {
-        let HeredocRole::Data { quoted } = span.role else {
+        let Some(quoted) = span.role.unrun_body() else {
             continue;
         };
+        out.unseen_code |= matches!(span.role, HeredocRole::Code { .. });
+        out.lost |= matches!(span.role, HeredocRole::Remote { .. });
         let text = &body[span.body_start..span.body_end];
+        if let HeredocRole::Code {
+            stdin_program: true,
+            ..
+        } = span.role
+        {
+            stdin_program_targets(text, dir, uncertain, out);
+        }
         if !quoted {
             push_substitution_statements(
                 &text.replace(['\'', '"'], " "),
@@ -2164,6 +2211,16 @@ fn header_script_targets(
     out: &mut ShellAnalysis<'_>,
 ) {
     let body = &cmd[span.body_start..span.body_end];
+    if matches!(
+        span.role,
+        HeredocRole::Code {
+            stdin_program: true,
+            ..
+        }
+    ) {
+        stdin_program_targets(body, &header_dir.path, header_dir.uncertain, out);
+        return;
+    }
     if !inline_script_writes(body) || !header_runs_interpreter(cmd, base_off, span.op_pos, out) {
         return;
     }
@@ -2171,11 +2228,26 @@ fn header_script_targets(
     let targets: Vec<_> = script_paths(body)
         .flat_map(|name| resolve_literal(root, &header_dir.path, name, &out.walk_budget).targets)
         .collect();
-    out.body_targets
-        .extend(targets.into_iter().map(|target| BodyTarget {
-            target,
-            uncertain: header_dir.uncertain,
-        }));
+    out.body_targets.extend(targets);
+}
+
+/// Reads a program an interpreter takes from a heredoc the way `python3 -c` code is read: a
+/// literal path it writes is a proven target. A relative path from a directory the hook lost
+/// track of, or a loose glob match, is only a question.
+fn stdin_program_targets(body: &str, dir: &Path, uncertain: bool, out: &mut ShellAnalysis<'_>) {
+    if !inline_script_writes(body) {
+        return;
+    }
+    out.runs_script = true;
+    for name in script_paths(body) {
+        let resolved = resolve_literal(&out.root, dir, name, &out.walk_budget);
+        let lost_dir = uncertain && Path::new(name).is_relative();
+        if resolved.approximate || lost_dir {
+            out.body_targets.extend(resolved.targets);
+        } else {
+            out.stdin_code_targets.extend(resolved.targets);
+        }
+    }
 }
 
 struct ShellWalkCtx<'r, 'a, 'b> {
@@ -2253,8 +2325,12 @@ fn analyze_heredoc_body<'a>(
     match span.role {
         // A program that only reads its input never runs a quoted body. An unquoted body still
         // expands its substitutions, and a quote there is an ordinary character.
-        HeredocRole::Data { quoted } => {
+        HeredocRole::Data { quoted }
+        | HeredocRole::Code { quoted, .. }
+        | HeredocRole::Remote { quoted } => {
             ctx.cover(span);
+            ctx.out.unseen_code |= matches!(span.role, HeredocRole::Code { .. });
+            ctx.out.lost |= matches!(span.role, HeredocRole::Remote { .. });
             if !quoted {
                 let text = body.replace(['\'', '"'], " ");
                 let depth = ctx.out.base_depth;
@@ -2479,6 +2555,7 @@ fn analyze_shell_at<'a>(
         statements: Vec::new(),
         patches: Vec::new(),
         body_targets: Vec::new(),
+        stdin_code_targets: Vec::new(),
         runs_script: false,
         unseen_code: false,
         lost: false,
@@ -2625,15 +2702,16 @@ fn copy_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>
             "-g",
         ],
     );
-    let target_dir = args
-        .windows(2)
-        .find(|pair| pair[0].as_str() == "-t")
-        .map(|pair| pair[1].raw_str())
-        .or_else(|| {
-            long_option_values(args, "--target-directory")
-                .into_iter()
-                .next()
-        });
+    let (short_target, target_word) = short_target_directory(args);
+    let paths: Vec<&Word> = paths
+        .into_iter()
+        .filter(|word| !target_word.is_some_and(|target| std::ptr::eq(*word, target)))
+        .collect();
+    let target_dir = short_target.or_else(|| {
+        long_option_values(args, "--target-directory")
+            .into_iter()
+            .next()
+    });
     let (sources, dest) = match (target_dir, paths.split_last()) {
         (Some(dir), _) => (paths.as_slice(), Some(dir)),
         (None, Some((last, rest))) if !rest.is_empty() => (rest, Some(last.raw_str())),
@@ -2665,6 +2743,41 @@ fn copy_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>
         operand.sources = sources.iter().map(|word| word.raw_str()).collect();
         out.push(operand);
     }
+}
+
+/// The directory given to `cp -t` or `install -t`: alone, ending a cluster such as `-vt DIR`, or
+/// attached as in `-tDIR`. The second value is the word that holds it when it stands apart.
+fn short_target_directory(args: &[Word]) -> (Option<&str>, Option<&Word>) {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word.is_redirection() {
+            words.next();
+            continue;
+        }
+        let text = word.as_str();
+        if text == "--" {
+            break;
+        }
+        let Some(cluster) = text
+            .strip_prefix('-')
+            .filter(|cluster| !cluster.starts_with('-'))
+        else {
+            continue;
+        };
+        // `install -m`, `-o` and `-g` take a value, so the rest of the cluster is that value.
+        let Some(at) = cluster.find(['t', 'm', 'o', 'g']) else {
+            continue;
+        };
+        if !cluster[at..].starts_with('t') {
+            continue;
+        }
+        if at + 1 < cluster.len() {
+            return (Some(short_value(word, &text[..at + 2])), None);
+        }
+        let value = words.next();
+        return (value.map(Word::raw_str), value);
+    }
+    (None, None)
 }
 
 fn ditto_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
@@ -2732,8 +2845,14 @@ fn attached_value<'w>(word: &'w Word, prefix: &str) -> Option<&'w str> {
     let value = word.as_str().strip_prefix(prefix)?;
     // Quotes inside the option leave no raw slice for the value. The unquoted value stands for
     // itself only when expanding it again changes nothing.
-    let plain = !value.contains(['$', '`', '\\', '\'', '"', '*', '?', '[', '{', '~', '!']);
+    let plain = !value.contains(|c: char| c.is_whitespace() || "$`\\'\"*?[{~!;&|<>()".contains(c));
     Some(if plain { value } else { UNKNOWN_BASE })
+}
+
+/// The value attached to a short option word after `prefix`, as in `-fFILE`. `prefix` is a prefix
+/// of the unquoted word, so the value is always there.
+fn short_value<'w>(word: &'w Word, prefix: &str) -> &'w str {
+    attached_value(word, prefix).unwrap_or(UNKNOWN_BASE)
 }
 
 /// The value of a long option given as `--name=value` or `--name value`.
@@ -2769,10 +2888,12 @@ fn rsync_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
         return;
     };
     let sources: Vec<&str> = sources.iter().map(|word| word.raw_str()).collect();
-    if args
-        .iter()
-        .any(|arg| arg.as_str() == "--remove-source-files")
-    {
+    if args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--remove-source-files" | "--remove-sent-files"
+        )
+    }) {
         out.extend(
             sources
                 .iter()
@@ -2798,11 +2919,22 @@ fn rsync_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
     if sources.is_empty() || remote_path(dest) {
         return;
     }
-    // A remote source, a renamed backup or a deletion pass writes names the hook cannot list.
+    // A remote source, a renamed backup, a deletion pass or a source path kept whole under the
+    // destination, as `-R` and `--files-from` do, writes names the hook cannot list.
+    // Following links, as `-L` and `-k` do, copies trees the hook maps only as links.
     let blind = sources.iter().any(|raw| remote_path(raw))
+        || has_flag(args, &['R'], "--relative")
+        || (recursive
+            && (has_flag(args, &['L', 'k'], "--copy-links")
+                || args
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "--copy-dirlinks" | "--copy-unsafe-links"))))
         || args.iter().any(|arg| {
             let text = arg.as_str();
-            text.starts_with("--delete") || text.starts_with("--suffix") || text == "-b"
+            text.starts_with("--delete")
+                || text.starts_with("--suffix")
+                || text.starts_with("--files-from")
+                || text == "-b"
         });
     if blind {
         out.push(Operand::opaque(dest));
@@ -2824,7 +2956,11 @@ struct TarArgs<'w> {
     mode: Option<char>,
     files: Vec<&'w str>,
     dirs: Vec<&'w str>,
-    operands: Vec<&'w str>,
+    /// Each member operand with the number of `-C` directories before it, which `tar` enters in
+    /// turn before it reads the operands after them.
+    operands: Vec<(&'w str, usize)>,
+    /// Operand words that `tar` only reads, or that name members of the archive.
+    reads: Vec<&'w Word>,
     remove_files: bool,
     to_stdout: bool,
     /// `-P` keeps leading `/` and `..` in member names, so extraction writes anywhere. GNU spells
@@ -2835,11 +2971,18 @@ struct TarArgs<'w> {
 }
 
 impl<'w> TarArgs<'w> {
-    const VALUE_LETTERS: &'static str = "fCbTXKNLgHIF";
+    const VALUE_LETTERS: &'static str = "fCbTXKNLgHIFV";
+    /// GNU `-H` and `-L` take a value and bsdtar's do not, while bsdtar `-s` takes one and GNU's
+    /// does not, so with any of them the hook cannot tell which word is the archive.
+    const AMBIGUOUS_LETTERS: [char; 3] = ['s', 'H', 'L'];
 
     fn parse(args: &'w [Word]) -> Self {
         let mut tar = Self::default();
         let mut after_redirect = false;
+        // A long option the hook does not know may take the next word as its value, as the
+        // snapshot file of `--listed-incremental FILE` is, or abbreviate one it does, as
+        // `--remove-f` does `--remove-files`.
+        let mut unsure = false;
         for (at, arg) in args.iter().enumerate() {
             if std::mem::take(&mut after_redirect) {
                 continue;
@@ -2856,15 +2999,21 @@ impl<'w> TarArgs<'w> {
                 let value = text
                     .split_once('=')
                     .and_then(|(option, _)| attached_value(arg, &format!("{option}=")));
-                tar.long_option(name, value);
+                unsure |= !tar.long_option(name, value) && !text.contains('=');
             } else if let Some(cluster) = text.strip_prefix('-').filter(|rest| !rest.is_empty()) {
-                tar.cluster(cluster, true);
+                unsure |= cluster.contains(Self::AMBIGUOUS_LETTERS);
+                tar.cluster(cluster, Some(arg));
             } else if at == 0 && tar.mode.is_none() {
                 // An old-style first word without a dash, as in `tar xzf a.tar`.
-                tar.cluster(text, false);
+                unsure |= text.contains(Self::AMBIGUOUS_LETTERS);
+                tar.cluster(text, None);
             } else {
-                tar.operands.push(raw);
+                tar.operands.push((raw, tar.dirs.len()));
+                tar.reads.push(arg);
             }
+        }
+        if unsure || tar.mode.is_none() {
+            tar.reads.clear();
         }
         tar
     }
@@ -2877,7 +3026,8 @@ impl<'w> TarArgs<'w> {
         }
     }
 
-    fn long_option(&mut self, name: &str, value: Option<&'w str>) {
+    /// Whether the hook knows the option.
+    fn long_option(&mut self, name: &str, value: Option<&'w str>) -> bool {
         let letter = match name.split('=').next().unwrap_or("") {
             "extract" | "get" => 'x',
             "create" => 'c',
@@ -2888,19 +3038,55 @@ impl<'w> TarArgs<'w> {
             "list" => 't',
             "remove-files" => {
                 self.remove_files = true;
-                return;
+                return true;
             }
             "to-stdout" => {
                 self.to_stdout = true;
-                return;
+                return true;
             }
             "absolute-names" | "absolute-paths" => {
                 self.absolute_names = true;
-                return;
+                return true;
             }
             "file" => 'f',
             "directory" => 'C',
-            _ => return,
+            "gzip"
+            | "gunzip"
+            | "ungzip"
+            | "bzip2"
+            | "xz"
+            | "zstd"
+            | "lzma"
+            | "lzip"
+            | "lzop"
+            | "compress"
+            | "uncompress"
+            | "auto-compress"
+            | "verbose"
+            | "totals"
+            | "dereference"
+            | "hard-dereference"
+            | "sparse"
+            | "numeric-owner"
+            | "no-recursion"
+            | "recursion"
+            | "one-file-system"
+            | "exclude-vcs"
+            | "exclude-caches"
+            | "exclude-backups"
+            | "ignore-failed-read"
+            | "null"
+            | "verify"
+            | "wildcards"
+            | "keep-old-files"
+            | "skip-old-files"
+            | "overwrite"
+            | "preserve-permissions"
+            | "same-permissions"
+            | "same-owner"
+            | "no-same-owner"
+            | "no-same-permissions" => return true,
+            _ => return false,
         };
         if !matches!(letter, 'f' | 'C') {
             self.mode = Some(letter);
@@ -2909,9 +3095,11 @@ impl<'w> TarArgs<'w> {
         } else {
             self.pending.push_back(letter);
         }
+        true
     }
 
-    fn cluster(&mut self, cluster: &'w str, dashed: bool) {
+    /// `dashed` is the word of a cluster written after a dash, where a value may be attached.
+    fn cluster(&mut self, cluster: &str, dashed: Option<&'w Word>) {
         for (index, letter) in cluster.char_indices() {
             match letter {
                 'x' | 'c' | 'r' | 'u' | 'A' | 't' => self.mode = Some(letter),
@@ -2922,10 +3110,13 @@ impl<'w> TarArgs<'w> {
             if !Self::VALUE_LETTERS.contains(letter) {
                 continue;
             }
-            let rest = &cluster[index + letter.len_utf8()..];
-            if dashed && !rest.is_empty() {
+            let end = index + letter.len_utf8();
+            if let Some(word) = dashed
+                && end < cluster.len()
+            {
                 // `-fFILE` and `-Cdir` attach the value.
-                self.value(letter, rest);
+                let prefix = &word.as_str()[..=end];
+                self.value(letter, short_value(word, prefix));
                 return;
             }
             self.pending.push_back(letter);
@@ -2946,6 +3137,8 @@ fn tar_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
         absolute_names,
         ..
     } = TarArgs::parse(args);
+    let dirs_before =
+        |count: usize| -> Option<Rc<[&'w str]>> { (count > 0).then(|| Rc::from(&dirs[..count])) };
     let writes_archive = matches!(mode, Some('c' | 'r' | 'u' | 'A' | 'd'));
     if writes_archive {
         out.extend(
@@ -2956,11 +3149,10 @@ fn tar_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
         );
     }
     if remove_files {
-        out.extend(
-            operands
-                .iter()
-                .map(|raw| Operand::new(ShellOp::Remove, raw).recursive(true)),
-        );
+        out.extend(operands.iter().map(|(raw, dirs)| Operand {
+            bases: dirs_before(*dirs),
+            ..Operand::new(ShellOp::Remove, raw).recursive(true)
+        }));
     }
     if mode == Some('x') && !to_stdout {
         if absolute_names {
@@ -2974,101 +3166,560 @@ fn tar_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
     }
 }
 
-/// `patch` writes the file it is given, its `-o` output, or the files the diff names, which
-/// the hook does not read.
-fn patch_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
-    let takes_value = [
-        "-i",
-        "-o",
-        "-d",
-        "-p",
-        "-B",
-        "-D",
-        "-F",
-        "-r",
-        "-V",
-        "-Y",
-        "-z",
-        "--input",
-        "--output",
-        "--directory",
-        "--strip",
-        "--prefix",
-        "--ifdef",
-        "--fuzz",
-        "--reject-file",
-        "--version-control",
-        "--basename-prefix",
-        "--suffix",
-        "--quoting-style",
-    ];
-    let value_of = |short: &str, long: &str| -> Vec<&'w str> {
-        let mut values = long_option_values(args, long);
-        values.extend(
-            args.windows(2)
-                .filter(|pair| pair[0].as_str() == short)
-                .map(|pair| pair[1].raw_str()),
-        );
-        values.extend(
-            args.iter()
-                .filter(|arg| !arg.as_str().starts_with("--"))
-                .filter_map(|arg| attached_value(arg, short))
-                .filter(|value| !value.is_empty()),
-        );
-        values
-    };
-    let outputs = value_of("-o", "--output");
-    let bases: Option<Rc<[&str]>> = value_of("-d", "--directory")
-        .last()
-        .map(|dir| Rc::from(vec![*dir]));
+/// `unzip` writes member names it reads from the archive under `-d DIR`, or the current
+/// directory. It strips `..` and a leading `/` from them unless `-:` is given.
+fn unzip_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let mut dir = None;
+    let mut escapes = false;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word.is_redirection() {
+            words.next();
+            continue;
+        }
+        let text = word.as_str();
+        let Some(cluster) = text.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+            continue;
+        };
+        for (index, letter) in cluster.char_indices() {
+            match letter {
+                // Listing, testing, printing to stdout and zipinfo write no member.
+                'l' | 't' | 'p' | 'c' | 'v' | 'z' | 'Z' => return,
+                ':' => escapes = true,
+                _ => {}
+            }
+            // `-d` names the directory, `-P` the password and `-I` and `-O` character sets.
+            if !"dPIO".contains(letter) {
+                continue;
+            }
+            let end = index + letter.len_utf8();
+            let value = if end < cluster.len() {
+                Some(short_value(word, &text[..=end]))
+            } else {
+                words.next().map(Word::raw_str)
+            };
+            if letter == 'd' {
+                dir = value;
+            }
+            break;
+        }
+    }
+    if escapes {
+        out.push(Operand::opaque(UNKNOWN_BASE));
+    }
+    out.push(Operand::opaque(dir.unwrap_or(".")));
+}
+
+/// What a `cpio` command line asks for.
+#[derive(Default)]
+struct CpioArgs<'w> {
+    mode: Option<char>,
+    archives: Vec<&'w str>,
+    dir: Option<&'w str>,
+    operands: Vec<&'w str>,
+    /// `-t` lists the members and `--to-stdout` prints them, so extraction writes no file.
+    no_files: bool,
+    /// GNU `cpio -i` keeps a leading `/` in member names unless `--no-absolute-filenames` is
+    /// given.
+    relative_names: bool,
+    /// bsdcpio `--insecure` keeps `..` and a leading `/` in member names, and `-r` takes new
+    /// names from the terminal.
+    any_name: bool,
+    pending: Option<char>,
+}
+
+impl<'w> CpioArgs<'w> {
+    const VALUE_LETTERS: &'static str = "CDEFHIMORW";
+
+    fn parse(args: &'w [Word]) -> Self {
+        let mut cpio = Self::default();
+        let mut after_redirect = false;
+        for arg in args {
+            if std::mem::take(&mut after_redirect) {
+                continue;
+            }
+            if arg.is_redirection() {
+                after_redirect = true;
+                continue;
+            }
+            let text = arg.as_str();
+            if let Some(letter) = cpio.pending.take() {
+                cpio.value(letter, arg.raw_str());
+            } else if let Some(name) = text.strip_prefix("--") {
+                cpio.long_option(arg, name);
+            } else if let Some(cluster) = text.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+                cpio.cluster(arg, cluster);
+            } else {
+                cpio.operands.push(arg.raw_str());
+            }
+        }
+        cpio
+    }
+
+    fn value(&mut self, letter: char, value: &'w str) {
+        match letter {
+            'F' | 'O' => self.archives.push(value),
+            'D' => self.dir = Some(value),
+            _ => {}
+        }
+    }
+
+    fn long_option(&mut self, word: &'w Word, name: &str) {
+        let (name, attached) = match name.split_once('=') {
+            Some((name, _)) => (name, attached_value(word, &format!("--{name}="))),
+            None => (name, None),
+        };
+        let letter = match name {
+            "file" => 'F',
+            "directory" => 'D',
+            // Options whose values the hook does not read.
+            "pattern-file" | "format" | "message" | "owner" | "io-size" | "block-size"
+            | "rsh-command" => 'E',
+            "extract" => return self.flag('i'),
+            "create" => return self.flag('o'),
+            "pass-through" => return self.flag('p'),
+            "list" => return self.flag('t'),
+            "rename" => return self.flag('r'),
+            "to-stdout" => return self.no_files = true,
+            "no-absolute-filenames" => return self.relative_names = true,
+            "insecure" => return self.any_name = true,
+            _ => return,
+        };
+        match attached {
+            Some(value) => self.value(letter, value),
+            None => self.pending = Some(letter),
+        }
+    }
+
+    fn cluster(&mut self, word: &'w Word, cluster: &str) {
+        for (index, letter) in cluster.char_indices() {
+            let end = index + letter.len_utf8();
+            if letter == 'f' && end < cluster.len() {
+                // GNU reads the rest as more flags and bsdcpio as a pattern, so the hook cannot
+                // tell the mode.
+                self.mode = Some('?');
+                return;
+            }
+            if !Self::VALUE_LETTERS.contains(letter) {
+                self.flag(letter);
+                continue;
+            }
+            if end < cluster.len() {
+                self.value(letter, short_value(word, &word.as_str()[..=end]));
+            } else {
+                self.pending = Some(letter);
+            }
+            return;
+        }
+    }
+
+    fn flag(&mut self, letter: char) {
+        match letter {
+            'i' | 'o' | 'p' if self.mode != Some('?') => self.mode = Some(letter),
+            't' => self.no_files = true,
+            'r' => self.any_name = true,
+            _ => {}
+        }
+    }
+}
+
+/// `cpio -o` writes the archive it creates. `-i` writes member names it reads from the archive,
+/// and `-p` copies the names it reads from input into its destination operand. `-D` changes
+/// directory first.
+fn cpio_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let cpio = CpioArgs::parse(args);
     let start = out.len();
-    if !outputs.is_empty() {
+    match cpio.mode {
+        Some('o') => {
+            let archives: Vec<&str> = cpio
+                .archives
+                .into_iter()
+                .filter(|raw| *raw != "-" && !remote_path(raw))
+                .collect();
+            out.extend(archives.iter().map(|raw| Operand::new(ShellOp::Write, raw)));
+            // Versions differ on whether `-D` applies to the archive name, so both count.
+            if cpio.dir.is_none() {
+                return;
+            }
+            let based = out.len();
+            out.extend(
+                archives
+                    .into_iter()
+                    .map(|raw| Operand::new(ShellOp::Write, raw)),
+            );
+            set_bases(&mut out[based..], cpio.dir);
+            return;
+        }
+        Some('i') if !cpio.no_files => {
+            if cpio.any_name || !cpio.relative_names {
+                out.push(Operand::opaque(UNKNOWN_BASE));
+            }
+            out.push(Operand::opaque("."));
+        }
+        Some('p') => {
+            if cpio.any_name {
+                out.push(Operand::opaque(UNKNOWN_BASE));
+            }
+            out.push(Operand::opaque(
+                cpio.operands.last().copied().unwrap_or("."),
+            ));
+        }
+        Some('?') => out.push(Operand::opaque(UNKNOWN_BASE)),
+        _ => {}
+    }
+    set_bases(&mut out[start..], cpio.dir);
+}
+
+fn set_bases<'w>(operands: &mut [Operand<'w>], dir: Option<&'w str>) {
+    if let Some(dir) = dir {
+        let bases: Rc<[&str]> = Rc::from(vec![dir]);
+        for operand in operands {
+            operand.bases = Some(Rc::clone(&bases));
+        }
+    }
+}
+
+/// What a `patch` command line asks for.
+#[derive(Default)]
+struct PatchArgs<'w> {
+    outputs: Vec<&'w str>,
+    rejects: Vec<&'w str>,
+    dirs: Vec<&'w str>,
+    /// The file to patch and then the patch file.
+    positionals: Vec<&'w Word>,
+    /// Separate `-i` value words, which `patch` only reads.
+    inputs: Vec<&'w Word>,
+    /// An option the hook does not know may take the next word as its value, so the hook cannot
+    /// tell which positional is the file `patch` writes.
+    unsure: bool,
+    pending: Option<char>,
+}
+
+impl<'w> PatchArgs<'w> {
+    const VALUE_LETTERS: &'static str = "iodpBDFrVYzgx";
+    const FLAG_LETTERS: &'static str = "bcefElnNRstTuvZ";
+    const LONG_VALUES: [(&'static str, char); 16] = [
+        ("input", 'i'),
+        ("output", 'o'),
+        ("directory", 'd'),
+        ("reject-file", 'r'),
+        ("strip", 'p'),
+        ("prefix", 'B'),
+        ("ifdef", 'D'),
+        ("fuzz", 'F'),
+        ("version-control", 'V'),
+        ("basename-prefix", 'Y'),
+        ("suffix", 'z'),
+        ("quoting-style", 'q'),
+        ("get", 'g'),
+        ("debug", 'x'),
+        ("reject-format", 'q'),
+        ("read-only", 'q'),
+    ];
+    const LONG_FLAGS: [&'static str; 27] = [
+        "forward",
+        "reverse",
+        "silent",
+        "quiet",
+        "batch",
+        "force",
+        "dry-run",
+        "ignore-whitespace",
+        "normal",
+        "context",
+        "ed",
+        "unified",
+        "backup",
+        "no-backup-if-mismatch",
+        "backup-if-mismatch",
+        "remove-empty-files",
+        "posix",
+        "verbose",
+        "binary",
+        "set-time",
+        "set-utc",
+        "follow-symlinks",
+        "merge",
+        "version",
+        "help",
+        "unified-reject-files",
+        "global-reject-file",
+    ];
+
+    fn parse(args: &'w [Word]) -> Self {
+        let mut patch = Self::default();
+        let mut options = true;
+        let mut words = args.iter();
+        while let Some(arg) = words.next() {
+            if arg.is_redirection() {
+                words.next();
+                continue;
+            }
+            let text = arg.as_str();
+            if let Some(letter) = patch.pending.take() {
+                patch.value(letter, arg.raw_str());
+                if letter == 'i' {
+                    patch.inputs.push(arg);
+                }
+            } else if !options || text == "-" || !text.starts_with('-') {
+                patch.positionals.push(arg);
+            } else if text == "--" {
+                options = false;
+            } else if let Some(long) = text.strip_prefix("--") {
+                patch.long_option(arg, long);
+            } else {
+                patch.cluster(arg, &text[1..]);
+            }
+        }
+        patch
+    }
+
+    fn value(&mut self, letter: char, value: &'w str) {
+        match letter {
+            'o' => self.outputs.push(value),
+            'r' => self.rejects.push(value),
+            'd' => self.dirs.push(value),
+            _ => {}
+        }
+    }
+
+    fn long_option(&mut self, word: &'w Word, long: &str) {
+        let (name, attached) = match long.split_once('=') {
+            Some((name, _)) => (name, attached_value(word, &format!("--{name}="))),
+            None => (long, None),
+        };
+        if let Some(&(_, letter)) = Self::LONG_VALUES.iter().find(|(known, _)| *known == name) {
+            match attached {
+                Some(value) => self.value(letter, value),
+                None => self.pending = Some(letter),
+            }
+        } else if !Self::LONG_FLAGS.contains(&name) {
+            self.unsure = true;
+        }
+    }
+
+    fn cluster(&mut self, word: &'w Word, cluster: &str) {
+        for (index, letter) in cluster.char_indices() {
+            if Self::VALUE_LETTERS.contains(letter) {
+                let end = 1 + index + letter.len_utf8();
+                if end < word.as_str().len() {
+                    self.value(letter, short_value(word, &word.as_str()[..end]));
+                } else {
+                    self.pending = Some(letter);
+                }
+                return;
+            }
+            if !Self::FLAG_LETTERS.contains(letter) {
+                self.unsure = true;
+            }
+        }
+    }
+
+    /// Words `patch` only reads: the patch file, `-i` values and the file to patch when `-o`
+    /// sends the result elsewhere.
+    fn reads(&self) -> Vec<&'w Word> {
+        if self.unsure {
+            return Vec::new();
+        }
+        let skip = usize::from(self.outputs.is_empty());
+        self.positionals
+            .iter()
+            .skip(skip)
+            .chain(&self.inputs)
+            .copied()
+            .collect()
+    }
+}
+
+/// `patch` writes the file it is given, its `-o` output and `-r` reject file, or the files the
+/// diff names, which the hook does not read.
+fn patch_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let patch = PatchArgs::parse(args);
+    let start = out.len();
+    let written = |raw: &&&str| **raw != "-";
+    out.extend(
+        patch
+            .rejects
+            .iter()
+            .filter(written)
+            .map(|raw| Operand::new(ShellOp::Write, raw)),
+    );
+    if !patch.outputs.is_empty() {
         out.extend(
-            outputs
+            patch
+                .outputs
                 .iter()
-                .filter(|raw| **raw != "-")
+                .filter(written)
                 .map(|raw| Operand::new(ShellOp::Write, raw)),
         );
-    } else if let Some(original) = non_options(args, &takes_value).first() {
+    } else if let Some(original) = patch.positionals.first() {
         out.push(Operand::new(ShellOp::Write, original.raw_str()));
     } else {
         out.push(Operand::opaque("."));
     }
+    let bases: Option<Rc<[&str]>> = patch.dirs.last().map(|dir| Rc::from(vec![*dir]));
     for operand in &mut out[start..] {
         operand.bases.clone_from(&bases);
     }
 }
 
+/// What a `gzip`, `gunzip`, `pigz` or `unpigz` command line asks for.
+#[derive(Default)]
+struct GzipArgs<'w> {
+    /// The short letters of the options given that change what is written: `c` for any of `-c`,
+    /// `-l` and `-t`, which write to standard output or nothing, `d`, `k`, `r`, `S` and `N`,
+    /// which restores the name stored in the archive.
+    effects: String,
+    files: Vec<&'w Word>,
+    /// An option the hook does not know may take the next word as its value.
+    unsure: bool,
+}
+
+impl<'w> GzipArgs<'w> {
+    /// `-S` for gzip, and the `pigz` options that take a count, size or comment.
+    const VALUE_LETTERS: &'static str = "SbpIJC";
+    const FLAG_LETTERS: &'static str = "cdfhklLnNqrtvV0123456789zKiRYmMTAHUOF";
+    const LONG_VALUES: [&'static str; 6] = [
+        "blocksize",
+        "processes",
+        "iterations",
+        "maxsplits",
+        "comment",
+        "alias",
+    ];
+    const LONG_FLAGS: [&'static str; 19] = [
+        "force",
+        "no-name",
+        "quiet",
+        "silent",
+        "verbose",
+        "fast",
+        "best",
+        "rsyncable",
+        "synchronous",
+        "help",
+        "license",
+        "version",
+        "zlib",
+        "zip",
+        "independent",
+        "huffman",
+        "rle",
+        "first",
+        "oneblock",
+    ];
+
+    fn parse(program: &str, args: &'w [Word]) -> Self {
+        let mut gzip = Self::default();
+        if program == "gunzip" {
+            gzip.effects.push('d');
+        }
+        let mut options = true;
+        let mut pending = false;
+        let mut words = args.iter();
+        while let Some(arg) = words.next() {
+            if arg.is_redirection() {
+                words.next();
+                continue;
+            }
+            let text = arg.as_str();
+            if std::mem::take(&mut pending) {
+                continue;
+            }
+            if !options || text == "-" || !text.starts_with('-') {
+                gzip.files.push(arg);
+            } else if text == "--" {
+                options = false;
+            } else if let Some(long) = text.strip_prefix("--") {
+                pending = gzip.long_option(long);
+            } else {
+                pending = gzip.cluster(&text[1..]);
+            }
+        }
+        gzip
+    }
+
+    fn has(&self, letter: char) -> bool {
+        self.effects.contains(letter)
+    }
+
+    /// Whether the next word is the option's value.
+    fn long_option(&mut self, long: &str) -> bool {
+        let (name, attached) = long
+            .split_once('=')
+            .map_or((long, false), |(name, _)| (name, true));
+        let letter = match name {
+            "stdout" | "to-stdout" | "list" | "test" => 'c',
+            "decompress" | "uncompress" => 'd',
+            "keep" => 'k',
+            "recursive" => 'r',
+            "name" => 'N',
+            "suffix" => 'S',
+            _ if Self::LONG_VALUES.contains(&name) => return !attached,
+            _ if Self::LONG_FLAGS.contains(&name) => return false,
+            _ => {
+                self.unsure = true;
+                return false;
+            }
+        };
+        self.effects.push(letter);
+        letter == 'S' && !attached
+    }
+
+    /// Whether the next word is the value of the cluster's last option.
+    fn cluster(&mut self, cluster: &str) -> bool {
+        for (index, letter) in cluster.char_indices() {
+            if Self::VALUE_LETTERS.contains(letter) {
+                if letter == 'S' {
+                    self.effects.push('S');
+                }
+                return index + letter.len_utf8() == cluster.len();
+            }
+            match letter {
+                'l' | 't' => self.effects.push('c'),
+                'c' | 'd' | 'k' | 'r' | 'N' => self.effects.push(letter),
+                _ if Self::FLAG_LETTERS.contains(letter) => {}
+                _ => self.unsure = true,
+            }
+        }
+        false
+    }
+
+    /// The files named, which `gzip` reads. Each write it makes is modelled in `gzip_operands`,
+    /// apart from a compressed copy with the default suffix, which is never a protected name.
+    fn reads(&self) -> Vec<&'w Word> {
+        if self.unsure {
+            Vec::new()
+        } else {
+            self.files.clone()
+        }
+    }
+}
+
 /// `gzip` and `gunzip` replace each file with its compressed or decompressed form.
 fn gzip_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>) {
-    let flag = |letters: &[char], long: &str| has_flag(args, letters, long);
-    if flag(&['c', 'l', 't'], "--stdout")
-        || args
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "--to-stdout" | "--list" | "--test"))
-    {
+    let gzip = GzipArgs::parse(program, args);
+    if gzip.has('c') {
         return;
     }
-    let decompress = program == "gunzip" || flag(&['d'], "--decompress");
-    let keep = flag(&['k'], "--keep");
-    let recursive = flag(&['r'], "--recursive");
-    let custom_suffix = args.iter().any(|arg| {
-        let text = arg.as_str();
-        text == "-S" || text.starts_with("--suffix")
-    });
+    let (decompress, keep, recursive, custom_suffix) =
+        (gzip.has('d'), gzip.has('k'), gzip.has('r'), gzip.has('S'));
     // `-N` restores the name stored in the archive and `-S` changes the suffix, so the hook
     // cannot tell the output name.
-    let blind = decompress && (custom_suffix || flag(&['N'], "--name"));
-    for word in non_options(args, &["-S", "--suffix"]) {
+    let blind = custom_suffix || (decompress && gzip.has('N'));
+    for word in &gzip.files {
         let raw = word.raw_str();
         if blind {
             let parent = raw.rfind('/').map_or(".", |at| &raw[..at.max(1)]);
             out.push(Operand::opaque(parent));
         } else if decompress {
-            let output = [".gz", ".z", ".tgz", ".taz", "-gz", "_z"]
-                .iter()
-                .find_map(|suffix| raw.strip_suffix(suffix))
-                .filter(|output| !output.is_empty());
+            // Longer suffixes first, so `.zz` is not read as `.z`.
+            let output = [
+                ".gz", ".zz", ".zip", ".z", ".Z", ".tgz", ".taz", "-gz", "-z", "_z",
+            ]
+            .iter()
+            .find_map(|suffix| raw.strip_suffix(suffix))
+            .filter(|output| !output.is_empty());
             if let Some(output) = output {
                 out.push(Operand::new(ShellOp::Write, output));
             } else if recursive {
@@ -3079,6 +3730,329 @@ fn gzip_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>
         if !keep && (!decompress || custom_suffix) {
             out.push(Operand::new(ShellOp::Remove, raw).recursive(recursive));
         }
+    }
+}
+
+/// What a `7z` command line asks for. Its switches attach their values, as in `-oDIR`, so every
+/// word without a dash is the command, the archive or a file.
+#[derive(Default)]
+struct SevenZipArgs<'w> {
+    positionals: Vec<&'w Word>,
+    out_dir: Option<&'w str>,
+    /// The other switches, in lower case, since 7-Zip matches their names without regard to
+    /// case.
+    switches: Vec<String>,
+}
+
+impl<'w> SevenZipArgs<'w> {
+    fn parse(args: &'w [Word]) -> Self {
+        let mut sevenz = Self::default();
+        let mut options = true;
+        let mut words = args.iter();
+        while let Some(arg) = words.next() {
+            if arg.is_redirection() {
+                words.next();
+                continue;
+            }
+            let text = arg.as_str();
+            if !options || text == "-" || !text.starts_with('-') {
+                sevenz.positionals.push(arg);
+                continue;
+            }
+            let lower = text.to_ascii_lowercase();
+            if lower == "--" {
+                options = false;
+            } else if lower.starts_with("-o") {
+                sevenz.out_dir = Some(short_value(arg, &text[..2]));
+            } else {
+                sevenz.switches.push(lower);
+            }
+        }
+        sevenz
+    }
+
+    fn has(&self, switch: &str) -> bool {
+        self.switches.iter().any(|given| given == switch)
+    }
+
+    /// `-spf` keeps absolute paths of members on extraction.
+    fn absolute_paths(&self) -> bool {
+        self.switches.iter().any(|given| given.starts_with("-spf"))
+    }
+
+    /// `-u` with `!` writes further archives the hook does not follow.
+    fn other_archives(&self) -> bool {
+        self.switches
+            .iter()
+            .any(|given| given.starts_with("-u") && given.contains('!'))
+    }
+
+    fn command(&self) -> Option<String> {
+        self.positionals
+            .first()
+            .map(|word| word.as_str().to_ascii_lowercase())
+    }
+
+    /// The archive and the files or members after it.
+    fn split(&self) -> (Option<&'w Word>, &[&'w Word]) {
+        let rest = self.positionals.get(1..).unwrap_or_default();
+        match rest.split_first() {
+            // `-an` takes no archive name from the command line.
+            Some((archive, files)) if !self.has("-an") => (Some(archive), files),
+            _ => (None, rest),
+        }
+    }
+
+    /// Words `7z` only reads: the files it adds, and the archive and member names it lists or
+    /// extracts.
+    fn reads(&self) -> Vec<&'w Word> {
+        let (archive, files) = self.split();
+        match self.command().as_deref() {
+            Some("a" | "u" | "d" | "rn") => files.to_vec(),
+            Some("x" | "e" | "l" | "t" | "h" | "i") => {
+                archive.into_iter().chain(files.iter().copied()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// `7z a`, `u`, `d` and `rn` write the archive, and `x` and `e` write member names they read
+/// from the archive under `-oDIR`, or the current directory.
+fn sevenzip_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let sevenz = SevenZipArgs::parse(args);
+    let (archive, files) = sevenz.split();
+    match sevenz.command().as_deref() {
+        Some(command @ ("a" | "u" | "d" | "rn")) => {
+            if !sevenz.has("-so")
+                && let Some(archive) = archive
+            {
+                out.push(Operand::new(ShellOp::Write, archive.raw_str()));
+            }
+            if sevenz.other_archives() {
+                out.push(Operand::opaque(UNKNOWN_BASE));
+            }
+            if sevenz.has("-sdel") && matches!(command, "a" | "u") {
+                out.extend(
+                    files
+                        .iter()
+                        .map(|word| Operand::new(ShellOp::Remove, word.raw_str()).recursive(true)),
+                );
+                // 7-Zip matches its own wildcards, recursing with `-r`, and reads names from
+                // `-i` switches and `@` list files, so it may delete files the hook cannot list.
+                let unlisted = sevenz
+                    .switches
+                    .iter()
+                    .any(|given| given.starts_with("-i") || given.starts_with("-r"))
+                    || files
+                        .iter()
+                        .any(|word| word.as_str().contains(['*', '?', '@']));
+                if unlisted {
+                    out.push(Operand::opaque(UNKNOWN_BASE));
+                }
+            }
+        }
+        Some("x" | "e") if !sevenz.has("-so") => {
+            if sevenz.absolute_paths() {
+                out.push(Operand::opaque(UNKNOWN_BASE));
+            }
+            out.push(Operand::opaque(sevenz.out_dir.unwrap_or(".")));
+        }
+        _ => {}
+    }
+}
+
+/// What a `jar` command line asks for.
+#[derive(Default)]
+struct JarArgs<'w> {
+    mode: Option<char>,
+    archives: Vec<&'w str>,
+    /// Archives that `-i` or `--generate-index` rewrites.
+    indexed: Vec<&'w str>,
+    dirs: Vec<&'w str>,
+    positionals: Vec<&'w Word>,
+    /// Separate value words `jar` only reads in create and update mode: `-C` directories and
+    /// the manifest.
+    sources: Vec<&'w Word>,
+    /// Separate `-f` value words.
+    archive_words: Vec<&'w Word>,
+    /// `-P` keeps a leading `/` and `..` in member names.
+    preserve_paths: bool,
+    /// An `@file` argument reads more options and operands from a file the hook does not read.
+    argfile: bool,
+    /// An option the hook does not know may take the next word as its value.
+    unsure: bool,
+    /// Option letters still waiting for their value word, in order.
+    pending: std::collections::VecDeque<char>,
+}
+
+impl<'w> JarArgs<'w> {
+    const LONG_VALUES: [(&'static str, char); 10] = [
+        ("file", 'f'),
+        ("manifest", 'm'),
+        ("generate-index", 'i'),
+        ("dir", 'C'),
+        ("main-class", 'e'),
+        ("module-version", 'e'),
+        ("hash-modules", 'e'),
+        ("module-path", 'p'),
+        ("release", 'e'),
+        ("date", 'e'),
+    ];
+    const LONG_FLAGS: [&'static str; 10] = [
+        "no-manifest",
+        "no-compress",
+        "verbose",
+        "normalize",
+        "keep-old-files",
+        "help",
+        "help-extra",
+        "version",
+        "do-not-resolve-by-default",
+        "validate",
+    ];
+
+    fn parse(args: &'w [Word]) -> Self {
+        let mut jar = Self::default();
+        let mut words = args.iter().enumerate();
+        while let Some((at, arg)) = words.next() {
+            if arg.is_redirection() {
+                words.next();
+                continue;
+            }
+            let text = arg.as_str();
+            if let Some(letter) = jar.pending.pop_front() {
+                jar.value(letter, arg.raw_str(), Some(arg));
+            } else if text.starts_with('@') {
+                jar.argfile = true;
+            } else if text == "-C" {
+                jar.pending.push_back('C');
+            } else if let Some(long) = text.strip_prefix("--") {
+                jar.long_option(arg, long);
+            } else if let Some(cluster) = text.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+                jar.cluster(cluster);
+            } else if at == 0 {
+                // An old-style first word without a dash, as in `jar xf a.jar`.
+                jar.cluster(text);
+            } else {
+                jar.positionals.push(arg);
+            }
+        }
+        jar
+    }
+
+    fn value(&mut self, letter: char, value: &'w str, word: Option<&'w Word>) {
+        match letter {
+            'f' => {
+                self.archives.push(value);
+                self.archive_words.extend(word);
+            }
+            'i' => {
+                self.mode = Some('i');
+                self.indexed.push(value);
+            }
+            'C' => {
+                self.dirs.push(value);
+                self.sources.extend(word);
+            }
+            'm' => self.sources.extend(word),
+            _ => {}
+        }
+    }
+
+    fn long_option(&mut self, word: &'w Word, long: &str) {
+        let (name, attached) = match long.split_once('=') {
+            Some((name, _)) => (name, attached_value(word, &format!("--{name}="))),
+            None => (long, None),
+        };
+        let mode = match name {
+            "create" => 'c',
+            "update" => 'u',
+            "extract" => 'x',
+            "list" => 't',
+            "describe-module" => 'd',
+            _ => {
+                if let Some(&(_, letter)) =
+                    Self::LONG_VALUES.iter().find(|(known, _)| *known == name)
+                {
+                    match attached {
+                        Some(value) => self.value(letter, value, None),
+                        None => self.pending.push_back(letter),
+                    }
+                } else if !Self::LONG_FLAGS.contains(&name) {
+                    self.unsure = true;
+                }
+                return;
+            }
+        };
+        self.mode = Some(mode);
+    }
+
+    fn cluster(&mut self, cluster: &str) {
+        for letter in cluster.chars() {
+            match letter {
+                'c' | 'u' | 'x' | 't' | 'd' => self.mode = Some(letter),
+                'f' | 'm' | 'e' | 'p' | 'i' => self.pending.push_back(letter),
+                'P' => self.preserve_paths = true,
+                'v' | '0' | 'M' | 'n' | 'h' | '?' => {}
+                _ => self.unsure = true,
+            }
+        }
+    }
+
+    /// Words `jar` only reads: the files it adds and their directories, or the archive and
+    /// member names it lists or extracts.
+    fn reads(&self) -> Vec<&'w Word> {
+        if self.unsure || self.argfile {
+            return Vec::new();
+        }
+        match self.mode {
+            Some('c' | 'u') => self
+                .positionals
+                .iter()
+                .chain(&self.sources)
+                .copied()
+                .collect(),
+            Some('x' | 't' | 'd') => self
+                .positionals
+                .iter()
+                .chain(&self.archive_words)
+                .copied()
+                .collect(),
+            Some('i') => self.positionals.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// `jar c` and `u` write the `-f` archive, `-i` rewrites the archive it indexes, and `x` writes
+/// member names it reads from the archive into the current directory. JDK 21 and later extract
+/// under `-C` or `--dir` instead, so both count.
+fn jar_operands<'w>(args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let jar = JarArgs::parse(args);
+    if jar.argfile {
+        out.push(Operand::opaque(UNKNOWN_BASE));
+    }
+    out.extend(
+        jar.indexed
+            .iter()
+            .map(|raw| Operand::new(ShellOp::Write, raw)),
+    );
+    match jar.mode {
+        Some('c' | 'u') => out.extend(
+            jar.archives
+                .iter()
+                .filter(|raw| **raw != "-")
+                .map(|raw| Operand::new(ShellOp::Write, raw)),
+        ),
+        Some('x') => {
+            if jar.preserve_paths {
+                out.push(Operand::opaque(UNKNOWN_BASE));
+            }
+            out.push(Operand::opaque("."));
+            out.extend(jar.dirs.iter().map(|raw| Operand::opaque(raw)));
+        }
+        _ => {}
     }
 }
 
@@ -3349,8 +4323,12 @@ fn git_subcommand_operands<'w>(sub: &str, args: &'w [Word], out: &mut Vec<Operan
 }
 
 fn git_operands<'w>(words: &'w [Word], args: &'w [Word], out: &mut Vec<Operand<'w>>) {
-    let (sub, sub_args, _) = parse_git_args(args);
-    let globals = &args[..args.len() - sub_args.len()];
+    let GitArgs {
+        sub,
+        globals,
+        sub_args,
+        ..
+    } = parse_git_args(args);
     let mut bases: Vec<&str> = globals
         .windows(2)
         .filter(|pair| pair[0].as_str() == "-C")
@@ -3416,16 +4394,21 @@ fn parse_download<'w>(program: &str, args: &'w [Word]) -> Download<'w> {
         remote_named: false,
     };
     let mut named_document = false;
-    let mut words = args.iter().map(Word::raw_str);
-    while let Some(text) = words.next() {
+    // Options are matched on the unquoted word, as the program sees it, and values keep their
+    // raw text so the hook expands them once.
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let text = word.as_str();
         if text.starts_with("--") {
-            let (name, value) = text
-                .split_once('=')
-                .map_or((text, None), |(n, v)| (n, Some(v)));
+            let (name, value) = text.split_once('=').map_or((text, None), |(name, _)| {
+                (name, attached_value(word, &format!("{name}=")))
+            });
             download.remote_named |= remote_long.contains(&name);
             if write_long.contains(&name) {
                 named_document |= name == document_long;
-                download.files.extend(value.or_else(|| words.next()));
+                download
+                    .files
+                    .extend(value.or_else(|| words.next().map(Word::raw_str)));
             }
         } else if let Some(cluster) = text.strip_prefix('-') {
             for (at, letter) in cluster.char_indices() {
@@ -3433,11 +4416,11 @@ fn parse_download<'w>(program: &str, args: &'w [Word]) -> Download<'w> {
                 if !value_letters.contains(letter) {
                     continue;
                 }
-                let rest = &cluster[at + letter.len_utf8()..];
-                let value = if rest.is_empty() {
-                    words.next()
+                let end = at + letter.len_utf8();
+                let value = if end == cluster.len() {
+                    words.next().map(Word::raw_str)
                 } else {
-                    Some(rest)
+                    Some(short_value(word, &text[..=end]))
                 };
                 if write_letters.contains(letter) {
                     named_document |= letter == document;
@@ -3538,6 +4521,10 @@ fn shell_operands(words: &[Word]) -> Vec<Operand<'_>> {
         "ditto" => ditto_operands(args, &mut out),
         "rsync" => rsync_operands(args, &mut out),
         "tar" | "gtar" | "bsdtar" => tar_operands(args, &mut out),
+        "unzip" => unzip_operands(args, &mut out),
+        "7z" | "7za" | "7zr" | "7zz" => sevenzip_operands(args, &mut out),
+        "jar" => jar_operands(args, &mut out),
+        "cpio" | "bsdcpio" => cpio_operands(args, &mut out),
         "patch" | "gpatch" => patch_operands(args, &mut out),
         "gzip" | "gunzip" | "pigz" | "unpigz" => {
             let program = if program == "unpigz" {
@@ -3583,7 +4570,7 @@ fn shell_operands(words: &[Word]) -> Vec<Operand<'_>> {
         ),
         "dd" => out.extend(
             args.iter()
-                .filter_map(|arg| arg.raw_str().strip_prefix("of="))
+                .filter_map(|arg| attached_value(arg, "of="))
                 .map(|raw| Operand::new(ShellOp::Write, raw)),
         ),
         "git" => git_operands(words, args, &mut out),
@@ -3658,9 +4645,9 @@ fn statement_acts(words: &[Word]) -> bool {
         return false;
     }
     if program == "git" {
-        let (sub, sub_args, _) = parse_git_args(args);
+        let git = parse_git_args(args);
         let mut operands = Vec::new();
-        git_subcommand_operands(sub, sub_args, &mut operands);
+        git_subcommand_operands(git.sub, git.sub_args, &mut operands);
         return !operands.is_empty();
     }
     true
@@ -3760,9 +4747,7 @@ const GIT_CODE_ENV: [&str; 11] = [
 /// Whether config set on the command line or in the environment may make a git subcommand run
 /// a command, such as `-c core.pager=...` or `GIT_EXTERNAL_DIFF=...`.
 fn git_runs_configured_code(env: &[Word], args: &[Word]) -> bool {
-    let (_, sub_args, _) = parse_git_args(args);
-    let globals = &args[..args.len() - sub_args.len()];
-    globals.iter().any(|arg| {
+    parse_git_args(args).globals.iter().any(|arg| {
         let text = arg.as_str();
         text.starts_with("-c") || text.starts_with("--config-env")
     }) || env.iter().any(|word| {
@@ -3875,7 +4860,7 @@ const INTERPRETERS: [&str; 10] = [
 
 /// Whether a statement may touch a protected file in a way the hook does not model: a program it
 /// does not know with a protected file, or a directory in a protected tree, among its arguments,
-/// as in `rsync src formal/Specs/X.lean` and `tar -xf a.tar -C formal/Specs`, or inline code
+/// as in `rsync --link-dest=formal/Specs a/ b/` and `tar -xf a.tar -C formal/Specs`, or inline code
 /// such as `python3 -c` that names a protected file.
 fn names_protected_unmodelled(
     root: &Path,
@@ -3903,10 +4888,14 @@ fn names_protected_unmodelled(
     {
         return false;
     }
+    let reads = modelled_reads(program, args);
     let mut after_redirect = false;
     args.iter().any(|arg| {
         if std::mem::take(&mut after_redirect) || arg.is_redirection() {
             after_redirect = arg.is_redirection();
+            return false;
+        }
+        if reads.iter().any(|read| std::ptr::eq(*read, arg)) {
             return false;
         }
         let raw = arg.raw_str();
@@ -3924,6 +4913,101 @@ fn names_protected_unmodelled(
                     || (path.is_dir() && inside_protected_tree(root, &lexical_path(&path)))
             })
     })
+}
+
+/// The words of a heredoc's statement that follow its delimiter on the header line, as `tool.py`
+/// in `python3 <<'EOF' tool.py`. They are arguments too.
+fn words_after_heredoc_op(rest: &str) -> Vec<Word> {
+    // A leading word keeps a pipe or `;` at the start of `rest` from starting the statement.
+    let mut statements = shell_statements(&format!("x {rest}")).into_iter();
+    let mut words = statements.next().unwrap_or_default();
+    if words.first().is_some_and(|word| word.as_str() == "x") {
+        words.remove(0);
+    }
+    words
+}
+
+/// Whether an interpreter reads its program from stdin, so a heredoc it is fed is the program:
+/// no script operand is named, or the operand is `-`. Code given in an option such as `-c`, a
+/// module such as `python3 -m`, or a named script makes the heredoc plain input.
+fn reads_program_from_stdin(program: &str, before: &[Word], after: &[Word]) -> bool {
+    // Short options that take a value, then the letters of options that give the program.
+    let (takes_value, code_letters): (&[&str], &[char]) = match program {
+        "python" | "python3" => (&["-W", "-X", "--check-hash-based-pycs"], &['c', 'm']),
+        "node" => (
+            &[
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "-C",
+                "--conditions",
+                "--input-type",
+            ],
+            &['e', 'p'],
+        ),
+        "ruby" => (&["-I", "-r", "-E", "-C"], &['e']),
+        "perl" => (&[], &['e', 'E']),
+        _ => return false,
+    };
+    let gives_code = |word: &Word| {
+        let text = word.as_str();
+        !word.is_redirection()
+            && if let Some(long) = text.strip_prefix("--") {
+                ["eval", "print"]
+                    .iter()
+                    .any(|name| long == *name || long.starts_with(&format!("{name}=")))
+            } else {
+                text.len() > 1
+                    && text.starts_with('-')
+                    && text[1..].chars().any(|ch| code_letters.contains(&ch))
+            }
+    };
+    if before.iter().chain(after).any(gives_code) {
+        return false;
+    }
+    non_options(before, takes_value)
+        .into_iter()
+        .chain(non_options(after, takes_value))
+        .next()
+        .is_none_or(|operand| operand.as_str() == "-")
+}
+
+/// Words of a program whose writes `shell_operands` models that the program only reads, or that
+/// it writes in a way the operands already cover, so a protected path among them needs no
+/// question. Option values stay out unless the parser knows the option.
+fn modelled_reads<'w>(program: &str, args: &'w [Word]) -> Vec<&'w Word> {
+    match program {
+        "rsync" => {
+            let paths = non_options(args, &RSYNC_VALUE_OPTIONS);
+            let Some((dest, sources)) = paths.split_last().filter(|_| paths.len() > 1) else {
+                return Vec::new();
+            };
+            // The destination is the last positional only when no option the hook does not know
+            // took a value after the sources, as `--info progress2` would.
+            let at = args.iter().position(|arg| std::ptr::eq(arg, *dest));
+            let after_source = at.and_then(|at| at.checked_sub(1)).is_some_and(|before| {
+                sources
+                    .iter()
+                    .any(|src| std::ptr::eq(*src, std::ptr::from_ref(&args[before])))
+            });
+            if after_source { paths } else { vec![*dest] }
+        }
+        "tar" | "gtar" | "bsdtar" => TarArgs::parse(args).reads,
+        "patch" | "gpatch" => PatchArgs::parse(args).reads(),
+        "gzip" | "gunzip" | "pigz" | "unpigz" => {
+            let program = if program == "unpigz" {
+                "gunzip"
+            } else {
+                program
+            };
+            GzipArgs::parse(program, args).reads()
+        }
+        "7z" | "7za" | "7zr" | "7zz" => SevenZipArgs::parse(args).reads(),
+        "jar" => JarArgs::parse(args).reads(),
+        _ => Vec::new(),
+    }
 }
 
 /// Code an interpreter takes as an argument, such as `python3 -c CODE` and `perl -pe CODE`.
@@ -4426,40 +5510,44 @@ enum HeredocRole {
     /// A program the hook does not know, which may run the body. It is read as shell from an
     /// uncertain directory, so a write it names is a question rather than a denial.
     Foreign,
+    /// An interpreter such as `python3` or `node`, which runs the body as a script or hands it to
+    /// one. The body is never read as shell. An unquoted body still expands its substitutions in
+    /// the local shell. `stdin_program` means no script is named, so the body is the program and
+    /// is read for literal writes like `python3 -c` code. Otherwise it raises a question at most.
+    Code {
+        quoted: bool,
+        stdin_program: bool,
+    },
+    /// `ssh`, which runs the body on another host. The hook cannot model that side, so it gives
+    /// the unsure answer, and an unquoted body still expands its substitutions locally.
+    Remote {
+        quoted: bool,
+    },
     Other,
 }
 
-/// Programs that run their input, or a heredoc body, as code. Any other program reads a
-/// heredoc body as data.
-const HEREDOC_RUNNERS: [&str; 27] = [
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "ksh",
-    "fish",
-    "ash",
-    "busybox",
-    "eval",
-    "xargs",
-    "source",
-    ".",
-    "parallel",
-    "ssh",
-    "su",
-    "at",
-    "batch",
-    "script",
-    "docker",
-    "podman",
-    "kubectl",
-    "chroot",
-    "nsenter",
+impl HeredocRole {
+    /// Whether the delimiter is quoted, for a body that the local shell never runs.
+    fn unrun_body(self) -> Option<bool> {
+        match self {
+            Self::Data { quoted } | Self::Code { quoted, .. } | Self::Remote { quoted } => {
+                Some(quoted)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Programs that run their input, or a heredoc body, as shell. `ssh` is left out: it runs the
+/// body on another host, which the hook does not model, so it gets `HeredocRole::Remote`.
+const HEREDOC_RUNNERS: [&str; 23] = [
+    "bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "busybox", "eval", "xargs", "source", ".",
+    "parallel", "su", "at", "batch", "script", "docker", "podman", "kubectl", "chroot", "nsenter",
     "unshare",
-    "osascript",
-    "expect",
-    "tclsh",
 ];
+
+/// Non-shell programs that run a heredoc body, or their input, as code in another language.
+const SCRIPT_RUNNERS: [&str; 3] = ["osascript", "expect", "tclsh"];
 
 /// Programs that only read a heredoc body, so its text never runs as shell.
 const DATA_PROGRAMS: [&str; 22] = [
@@ -4556,6 +5644,7 @@ fn classify_heredoc_header(
     command: &str,
     st: &mut HeredocScanState,
     op_pos: usize,
+    delim_end: usize,
     delim_quoted: bool,
     has_patch_override: bool,
 ) -> HeredocRole {
@@ -4570,10 +5659,23 @@ fn classify_heredoc_header(
                 quoted: delim_quoted,
             },
             Some(HeredocRole::Foreign) => HeredocRole::Foreign,
+            Some(HeredocRole::Code { stdin_program, .. }) => HeredocRole::Code {
+                quoted: delim_quoted,
+                stdin_program,
+            },
+            Some(HeredocRole::Remote { .. }) => HeredocRole::Remote {
+                quoted: delim_quoted,
+            },
             _ => HeredocRole::Other,
         };
     }
-    let role = classify_first_heredoc(command, st, op_pos, delim_quoted, has_patch_override);
+    let role = classify_first_heredoc(
+        command,
+        st,
+        op_pos..delim_end,
+        delim_quoted,
+        has_patch_override,
+    );
     st.stmt_role = Some(role);
     role
 }
@@ -4581,10 +5683,11 @@ fn classify_heredoc_header(
 fn classify_first_heredoc(
     command: &str,
     st: &mut HeredocScanState,
-    op_pos: usize,
+    op: Range<usize>,
     delim_quoted: bool,
     has_patch_override: bool,
 ) -> HeredocRole {
+    let op_pos = op.start;
     let cleaned = command[st.stmt_start..op_pos]
         .replace("\\\r\n", " ")
         .replace("\\\n", " ");
@@ -4617,11 +5720,25 @@ fn classify_first_heredoc(
         HeredocRole::DotSource
     } else if raw_prog.contains(['$', '`'])
         || HEREDOC_RUNNERS.contains(&bare_prog)
-        || INTERPRETERS.contains(&bare_prog)
         || st.defined.contains(raw_prog)
         || st.defined.contains(bare_prog)
-        || st.line_feeds_program(command, op_pos)
     {
+        HeredocRole::Other
+    } else if INTERPRETERS.contains(&bare_prog) || SCRIPT_RUNNERS.contains(&bare_prog) {
+        // A pipe after an interpreter carries its output, not the body, so the body stays code
+        // the hook cannot model.
+        let line_end = st.cur_line_end(command, op_pos);
+        let after = words_after_heredoc_op(&command[op.end..line_end]);
+        HeredocRole::Code {
+            quoted: delim_quoted,
+            stdin_program: reads_program_from_stdin(bare_prog, args, &after),
+        }
+    } else if bare_prog == "ssh" {
+        // A pipe after ssh carries the remote side's output, which the hook cannot model either.
+        HeredocRole::Remote {
+            quoted: delim_quoted,
+        }
+    } else if st.line_feeds_program(command, op_pos) {
         HeredocRole::Other
     } else if bare_prog == "git" || DATA_PROGRAMS.contains(&bare_prog) {
         HeredocRole::Data {
@@ -5034,7 +6151,7 @@ fn try_queue_heredoc(
     let line_end = st.cur_line_end(command, i);
     let after_op = i + if strip_tabs { 3 } else { 2 };
     let (delim, end, delim_quoted) = parse_heredoc_delimiter(&command[..line_end], after_op)?;
-    let role = classify_heredoc_header(command, st, i, delim_quoted, has_patch_override);
+    let role = classify_heredoc_header(command, st, i, end, delim_quoted, has_patch_override);
     st.prior_ops.push(i..end);
     queue.push_back(QueuedHeredoc {
         spec: HeredocSpec {
@@ -5643,7 +6760,13 @@ fn post_tool(root: &Path, cwd: &Path, agent: Agent, payload: &Value) -> Value {
     if (!has_native_patch || !is_apply_patch)
         && let Some(analyzed) = analysis
     {
-        kinds.extend(analyzed.body_targets.iter().map(|body| body.target.kind));
+        kinds.extend(
+            analyzed
+                .body_targets
+                .iter()
+                .chain(&analyzed.stdin_code_targets)
+                .map(|target| target.kind),
+        );
         for stmt in &analyzed.statements {
             for operand in shell_operands(&stmt.words) {
                 let resolved = resolve_operand(

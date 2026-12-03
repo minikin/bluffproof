@@ -1,4 +1,4 @@
-//! Regression tests for the `bluffproof compile` write transaction (issue #17): each case keeps
+//! Regression tests for the `bluffproof compile` write transaction (issues #17 and #20): each case keeps
 //! the file and its metadata, or exits nonzero before the first write.
 
 use std::fs;
@@ -74,6 +74,27 @@ fn a_utf16_typescript_harness_is_refused_before_renumbering() {
     assert!(!root.join("tests/02_example.oracle.test.ts").exists());
 }
 
+#[test]
+fn a_utf16_hand_written_typescript_test_does_not_block_compile() {
+    let dir = tempfile::tempdir().expect("hand-written dir");
+    let root = dir.path();
+    init(root, "ts");
+    let hand = root.join("tests/hand_written.oracle.test.ts");
+    let mut wide = vec![0xFF, 0xFE];
+    wide.extend(
+        "import { test } from \"vitest\";\ntest(\"x\", () => {});\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    fs::write(&hand, &wide).expect("utf16 test");
+    renumber(root);
+
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    assert_eq!(fs::read(&hand).expect("hand-written test"), wide);
+    assert!(root.join("tests/02_example.oracle.test.ts").exists());
+    assert!(!root.join("tests/01_example.oracle.test.ts").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_retired_harness_above_the_file_size_limit_fails_before_the_first_write() {
@@ -111,6 +132,64 @@ fn a_retired_harness_above_the_file_size_limit_fails_before_the_first_write() {
     );
     assert_eq!(text(root, "tests/01_example_oracle.rs"), padded);
     assert!(!root.join("tests/02_example_oracle.rs").exists());
+}
+
+#[cfg(target_os = "macos")]
+mod macos_xattrs {
+    use super::{init, renumber, run, succeeded, text};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    const NAME: &str = "user.bluffproof.owner";
+
+    fn xattr(args: &[&str], path: &Path) -> std::process::Output {
+        Command::new("/usr/bin/xattr")
+            .args(args)
+            .arg(path)
+            .output()
+            .expect("run xattr")
+    }
+
+    fn tag(path: &Path) {
+        let out = xattr(&["-w", NAME, "parity"], path);
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn read_tag(path: &Path) -> String {
+        let out = xattr(&["-p", NAME], path);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn regenerating_a_harness_keeps_its_extended_attributes() {
+        let dir = tempfile::tempdir().expect("xattr dir");
+        let root = dir.path();
+        init(root, "rust");
+        let harness = root.join("tests/01_example_oracle.rs");
+        tag(&harness);
+        fs::write(
+            root.join("specs/01-example.feature.md"),
+            text(root, "specs/01-example.feature.md").replace(" is 3", " is 7"),
+        )
+        .expect("edit feature");
+        let before = fs::read(&harness).expect("before");
+        succeeded(&run(root, &["compile", "--no-agents"]));
+        assert_ne!(fs::read(&harness).expect("after"), before);
+        assert_eq!(read_tag(&harness), "parity");
+    }
+
+    #[test]
+    fn renumbering_a_harness_keeps_its_extended_attributes() {
+        let dir = tempfile::tempdir().expect("xattr renumber dir");
+        let root = dir.path();
+        init(root, "rust");
+        tag(&root.join("tests/01_example_oracle.rs"));
+        renumber(root);
+        succeeded(&run(root, &["compile", "--no-agents"]));
+        assert_eq!(read_tag(&root.join("tests/02_example_oracle.rs")), "parity");
+    }
 }
 
 #[cfg(target_os = "linux")]

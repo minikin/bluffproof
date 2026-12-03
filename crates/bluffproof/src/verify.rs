@@ -309,11 +309,18 @@ pub(crate) const EMPTY_LAKE_MANIFEST: &str = r#"{"version": "1.3.0",
  "fixedToolchain": false}
 "#;
 
+/// Whether `dir` holds a Lake configuration in `formal/`. Lake reads either file.
+pub(crate) fn has_formal_lakefile(dir: &Path) -> bool {
+    ["formal/lakefile.lean", "formal/lakefile.toml"]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
+
 #[must_use]
 pub(crate) fn find_repo_root(start: &Path) -> PathBuf {
     let mut cur = start.to_path_buf();
     loop {
-        if cur.join("formal/lakefile.toml").is_file()
+        if has_formal_lakefile(&cur)
             || gherkin::compiler::specs_dir_state(&cur)
                 == gherkin::compiler::SpecsDirState::HasRegularFeatures
             || cur.join(".git").exists()
@@ -328,13 +335,11 @@ pub(crate) fn find_repo_root(start: &Path) -> PathBuf {
 
 #[must_use]
 pub(crate) fn find_init_root(start: &Path) -> PathBuf {
-    let manifests = [
-        "formal/lakefile.toml",
-        "Cargo.toml",
-        "package.json",
-        "pyproject.toml",
-    ];
-    if manifests.iter().any(|name| start.join(name).is_file()) || start.join(".git").exists() {
+    let manifests = ["Cargo.toml", "package.json", "pyproject.toml"];
+    if has_formal_lakefile(start)
+        || manifests.iter().any(|name| start.join(name).is_file())
+        || start.join(".git").exists()
+    {
         return start.to_path_buf();
     }
     find_repo_root(start)
@@ -1463,18 +1468,18 @@ fn verify_and_stamp(
         .report_outputs()
         .map(|(_, path)| path.to_path_buf())
         .collect::<Vec<_>>();
-    let lake_config = should_stamp.then(|| stamp_lake_config(root)).flatten();
-    let build_dir = lake_config.as_ref().map_or(Ok(None), |lakefile| {
-        custom_build_dir(&root.join("formal"), lakefile)
+    let lake_config = effective_lake_config(root);
+    let lake_outputs = lake_config.as_ref().map_or(Ok(Vec::new()), |lakefile| {
+        lake_output_dirs(&root.join("formal"), lakefile)
     });
     let snapshot = || {
-        let build_dir = build_dir.clone()?;
-        snapshot_excluding_build_dir(root, config_path, &outputs, build_dir.as_deref())
+        let lake_outputs = lake_outputs.clone()?;
+        snapshot_excluding_lake_outputs(root, config_path, &outputs, &lake_outputs)
     };
     let before = should_stamp.then(|| {
-        materialize_empty_lake_manifest(root, lake_config.as_ref()).and_then(|()| snapshot())
+        materialize_empty_lake_manifest(root, lake_config.as_ref().ok()).and_then(|()| snapshot())
     });
-    let mut code = verify_project(root, opts, plan, report);
+    let mut code = verify_project(root, opts, plan, &lake_config, report);
     if let Err(err) = validate_report_outputs(root, opts, plan) {
         return reject_report_outputs(report, err);
     }
@@ -1503,25 +1508,45 @@ fn verify_and_stamp(
     report.total_duration_ms = Some(elapsed_ms(started));
     finalize_verify(report, opts, code, || {
         if let Some((before, stamp)) = pending {
-            let final_hash = agents::fingerprint_with(root, config_path, &[])?;
+            let lake_outputs = lake_outputs.clone()?;
+            let final_hash = agents::fingerprint_with(root, config_path, &[], &lake_outputs)?;
             require_snapshot(&before, &snapshot)?;
-            stamp.persist(root, config_path, &final_hash)?;
+            stamp.persist(root, config_path, &lake_outputs, &final_hash)?;
         }
         Ok(())
     })
 }
 
-/// The package `buildDir` when it is not under `formal/.lake`, which the fingerprint already
-/// skips. Its outputs change during every build, so the before and after snapshots leave them
-/// out. A build directory that holds Lake sources is an error, because leaving it out would hide
-/// an edit to those sources.
-fn custom_build_dir(formal_dir: &Path, lakefile: &toml::Table) -> Result<Option<PathBuf>, String> {
+/// The directories Lake writes build outputs to when the package `buildDir` is not under
+/// `formal/.lake`, which the fingerprint already skips: `<buildDir>/<dir>` for `leanLibDir`,
+/// `nativeLibDir`, `binDir` and `irDir`, as Lake 4 resolves them. Outputs change during every
+/// build, so the snapshots and the stamp leave out the Lake artifacts in them. Any other file,
+/// in those directories or elsewhere under `buildDir`, stays an input. An output directory that holds Lake sources is an error, because leaving it out would
+/// hide an edit to those sources.
+fn lake_output_dirs(formal_dir: &Path, lakefile: &toml::Table) -> Result<Vec<PathBuf>, String> {
     let package = toml::Value::Table(lakefile.clone());
     let raw = config_text(&package, "buildDir", ".lake/build", "the package")?;
     let mut build = formal_dir.to_path_buf();
     push_relative(&mut build, &raw, "the package `buildDir`")?;
     if build.starts_with(formal_dir.join(".lake")) {
-        return Ok(None);
+        return Ok(Vec::new());
+    }
+    let mut outputs = Vec::new();
+    for (key, default) in [
+        ("leanLibDir", "lib/lean"),
+        ("nativeLibDir", "lib"),
+        ("binDir", "bin"),
+        ("irDir", "ir"),
+    ] {
+        let mut dir = build.clone();
+        push_relative(
+            &mut dir,
+            &config_text(&package, key, default, "the package")?,
+            &format!("the package `{key}`"),
+        )?;
+        if !outputs.contains(&dir) {
+            outputs.push(dir);
+        }
     }
     let mut base = formal_dir.to_path_buf();
     push_relative(
@@ -1546,18 +1571,20 @@ fn custom_build_dir(formal_dir: &Path, lakefile: &toml::Table) -> Result<Option<
             sources.push(dir);
         }
     }
-    let holds_sources = sources.iter().any(|dir| dir.starts_with(&build))
-        || files_under(&build).is_some_and(|files| {
-            files
-                .iter()
-                .any(|file| file.extension().is_some_and(|ext| ext == "lean"))
-        });
+    let holds_sources = outputs.iter().any(|output| {
+        sources.iter().any(|dir| dir.starts_with(output))
+            || files_under(output).is_some_and(|files| {
+                files
+                    .iter()
+                    .any(|file| file.extension().is_some_and(|ext| ext == "lean"))
+            })
+    });
     if holds_sources {
         return Err(format!(
             "the package buildDir `{raw}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
         ));
     }
-    Ok(Some(build))
+    Ok(outputs)
 }
 
 /// Every file under `dir`, without following symlinks. `None` when `dir` does not exist.
@@ -1581,29 +1608,25 @@ fn files_under(dir: &Path) -> Option<Vec<PathBuf>> {
     found_root.then_some(files)
 }
 
-/// The effective Lake configuration the stamp snapshots read, or `None` when it cannot be read.
-/// `verify` itself then reports the Lake error.
-fn stamp_lake_config(root: &Path) -> Option<toml::Table> {
+/// The effective Lake configuration, read once per run: `lake translate-config` starts Lake for a
+/// `lakefile.lean`. The stamp snapshots and the Lean gates share it, and the gates report an error.
+fn effective_lake_config(root: &Path) -> Result<toml::Table, String> {
     let formal_dir = root.join("formal");
     if formal_dir.join("lakefile.lean").is_file() {
-        let (path_env, elan_home) = augmented_env(root).ok()?;
-        load_effective_lake_toml(&formal_dir, &path_env, elan_home.as_deref()).ok()
+        let (path_env, elan_home) = augmented_env(root)?;
+        load_effective_lake_toml(&formal_dir, &path_env, elan_home.as_deref())
     } else {
-        load_effective_lake_toml(&formal_dir, OsStr::new(""), None).ok()
+        load_effective_lake_toml(&formal_dir, OsStr::new(""), None)
     }
 }
 
-fn snapshot_excluding_build_dir(
+fn snapshot_excluding_lake_outputs(
     root: &Path,
     config_path: Option<&Path>,
     outputs: &[PathBuf],
-    build_dir: Option<&Path>,
+    lake_outputs: &[PathBuf],
 ) -> Result<String, String> {
-    let mut excluded = outputs.to_vec();
-    if let Some(files) = build_dir.and_then(files_under) {
-        excluded.extend(files);
-    }
-    agents::fingerprint_with(root, config_path, &excluded)
+    agents::fingerprint_with(root, config_path, outputs, lake_outputs)
 }
 
 fn require_snapshot(
@@ -1646,17 +1669,30 @@ fn materialize_empty_lake_manifest(
     // package keeps the template name.
     let name = name.unwrap_or_else(|| String::from("formal"));
     if !path.exists() {
-        let manifest =
-            EMPTY_LAKE_MANIFEST.replace("\"name\": \"formal\"", &format!("\"name\": \"{name}\""));
-        write_new_file(&path, &manifest)?;
+        write_new_file(&path, &empty_lake_manifest(&name)?)?;
     }
     Ok(())
+}
+
+/// `EMPTY_LAKE_MANIFEST` with the package `name`, set as a JSON field so a change to the
+/// template's layout cannot silently keep the template name.
+fn empty_lake_manifest(name: &str) -> Result<String, String> {
+    let mut manifest: Value = serde_json::from_str(EMPTY_LAKE_MANIFEST)
+        .map_err(|err| format!("invalid empty Lake manifest template: {err}"))?;
+    let field = manifest
+        .get_mut("name")
+        .ok_or("the empty Lake manifest template has no `name` field")?;
+    *field = Value::from(name);
+    serde_json::to_string_pretty(&manifest)
+        .map(|text| text + "\n")
+        .map_err(|err| format!("serializing the empty Lake manifest: {err}"))
 }
 
 fn verify_project(
     repo_root: &Path,
     opts: &VerifyOptions,
     plan: &SuitePlan,
+    lakefile: &Result<toml::Table, String>,
     report: &mut VerifyReport,
 ) -> i32 {
     let (path_env, elan_home) = match augmented_env(repo_root) {
@@ -1679,6 +1715,7 @@ fn verify_project(
         repo_root,
         opts.spec_filter.as_deref(),
         opts.suites.config_path.as_deref(),
+        lakefile,
         &path_env,
         elan_home.as_deref(),
         report,
@@ -2189,10 +2226,12 @@ fn ci_run_url() -> Option<String> {
     ci_run_url_with(&env_non_empty)
 }
 
+/// `lakefile` is the effective Lake configuration this run read, or the error reading it.
 fn run_lean_gates(
     repo_root: &Path,
     spec_filter: Option<&str>,
     config_path: Option<&Path>,
+    lakefile: &Result<toml::Table, String>,
     path_env: &OsStr,
     elan_home: Option<&Path>,
     report: &mut VerifyReport,
@@ -2201,7 +2240,6 @@ fn run_lean_gates(
 
     // A configuration error is reported after spec discovery, as before, but a readable
     // configuration already names the oracle entry the forbidden-token scan exempts.
-    let lakefile = load_effective_lake_toml(&formal_dir, path_env, elan_home);
     let oracle = lakefile
         .as_ref()
         .map_err(Clone::clone)
@@ -2241,11 +2279,11 @@ fn run_lean_gates(
         Ok(lakefile) => lakefile,
         Err(err) => {
             report.lake_build = GateStatus::Failed;
-            report.failure_excerpt = Some(err);
+            report.failure_excerpt = Some(err.clone());
             return None;
         }
     };
-    let discovered = specs_source_dir(&formal_dir, &lakefile).and_then(|specs_root| {
+    let discovered = specs_source_dir(&formal_dir, lakefile).and_then(|specs_root| {
         discover_specs(&formal_dir, &specs_root, spec_filter).map(|specs| (specs_root, specs))
     });
     let (specs_root, specs) = match discovered {
@@ -2261,7 +2299,7 @@ fn run_lean_gates(
         &formal_dir,
         path_env,
         elan_home,
-        &lake_build_targets(&lakefile),
+        &lake_build_targets(lakefile),
     ) {
         report.lake_build = GateStatus::Failed;
         report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
@@ -2514,23 +2552,36 @@ fn resolve_oracle_target(
         &owner,
     )?;
     let exe_name = config_text(exe, "exeName", &name_parts.join("-"), &owner)?;
+    let artifact = |raw: &str, owner: &str| {
+        let mut path = binary.clone();
+        push_relative(&mut path, raw, owner)?;
+        Ok::<_, String>(path)
+    };
+    let exe_path = artifact(&exe_name, &owner)?;
     // Lake writes both executables to the same path, so the artifact could be the other target.
+    // `./x` and `x` name the same file, so the artifact paths are compared, not the raw names.
+    // Names that differ only in case name the same file on a case-insensitive filesystem, the
+    // macOS and Windows default, so they collide on every host.
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    let exe_key = folded(&exe_path);
     for other in exes.iter().filter(|other| !std::ptr::eq(*other, exe)) {
         let other_raw = config_text(other, "name", "", "a Lake executable")?;
         let other_default =
             lake_name(&other_raw).map_or_else(|| other_raw.clone(), |p| p.join("-"));
-        if config_text(other, "exeName", &other_default, "a Lake executable")? == exe_name {
+        let other_exe = config_text(other, "exeName", &other_default, "a Lake executable")?;
+        if folded(&artifact(&other_exe, "a Lake executable `exeName`")?) == exe_key {
             return Err(format!(
                 "the `{name}` and `{}` executables share the executable name `{exe_name}`, so parity cannot tell which one Lake wrote to `{exe_name}`. Give each a distinct `exeName`.",
                 lake_name(&other_raw).map_or(other_raw.clone(), |p| p.join("."))
             ));
         }
     }
-    binary.push(format!("{exe_name}{}", env::consts::EXE_SUFFIX));
+    let mut binary = exe_path.into_os_string();
+    binary.push(env::consts::EXE_SUFFIX);
     Ok(OracleTarget {
         name,
         entry,
-        binary,
+        binary: PathBuf::from(binary),
     })
 }
 
@@ -3383,7 +3434,14 @@ fn create_oracle_shim(
     logs: &ParityLogs,
 ) -> Result<PathBuf, String> {
     let shim_path = guard.path().join("bluffproof-oracle");
-    // Use matching log names per process and keep the oracle at the shim's PID for signals.
+    // The shell stays the oracle's parent and exits only after the reply copy is complete, so a
+    // suite that reads its output file once the oracle exits sees every reply. Signals reach the
+    // oracle through the traps, and a watchdog stops it when the shell itself is killed.
+    // Asynchronous commands ignore SIGINT in a shell without job control, so INT is forwarded
+    // as TERM. Request and reply logs share a name per process. A status above 128 is the shell's
+    // report of a death by signal, so the shim ends by that signal, or by the one it received
+    // when it forwarded INT as TERM, and a harness sees the signal, not exit code 128+N. A
+    // signal that cannot end the shell, and a status `kill -l` cannot name, exits with the code.
     let oracle = escape_sh_single_quote(oracle_bin);
     let replies = escape_sh_single_quote(&logs.replies);
     let requests = escape_sh_single_quote(&logs.requests);
@@ -3402,15 +3460,46 @@ in_fifo="${reply_file}.in"
 out_fifo="${reply_file}.out"
 mkfifo "$in_fifo" "$out_fifo" || exit 1
 exec 3<&0
-# Start the tees from a subshell so this shell has no children whose exit could interrupt
-# opening the FIFOs below with EINTR.
-(
 tee "$request_file" <&3 3<&- > "$in_fifo" &
 tee "$reply_file" 3<&- < "$out_fifo" &
-)
-exec "#,
+reply_copy=$!
+"#,
         &oracle,
-        br#" "$@" 3<&- < "$in_fifo" > "$out_fifo"
+        br#" "$@" 3<&- < "$in_fifo" > "$out_fifo" &
+oracle=$!
+exec 3<&-
+shim=$$
+(
+  while kill -0 "$shim" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; done
+  kill -KILL "$oracle" 2>/dev/null
+) </dev/null >/dev/null 2>&1 &
+watchdog=$!
+received=
+interrupted=
+trap 'received=HUP interrupted=1; kill -HUP "$oracle" 2>/dev/null' HUP
+trap 'received=INT interrupted=1; kill -TERM "$oracle" 2>/dev/null' INT
+trap 'received=TERM interrupted=1; kill -TERM "$oracle" 2>/dev/null' TERM
+status=
+while [ -z "$status" ]; do
+  interrupted=
+  wait "$oracle"
+  code=$?
+  [ -n "$interrupted" ] || status=$code
+done
+kill "$watchdog" 2>/dev/null
+wait "$reply_copy"
+if [ "$status" -gt 128 ] && sig=$(kill -l "$status" 2>/dev/null); then
+  [ -z "$received" ] || sig=$received
+  case $sig in
+    STOP|TSTP|TTIN|TTOU|CHLD|CLD|CONT|URG|WINCH|INFO) ;;
+    *)
+      trap - "$sig" 2>/dev/null
+      ulimit -c 0 2>/dev/null
+      kill -s "$sig" "$shim" 2>/dev/null
+      ;;
+  esac
+fi
+exit "$status"
 "#,
     ]
     .concat();
@@ -4062,6 +4151,50 @@ command = ["broken"]
     }
 
     #[test]
+    fn oracle_replies_are_written_before_the_oracle_exit_is_observed() {
+        let root = temp_test_dir("oracle-shim-flush");
+        let chatty_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
+        let replies = root.join("replies.ndjson");
+        // More than one pipe buffer and less than two: an oracle writing straight to an unread
+        // pipe blocks, while a background copy lets it exit with replies still unwritten.
+        fs::write(&replies, "{\"result\":0}\n".repeat(6_000)).expect("write replies");
+        write_script(
+            &chatty_oracle,
+            &format!(
+                "#!/bin/sh\nIFS= read -r request\nexec cat '{}'\n",
+                replies.display()
+            ),
+        );
+        let probe = r#"
+import os
+import subprocess
+import time
+
+child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+child.stdin.write(b'{"spec":"example","input":{}}\n')
+child.stdin.close()
+time.sleep(0.5)
+exited = child.poll() is not None
+lines = child.stdout.read().count(b"\n")
+assert child.wait(timeout=5) == 0
+assert lines == 6000, lines
+assert not exited, "the oracle exit was observed before its replies were written"
+"#;
+        let path_env = env::var_os("PATH").unwrap_or_default();
+        let entry = run_suite_cmd(
+            &Suite::new("Python", &root, &["python3", "-c", probe]),
+            &chatty_oracle,
+            &path_env,
+            None,
+            &single_reply(),
+        );
+        assert!(entry.passed, "detail: {}", entry.detail);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn oracle_shim_handles_restricted_path_and_signals() {
         let root = temp_test_dir("oracle-shim-signals");
         let fake_oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
@@ -4096,7 +4229,7 @@ import select
 import signal
 import subprocess
 
-for sig in (signal.SIGTERM, signal.SIGKILL):
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
     child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
@@ -4121,10 +4254,100 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
         );
         assert!(hung_killed.passed, "detail: {}", hung_killed.detail);
         assert!(
-            hung_killed.duration_ms < 2_000,
+            hung_killed.duration_ms < 4_000,
             "hung oracle waited {}ms instead of terminating immediately",
             hung_killed.duration_ms
         );
+
+        let failing_oracle = root.join("formal/.lake/build/bin/failing-oracle");
+        write_script(
+            &failing_oracle,
+            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":2}\\n'\nexit 3\n",
+        );
+        let status = run_suite_cmd(
+            &Suite::new(
+                "Shell",
+                &root,
+                &["sh", "-c", &format!("{ONE_ORACLE_REQUEST}; test $? -eq 3")],
+            ),
+            &failing_oracle,
+            &path_env,
+            None,
+            &single_reply(),
+        );
+        assert!(
+            status.passed,
+            "the oracle exit status passes through: {}",
+            status.detail
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oracle_shim_reports_the_signal_that_ended_the_oracle() {
+        let root = temp_test_dir("oracle-shim-death");
+        let oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
+        write_script(
+            &oracle,
+            r#"#!/bin/sh
+IFS= read -r request
+case "$request" in *'"handled-'*) trap 'exit 7' TERM ;; esac
+printf '{"result":1}\n'
+case "$request" in
+  *'"handled-self-term"'*) kill -TERM $$ ;;
+  *'"handled-term"'*) while :; do sleep 0.05; done ;;
+  *'"self-term"'*) kill -TERM $$ ;;
+  *'"self-kill"'*) kill -KILL $$ ;;
+  *'"self-segv"'*) kill -SEGV $$ ;;
+  *'"exit-seven"'*) exit 7 ;;
+  *'"exit-fallback"'*) exit 200 ;;
+esac
+exit 0
+"#,
+        );
+        let probe = r#"
+import os
+import select
+import signal
+import subprocess
+
+cases = [
+    ("self-term", False, -signal.SIGTERM),
+    ("self-segv", False, -signal.SIGSEGV),
+    ("self-kill", False, -signal.SIGKILL),
+    ("exit-seven", False, 7),
+    ("exit-fallback", False, 200),
+    ("handled-self-term", False, 7),
+    ("handled-term", True, 7),
+]
+for mode, signal_shim, expected in cases:
+    child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        child.stdin.write('{"spec":"example","input":{"mode":"%s"}}\n' % mode)
+        child.stdin.flush()
+        assert select.select([child.stdout], [], [], 2)[0], "no oracle reply"
+        assert child.stdout.readline().strip() == '{"result":1}'
+        if signal_shim:
+            child.send_signal(signal.SIGTERM)
+        status = child.wait(timeout=3)
+        assert status == expected, (mode, status, expected)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+        child.stdin.close()
+"#;
+        let path_env = env::var_os("PATH").unwrap_or_default();
+        let entry = run_suite_cmd(
+            &Suite::new("Python", &root, &["python3", "-c", probe]),
+            &oracle,
+            &path_env,
+            None,
+            &single_reply(),
+        );
+        assert!(entry.passed, "detail: {}", entry.detail);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -4516,6 +4739,17 @@ esac
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&unprefixed_root);
+    }
+
+    #[test]
+    fn a_lakefile_lean_alone_marks_the_project_root() {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path().join("demo");
+        let nested = root.join("formal/Specs");
+        fs::create_dir_all(&nested).expect("create nested directory");
+        fs::write(root.join("formal/lakefile.lean"), "import Lake\n").expect("write lakefile");
+        assert_eq!(find_repo_root(&nested), root);
+        assert_eq!(find_init_root(&root), root);
     }
 
     #[test]
@@ -4941,7 +5175,35 @@ mod layout_tests {
     }
 
     const HEADER: &str = "import Lean.Data.Json\nimport Specs.Alpha\nopen Lean\n";
-    const MAIN: &str = "def processPayload (j : Json) : Except String Json := do\n  let specJson ← getObjField \"envelope\" \"spec\" j\n  let slug ← specJson.getStr?\n  let inputJson ← getObjField \"envelope\" \"input\" j\n  dispatchSpec slug inputJson\n\ndef main : IO Unit := do\n  let _ := processPayload Json.null\n  pure ()\n";
+    const MAIN: &str = r#"def processPayload (j : Json) : Except String Json := do
+  let specJson ← getObjField "envelope" "spec" j
+  let slug ← specJson.getStr?
+  let inputJson ← getObjField "envelope" "input" j
+  dispatchSpec slug inputJson
+
+private def processLine (line : String) : String :=
+  let outcome : Except String Json := do
+    let j ← Json.parse line
+    processPayload j
+  match outcome with
+  | Except.ok out => out.compress
+  | Except.error msg => (Json.mkObj [("error", toJson msg)]).compress
+
+private partial def loop (stdin stdout : IO.FS.Stream) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then
+    pure ()
+  else
+    let trimmed := line.trimAscii.toString
+    stdout.putStrLn (processLine trimmed)
+    stdout.flush
+    loop stdin stdout
+
+def main : IO Unit := do
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  loop stdin stdout
+"#;
     const PUBLIC_ALPHA: &str = "namespace Specs.Alpha\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n";
 
     fn dispatcher(arms: &str) -> String {
@@ -5016,6 +5278,35 @@ mod layout_tests {
     }
 
     #[test]
+    fn the_generated_and_the_repository_oracle_entries_prove_their_reply_path() {
+        let dir = tempfile::tempdir().expect("template project");
+        write(&dir.path().join("formal/Specs/Alpha.lean"), PUBLIC_ALPHA);
+        write(
+            &dir.path().join("formal/Main.lean"),
+            &render_main_lean_template(
+                "| \"alpha\" => Specs.Alpha.evalWireJson inputJson",
+                "Alpha",
+            ),
+        );
+        let map = routes(dir.path(), "formal/Main.lean", "formal/Specs");
+        assert_eq!(map.unproven, None);
+        assert_eq!(credited(&map, "alpha").as_deref(), Some("Alpha"));
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for project in [
+            "",
+            "examples/bdd-rate-limit",
+            "examples/python-cidr-acl",
+            "examples/rust-semver",
+            "examples/typescript-lru-cache",
+        ] {
+            let map = routes(&repo.join(project), "formal/Main.lean", "formal/Specs");
+            assert_eq!(map.unproven, None, "{project}");
+            assert!(!map.routes.is_empty(), "{project}");
+        }
+    }
+
+    #[test]
     fn executables_sharing_the_oracle_exe_name_are_rejected() {
         let project = tempfile::tempdir().expect("lake project");
         let formal = project.path().join("formal");
@@ -5024,6 +5315,10 @@ mod layout_tests {
         for other in [
             "name = \"worker\"\nroot = \"Worker\"\nexeName = \"bluffproof-oracle\"",
             "name = \"bluffproof.oracle\"\nroot = \"Worker\"",
+            "name = \"worker\"\nroot = \"Worker\"\nexeName = \"./bluffproof-oracle\"",
+            "name = \"worker\"\nroot = \"Worker\"\nexeName = \"././bluffproof-oracle\"",
+            "name = \"worker\"\nroot = \"Worker\"\nexeName = \"Bluffproof-Oracle\"",
+            "name = \"worker\"\nroot = \"Worker\"\nexeName = \"./BLUFFPROOF-ORACLE\"",
         ] {
             let config = format!(
                 "name = \"f\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n[[lean_exe]]\n{other}\n"
@@ -5037,6 +5332,31 @@ mod layout_tests {
                 "{other}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn exe_names_are_compared_as_artifact_paths() {
+        let project = tempfile::tempdir().expect("lake project");
+        let formal = project.path().join("formal");
+        write(&formal.join("Main.lean"), "");
+        write(&formal.join("Worker.lean"), "");
+        let config = "name = \"f\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\nexeName = \"./oracle\"\n[[lean_exe]]\nname = \"worker\"\nroot = \"Worker\"\nexeName = \"oracle\"\n";
+        let err = resolve_oracle_target(&formal, &lake_table(config))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("share the executable name"), "{err}");
+
+        let config = "name = \"f\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\nexeName = \"./oracle\"\n";
+        let target = resolve_oracle_target(&formal, &lake_table(config)).expect("resolve oracle");
+        assert_eq!(
+            target.binary,
+            formal.join(format!(".lake/build/bin/oracle{}", env::consts::EXE_SUFFIX))
+        );
+        let config = "name = \"f\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\nexeName = \"../oracle\"\n";
+        let err = resolve_oracle_target(&formal, &lake_table(config))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("leaves the Lake package directory"), "{err}");
     }
 
     #[test]
@@ -5188,6 +5508,110 @@ mod layout_tests {
             "{:?}",
             map.unproven
         );
+    }
+
+    /// The route `alpha` of a relocated entry, or why no route is credited.
+    fn alpha_route(entry: &str) -> Result<Option<String>, String> {
+        let dir = relocated_project(PUBLIC_ALPHA, entry);
+        let map = routes(dir.path(), "formal/src/Main.lean", "formal/src/Specs");
+        match map.unproven {
+            Some(why) => Err(why),
+            None => Ok(credited(&map, "alpha")),
+        }
+    }
+
+    #[test]
+    fn only_a_dispatcher_returning_the_evaluator_result_unchanged_is_credited() {
+        let generated = render_main_lean_template(
+            &render_dispatch_arm("alpha", "alpha", "Alpha"),
+            "Alpha",
+        )
+        .replace("import Specs.OracleWire\n", "")
+        .replace(
+            "open Specs.OracleWire\n",
+            "def getObjField (ctx key : String) (j : Json) : Except String Json := .error ctx\n",
+        )
+        .replace(
+            "  checkExactKeys \"envelope\" [\"spec\", \"input\"] j\n",
+            "",
+        )
+        .replace("    validateRawNumberTokens false line\n", "");
+        assert_eq!(
+            alpha_route(&generated),
+            Ok(Some("Alpha".into())),
+            "{generated}"
+        );
+        let base = alpha_entry(HEADER);
+        assert_eq!(alpha_route(&base), Ok(Some("Alpha".into())));
+
+        let call = "Specs.Alpha.evalWireJson inputJson";
+        for arm in [
+            "(fun _ => Json.null) <$> Specs.Alpha.evalWireJson inputJson",
+            "Except.map id (Specs.Alpha.evalWireJson inputJson)",
+            "(Specs.Alpha.evalWireJson inputJson).map id",
+            "Specs.Alpha.evalWireJson inputJson |>.map id",
+            "Specs.Alpha.evalWireJson inputJson >>= pure",
+            "match Specs.Alpha.evalWireJson inputJson with\n    | .ok _ => .ok Json.null\n    | e => e",
+        ] {
+            let entry = base.replace(call, arm);
+            assert_eq!(alpha_route(&entry).ok().flatten(), None, "{arm}");
+        }
+
+        let body = "Except String Json :=\n  match slug with\n";
+        for wrapped in [
+            "Except String Json :=\n  Except.map id <| match slug with\n",
+            "Except String Json :=\n  (fun r => r.map id) <|\n  match slug with\n",
+            "Except String Json := do\n  let r ← match slug with\n",
+        ] {
+            let entry = base.replacen(body, wrapped, 1);
+            assert_ne!(entry, base);
+            let why = alpha_route(&entry).expect_err(wrapped);
+            assert!(why.contains("evaluator's result"), "{wrapped}: {why}");
+        }
+
+        let tail = "  dispatchSpec slug inputJson\n";
+        for caller in [
+            "  (fun r => r) <$> dispatchSpec slug inputJson\n",
+            "  Except.map id <| dispatchSpec slug inputJson\n",
+            "  Except.map id <|\n    dispatchSpec slug inputJson\n",
+            "  let r ← dispatchSpec slug inputJson\n  pure Json.null\n",
+            "  let _ ← dispatchSpec slug inputJson\n  dispatchSpec slug inputJson\n",
+            "  match dispatchSpec slug inputJson with\n  | .ok _ => pure Json.null\n  | .error e => throw e\n",
+            "  dispatchSpec slug inputJson |>.map id\n",
+            "  dispatchSpec slug inputJson >>= pure\n",
+            "  (dispatchSpec slug inputJson).map id\n",
+            "  pure (← dispatchSpec slug inputJson)\n",
+            "  let r ← if true then\n      dispatchSpec slug inputJson\n    else\n      Except.error \"x\"\n  pure r\n",
+            "  if true then\n    dispatchSpec slug inputJson\n  else\n    Except.error \"x\"\n  pure Json.null\n",
+            "  if false then return Json.null\n  dispatchSpec slug inputJson\n",
+            "  dispatchSpec slug inputJson\n    |>.map id\n",
+        ] {
+            let entry = base.replacen(tail, caller, 1);
+            assert_ne!(entry, base);
+            let why = alpha_route(&entry).expect_err(caller);
+            assert!(
+                why.contains("evaluator's result") || why.contains("unchanged"),
+                "{caller}: {why}"
+            );
+        }
+        for same in [
+            "  (dispatchSpec slug inputJson)\n",
+            "  dispatchSpec (slug) inputJson\n",
+            "  if true then\n    dispatchSpec slug inputJson\n  else\n    Except.error \"x\"\n",
+            "  match j with\n  | .null => Except.error \"x\"\n  | _ =>\n      dispatchSpec slug inputJson\n",
+        ] {
+            let entry = base.replacen(tail, same, 1);
+            assert_eq!(alpha_route(&entry), Ok(Some("Alpha".into())), "{same}");
+        }
+
+        // The envelope checks and the dispatch sit inside a `match` arm and an `if` branch.
+        let nested = base.replacen(
+            "  let specJson ← getObjField \"envelope\" \"spec\" j\n  let slug ← specJson.getStr?\n  let inputJson ← getObjField \"envelope\" \"input\" j\n  dispatchSpec slug inputJson\n",
+            "  match j with\n  | .obj kvs =>\n      if kvs.contains \"spec\" then\n        let specJson ← getObjField \"envelope\" \"spec\" j\n        let slug ← specJson.getStr?\n        let inputJson ← getObjField \"envelope\" \"input\" j\n        dispatchSpec slug inputJson\n      else\n        Specs.Alpha.evalWireJson j\n  | _ => Except.error \"payload must be a JSON object\"\n",
+            1,
+        );
+        assert_ne!(nested, base);
+        assert_eq!(alpha_route(&nested), Ok(Some("Alpha".into())));
     }
 
     #[test]
@@ -5345,49 +5769,88 @@ mod layout_tests {
     }
 
     #[test]
-    fn a_custom_build_dir_is_left_out_of_the_input_snapshot() {
+    fn only_lake_outputs_under_a_custom_build_dir_are_left_out_of_the_input_snapshot() {
         let project = tempfile::tempdir().expect("build dir project");
         let formal = project.path().join("formal");
         write(&formal.join("Main.lean"), "");
-        write(&formal.join("out/lib/Main.olean"), "built");
+        write(&formal.join("out/lib/lean/Main.olean"), "built");
+        write(&formal.join("out/cases.json"), "[1]");
         let lakefile = lake_table(
             "name = \"f\"\nbuildDir = \"out\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
         );
+        let outputs = lake_output_dirs(&formal, &lakefile).expect("output directories");
         assert_eq!(
-            custom_build_dir(&formal, &lakefile),
-            Ok(Some(formal.join("out")))
+            outputs,
+            ["out/lib/lean", "out/lib", "out/bin", "out/ir"].map(|dir| formal.join(dir))
         );
-        assert_eq!(
-            custom_build_dir(&formal, &lake_table("name = \"f\"\n")),
-            Ok(None)
-        );
-        assert_eq!(
-            custom_build_dir(
-                &formal,
-                &lake_table("name = \"f\"\nbuildDir = \".lake/build\"\n")
-            ),
-            Ok(None)
-        );
-        let before =
-            snapshot_excluding_build_dir(project.path(), None, &[], Some(&formal.join("out")))
-                .expect("before");
-        write(&formal.join("out/bin/bluffproof-oracle"), "binary");
-        let after =
-            snapshot_excluding_build_dir(project.path(), None, &[], Some(&formal.join("out")))
-                .expect("after");
-        assert_eq!(before, after);
-
-        for overlapping in [
-            "buildDir = \".\"",
-            "srcDir = \"out\"\nbuildDir = \"out\"",
-            "buildDir = \"src\"\nsrcDir = \"src/lib\"",
+        for default in [
+            "name = \"f\"\n",
+            "name = \"f\"\nbuildDir = \".lake/build\"\n",
         ] {
-            let err = custom_build_dir(
+            assert_eq!(
+                lake_output_dirs(&formal, &lake_table(default)),
+                Ok(Vec::new())
+            );
+        }
+        assert_eq!(
+            lake_output_dirs(
+                &formal,
+                &lake_table("name = \"f\"\nbuildDir = \"out\"\nbinDir = \"exe\"\nirDir = \"c\"\n")
+            )
+            .expect("relocated outputs"),
+            ["out/lib/lean", "out/lib", "out/exe", "out/c"].map(|dir| formal.join(dir))
+        );
+
+        let snapshot = || {
+            snapshot_excluding_lake_outputs(project.path(), None, &[], &outputs).expect("snapshot")
+        };
+        write(&formal.join("out/lib/cases.json"), "[1]");
+        let before = snapshot();
+        write(
+            &formal.join("out/bin/bluffproof-oracle"),
+            "\u{7f}ELF binary",
+        );
+        write(&formal.join("out/ir/Main.c"), "code");
+        write(&formal.join("out/ir/Main.c.o.export.trace"), "{}");
+        write(&formal.join("out/lib/lean/Main.olean"), "rebuilt");
+        assert_eq!(snapshot(), before);
+        write(&formal.join("out/cases.json"), "[2]");
+        assert_ne!(snapshot(), before, "a data file under buildDir is an input");
+        let before = snapshot();
+        write(&formal.join("out/lib/cases.json"), "[2]");
+        assert_ne!(
+            snapshot(),
+            before,
+            "a data file inside a Lake output directory is an input"
+        );
+
+        for layout in ["buildDir = \".\"", "srcDir = \"out\"\nbuildDir = \"out\""] {
+            let table = lake_table(&format!("name = \"f\"\n{layout}\n"));
+            assert!(lake_output_dirs(&formal, &table).is_ok(), "{layout}");
+        }
+        for overlapping in [
+            "srcDir = \"out/bin\"\nbuildDir = \"out\"",
+            "buildDir = \"src\"\nsrcDir = \"src/lib\"",
+            "buildDir = \"out\"\nbinDir = \".\"\nsrcDir = \"out/src\"",
+        ] {
+            let err = lake_output_dirs(
                 &formal,
                 &lake_table(&format!("name = \"f\"\n{overlapping}\n")),
             )
-            .expect_err("build dir holding sources");
+            .expect_err("output directory holding sources");
             assert!(err.contains("buildDir"), "{overlapping}: {err}");
         }
+        write(&formal.join("out/ir/Stray.lean"), "");
+        let err = lake_output_dirs(&formal, &lakefile).expect_err("Lean source in an output");
+        assert!(err.contains("holds Lake sources"), "{err}");
+    }
+
+    #[test]
+    fn the_empty_lake_manifest_names_the_package() {
+        let manifest: Value =
+            serde_json::from_str(&empty_lake_manifest("demo").expect("manifest")).expect("JSON");
+        let mut expected: Value = serde_json::from_str(EMPTY_LAKE_MANIFEST).expect("template");
+        expected["name"] = Value::from("demo");
+        assert_eq!(manifest, expected);
     }
 }

@@ -463,6 +463,9 @@ fn parse_classic_lines(slug_hint: Option<&str>, source: &str) -> Result<FeatureS
         if text.is_empty() || text.starts_with('#') {
             continue;
         }
+        if hides_keyword(text) {
+            return Err(error(line, INVISIBLE_KEYWORD));
+        }
         if feature.title.is_none() {
             if let Some(name) = text.strip_prefix("Feature:") {
                 feature.title = Some((line, title(line, name)?));
@@ -828,7 +831,8 @@ pub(super) fn atx_heading(text: &str) -> Option<&str> {
 /// Unicode whitespace, blockquote markers and list markers are ignored. Such a line would
 /// otherwise compile to nothing, so it is rejected instead of dropped.
 fn hidden_section_heading(text: &str) -> bool {
-    let mut text = text.trim_start_matches(is_unicode_blank);
+    let visible = without_invisible(text);
+    let mut text = visible.trim_start_matches(is_unicode_blank);
     while let Some(rest) = text.strip_prefix('>').or_else(|| strip_list_marker(text)) {
         text = rest.trim_start_matches(is_unicode_blank);
     }
@@ -839,14 +843,117 @@ fn hidden_section_heading(text: &str) -> bool {
 /// A Gherkin keyword line written as Markdown paragraph text. Unicode blanks around a section
 /// keyword do not exempt it: a setext underline makes the line a heading that keeps them.
 fn bare_gherkin_line(text: &str) -> bool {
+    let text = without_invisible(text);
     section_heading(text.trim_matches(is_unicode_blank))
-        || step_keyword(text).is_some_and(|(keyword, _)| keyword != "*")
+        || step_keyword(&text).is_some_and(|(keyword, _)| keyword != "*")
 }
 
-/// Unicode whitespace and the zero-width characters that render as nothing. `CommonMark` reads
-/// all of them as content, so a heading padded with one is not a keyword heading.
+/// Unicode whitespace and the characters that render as nothing. `CommonMark` reads all of them
+/// as content, so a heading padded with one is not a keyword heading. The ranges are the Unicode
+/// `Default_Ignorable_Code_Point` set, which covers bidi marks, the soft hyphen and the old
+/// Mongolian vowel separator as well as the zero-width spaces.
 fn is_unicode_blank(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// A `Default_Ignorable_Code_Point` or format (Cf) character that is not whitespace. The match
+/// arm lists the Cf characters of Unicode 17 that `is_unicode_blank` does not already cover.
+fn is_invisible(ch: char) -> bool {
+    (is_unicode_blank(ch) && !ch.is_whitespace())
+        || matches!(
+            ch,
+            '\u{600}'..='\u{605}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+        )
+}
+
+fn without_invisible(text: &str) -> Cow<'_, str> {
+    if text.contains(is_invisible) {
+        Cow::Owned(text.chars().filter(|&ch| !is_invisible(ch)).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+const SECTION_KEYWORDS: [&str; 8] = [
+    "Feature",
+    "Rule",
+    "Background",
+    "Scenario",
+    "Scenario Outline",
+    "Scenario Template",
+    "Examples",
+    "Scenarios",
+];
+const STEP_KEYWORDS: [&str; 5] = ["Given", "When", "Then", "And", "But"];
+
+/// Whether `text` opens with one of `keywords` once invisible characters between two of its
+/// letters are skipped, and at least one was skipped. An invisible character at the keyword's
+/// edge or beside the space of `Scenario Outline` is left to `UNICODE_SPACE_HEADING`.
+fn split_keyword(text: &str, keywords: &[&str]) -> bool {
+    let text = text.trim_start_matches(is_unicode_blank);
+    keywords.iter().any(|keyword| {
+        let mut rest = text;
+        let mut split = false;
+        let mut previous = ' ';
+        for expected in keyword.chars() {
+            if previous != ' ' && expected != ' ' {
+                let joined = rest.trim_start_matches(is_invisible);
+                split |= joined.len() < rest.len();
+                rest = joined;
+            }
+            let Some(next) = rest.strip_prefix(expected) else {
+                return false;
+            };
+            rest = next;
+            previous = expected;
+        }
+        split
+            && rest
+                .chars()
+                .next()
+                .is_none_or(|ch| ch == ':' || is_unicode_blank(ch) || is_invisible(ch))
+    })
+}
+
+/// A `.feature` line that reads as a keyword line only once invisible characters are removed.
+/// The classic reader would otherwise take it for description text and drop it.
+fn hides_keyword(text: &str) -> bool {
+    let Cow::Owned(visible) = without_invisible(text) else {
+        return false;
+    };
+    let visible = visible.trim();
+    !section_heading(text)
+        && step_keyword(text).is_none()
+        && (section_heading(visible)
+            || step_keyword(visible).is_some_and(|(keyword, _)| keyword != "*"))
 }
 
 /// The section keyword a heading opens with once Unicode blanks are ignored. The keyword must end
@@ -901,6 +1008,7 @@ const MARKDOWN_SYNTAX: &str = "in .feature.md, prefix headings with '#' and step
 const EXPECTED_MARKDOWN_CLAUSE: &str = "expected a step, attachment, or section heading";
 const UNICODE_SPACE_HEADING: &str =
     "a Gherkin section heading must use ASCII spaces around its keyword";
+const INVISIBLE_KEYWORD: &str = "a Gherkin keyword must not contain invisible characters";
 const HIDDEN_SECTION_HEADING: &str = "a Gherkin section heading must be a top-level Markdown heading with ASCII spaces, not inside a paragraph, list item, or blockquote";
 
 fn markdown_heading_clause<'a>(
@@ -920,6 +1028,9 @@ fn markdown_heading_clause<'a>(
         }
         return Ok(Some(heading));
     }
+    if split_keyword(heading, &SECTION_KEYWORDS) {
+        return Err(error(line, INVISIBLE_KEYWORD));
+    }
     if heading_keyword(heading).is_some() {
         let keyword_part = heading.split(':').next().unwrap_or(heading);
         let message = if keyword_part
@@ -931,6 +1042,10 @@ fn markdown_heading_clause<'a>(
             "Gherkin section headings require a colon"
         };
         return Err(error(line, message));
+    }
+    // A format character outside `is_unicode_blank` at the keyword's edge.
+    if heading_keyword(&without_invisible(heading)).is_some() {
+        return Err(error(line, INVISIBLE_KEYWORD));
     }
     if !has_feature {
         return Err(error(line, "expected # Feature:"));
@@ -946,9 +1061,15 @@ fn markdown_list_clause<'a>(
     (line, item): Line<'a>,
 ) -> Result<Option<&'a str>, String> {
     let item = item.trim_start();
+    if split_keyword(item, &STEP_KEYWORDS) {
+        return Err(error(line, INVISIBLE_KEYWORD));
+    }
     let step = step_keyword(item).filter(|(_, body)| !body.is_empty());
+    let visible = without_invisible(item);
+    let visible_step =
+        step_keyword(&visible).is_some_and(|(keyword, body)| keyword != "*" && !body.is_empty());
     match block {
-        Block::Description if step.is_some_and(|(keyword, _)| keyword != "*") => Err(error(
+        Block::Description if visible_step => Err(error(
             line,
             "unexpected Gherkin step outside Scenario or Background",
         )),
@@ -3316,6 +3437,19 @@ second line lazily continues
             "## \u{200b}Rule: Named",
             "## \u{feff}Rule: Named",
             "## Rule\u{a0}: Named",
+            "## \u{200e}Rule: Named",
+            "## \u{200f}Rule: Named",
+            "## \u{ad}Rule: Named",
+            "## \u{2060}Rule: Named",
+            "## \u{180e}Rule: Named",
+            "## \u{202e}Rule: Named",
+            "## \u{fe0f}Rule: Named",
+            "## Rule\u{ad}: Named",
+            "## Rule\u{200e}: Named",
+            "### Scenario\u{200f} Outline: Lost",
+            // A keyword glued to prose by an invisible character fails closed, as U+00A0 does.
+            "## Rule\u{ad}of\u{ad}thumb",
+            "## Feature\u{200e}d items",
             "## \u{a0}Background:",
             "## \u{a0}Feature: Again",
             "### \u{a0}Scenario: Lost",
@@ -3336,6 +3470,11 @@ second line lazily continues
         for hidden in [
             "> ### \u{200b}Scenario: Hidden",
             "###\u{200b}Scenario: Hidden",
+            "###\u{200e}Scenario: Hidden",
+            "###\u{ad}Scenario: Hidden",
+            "> ### \u{180e}Scenario: Hidden",
+            "- ### \u{200f}Scenario: Hidden",
+            "\u{2060}### Scenario: Hidden",
         ] {
             assert_hidden_heading(&format!("# Feature: Space\n{hidden}\n{REAL_SCENARIO}"), 2);
         }
@@ -3351,6 +3490,8 @@ second line lazily continues
             "## Featured\u{a0}items",
             "## \u{a0}Overview",
             "## Backgrounder",
+            "## \u{200e}Overview",
+            "## Over\u{ad}view",
         ] {
             let source = format!("# Feature: Space\n{prose}\n{REAL_SCENARIO}");
             let feature = parse_md(&source).expect("a prose heading stays prose");
@@ -3364,6 +3505,8 @@ second line lazily continues
             ("\u{a0}Rule: Named", "---"),
             ("\u{a0}Scenario: Lost", "==="),
             ("\u{200b}Background:", "---"),
+            ("\u{200e}Rule: Named", "---"),
+            ("\u{ad}Scenario: Lost", "==="),
         ] {
             let source = format!("# Feature: Setext\n{heading}\n{underline}\n{REAL_SCENARIO}");
             assert_eq!(
@@ -3408,6 +3551,196 @@ second line lazily continues
                 error(line, message),
                 "{body:?}"
             );
+        }
+    }
+
+    /// The soft hyphen, zero width space, word joiner, a BOM past byte 0, a variation selector
+    /// and a format character outside `Default_Ignorable_Code_Point`.
+    const INVISIBLE: [char; 6] = [
+        '\u{ad}', '\u{200b}', '\u{2060}', '\u{feff}', '\u{fe0f}', '\u{fff9}',
+    ];
+    const BODY_SECTIONS: [&str; 5] = [
+        "Rule",
+        "Background",
+        "Scenario",
+        "Scenario Outline",
+        "Scenario Template",
+    ];
+
+    /// Every spelling of `keyword` with `invisible` between two of its letters.
+    fn split_spellings(keyword: &str, invisible: char) -> Vec<String> {
+        let chars: Vec<char> = keyword.chars().collect();
+        (1..chars.len())
+            .filter(|&at| chars[at - 1] != ' ' && chars[at] != ' ')
+            .map(|at| {
+                let (head, tail) = chars.split_at(at);
+                head.iter().chain(&[invisible]).chain(tail).collect()
+            })
+            .collect()
+    }
+
+    fn assert_parse_error(result: Result<FeatureSpec, String>, line: usize, message: &str) {
+        assert_eq!(
+            result.expect_err("a keyword split by an invisible character must not pass"),
+            error(line, message)
+        );
+    }
+
+    #[test]
+    fn markdown_keyword_split_by_invisible_character_is_rejected() {
+        let outline = "### Scenario Outline: O\n- Given a is <a>\n- Then x is <a>\n";
+        for invisible in INVISIBLE {
+            for split in split_spellings("Feature", invisible) {
+                let source = format!("# {split}: Split\n{REAL_SCENARIO}");
+                assert_parse_error(parse_md(&source), 1, INVISIBLE_KEYWORD);
+            }
+            for keyword in BODY_SECTIONS {
+                for split in split_spellings(keyword, invisible) {
+                    let heading = format!("## {split}: Named");
+                    let before = format!("# Feature: Split\n{heading}\n{REAL_SCENARIO}");
+                    assert_parse_error(parse_md(&before), 2, INVISIBLE_KEYWORD);
+                    let after = format!("# Feature: Split\n{REAL_SCENARIO}{heading}\n");
+                    assert_parse_error(parse_md(&after), 5, INVISIBLE_KEYWORD);
+                    let quoted =
+                        format!("# Feature: Split\n> ### {split}: Hidden\n{REAL_SCENARIO}");
+                    assert_hidden_heading(&quoted, 2);
+                    let listed =
+                        format!("# Feature: Split\n- ### {split}: Hidden\n{REAL_SCENARIO}");
+                    assert_hidden_heading(&listed, 2);
+                    let setext = format!("# Feature: Split\n{split}: Lost\n===\n{REAL_SCENARIO}");
+                    assert_parse_error(parse_md(&setext), 2, MARKDOWN_SYNTAX);
+                }
+            }
+            for keyword in ["Examples", "Scenarios"] {
+                for split in split_spellings(keyword, invisible) {
+                    let source =
+                        format!("# Feature: Split\n{outline}#### {split}:\n| a |\n| 1 |\n");
+                    assert_parse_error(parse_md(&source), 5, INVISIBLE_KEYWORD);
+                }
+            }
+            for keyword in STEP_KEYWORDS {
+                for split in split_spellings(keyword, invisible) {
+                    let in_scenario = format!(
+                        "# Feature: Split\n### Scenario: S\n- Given a is 1\n- {split} b is 1\n- Then x is 1\n"
+                    );
+                    assert_parse_error(parse_md(&in_scenario), 4, INVISIBLE_KEYWORD);
+                    let in_description =
+                        format!("# Feature: Split\n- {split} a is 1\n{REAL_SCENARIO}");
+                    assert_parse_error(parse_md(&in_description), 2, INVISIBLE_KEYWORD);
+                    let paragraph = format!("# Feature: Split\n{split} a is 1\n{REAL_SCENARIO}");
+                    assert_parse_error(parse_md(&paragraph), 2, MARKDOWN_SYNTAX);
+                }
+            }
+            for heading in [
+                format!("## Rule{invisible}: Named"),
+                format!("## {invisible}Rule: Named"),
+                format!("### Scenario{invisible} Outline: Lost"),
+            ] {
+                let source = format!("# Feature: Split\n{heading}\n{REAL_SCENARIO}");
+                let message = parse_md(&source)
+                    .expect_err("a keyword beside an invisible character must not pass");
+                assert!(
+                    [error(2, INVISIBLE_KEYWORD), error(2, UNICODE_SPACE_HEADING)]
+                        .contains(&message),
+                    "{heading:?}: {message}"
+                );
+            }
+            assert_hidden_heading(
+                &format!("# Feature: Split\n{invisible}### Scenario: Hidden\n{REAL_SCENARIO}"),
+                2,
+            );
+            let touching =
+                format!("# Feature: Split\n> ### Rule{invisible}: Hidden\n{REAL_SCENARIO}");
+            assert_hidden_heading(&touching, 2);
+            for item in [
+                format!("{invisible}Given a is 1"),
+                format!("Given{invisible} a is 1"),
+            ] {
+                let source = format!("# Feature: Split\n- {item}\n{REAL_SCENARIO}");
+                assert_parse_error(
+                    parse_md(&source),
+                    2,
+                    "unexpected Gherkin step outside Scenario or Background",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_prose_with_an_invisible_character_still_parses() {
+        for invisible in INVISIBLE {
+            for prose in [
+                format!("## Over{invisible}view"),
+                format!("## Fea{invisible}tured items"),
+                format!("## Ru{invisible}les of thumb"),
+                format!("#### Exam{invisible}ple: singular is not a keyword"),
+                format!("Prose about a Sce{invisible}nario: inside"),
+                format!("- Gi{invisible}vens are listed"),
+                format!("> ### Over{invisible}view"),
+            ] {
+                let source = format!("# Feature: Prose\n{prose}\n{REAL_SCENARIO}");
+                let feature = parse_md(&source).expect("prose stays prose");
+                assert_eq!(scenario_titles(&feature), ["Real"], "{prose:?}");
+            }
+            let titled = format!(
+                "# Feature: Prose\n## Rule: Na{invisible}med\n### Scenario: Lo{invisible}st\n- Given a is 1\n- Then x is 1\n"
+            );
+            let feature = parse_md(&titled).expect("an invisible character in a title is kept");
+            assert_eq!(feature.rules, [format!("Na{invisible}med")]);
+            assert_eq!(scenario_titles(&feature), [format!("Lo{invisible}st")]);
+        }
+    }
+
+    #[test]
+    fn classic_keyword_split_by_invisible_character_is_rejected() {
+        let real = "  Scenario: Real\n    Given a is 2\n    Then x is 2\n";
+        let outline = "  Scenario Outline: O\n    Given a is <a>\n    Then x is <a>\n";
+        let parse = |source: &str| parse_feature(Some("01-cl"), source);
+        for invisible in INVISIBLE {
+            for split in split_spellings("Feature", invisible) {
+                assert_parse_error(
+                    parse(&format!("{split}: Split\n{real}")),
+                    1,
+                    INVISIBLE_KEYWORD,
+                );
+            }
+            for keyword in BODY_SECTIONS {
+                for split in split_spellings(keyword, invisible) {
+                    let source = format!("Feature: Split\n  {split}: Named\n{real}");
+                    assert_parse_error(parse(&source), 2, INVISIBLE_KEYWORD);
+                }
+            }
+            for keyword in ["Examples", "Scenarios"] {
+                for split in split_spellings(keyword, invisible) {
+                    let source = format!(
+                        "Feature: Split\n{outline}    {split}:\n      | a |\n      | 1 |\n"
+                    );
+                    assert_parse_error(parse(&source), 5, INVISIBLE_KEYWORD);
+                }
+            }
+            for keyword in STEP_KEYWORDS {
+                for split in split_spellings(keyword, invisible) {
+                    let source = format!(
+                        "Feature: Split\n  Scenario: S\n    {split} a is 1\n    Then x is 1\n"
+                    );
+                    assert_parse_error(parse(&source), 3, INVISIBLE_KEYWORD);
+                }
+            }
+            for line in [
+                format!("{invisible}Scenario: Lost"),
+                format!("Rule{invisible}: Lost"),
+                format!("Given{invisible} a is 1"),
+            ] {
+                let source = format!("Feature: Split\n  {line}\n{real}");
+                assert_parse_error(parse(&source), 2, INVISIBLE_KEYWORD);
+            }
+
+            let prose = format!(
+                "Feature: Prose\n  Some de{invisible}scription\n  Over{invisible}view: notes\n  Rule: Na{invisible}med\n{real}"
+            );
+            let feature = parse(&prose).expect("prose with an invisible character stays prose");
+            assert_eq!(feature.rules, [format!("Na{invisible}med")]);
+            assert_eq!(scenario_titles(&feature), ["Real"]);
         }
     }
 }

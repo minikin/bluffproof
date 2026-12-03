@@ -143,6 +143,7 @@ messages.
 | `unterminated HTML comment` | Close `<!--` with `-->` on the same line when inline, or before the end of the file |
 | `a Gherkin section heading must be a top-level Markdown heading with ASCII spaces, not inside a paragraph, list item, or blockquote` | A `## Rule:`, `### Scenario:` or other keyword heading sits in a list item, a blockquote or an indented paragraph continuation, or uses a no-break space after its `#` run. Move it to the start of its own line, after a blank line, with an ASCII space after the `#` run. |
 | `a Gherkin section heading must use ASCII spaces around its keyword` | A no-break space or another Unicode space stands next to the keyword, as in `### Scenario Outline:` typed with a no-break space. Retype the spaces. |
+| `a Gherkin keyword must not contain invisible characters` | A soft hyphen, zero-width space, word joiner, byte order mark or another invisible character sits inside or at the edge of a keyword, as in `Ru<U+00AD>le:`, so the line would read as prose. Retype the keyword. |
 
 In a `.feature.md` file, a `Rule:`, `Scenario:` or other keyword line without its Markdown
 heading, or a `Given`, `When`, `Then`, `And` or `But` step without a `-`, `*` or `+` list
@@ -269,14 +270,15 @@ then put it back.
 that block the read.
 
 **`<path>: extended attribute <name> cannot be copied to the regenerated file (<error>). Remove the attribute, run the command again, then restore it.`**
-On Linux, `compile` copies every extended attribute to the staged file and refuses the write
+On Linux and macOS, `compile` copies every extended attribute to the staged file and refuses the write
 when one cannot be set, rather than drop it. `cannot list its extended attributes` and
 `cannot read extended attribute <name>` refuse the write the same way.
 
 **`<path> is encoded as UTF-16LE, which hides its parity markers. Convert it to UTF-8, then run the command again.`**
-A file under `tests/` named like a parity test, such as `tests/01_clamp.oracle.test.ts`, starts with a UTF-16 or UTF-32 byte order mark,
-and the message names the encoding. `compile` reads parity markers in UTF-8 only. Save the
-file as UTF-8.
+A file under `tests/` named like a parity test, such as `tests/01_clamp.oracle.test.ts`, starts
+with a UTF-16 or UTF-32 byte order mark and carries generated parity markers. The message names
+the encoding. `compile` rewrites parity blocks in UTF-8 only, so save the file as UTF-8. A file
+in those encodings without markers is left alone.
 
 **`the file size limit (ulimit -f) is below the <n> bytes this command writes; raise it and retry`.**
 Before it writes anything, `compile` checks that the shell's file size limit allows its
@@ -285,6 +287,15 @@ largest file, counting a harness it moves to a new name. Raise `ulimit -f`.
 **`<path> has other hard links and its directory is not writable, so it cannot be replaced without changing them.`**
 In a read-only directory, `compile` can only rewrite a file in place, which would also change
 every other link to it. Make the directory writable or remove the extra links.
+
+**`backing up <path>: a hard link to <path> failed and the file system has no rename that refuses to replace an existing name (<cause>), so the file is left unchanged. Move the project to a file system with hard links, then run the command again.`**
+`compile` backs up a file it replaces with a hard link, or else with a rename that never
+replaces another file. The file system supports neither, so `compile` stops before it
+changes anything. The same message starts with `removing <path>:` for a file it deletes.
+
+**`staged file <path> was replaced while it was being written, so the write stops. Check for another process writing in <dir>, then run the command again.`**
+Another process swapped the staged file for a different file or a link while `compile` filled
+it. Nothing is replaced. Find what writes in that directory and run `compile` again.
 
 **`changes committed, but these staged backups could not be removed:`** followed by paths.
 The new files are in place. The listed backups are copies of the old files that `compile`
@@ -524,6 +535,27 @@ produced it is proven to evaluate that spec. The reasons are:
   root of the file, as the generated one is.
 - ``dispatchSpec does not take exactly a slug and an input``: the dispatcher takes the slug
   and the input JSON and nothing else.
+- ``the body of dispatchSpec is not its route `match` alone, so parity cannot prove that it returns the evaluator's result unchanged``:
+  the dispatcher wraps, maps or rebinds the result of its `match`. Its body must be the
+  `match` on the slug and nothing else.
+- ``processPayload does not return the result of dispatchSpec as its own, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  a caller of the dispatcher changes or replaces its result before replying. Return the
+  dispatcher's result directly, as the generated `Main.lean` does.
+- ``processLine does not reply with the compressed result of processPayload, so parity cannot prove that each reply is the evaluator's result unchanged``
+  or ``loop does not print the result of processLine to standard output, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  `processLine` must answer `.ok out => out.compress` and the read loop must print its result with
+  `stdout.putStrLn`, as the generated `Main.lean` does. A wrapped or replaced result, an early
+  `return`, a shadowing `let`, or a print to stderr is rejected.
+  ``no declaration reachable from `main` replies with the result of processPayload`` and
+  ``no declaration reachable from `main` prints the result of processLine`` mean that part
+  is missing.
+- ``dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator in formal/Main.lean``:
+  every branch of the route `match` must be a generated arm,
+  `"slug" => Specs.<Module>.evalWireJson inputJson`, or the generated fallback that returns
+  `Except.error` with a string. A branch that returns a constant, calls a helper, or tests the
+  slug with `if` leaves every route unproven.
+- ``dispatchSpec matches "alpha" in more than one branch, so parity cannot prove which branch replies in formal/Main.lean``:
+  keep one branch per route.
 - ``formal/Main.lean declares Specs.Alpha.evalWireJson under a Specs namespace``: the oracle
   entry must not declare names under `Specs`, because such a name can stand in for a spec
   module's entry point.
@@ -532,7 +564,7 @@ produced it is proven to evaluate that spec. The reasons are:
 The arm must be the generated call `Specs.<Module>.evalWireJson inputJson`, on the
 dispatcher's own input parameter. Custom helper dispatch is not credited: an arm that calls a
 helper, even one that only forwards to `Specs.<Module>.evalWireJson`, a local `let`, or a
-`match` in the arm leaves the route unproven. Call the spec's `evalWireJson` directly from the
+`match` in the arm leaves every route unproven, through the branch error above. Call the spec's `evalWireJson` directly from the
 arm. Without `--spec`, a suite with no `spec` key counts only replies on proven routes.
 
 **`suite "sample" targets spec "Alpha" (Alpha), which has no oracle route proven to evaluate it in formal/Main.lean`.**
@@ -570,8 +602,10 @@ another directory. Remove the `srcDir` settings, or keep that layout for hand-wr
 only.
 
 **``the package buildDir `<dir>` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources.``**
-`verify` leaves a custom `buildDir` out of its before and after snapshots, so it refuses one
-that holds `.lean` files or a source directory. Move `buildDir` to its own directory.
+`verify` leaves the Lake artifacts in a custom `buildDir`'s output directories out of its
+before and after snapshots, so it refuses a `buildDir` that holds `.lean` files or a source
+directory. Move `buildDir` to its own directory. Other files under `buildDir`, such as a data
+file a suite reads, are still checked.
 
 **Missing JavaScript or Python test runner.** When `vitest` or `pytest` is missing,
 `verify` exits with one of these messages.
@@ -681,17 +715,8 @@ Each item below is a known gap that this release does not fix.
 
 ### Agent hooks
 
-- `rsync`, `tar`, `patch` and `gzip` ask even when they only read a protected path, as in
-  `tar -cf /tmp/x.tar formal`.
 - `bash -c "$X"` and `eval "$X"`, whose code the hook cannot see, are allowed unless the
   command could reach a protected file, and then they ask.
-- `unzip -o x.zip` and `cpio -id < x.cpio` in the project root are allowed, while `tar -x`
-  there asks ([#22](https://github.com/minikin/bluffproof/issues/22)).
-- A value attached to a short option, as in `tar -f'a b'`, is read with its quotes still on
-  ([#22](https://github.com/minikin/bluffproof/issues/22)).
-- A heredoc fed to `python3 x.py`, `node x.js` or `ssh host` is read as commands, so a body
-  that names a protected path in a write is denied, although it is data for that program
-  ([#22](https://github.com/minikin/bluffproof/issues/22)).
 
 ### Oracle Parity
 
@@ -700,28 +725,9 @@ Each item below is a known gap that this release does not fix.
   writes a complete stamp only when the override's bytes match the oracle it built.
 - Custom helper dispatch is not credited, by design. Only the generated
   `Specs.<Module>.evalWireJson inputJson` arm counts.
-- `verify` checks the arguments the dispatcher passes to `evalWireJson`, but not what it does
-  with the result, so a `match`, `<$>` or wrapping call in the dispatcher can change a reply
-  after the evaluator returns it ([#21](https://github.com/minikin/bluffproof/issues/21)).
-- With a custom `buildDir`, the stamp that the Stop hook checks hashes the build outputs,
-  so a later `lake build` makes the hook ask for a fresh `verify`. The before and after
-  snapshots leave the whole `buildDir` out, so a change during the run to a data file a
-  suite reads from there goes unnoticed ([#21](https://github.com/minikin/bluffproof/issues/21)).
-- An `exeName` of `bluffproof-oracle` and one of `./bluffproof-oracle` pass the collision
-  check and build one executable for two targets
-  ([#21](https://github.com/minikin/bluffproof/issues/21)).
-- The oracle shim copies replies with a background `tee`, so a suite that reads the shim's
-  output file right after the oracle exits can see a partial file
-  ([#21](https://github.com/minikin/bluffproof/issues/21)).
 
 ### Compile transactions
 
-- Backup and removal paths are checked to be free but not created, so another process can
-  take one first, and the fallback `rename` then replaces that process's file
-  ([#20](https://github.com/minikin/bluffproof/issues/20)).
-- On macOS and other non-Linux systems, the staged replacement is created and then reopened
-  by path, so a symbolic link placed there in between is followed
-  ([#20](https://github.com/minikin/bluffproof/issues/20)).
-- A hand-written file under `tests/` with a parity test name, saved as UTF-16 or UTF-32
-  with a byte order mark, stops `compile` even without generated markers
-  ([#20](https://github.com/minikin/bluffproof/issues/20)).
+- On Windows, the staged replacement is filled by a copy that opens the staging path again,
+  so a link placed there in between is followed.
+

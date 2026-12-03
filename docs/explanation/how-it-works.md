@@ -199,7 +199,8 @@ every selected classic module needs a suite.
 `verify` then runs each test suite with
 `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` pointing at a small shell shim in a temporary
 directory. The shim records every request and reply, so `verify` can count the non-error
-JSON replies per spec. It also sets `BLUFFPROOF_PARITY_REPORT` to a file where generated
+JSON replies per spec. It exits with the oracle's exit code, and when a signal ends the oracle,
+the shim ends with the same signal, so a suite sees a crash as a crash. It also sets `BLUFFPROOF_PARITY_REPORT` to a file where generated
 parity tests append one JSON line per comparison,
 `{"spec":"<slug>","input":<input>,"actual":<actual>}`. The suite's `evaluate` adapter
 reports `actual`, so the adapter is part of the trusted test harness: `verify` can check
