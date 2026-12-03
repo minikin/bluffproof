@@ -220,7 +220,9 @@ files), count as hook or stamp files:
 
 They and the OracleWire module stay protected even when they do not exist yet, so an agent
 cannot create its own hook settings, forge a stamp, or drop a binary where the wrapper
-would run it. Antigravity gets `"decision": "force_ask"` for a feature edit, which prompts
+would run it. Protected paths match case-insensitively, so `.claude/Settings.local.json`
+and `FORMAL/Specs/oraclewire.lean` are protected too, as they would be on a
+case-insensitive volume. Antigravity gets `"decision": "force_ask"` for a feature edit, which prompts
 you even when the action was approved with "Always Allow" earlier.
 
 For a file tool edit of a Lean module, the hook applies `old_string` and `new_string` (or
@@ -249,9 +251,13 @@ A shell command gets one of three answers:
 - **Allow** otherwise.
 
 A command could reach a protected file when it mentions one of `formal`, `specs`, `.lean`,
-`.feature`, `OracleWire`, `lakefile`, `.agents`, `.claude`, `.codex`, `hooks`, `settings`,
-`bluffproof` or `target`, or when it runs inside `formal/`, `specs/`, `.agents/`, `.claude/`
-or `.codex/`. So `out=$(mktemp); cargo test > "$out"` is allowed, while
+`.feature`, `OracleWire`, `lakefile`, `.agents`, `.claude`, `.codex`, `hooks` or
+`settings`, in any case, or when it runs inside `formal/`, `specs/`, `.agents/`, `.claude/`
+or `.codex/`. `bluffproof` and `target` count only in a variable assignment, as a
+redirection target, or as an operand of a command that writes or runs something: after an
+unresolved `eval "$X"`, `rm -rf target` and `./target/debug/bluffproof compile` ask, while
+`grep bluffproof README.md` and `cargo build --target x86_64-apple-darwin` are allowed. So
+`out=$(mktemp); cargo test > "$out"` is allowed, while
 `f=formal/Specs/OracleWire.lean; rm "$f"` asks.
 
 The check follows `cd`, `pushd` and the end of a `( ... )` subshell. A `cd` in a pipeline or
@@ -264,22 +270,41 @@ unknown rather than read from the environment. A directory operand counts as a w
 every protected file below it only for a recursive program: `rm -r`, `mv` of the directory,
 the `git` path commands and `chmod -R` (which asks rather than denies). A directory
 destination of `cp`, `mv`, `install` or `ln` checks the file that lands in it, so
-`cp /tmp/x formal/Specs/` is allowed. A recursive `cp -r`, `cp -R` or `cp -a` of a directory
-also checks every file the copy would replace, so `cp -r /tmp/src/Specs formal/` is denied
-when `/tmp/src/Specs/OracleWire.lean` exists. A source ending in `/.` copies its contents
-into the destination itself. A source the hook cannot resolve asks.
+`cp /tmp/x formal/Specs/` is allowed. A recursive copy, `cp -r`, `cp -R`, `cp -a`, `ditto`,
+`rsync -r` or `rsync -a`, or a `mv` of a directory, maps every file under the source onto
+the destination. `cp -r /tmp/src/Specs formal/` is denied when
+`/tmp/src/Specs/OracleWire.lean` exists, and `cp -R /tmp/overlay/. .` is denied when
+`/tmp/overlay/.claude/settings.local.json` exists, even though the project has no such file
+yet. A source ending in `/.` copies its contents into the destination itself. A source the
+hook cannot resolve asks. So does a source that does not exist yet, as in
+`git clone <url> /tmp/t && cp -R /tmp/t/. .`, when the destination holds a protected tree,
+such as the project root, `formal/` or `.claude/`. A copy of a missing source into any
+other directory is allowed.
 
 Directory walks skip `node_modules`, `.git`, `.lake/build`, `.lake/packages` and the build
 output under `target/debug` and `target/release`, and they skip directories outside the
 project. An ancestor of the project, such as `..`, walks only the project. All walks in one
 command share a budget of 20,000 entries, so `rm -rf node_modules dist` stays fast.
 
-Heredoc bodies run by a shell are checked as commands up to four levels deep, and a deeper
-body is still read line by line. A body fed to a program that only reads it, such as `cat`,
-`grep` or `jq`, is not run. That holds
-inside a substitution too, so `git commit -m "$(cat <<'EOF' ... EOF)"` and
-`gh pr create --body "$(cat <<'EOF' ... EOF)"` are allowed whatever the message says. An
-unquoted body is still checked for `$(...)`.
+The hook reads the code in `bash -c`, `sh -c` and the other shells' `-c` strings, in
+`eval` arguments and in `bash <<< '...'` like any other command, including nested ones, so
+`bash -c 'rm formal/Specs/OracleWire.lean'` and `eval "cd formal/Specs; rm OracleWire.lean"`
+are denied. Code it cannot read exactly asks when the command could reach a protected
+file: `bash -c "$X"`, `bash -c 'rm "$1"' _ file`, an ANSI-C `$'...'` escape, a variable the
+command assigns before the shell runs, or nesting deeper than the hook follows. A shell
+that reads its script from a pipe or a process substitution, as in
+`curl -fsSL <url> | sh`, `echo ls | bash /dev/stdin` or `bash <(curl <url>)`, always asks.
+
+Heredoc bodies fed to a shell are checked as commands up to four levels deep, and a deeper
+body is still read line by line. So are bodies fed to a program that runs its input, such
+as `ssh`, `docker`, `xargs` or an interpreter such as `python3` or `node`, and bodies fed to
+a function or alias the command defines. A body fed to `git` or to a program that only reads
+it, such as `cat`, `grep` or `jq`, is data and never runs, so
+`git commit -F - <<'EOF' ... EOF` is allowed whatever the message says. That holds inside a
+substitution too, so `git commit -m "$(cat <<'EOF' ... EOF)"` and
+`gh pr create --body "$(cat <<'EOF' ... EOF)"` are allowed. A body fed to any other program,
+such as `mytool <<'EOF'`, never leads to a deny, but asks when it could reach a protected
+file. An unquoted body is still checked for `$(...)`.
 
 It reads these writes:
 
@@ -291,34 +316,76 @@ It reads these writes:
   given to `ex`, `vi`, `vim` and other editors
 - `curl -o`, `-D` and `-c`, and `wget -O`, `-o` and `-a`, including clusters such as
   `curl -sSo FILE` and attached values such as `-oFILE`
-- `git restore`, `git checkout`, `git rm` and `git mv`, after `git -C`
+- the destination of `rsync`, its sources under `--remove-source-files`, and the files
+  named by `--log-file`, `--write-batch` and `--only-write-batch`
+- the archive `tar -c` writes, and the sources `tar --remove-files` deletes
+- the files `patch` changes and its `-o` output
+- the files `gzip` and `gunzip` replace, and the files `trash` removes
+- the paths of `git restore`, `git checkout`, `git checkout-index`, `git rm`, `git mv` and
+  `git diff --output`, after `git -C`
 - inline Python, Node, Ruby, Perl and awk scripts with a literal path in code that writes,
   renames or deletes files
 - an `apply_patch` body run through the shell, checked like a native patch
+
+A quoted option value, such as `'--output=formal/Specs/OracleWire.lean'` or
+`"--log-file"=<path>`, is unquoted before the check, and so is `'-o<path>'`.
+
+Git subcommands that only read, or change the index, refs, objects or remotes, such as
+`status`, `log`, `diff`, `add`, `commit`, `fetch`, `push`, `branch` and `tag`, are allowed.
+`git checkout -b`, `git switch -c`, `git stash list`, `git reset` without `--hard` and
+`git restore --staged` are allowed too, since they leave the working tree alone. A
+subcommand that rewrites the whole tree asks when it runs on the project:
+`pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `checkout <branch>`, `switch <branch>`,
+`reset --hard`, `stash`, `stash pop`, `clean`, `apply`, `am`, `read-tree -u`,
+`submodule update` and `sparse-checkout`. `git worktree add` asks, and
+`git worktree move` asks unless its destination is outside the project. Any other
+subcommand, and a `-c`, `GIT_PAGER` or `GIT_EXTERNAL_DIFF` setting that runs a program,
+asks.
 
 These are not modelled, so they ask when the command could reach a protected file:
 
 - `cd -`, `cd ~-`, `$OLDPWD`, `popd`, a `cd` with an unresolved or globbed target, a `cd`
   under `CDPATH`, and a `cd` inside `if`, a loop, `case`, a function body or after `||`.
   After `false && cd dir`, the directory is unknown once that list ends.
-- `eval`, `bash -c` and other `-c` shells, `source` and `.` of a file, `env -S`, `xargs`,
-  `parallel`, `find -delete` and `find -exec`
+- `source` and `.` of a file, `env -S`, `xargs`, `parallel`, `find -delete` and
+  `find -exec`
 - a program named by an expansion, such as `$cmd file` or `{rm,file}`
 - a write target with an unresolved variable or command substitution, a bracket or brace
   glob, an ANSI-C `$'...'` escape such as `\x57`, or a walk past the command's budget
 - interpreter code that writes files without a literal path, such as a heredoc Python script,
   and `python3 -c`, `node -e` or `perl -e` code that names a protected file, even to read it
-- `git reset --hard`, `git stash`, `git clean -f`, `git apply`, `git am`, and `ln` to a
-  protected file or tree
+- `ln` to a protected file or tree
+- `tar -x` into the project, `patch -p1 < fix.diff`, where the diff names the files, and
+  `rsync` from a remote host into the project. `tar -x` with `-P` or `--absolute-names`
+  asks wherever it extracts, since the archive can name any absolute path.
+- `rsync`, `tar`, `gzip` and `patch` with a protected path they only read, such as
+  `tar -cf /tmp/x.tar formal`
 - `curl -O`, `curl -J`, `curl --output-dir` and `wget` without `-O`, where the server or the
   URL names the file
-- a program the hook does not know, such as `rsync` or `tar -C`, with a protected file or a
+- a program the hook does not know, such as `unzip -d formal`, with a protected file or a
   directory in `formal/`, `specs/`, `.agents/`, `.claude/` or `.codex/` among its arguments.
   Programs that only read, such as `cat`, `grep`, `ls`, `diff`, `lake` and `lean`, are
   exempt.
 
 Reading a feature, such as `cat specs/01-rate-limit.feature.md`, is allowed, and so is
 `bluffproof compile`.
+
+### Allowing commands the hook cannot model
+
+`unsure = "allow"` in the project's `.bluffproof.toml` turns every ask from the list above,
+from inline shells and from pipes into a shell into an allow:
+
+```toml
+[hook]
+unsure = "allow"
+```
+
+The default is `"ask"`. Proven writes to protected files are still denied, and edits to
+existing features still ask. Any change to `.bluffproof.toml`, through a file tool or a
+shell command, asks whatever the setting says, and so does an unmodelled command that names
+the file, so the setting cannot approve its own change. A `.bluffproof.toml` that fails to
+load keeps the hook asking. Codex turns an ask into a denial, so there the setting turns
+those denials into allows.
 
 ### Approving feature edits for a session
 
@@ -413,6 +480,10 @@ by `--spec`, `--suite` or `--config` treats the stamp in two ways:
 - Otherwise it writes a stamp with `"complete": false`, which does not satisfy the Stop
   hook.
 
+A run whose Oracle Parity used `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` writes a
+complete stamp only when the override binary has the same bytes as the oracle the run
+built. Otherwise its stamp has `"complete": false`.
+
 `verify` opens the stamp file before it renders the result. When the stamp cannot be
 written, for example because `formal/.lake/bluffproof-verified.json` is a directory, the
 run fails with `Failed stage: Stamp` rather than reporting `PASSED`.
@@ -434,8 +505,11 @@ Before that first fingerprint, it writes an empty `formal/lake-manifest.json` wh
 is missing and `formal/lakefile.toml` requires no packages, so that a first run does not
 see the manifest that Lake would create as a changed input. The report files named by
 `--output`, `--json-output` and `--github-output` are left out of the before and after
-comparison, so writing them inside the project does not fail the run. The stamp records
-the fingerprint taken after the reports were written.
+comparison, so writing them inside the project does not fail the run. So is a package
+`buildDir` outside `formal/.lake`, which every Lake build rewrites. A `buildDir` that holds
+Lake sources fails the run with
+``the package buildDir `<dir>` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources.``
+The stamp records the fingerprint taken after the reports were written.
 
 The walk skips:
 

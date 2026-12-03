@@ -142,7 +142,7 @@ files.
 | File | Contents |
 |---|---|
 | `formal/Specs/RateLimit.lean` | Three generated blocks for the types, the decoder and the examples, around the model and theorems you write |
-| `formal/Specs/RateLimitCheck.lean` | A `#print axioms` line for every theorem in the module, rewritten on each run |
+| `formal/Specs/RateLimitCheck.lean` | A `#print axioms` line for every public theorem in the module, rewritten on each run |
 | `formal/Specs.lean` | Imports of `Specs.OracleWire`, `Specs.RateLimit` and `Specs.RateLimitCheck`, and nothing else |
 | `formal/Main.lean` | The oracle's stdin loop and one dispatch arm per feature, rendered from the shipped template |
 | `formal/lean-toolchain`, `formal/lake-manifest.json` | Created when missing |
@@ -374,7 +374,8 @@ theorems.
    A failure names the theorem and the reason, as in
    `VACUOUS_THM:Specs.RateLimit.rule_3_preserve_available_capacity_when_a_request_is_rejected:contradictory hypothesis`.
 
-Helper lemmas marked `private` are exempt from the last two checks. Run
+Helper lemmas marked `private` are exempt from the last two checks, and the Axiom Audit
+still checks their axioms. Run
 `bluffproof compile` after adding or renaming a public theorem, which regenerates the check
 module, then iterate on the proofs with `bluffproof verify --proof-only`.
 
@@ -629,6 +630,20 @@ with another word. In a `Scenario Outline`, `<col>` placeholders outside JSON co
 may also be written in inline code such as `` `<grams>` `` so Markdown previewers do not
 strip them as HTML tags.
 
+The reader follows CommonMark for the block structure around headings. An indented line
+continues the paragraph or list item above it, an HTML comment line closes a paragraph, a
+blockquote right after a list ends the list, a bare `##` is an empty heading, a backtick in
+the info string means the line does not open a backtick fence, and `\<!--` is text rather
+than a comment opener. A section heading that CommonMark places inside a paragraph, a list
+item or a blockquote, such as `- ### Scenario: Hidden`, `> ## Rule: Hidden` or an indented
+`### Scenario:` under a list item, stops `compile` with
+`a Gherkin section heading must be a top-level Markdown heading with ASCII spaces, not inside a paragraph, list item, or blockquote`,
+so a scenario cannot drop out of the feature unnoticed. The same error covers a heading
+whose `#` run is followed by a no-break space instead of an ASCII space. A keyword heading
+with a Unicode space around the keyword, such as a no-break space in
+`### Scenario Outline:` or after `### `, fails with
+`a Gherkin section heading must use ASCII spaces around its keyword`.
+
 The shipping quote above, as `specs/02-shipping-quote.feature.md`:
 
 ````markdown
@@ -787,8 +802,10 @@ import Specs.RateLimit
 ```
 
 A theorem without its line fails spec discovery with
-``missing `#print axioms Specs.RateLimit.<name>` ``. Theorems marked `private` are exempt
-and do not count toward the report's theorem total.
+``missing `#print axioms Specs.RateLimit.<name>` ``. Theorems marked `private`, `local` or
+`scoped` need no line and do not count toward the report's theorem total, but the Axiom
+Audit still checks them, and their axioms count toward the module's `axioms` in the JSON
+report.
 
 **The parity test.** The starter test sends 100 fixed values, 0 to 98 and
 `9007199254740991`, through one oracle process, and returns early, or skips, when

@@ -35,10 +35,9 @@ same commit in an earlier step:
           binary: .bluffproof-cli/bin/bluffproof
 ```
 
-GitHub's `main` branch does not carry `bluffproof compile`, `bluffproof agents`,
-`bluffproof hook` or `bluffproof init --bdd` until they are merged. A project with Gherkin
-features needs a `<commit-sha>` on GitHub that has them. [Install](../install.md#before-the-first-release) covers
-building that CLI locally. After the release, `@v1` follows compatible updates, and a
+Any commit of GitHub's `main` branch has `compile`, `agents`, `hook` and Markdown
+features. [Install](../install.md#before-the-first-release) covers building that CLI
+locally. After the release, `@v1` follows compatible updates, and a
 release tag or commit SHA keeps one build.
 
 `pull-requests: write` lets the Action post a pull request comment on failure and update an
@@ -123,10 +122,10 @@ the oracle regardless of this input.
 |---|---|
 | `status` | `passed` or `failed` |
 | `exit-code` | Exit code of `bluffproof verify` |
-| `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit` or `Oracle Parity`. Empty on success. |
+| `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit`, `Corpus`, `Oracle Parity`, `Output` or `Stamp`. Empty on success. |
 | `specs` | Spec modules that passed |
-| `theorems` | Theorems audited |
-| `axiom-free` | Spec modules whose theorems use no axioms |
+| `theorems` | Public theorems audited |
+| `axiom-free` | Spec modules whose public and private theorems use no axioms |
 | `oracle-suites` | Suites that ran |
 | `failed-suites` | Suites that failed |
 | `report-path` | Path of the rendered report |
