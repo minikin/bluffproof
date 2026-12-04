@@ -364,7 +364,7 @@ After the last feature it installs the agent files, as `bluffproof agents` would
 | Flag | Default | Effect |
 |---|---|---|
 | `<feature>` | every `specs/*.feature.md` and `specs/*.feature` | Generate Lean, check and parity test files only for these features, while checking `specs/` siblings for slug and module collisions. Repeatable. |
-| `--check` | off | Write nothing. Exit 1 when anything that `compile` would write is out of date, as listed under [Checks](#checks). Agent files are not checked: run `bluffproof agents --check` for those. |
+| `--check` | off | Write nothing. Exit 1 when one of the files listed under [Checks](#checks) is out of date. Agent files are not checked: run `bluffproof agents --check` for those. |
 | `--lang <lang>` | one test per root manifest, `rust` without one | Add a parity test in this language |
 | `--force-tests` | off | Replace whole parity tests from the template, including the `evaluate` you connected |
 | `--no-agents` | off | Skip the agent files |

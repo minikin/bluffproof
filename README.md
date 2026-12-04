@@ -73,27 +73,35 @@ cargo install --locked bluffproof  # from crates.io
 
 A TypeScript or Python project needs no Rust. Each
 [release](https://github.com/minikin/bluffproof/releases) carries archives for Linux and
-macOS with a `SHA256SUMS` file. These lines fetch an archive and the checksums, check one
-against the other, unpack `bluffproof` into `~/.local/bin` and run it. Every step runs only
+macOS with a `SHA256SUMS` file. These lines pick the archive for your OS and CPU, fetch it
+and the checksums, check one against the other, unpack `bluffproof` into `~/.local/bin` and
+run it. Every step runs only
 when the one before it succeeded, so a failed download never gets checked against files
 left over from an earlier attempt.
 
 ```bash
 tag=v0.1.0
-target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+  Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
+  Darwin-x86_64) target=x86_64-apple-darwin ;;
+  Darwin-arm64) target=aarch64-apple-darwin ;;
+  *) target= ;;
+esac
+if command -v sha256sum >/dev/null; then check() { sha256sum -c -; }; else check() { shasum -a 256 -c -; }; fi
 archive="bluffproof-$tag-$target.tar.gz"
 base="https://github.com/minikin/bluffproof/releases/download/$tag"
-curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
+[ -n "$target" ] \
+  && curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
   && curl --proto '=https' --tlsv1.2 -fsSLO "$base/SHA256SUMS" \
   && hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
-  && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c - \
+  && printf '%s  %s\n' "$hash" "$archive" | check \
   && mkdir -p ~/.local/bin \
   && tar xzf "$archive" -C ~/.local/bin bluffproof \
   && "$HOME/.local/bin/bluffproof" --version
 ```
 
-On macOS, replace `sha256sum -c -` with `shasum -a 256 -c -`. Add `~/.local/bin` to `PATH`
-if a bare `bluffproof` is not found. On Windows, install and run inside WSL2.
+Add `~/.local/bin` to `PATH` if a bare `bluffproof` is not found. On Windows, install and run inside WSL2.
 [Install](docs/install.md) has the other options, including a build of an unreleased
 commit of `main`.
 

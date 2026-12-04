@@ -142,11 +142,9 @@ check the step's `outcome` before reading an empty `failed-stage` as success:
           STATUS: ${{ steps.bluffproof.outputs.status }}
           STAGE: ${{ steps.bluffproof.outputs.failed-stage }}
         run: |
-          if [ -z "$STATUS" ]; then
-            echo "Bluffproof failed before verify ran ($OUTCOME)"
-          else
-            echo "status: $STATUS, failed stage: ${STAGE:-none}"
-          fi
+          echo "step outcome: $OUTCOME"
+          echo "verify status: ${STATUS:-none, verify did not run}"
+          echo "failed stage: ${STAGE:-none}"
 ```
 
 ## Recipes

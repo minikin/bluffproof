@@ -119,10 +119,10 @@ bluffproof init 01-rate-limit --bdd --lang rust
 bluffproof toolchain --local
 ```
 
-`init` keeps the feature you wrote and compiles it. Compiling resets the files `compile`
-owns to their generated form: `formal/Main.lean`, `formal/Specs.lean`,
-`formal/lakefile.toml` and `formal/Specs/OracleWire.lean`. Keep project settings out of
-those files.
+`init` keeps the feature you wrote and compiles it. Compiling resets
+`formal/lakefile.toml` and `formal/Specs/OracleWire.lean` to the shipped copies and rewrites
+`formal/Main.lean` and `formal/Specs.lean` in their generated form, so keep project
+settings out of those four files.
 With neither `specs/01-rate-limit.feature.md` nor `specs/01-rate-limit.feature` present,
 it writes a one-scenario `specs/01-rate-limit.feature.md` instead, which you replace with
 your rules.

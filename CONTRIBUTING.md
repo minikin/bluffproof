@@ -26,8 +26,8 @@ with the code, and one of them needs fixing.
 
 ## Setup
 
-Rust 1.88 or later, Node 22.12 or later (Vitest 5 needs `^22.12.0`, `^24.0.0` or
-`>=26.0.0`), Python 3.11 or later, and `uv`. From the
+Rust 1.88 or later, Node 22.12 or later on 22.x, Node 24, or Node 26 and later (the
+range Vitest 5 supports), Python 3.11 or later, and `uv`. From the
 repository root:
 
 ```bash

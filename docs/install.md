@@ -44,27 +44,36 @@ four Unix targets and a `SHA256SUMS` file.
 On Windows, run Bluffproof inside WSL2 using the Linux target. Native Windows shells are
 not supported.
 
-For release `v0.1.0`, this downloads the archive for `target` and `SHA256SUMS`, checks the
-archive against its line in `SHA256SUMS`, unpacks the `bluffproof` binary and runs it. Each
+For release `v0.1.0`, this picks the target from `uname`, downloads its archive and
+`SHA256SUMS`, checks the archive against its line in `SHA256SUMS` with `sha256sum` or
+`shasum`, unpacks the `bluffproof` binary and runs it. On any other OS or CPU, the chain
+stops before the download. Each
 command runs only after the previous one succeeded, so a failed download stops the chain
 before stale files from an earlier attempt can be checked:
 
 ```bash
 tag=v0.1.0
-target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+  Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
+  Darwin-x86_64) target=x86_64-apple-darwin ;;
+  Darwin-arm64) target=aarch64-apple-darwin ;;
+  *) target= ;;
+esac
+if command -v sha256sum >/dev/null; then check() { sha256sum -c -; }; else check() { shasum -a 256 -c -; }; fi
 archive="bluffproof-$tag-$target.tar.gz"
 base="https://github.com/minikin/bluffproof/releases/download/$tag"
-curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
+[ -n "$target" ] \
+  && curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
   && curl --proto '=https' --tlsv1.2 -fsSLO "$base/SHA256SUMS" \
   && hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
-  && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c - \
+  && printf '%s  %s\n' "$hash" "$archive" | check \
   && mkdir -p ~/.local/bin \
   && tar xzf "$archive" -C ~/.local/bin bluffproof \
   && "$HOME/.local/bin/bluffproof" --version
 ```
 
-On macOS, replace `sha256sum -c -` with `shasum -a 256 -c -`. When a bare `bluffproof`
-is not found afterwards, add `~/.local/bin` to `PATH` in your shell profile:
+When a bare `bluffproof` is not found afterwards, add `~/.local/bin` to `PATH` in your shell profile:
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"

@@ -51,7 +51,7 @@ picks the parity test:
 | `rust` | `tests/01_clamp_oracle.rs` | `cargo test --locked --workspace` |
 
 `node --test` runs the TypeScript test only on a Node.js release that strips TypeScript
-types by default: Node 22.18 or later on the 22.x line, or Node 24 and later. With vitest or pytest installed, `verify` runs those instead, as step 6
+types by default: Node 22.18 or later on the 22.x line, or Node 23.6 and later. With vitest or pytest installed, `verify` runs those instead, as step 6
 describes. Pass `--no-agents` to skip the agent files.
 
 ## 2. Install Lean
