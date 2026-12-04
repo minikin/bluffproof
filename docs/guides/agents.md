@@ -298,7 +298,7 @@ that reads its script from a pipe or a process substitution, as in
 Heredoc bodies fed to a shell are checked as commands up to four levels deep, and a deeper
 body is still read line by line. So are bodies fed to `docker`, `xargs`, or a function or
 alias the command defines. An interpreter that reads its program from the heredoc, as in
-`python3 - <<'EOF'`, `python3 <<'EOF'` or `node <<'EOF'`, has the body checked like
+`python3 - <<'EOF'`, `python3 /dev/stdin <<'EOF'`, `python3 <<'EOF'` or `node <<'EOF'`, has the body checked like
 `python3 -c` code, so a write to a protected file is denied. When the interpreter runs a named
 script, as in `python3 tool.py <<'EOF'`, the body is that script's input, and the command asks.
 A body fed to `ssh` runs on another host, so it asks too. A body fed to `git` or to a program that only reads
@@ -508,10 +508,11 @@ is missing and `formal/lakefile.toml` requires no packages, so that a first run 
 see the manifest that Lake would create as a changed input. The report files named by
 `--output`, `--json-output` and `--github-output` are left out of the before and after
 comparison, so writing them inside the project does not fail the run. With a package
-`buildDir` outside `formal/.lake`, the Lake artifacts in its library, native library, binary
-and IR directories are left out too, since every Lake build rewrites them. Any other file
-there, such as a data file a suite reads, stays an input. A `buildDir` that holds
-Lake sources fails the run with
+`buildDir` outside `formal/.lake`, the files Lake writes there are left out too, since every
+Lake build rewrites them: module outputs whose `.lean` source exists, their trace and hash
+records, and the executables and libraries the lakefile declares. Any other file there, such
+as a data file a suite reads, stays an input, even when it is named like a Lake output. A
+`buildDir` that holds Lake sources fails the run with
 ``the package buildDir `<dir>` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources.``
 The stamp records the fingerprint taken after the reports were written.
 
@@ -523,9 +524,11 @@ The walk skips:
   `LICENSE`, at any depth
 - `docs/` at the project root
 
-Any later edit to an input makes the stamp stale. When an input changes while `verify`
-runs, the run fails with
-``verification inputs changed during verification. Run `bluffproof verify` again.``
+Any later edit to an input makes the stamp stale, and so does an upgrade of Bluffproof that
+changes what verification checks, since the stamp records the verifier that wrote it. When an
+input changes while `verify` runs, the run fails with
+``verification inputs changed during verification. Run `bluffproof verify` again.``, followed
+by `Changed:` and up to five of the changed files.
 
 `formal/.lake/` is Lake's build directory, so the stamp, the session baselines and their
 lock stay out of version control whenever `.lake/` is ignored.

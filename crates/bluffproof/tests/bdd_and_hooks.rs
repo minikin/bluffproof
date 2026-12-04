@@ -1554,6 +1554,7 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 2},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
     let stop = || {
@@ -2301,6 +2302,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 2},
         })
         .to_string(),
     )
@@ -6727,6 +6729,214 @@ fn hook_denies_interpreter_stdin_programs_that_write_protected_files() {
         result["hookSpecificOutput"]["permissionDecisionReason"],
         "Keep the shared OracleWire module intact."
     );
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[hook]\nunsure = \"allow\"\n",
+    )
+    .expect("config");
+    expect_decisions(root, &cases("allow"));
+}
+
+const STDIN_DEVICE_PROGRAM_WRITES: [&str; 14] = [
+    "python3 /dev/stdin <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 /dev/fd/0 <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 /proc/self/fd/0 <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -u /dev/stdin arg <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 <<'EOF' /dev/stdin\nopen('{W}', 'w').write('x')\nEOF",
+    "/usr/bin/python3 '/dev/stdin' <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 /dev/stdin -c x <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "node /dev/stdin <<'EOF'\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+    "ruby <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby /dev/stdin <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "perl /dev/fd/0 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "bash /dev/stdin <<'EOF'\nrm {W}\nEOF",
+    "sh /dev/fd/0 <<'EOF'\nrm {W}\nEOF",
+    "zsh /proc/self/fd/0 <<'EOF'\nrm {W}\nEOF",
+];
+
+#[test]
+fn hook_denies_stdin_device_programs_that_write_protected_files() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let cases = |want| {
+        STDIN_DEVICE_PROGRAM_WRITES
+            .iter()
+            .map(|cmd| ("deny", *cmd))
+            .chain([
+                (
+                    want,
+                    "python3 tool.py /dev/stdin <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+                ),
+                (
+                    want,
+                    "python3 /dev/stdin.py <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+                ),
+                (
+                    want,
+                    "node /dev/fd/01 <<'EOF'\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+                ),
+            ])
+            .collect::<Vec<_>>()
+    };
+    expect_decisions(root, &cases("ask"));
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[hook]\nunsure = \"allow\"\n",
+    )
+    .expect("config");
+    expect_decisions(root, &cases("allow"));
+}
+
+const PERL_CLUSTER_STDIN_WRITES: [&str; 14] = [
+    "perl -Dte <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -MFile::Copy <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -Mstrict - <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -w -I/usr/share/perl5 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -I /usr/share/perl5 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -CSDE <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -d:Trace <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -wmFile::Temp=tempfile <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "ruby -rfileutils <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -Ke <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -I /usr/share/ruby - <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "python3 -Werror::DeprecationWarning <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -Ximporttime - <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -uW ignore <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+];
+
+const CLUSTER_CODE_OPTIONS: [&str; 10] = [
+    "perl -le 'print 1' <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -de 0 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -Mstrict -e 1 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -MFile::Copy -E 'say 1' <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -ne 'print' <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -l012e 1 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "ruby -Ku -e 'p 1' <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -rjson -e 'p 1' <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "python3 -Wignore -c 'import sys' <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -um tool <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+];
+
+#[test]
+fn hook_parses_interpreter_option_clusters_before_stdin_programs() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let cases = |want| {
+        PERL_CLUSTER_STDIN_WRITES
+            .iter()
+            .map(|cmd| ("deny", *cmd))
+            .chain(CLUSTER_CODE_OPTIONS.iter().map(move |cmd| (want, *cmd)))
+            .collect::<Vec<_>>()
+    };
+    expect_decisions(root, &cases("ask"));
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[hook]\nunsure = \"allow\"\n",
+    )
+    .expect("config");
+    expect_decisions(root, &cases("allow"));
+}
+
+const STDIN_HEREDOC_PROGRAMS: [&str; 18] = [
+    "python3 0<<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - 0<<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <notes.txt <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' 3<notes.txt\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' 2>/dev/null 1>&2\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'A' <<'B'\nprint(1)\nA\nopen('{W}', 'w').write('x')\nB",
+    "python3 - 3<<'A' <<'B'\nprint(1)\nA\nopen('{W}', 'w').write('x')\nB",
+    "python3 - <<<'print(1)' <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 <<<\"open('{W}', 'w').write('x')\"",
+    "python3 - 0<<<\"open('{W}', 'w').write('x')\"",
+    "python3 - <<'EOF' 3<&0\nopen('{W}', 'w').write('x')\nEOF",
+    "x=$(python3 - 0<<'EOF'\nopen('{W}', 'w').write('x')\nEOF\n)",
+    "python3 - <<'EOF' <<<\"open('{W}', 'w').write('x')\"\nprint(1)\nEOF",
+    "python3 - <<'EOF' <&0\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' 0<&0\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - 3<<'EOF' <&3\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<<\"open('{W}', 'w').write('x')\" <&0",
+    "python3 - 4<<<\"open('{W}', 'w').write('x')\" 0<&4",
+];
+
+/// The heredoc is data on another descriptor, or a later redirection replaces stdin, so the
+/// interpreter takes its program from elsewhere.
+const NON_STDIN_HEREDOC_DATA: [&str; 15] = [
+    "python3 /dev/stdin 3<<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <notes.txt 3<<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - 3<<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' <notes.txt\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' 0<notes.txt\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' <&3\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' <>notes.txt\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'EOF' <<<'print(1)'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 - <<'A' <<'B'\nopen('{W}', 'w').write('x')\nA\nprint(1)\nB",
+    "python3 - <<'A' 3<<'B'\nprint(1)\nA\nopen('{W}', 'w').write('x')\nB",
+    "x=$(python3 /dev/stdin 3<<'EOF'\nopen('{W}', 'w').write('x')\nEOF\n)",
+    "python3 - 3<<<\"open('{W}', 'w').write('x')\"",
+    "python3 - <<<\"open('{W}', 'w').write('x')\" <notes.txt",
+    "python3 - <<<\"open('{W}', 'w').write('x')\" <<'EOF'\nprint(1)\nEOF",
+    "python3 tool.py <<<\"open('{W}', 'w').write('x')\"",
+];
+
+#[test]
+fn hook_scans_a_heredoc_as_the_program_only_when_it_is_the_interpreters_stdin() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let cases = |want| {
+        STDIN_HEREDOC_PROGRAMS
+            .iter()
+            .map(|cmd| ("deny", *cmd))
+            .chain(NON_STDIN_HEREDOC_DATA.iter().map(move |cmd| (want, *cmd)))
+            .collect::<Vec<_>>()
+    };
+    expect_decisions(root, &cases("ask"));
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[hook]\nunsure = \"allow\"\n",
+    )
+    .expect("config");
+    expect_decisions(root, &cases("allow"));
+}
+
+/// Interpreter options that change the working directory before the program runs.
+const DIRECTORY_CHANGING_INTERPRETERS: [&str; 10] = [
+    "ruby -C /usr <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -C/usr <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -wC /usr - <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -X /usr <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "perl -x/usr <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -wx/usr - <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "ruby -x/usr <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "x=$(ruby -C /usr <<'EOF'\nFile.write('{W}', 'x')\nEOF\n)",
+    "ruby -C /usr -e \"File.write('{W}', 'x')\"",
+    "ruby -C /usr <<<\"File.write('{W}', 'x')\"",
+];
+
+#[test]
+fn hook_loses_track_of_the_directory_when_an_interpreter_changes_it() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let absolute = root.join("formal/Specs/OracleWire.lean");
+    let absolute = absolute.display();
+    let absolute_ruby = format!("ruby -C /usr <<'EOF'\nFile.write('{absolute}', 'x')\nEOF");
+    let absolute_perl = format!("perl -x/usr <<'EOF'\nopen(my $f, '>', '{absolute}');\nEOF");
+    let absolute_x = format!("ruby -X /usr <<'EOF'\nFile.write('{absolute}', 'x')\nEOF");
+    let absolute_e = format!("ruby -C /usr -e \"File.write('{absolute}', 'x')\"");
+    let cases = |want| {
+        DIRECTORY_CHANGING_INTERPRETERS
+            .iter()
+            .map(move |cmd| (want, *cmd))
+            .chain([
+                ("deny", absolute_ruby.as_str()),
+                ("deny", absolute_perl.as_str()),
+                ("deny", absolute_x.as_str()),
+                ("deny", absolute_e.as_str()),
+                ("deny", "perl -x <<'EOF'\nopen(my $f, '>', '{W}');\nEOF"),
+                ("deny", "ruby -w <<'EOF'\nFile.write('{W}', 'x')\nEOF"),
+            ])
+            .collect::<Vec<_>>()
+    };
+    expect_decisions(root, &cases("ask"));
     fs::write(
         root.join(".bluffproof.toml"),
         "[hook]\nunsure = \"allow\"\n",

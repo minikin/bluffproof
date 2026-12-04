@@ -395,6 +395,8 @@ next stop goes through even if `verify` still fails, so read its final message, 
 
 **``verification inputs changed during verification. Run `bluffproof verify` again.``**
 A fingerprinted file changed while `verify` ran, often an editor or a second agent saving.
+The `Changed:` list after the message names up to five of those files. A file in a custom Lake
+`buildDir` that verification does not know Lake writes, such as a `.pdb` file, is marked as one.
 The fingerprint covers every file under the project root apart from build output,
 dependency folders, `docs/`, files such as `README.md` and the agent files. It hashes each
 file's execute bits, a symbolic link's target and the content it resolves to, and it walks a suite's `cwd` and a
@@ -549,6 +551,19 @@ produced it is proven to evaluate that spec. The reasons are:
   ``no declaration reachable from `main` replies with the result of processPayload`` and
   ``no declaration reachable from `main` prints the result of processLine`` mean that part
   is missing.
+- ``loop does not print the result of processLine for every request line, so parity cannot prove that each reply is the evaluator's result unchanged``
+  or ``main does not hand every request line to loop, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  the read loop and `main` must match the generated `Main.lean` statement for statement. A
+  print behind `if`, `when`, `unless` or a `match`, an early `return` or `continue`, an extra
+  branch, or a `main` that does anything besides running the loop is rejected. Names and
+  indentation may differ.
+- ``loop is not the read loop `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged``
+  or ``main is not the entry point `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  the `do` block matches the generated one, but the signature or a command after the block
+  does not. Restore the signature from the generated `Main.lean`.
+- ``formal/Main.lean declares `initialize`, which runs before `main` and can print replies ahead of the evaluator's, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  remove the `initialize`, `builtin_initialize` or `@[init]` declaration from the oracle entry
+  and the modules it imports. Code that runs before `main` is outside what parity can check.
 - ``dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator in formal/Main.lean``:
   every branch of the route `match` must be a generated arm,
   `"slug" => Specs.<Module>.evalWireJson inputJson`, or the generated fallback that returns
@@ -602,10 +617,10 @@ another directory. Remove the `srcDir` settings, or keep that layout for hand-wr
 only.
 
 **``the package buildDir `<dir>` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources.``**
-`verify` leaves the Lake artifacts in a custom `buildDir`'s output directories out of its
-before and after snapshots, so it refuses a `buildDir` that holds `.lean` files or a source
-directory. Move `buildDir` to its own directory. Other files under `buildDir`, such as a data
-file a suite reads, are still checked.
+`verify` leaves the files Lake writes in a custom `buildDir` out of its before and after
+snapshots, so it refuses a `buildDir` that holds `.lean` files or a source directory. Move
+`buildDir` to its own directory. A file Lake does not account for, such as a data file a suite
+reads, is still checked, even when it is named like a Lake output.
 
 **Missing JavaScript or Python test runner.** When `vitest` or `pytest` is missing,
 `verify` exits with one of these messages.
@@ -728,6 +743,6 @@ Each item below is a known gap that this release does not fix.
 
 ### Compile transactions
 
-- On Windows, the staged replacement is filled by a copy that opens the staging path again,
-  so a link placed there in between is followed.
+- On Windows, a regenerated file loses its alternate data streams, and the Windows build is
+  compile-checked but not tested, since no release targets Windows.
 

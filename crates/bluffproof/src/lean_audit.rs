@@ -503,6 +503,29 @@ pub(crate) fn square_bracket_end(source: &str) -> Option<usize> {
     None
 }
 
+/// The first construct in `stripped`, code without comments or literals, that runs when its
+/// module is loaded, before `main`: `initialize`, `builtin_initialize`, `@[init]` or
+/// `@[builtin_init]`.
+pub(crate) fn runtime_initializer(stripped: &str) -> Option<&'static str> {
+    let keyword = stripped
+        .lines()
+        .flat_map(split_ident_tokens)
+        .find_map(|tok| match tok {
+            "initialize" => Some("initialize"),
+            "builtin_initialize" => Some("builtin_initialize"),
+            _ => None,
+        });
+    keyword.or_else(|| {
+        forbidden_attributes(stripped)
+            .into_iter()
+            .find_map(|(_, name)| match name {
+                "init" => Some("@[init]"),
+                "builtin_init" => Some("@[builtin_init]"),
+                _ => None,
+            })
+    })
+}
+
 fn forbidden_attributes(source: &str) -> Vec<(usize, &str)> {
     let mut result = Vec::new();
     let mut prev_offset = 0;

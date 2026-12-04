@@ -1152,6 +1152,34 @@ struct Word {
     text: String,
     raw: String,
     role: WordRole,
+    /// Which descriptor a redirection opens. Default for any other word.
+    redirect: RedirectFd,
+}
+
+/// What a redirection opens, which decides where an interpreter reads its program from.
+#[derive(Clone, Copy, Default)]
+struct RedirectFd {
+    /// The descriptor it opens: the number written before it, else 0 for input and 1 for output.
+    fd: u32,
+    /// It is a heredoc, `<<` or `<<-`.
+    heredoc: bool,
+    /// It copies the descriptor its target names, as `<&3` and `>&2` do.
+    dup: bool,
+}
+
+impl RedirectFd {
+    fn output(dup: bool) -> Self {
+        Self {
+            fd: 1,
+            heredoc: false,
+            dup,
+        }
+    }
+}
+
+/// A descriptor number too large to parse names no descriptor a heredoc can open.
+fn descriptor_number(digits: &str) -> u32 {
+    digits.parse().unwrap_or(u32::MAX)
 }
 
 impl Word {
@@ -1234,6 +1262,7 @@ impl StatementScanner {
                 text: std::mem::take(&mut self.word),
                 raw: std::mem::take(&mut self.raw),
                 role: self.role,
+                redirect: RedirectFd::default(),
             });
         } else {
             self.raw.clear();
@@ -1267,6 +1296,7 @@ impl StatementScanner {
             text: marker.into(),
             raw: marker.into(),
             role: WordRole::Bare,
+            redirect: RedirectFd::default(),
         };
         self.push_stmt(end, vec![word]);
     }
@@ -1288,13 +1318,15 @@ impl StatementScanner {
     }
 
     /// A file descriptor number written right before a redirection, as in `2>`, belongs to the
-    /// operator rather than being a word of its own.
-    fn push_redirect(&mut self, operator: &str) {
+    /// operator rather than being a word of its own. `redirect.fd` holds the default descriptor
+    /// for when no number is written.
+    fn push_redirect(&mut self, operator: &str, mut redirect: RedirectFd) {
         if self.role == WordRole::Bare
             && !self.word.is_empty()
             && self.raw == self.word
             && self.word.bytes().all(|b| b.is_ascii_digit())
         {
+            redirect.fd = descriptor_number(&self.word);
             self.word.clear();
             self.raw.clear();
         }
@@ -1303,6 +1335,7 @@ impl StatementScanner {
             text: operator.into(),
             raw: operator.into(),
             role: WordRole::Redirect,
+            redirect,
         });
     }
 
@@ -1392,25 +1425,35 @@ fn scan_statements(command: &str) -> (Vec<ScannedStmt>, bool) {
         } else if ch == '&' && next == Some('>') {
             iter.next();
             iter.next_if(|&(_, next)| next == '>');
-            sc.push_redirect(">");
+            sc.push_redirect(">", RedirectFd::output(false));
         } else if matches!(ch, ';' | '|' | '&' | '\n') {
             sc.end_statement(end);
             sc.note_sep(ch);
         } else if ch == '>' {
-            iter.next_if(|&(_, next)| matches!(next, '>' | '|' | '&'));
-            sc.push_redirect(">");
+            let dup = iter
+                .next_if(|&(_, next)| matches!(next, '>' | '|' | '&'))
+                .is_some_and(|(_, next)| next == '&');
+            sc.push_redirect(">", RedirectFd::output(dup));
         } else if ch == '<' && next != Some('(') {
             let mut extra = 0;
             while iter.next_if(|&(_, next)| next == '<').is_some() {
                 extra += 1;
             }
             let read_write = iter.next_if(|&(_, next)| next == '>').is_some();
-            iter.next_if(|&(_, next)| next == '&');
-            sc.push_redirect(match (read_write, extra) {
+            let dup = iter.next_if(|&(_, next)| next == '&').is_some();
+            let operator = match (read_write, extra) {
                 (true, _) => ">",
                 (false, 2) => "<<<",
                 (false, _) => "<",
-            });
+            };
+            sc.push_redirect(
+                operator,
+                RedirectFd {
+                    fd: 0,
+                    heredoc: !read_write && extra == 1,
+                    dup,
+                },
+            );
         } else if ch == '#'
             && ((sc.word.is_empty() && sc.role == WordRole::Bare) || sc.raw.ends_with("=("))
         {
@@ -2048,10 +2091,11 @@ fn without_data_heredocs<'b>(
         let text = &body[span.body_start..span.body_end];
         if let HeredocRole::Code {
             stdin_program: true,
+            moves_dir,
             ..
         } = span.role
         {
-            stdin_program_targets(text, dir, uncertain, out);
+            stdin_program_targets(text, dir, uncertain || moves_dir, out);
         }
         if !quoted {
             push_substitution_statements(
@@ -2211,14 +2255,18 @@ fn header_script_targets(
     out: &mut ShellAnalysis<'_>,
 ) {
     let body = &cmd[span.body_start..span.body_end];
-    if matches!(
-        span.role,
-        HeredocRole::Code {
-            stdin_program: true,
-            ..
-        }
-    ) {
-        stdin_program_targets(body, &header_dir.path, header_dir.uncertain, out);
+    if let HeredocRole::Code {
+        stdin_program: true,
+        moves_dir,
+        ..
+    } = span.role
+    {
+        stdin_program_targets(
+            body,
+            &header_dir.path,
+            header_dir.uncertain || moves_dir,
+            out,
+        );
         return;
     }
     if !inline_script_writes(body) || !header_runs_interpreter(cmd, base_off, span.op_pos, out) {
@@ -4577,15 +4625,7 @@ fn shell_operands(words: &[Word]) -> Vec<Operand<'_>> {
         "python" | "python3" | "node" | "ruby" | "perl" | "awk"
             if args.iter().any(|arg| inline_script_writes(arg.as_str())) =>
         {
-            out.extend(
-                args.iter()
-                    .flat_map(|arg| script_paths(arg.as_str()))
-                    .filter(|name| !name.is_empty() && !name.starts_with('-'))
-                    .map(|name| Operand {
-                        literal: true,
-                        ..Operand::new(ShellOp::Write, name)
-                    }),
-            );
+            interpreter_code_operands(program, args, &mut out);
         }
         "sed" | "gsed" | "perl" | "ruby" | "awk" | "gawk" => {
             edit_in_place_operands(program, args, &mut out);
@@ -4593,6 +4633,35 @@ fn shell_operands(words: &[Word]) -> Vec<Operand<'_>> {
         _ => {}
     }
     out
+}
+
+/// Paths that interpreter code among the arguments writes. A here-string is the program only
+/// when the interpreter reads its program from stdin and no later redirection replaces it.
+/// Otherwise it is data, so a path in it is a question. A relative path is a question too when
+/// an option such as `ruby -C dir` moves the program elsewhere.
+fn interpreter_code_operands<'w>(program: &str, args: &'w [Word], out: &mut Vec<Operand<'w>>) {
+    let run = interpreter_run(program, args, &[]);
+    let mut tracker = StdinTracker::default();
+    tracker.apply(args);
+    let stdin_word = match tracker.stdin() {
+        Some(StdinSource::HereString(at)) if run.stdin_program => Some(at),
+        _ => None,
+    };
+    for (at, arg) in args.iter().enumerate() {
+        let here_string = at
+            .checked_sub(1)
+            .is_some_and(|op| args[op].is_redirection() && args[op].as_str() == "<<<");
+        let data = here_string && stdin_word != Some(at);
+        out.extend(
+            script_paths(arg.as_str())
+                .filter(|name| !name.is_empty() && !name.starts_with('-'))
+                .map(|name| Operand {
+                    literal: true,
+                    soft: data || (run.moves_dir && Path::new(name).is_relative()),
+                    ..Operand::new(ShellOp::Write, name)
+                }),
+        );
+    }
 }
 
 /// Words in a command that suggest it can reach a protected file: the generated and specified
@@ -4927,51 +4996,170 @@ fn words_after_heredoc_op(rest: &str) -> Vec<Word> {
     words
 }
 
-/// Whether an interpreter reads its program from stdin, so a heredoc it is fed is the program:
-/// no script operand is named, or the operand is `-`. Code given in an option such as `-c`, a
-/// module such as `python3 -m`, or a named script makes the heredoc plain input.
-fn reads_program_from_stdin(program: &str, before: &[Word], after: &[Word]) -> bool {
-    // Short options that take a value, then the letters of options that give the program.
-    let (takes_value, code_letters): (&[&str], &[char]) = match program {
-        "python" | "python3" => (&["-W", "-X", "--check-hash-based-pycs"], &['c', 'm']),
-        "node" => (
-            &[
-                "-r",
-                "--require",
-                "--import",
-                "--loader",
-                "--experimental-loader",
-                "-C",
-                "--conditions",
-                "--input-type",
-            ],
-            &['e', 'p'],
-        ),
-        "ruby" => (&["-I", "-r", "-E", "-C"], &['e']),
-        "perl" => (&[], &['e', 'E']),
-        _ => return false,
+/// Where an interpreter takes its program from, and where it runs it.
+#[derive(Clone, Copy, Default)]
+struct InterpreterRun {
+    /// The interpreter reads its program from stdin, so input fed to it there is the program.
+    stdin_program: bool,
+    /// An option such as `ruby -C dir` or `perl -xdir` changes the working directory before the
+    /// program runs, so its relative paths start somewhere the hook does not follow.
+    moves_dir: bool,
+}
+
+/// Reads an interpreter's options and operand. It reads its program from stdin when no script
+/// operand is named, or the operand is `-` or a stdin device such as `/dev/stdin`. Code given in
+/// an option such as `-c`, a module such as `python3 -m`, or a named script makes stdin plain
+/// input. Words after the operand are the program's own arguments.
+fn interpreter_run(program: &str, before: &[Word], after: &[Word]) -> InterpreterRun {
+    let mut run = InterpreterRun::default();
+    let Some(interpreter) = StdinInterpreter::of(program) else {
+        return run;
     };
-    let gives_code = |word: &Word| {
+    let mut options = true;
+    let mut words = before.iter().chain(after);
+    while let Some(word) = words.next() {
         let text = word.as_str();
-        !word.is_redirection()
-            && if let Some(long) = text.strip_prefix("--") {
-                ["eval", "print"]
-                    .iter()
-                    .any(|name| long == *name || long.starts_with(&format!("{name}=")))
-            } else {
-                text.len() > 1
-                    && text.starts_with('-')
-                    && text[1..].chars().any(|ch| code_letters.contains(&ch))
+        if word.is_redirection() {
+            words.next();
+        } else if options && text == "--" {
+            options = false;
+        } else if options && text.len() > 1 && text.starts_with('-') {
+            match interpreter.option(text) {
+                OptionWord::Code => return run,
+                OptionWord::Switches {
+                    takes_next,
+                    moves_dir,
+                } => {
+                    run.moves_dir |= moves_dir;
+                    if takes_next {
+                        words.next();
+                    }
+                }
             }
-    };
-    if before.iter().chain(after).any(gives_code) {
-        return false;
+        } else {
+            run.stdin_program = STDIN_SCRIPTS.contains(&text);
+            return run;
+        }
     }
-    non_options(before, takes_value)
-        .into_iter()
-        .chain(non_options(after, takes_value))
-        .next()
-        .is_none_or(|operand| operand.as_str() == "-")
+    run.stdin_program = true;
+    run
+}
+
+/// Script operands that name the interpreter's own stdin.
+const STDIN_SCRIPTS: [&str; 4] = ["-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
+
+#[derive(Clone, Copy)]
+enum StdinInterpreter {
+    Python,
+    Node,
+    Ruby,
+    Perl,
+}
+
+/// What an option word does to where the interpreter takes its program from.
+enum OptionWord {
+    /// It gives the program, as `-c`, `-m`, `-e` or `--eval`.
+    Code,
+    /// Only switches. `takes_next` when its last option takes the next word as its value, and
+    /// `moves_dir` when one of them changes the working directory.
+    Switches { takes_next: bool, moves_dir: bool },
+}
+
+impl StdinInterpreter {
+    fn of(program: &str) -> Option<Self> {
+        match program {
+            "python" | "python3" => Some(Self::Python),
+            "node" => Some(Self::Node),
+            "ruby" => Some(Self::Ruby),
+            "perl" => Some(Self::Perl),
+            _ => None,
+        }
+    }
+
+    fn option(self, text: &str) -> OptionWord {
+        let Some(long) = text.strip_prefix("--") else {
+            return self.short_cluster(&text[1..]);
+        };
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        if matches!(name, "eval" | "print") {
+            return OptionWord::Code;
+        }
+        let takes_value: &[&str] = match self {
+            Self::Python => &["check-hash-based-pycs"],
+            Self::Node => &[
+                "require",
+                "import",
+                "loader",
+                "experimental-loader",
+                "conditions",
+                "input-type",
+            ],
+            Self::Ruby | Self::Perl => &[],
+        };
+        OptionWord::Switches {
+            takes_next: !long.contains('=') && takes_value.contains(&name),
+            moves_dir: false,
+        }
+    }
+
+    /// Reads a short option cluster letter by letter. An option with a value takes the rest of
+    /// the cluster, so `perl -MFile::Copy` loads a module and `ruby -Ke` sets an encoding, while
+    /// `perl -le` and `perl -de` still give code with `-e`, since `-l` and `-d` only take digits
+    /// or a `:module`. `ruby -C`/`-X` and an attached `-x` directory for ruby or perl change the
+    /// working directory.
+    fn short_cluster(self, cluster: &str) -> OptionWord {
+        use StdinInterpreter::{Node, Perl, Python, Ruby};
+        let digits = |rest: &str| rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let mut rest = cluster;
+        let mut moves_dir = false;
+        while let Some(letter) = rest.chars().next() {
+            rest = &rest[letter.len_utf8()..];
+            let skip = match (self, letter) {
+                (Python, 'c' | 'm') | (Node, 'e' | 'p') | (Ruby, 'e') | (Perl, 'e' | 'E') => {
+                    return OptionWord::Code;
+                }
+                (Python, 'W' | 'X')
+                | (Node, 'r' | 'C')
+                | (Ruby, 'I' | 'r' | 'E' | 'C' | 'X')
+                | (Perl, 'I') => {
+                    return OptionWord::Switches {
+                        takes_next: rest.is_empty(),
+                        moves_dir: moves_dir || matches!((self, letter), (Ruby, 'C' | 'X')),
+                    };
+                }
+                (Ruby | Perl, 'x') => {
+                    moves_dir |= !rest.is_empty();
+                    break;
+                }
+                (Ruby, 'F' | 'i') | (Perl, 'M' | 'm' | 'i' | 'C' | 'F' | 'D') => break,
+                (Ruby, 'W') | (Perl, 'V') if rest.starts_with(':') => break,
+                (Ruby, 'K') => rest.chars().next().map_or(0, char::len_utf8),
+                (Ruby, '0' | 'T' | 'W') | (Perl, 'l') => rest.len() - digits(rest),
+                (Perl, '0') => match rest.strip_prefix(['x', 'X']) {
+                    Some(hex) => {
+                        rest.len()
+                            - hex
+                                .trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                                .len()
+                    }
+                    None => rest.len() - digits(rest),
+                },
+                (Perl, 'd') => {
+                    let module = rest.strip_prefix('t').unwrap_or(rest);
+                    if module.starts_with([':', '=']) {
+                        break;
+                    }
+                    rest.len() - module.len()
+                }
+                _ => 0,
+            };
+            rest = &rest[skip..];
+        }
+        OptionWord::Switches {
+            takes_next: false,
+            moves_dir,
+        }
+    }
 }
 
 /// Words of a program whose writes `shell_operands` models that the program only reads, or that
@@ -5512,11 +5700,13 @@ enum HeredocRole {
     Foreign,
     /// An interpreter such as `python3` or `node`, which runs the body as a script or hands it to
     /// one. The body is never read as shell. An unquoted body still expands its substitutions in
-    /// the local shell. `stdin_program` means no script is named, so the body is the program and
-    /// is read for literal writes like `python3 -c` code. Otherwise it raises a question at most.
+    /// the local shell. `stdin_program` means the interpreter reads this body as its program on
+    /// stdin, so it is read for literal writes like `python3 -c` code. Otherwise it raises a
+    /// question at most. `moves_dir` means an option changes the directory the program runs in.
     Code {
         quoted: bool,
         stdin_program: bool,
+        moves_dir: bool,
     },
     /// `ssh`, which runs the body on another host. The hook cannot model that side, so it gives
     /// the unsure answer, and an unquoted body still expands its substitutions locally.
@@ -5659,9 +5849,10 @@ fn classify_heredoc_header(
                 quoted: delim_quoted,
             },
             Some(HeredocRole::Foreign) => HeredocRole::Foreign,
-            Some(HeredocRole::Code { stdin_program, .. }) => HeredocRole::Code {
+            Some(HeredocRole::Code { moves_dir, .. }) => HeredocRole::Code {
                 quoted: delim_quoted,
-                stdin_program,
+                stdin_program: st.stdin_heredoc == Some(st.prior_ops.len()),
+                moves_dir,
             },
             Some(HeredocRole::Remote { .. }) => HeredocRole::Remote {
                 quoted: delim_quoted,
@@ -5729,9 +5920,22 @@ fn classify_first_heredoc(
         // the hook cannot model.
         let line_end = st.cur_line_end(command, op_pos);
         let after = words_after_heredoc_op(&command[op.end..line_end]);
+        let (args, fd) = strip_heredoc_fd(&cleaned, args);
+        let run = interpreter_run(bare_prog, args, &after);
+        st.stdin_heredoc = None;
+        if run.stdin_program {
+            let mut tracker = StdinTracker::default();
+            tracker.apply(args);
+            tracker.open_heredoc(fd);
+            tracker.apply(&after);
+            if let Some(StdinSource::Heredoc(at)) = tracker.stdin() {
+                st.stdin_heredoc = Some(at);
+            }
+        }
         HeredocRole::Code {
             quoted: delim_quoted,
-            stdin_program: reads_program_from_stdin(bare_prog, args, &after),
+            stdin_program: st.stdin_heredoc == Some(0),
+            moves_dir: run.moves_dir,
         }
     } else if bare_prog == "ssh" {
         // A pipe after ssh carries the remote side's output, which the hook cannot model either.
@@ -5746,6 +5950,88 @@ fn classify_first_heredoc(
         }
     } else {
         HeredocRole::Foreign
+    }
+}
+
+/// Splits the descriptor number written right before a statement's first heredoc operator, as
+/// the `3` in `python3 - 3<<'EOF'`, off the words before it. Returns the other words and the
+/// descriptor the heredoc opens.
+fn strip_heredoc_fd<'w>(header: &str, args: &'w [Word]) -> (&'w [Word], u32) {
+    match args.split_last() {
+        Some((last, rest))
+            if header.ends_with(|c: char| c.is_ascii_digit())
+                && last.role == WordRole::Bare
+                && last.raw == last.text
+                && last.text.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (rest, descriptor_number(&last.text))
+        }
+        _ => (args, 0),
+    }
+}
+
+/// Input a statement's own redirections give a descriptor.
+#[derive(Clone, Copy)]
+enum StdinSource {
+    /// The statement's heredoc at this position, counted from 0.
+    Heredoc(usize),
+    /// The here-string whose text is the word at this index.
+    HereString(usize),
+}
+
+/// Follows a statement's redirections left to right, as the shell applies them, so the last one
+/// onto a descriptor wins and `<&3` copies whatever descriptor 3 holds at that point.
+#[derive(Default)]
+struct StdinTracker {
+    fds: Vec<(u32, StdinSource)>,
+    heredocs: usize,
+}
+
+impl StdinTracker {
+    fn source(&self, fd: u32) -> Option<StdinSource> {
+        self.fds
+            .iter()
+            .find(|(open, _)| *open == fd)
+            .map(|&(_, source)| source)
+    }
+
+    fn set(&mut self, fd: u32, source: Option<StdinSource>) {
+        self.fds.retain(|(open, _)| *open != fd);
+        self.fds.extend(source.map(|source| (fd, source)));
+    }
+
+    fn open_heredoc(&mut self, fd: u32) {
+        self.set(fd, Some(StdinSource::Heredoc(self.heredocs)));
+        self.heredocs += 1;
+    }
+
+    /// Applies the redirections among `words`. A file, a closed descriptor or one the
+    /// statement does not open is input the hook does not track.
+    fn apply(&mut self, words: &[Word]) {
+        for (at, word) in words.iter().enumerate() {
+            if !word.is_redirection() {
+                continue;
+            }
+            let fd = word.redirect.fd;
+            let target = words.get(at + 1).filter(|next| !next.is_redirection());
+            if word.redirect.heredoc {
+                self.open_heredoc(fd);
+            } else if word.redirect.dup {
+                let from = target
+                    .map(Word::as_str)
+                    .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|text| self.source(descriptor_number(text)));
+                self.set(fd, from);
+            } else if word.as_str() == "<<<" {
+                self.set(fd, target.map(|_| StdinSource::HereString(at + 1)));
+            } else {
+                self.set(fd, None);
+            }
+        }
+    }
+
+    fn stdin(&self) -> Option<StdinSource> {
+        self.source(0)
     }
 }
 
@@ -5911,6 +6197,8 @@ struct HeredocScanState {
     prior_ops: Vec<Range<usize>>,
     /// The role of the statement's first heredoc.
     stmt_role: Option<HeredocRole>,
+    /// Which of the statement's heredocs, counted from 0, an interpreter reads as its program.
+    stdin_heredoc: Option<usize>,
     line_start: usize,
     /// Whether the line starting at the given offset pipes or substitutes into another program.
     feeds_line: Option<(usize, bool)>,
@@ -5937,6 +6225,7 @@ impl HeredocScanState {
             assign_opens: Vec::new(),
             prior_ops: Vec::new(),
             stmt_role: None,
+            stdin_heredoc: None,
             line_start: 0,
             feeds_line: None,
             defined: HashSet::new(),
@@ -5981,6 +6270,7 @@ impl HeredocScanState {
         self.stmt_word_has_assign = true;
         self.prior_ops.clear();
         self.stmt_role = None;
+        self.stdin_heredoc = None;
         if self.param_braces == 0 {
             self.subscripts = 0;
         }
