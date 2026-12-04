@@ -25,7 +25,7 @@ doc:
 # Write a release's version everywhere and date the CHANGELOG:
 # just release-prep 0.2.0 (the date defaults to today). Prints what is left.
 release-prep VERSION DATE="":
-    bash scripts/release/prep.sh "{{VERSION}}" {{DATE}}
+    bash scripts/release/prep.sh {{quote(VERSION)}} {{ if DATE == "" { "" } else { quote(DATE) } }}
 
 # The release-prep script's tests, and shellcheck when it is installed.
 release-test:

@@ -75,9 +75,12 @@ and moves the floating `v1` tag on stable releases.
 ## Releasing
 
 1. Run `just release-prep X.Y.Z` on an up-to-date `main`. It writes the version into
-   `crates/bluffproof/Cargo.toml`, `Cargo.lock`, the install docs and the Action guide, and
-   moves the `[Unreleased]` notes in [CHANGELOG.md](CHANGELOG.md) under a dated heading. It
-   stops without changing a file when one of them no longer has the expected layout.
+   `crates/bluffproof/Cargo.toml`, `Cargo.lock`, `README.md`, `docs/install.md`,
+   `docs/guides/github-action.md` and the stamp example in `docs/guides/agents.md`, and
+   moves the `[Unreleased]` notes in [CHANGELOG.md](CHANGELOG.md) under a dated heading.
+   The version must be newer than every release in the CHANGELOG. When an edit does not
+   find exactly one match, or a file cannot be written, the script stops and leaves every
+   file as it was.
 2. Write a summary paragraph under the new heading.
 3. Run `just check` and `just verify-examples`, then open a `chore(release): X.Y.Z` pull
    request.
