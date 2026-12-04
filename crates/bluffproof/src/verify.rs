@@ -15,6 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use serde_json::{Value, json};
 
+use crate::agents::LakeOutputs;
 use crate::config::Config;
 use crate::gherkin::FeatureSpec;
 use crate::lean_audit::{
@@ -1469,12 +1470,12 @@ fn verify_and_stamp(
         .map(|(_, path)| path.to_path_buf())
         .collect::<Vec<_>>();
     let lake_config = effective_lake_config(root);
-    let lake_outputs = lake_config.as_ref().map_or(Ok(Vec::new()), |lakefile| {
-        lake_output_dirs(&root.join("formal"), lakefile)
-    });
+    let lake_outputs = lake_config
+        .as_ref()
+        .map_or(Ok(None), |lakefile| lake_outputs(root, lakefile));
     let snapshot = || {
         let lake_outputs = lake_outputs.clone()?;
-        snapshot_excluding_lake_outputs(root, config_path, &outputs, &lake_outputs)
+        snapshot_excluding_lake_outputs(root, config_path, &outputs, lake_outputs.as_ref())
     };
     let before = should_stamp.then(|| {
         materialize_empty_lake_manifest(root, lake_config.as_ref().ok()).and_then(|()| snapshot())
@@ -1509,70 +1510,68 @@ fn verify_and_stamp(
     finalize_verify(report, opts, code, || {
         if let Some((before, stamp)) = pending {
             let lake_outputs = lake_outputs.clone()?;
-            let final_hash = agents::fingerprint_with(root, config_path, &[], &lake_outputs)?;
+            let final_hash =
+                agents::fingerprint_with(root, config_path, &[], lake_outputs.as_ref())?;
             require_snapshot(&before, &snapshot)?;
-            stamp.persist(root, config_path, &lake_outputs, &final_hash)?;
+            stamp.persist(root, config_path, lake_outputs.as_ref(), &final_hash)?;
         }
         Ok(())
     })
 }
 
-/// The directories Lake writes build outputs to when the package `buildDir` is not under
-/// `formal/.lake`, which the fingerprint already skips: `<buildDir>/<dir>` for `leanLibDir`,
-/// `nativeLibDir`, `binDir` and `irDir`, as Lake 4 resolves them. Outputs change during every
-/// build, so the snapshots and the stamp leave out the Lake artifacts in them. Any other file,
-/// in those directories or elsewhere under `buildDir`, stays an input. An output directory that holds Lake sources is an error, because leaving it out would
-/// hide an edit to those sources.
-fn lake_output_dirs(formal_dir: &Path, lakefile: &toml::Table) -> Result<Vec<PathBuf>, String> {
+/// What Lake writes when the package `buildDir` is not under `formal/.lake`, which the
+/// fingerprint already skips. Lake 4 resolves `leanLibDir`, `nativeLibDir`, `binDir` and `irDir`
+/// inside `buildDir`, and rewrites the files it accounts for there on every build, so the
+/// snapshots and the stamp leave those files out. Every other file stays an input. An output
+/// directory that holds Lake sources is an error, because leaving it out would hide an edit to
+/// those sources.
+fn lake_outputs(root: &Path, lakefile: &toml::Table) -> Result<Option<LakeOutputs>, String> {
+    let formal_dir = root.join("formal");
     let package = toml::Value::Table(lakefile.clone());
     let raw = config_text(&package, "buildDir", ".lake/build", "the package")?;
-    let mut build = formal_dir.to_path_buf();
+    let mut build = formal_dir.clone();
     push_relative(&mut build, &raw, "the package `buildDir`")?;
     if build.starts_with(formal_dir.join(".lake")) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let mut outputs = Vec::new();
-    for (key, default) in [
-        ("leanLibDir", "lib/lean"),
-        ("nativeLibDir", "lib"),
-        ("binDir", "bin"),
-        ("irDir", "ir"),
-    ] {
+    let output_dir = |key: &str, default: &str| {
         let mut dir = build.clone();
         push_relative(
             &mut dir,
             &config_text(&package, key, default, "the package")?,
             &format!("the package `{key}`"),
         )?;
-        if !outputs.contains(&dir) {
-            outputs.push(dir);
-        }
-    }
-    let mut base = formal_dir.to_path_buf();
+        Ok::<_, String>(dir)
+    };
+    let lean_lib_dir = output_dir("leanLibDir", "lib/lean")?;
+    let native_lib_dir = output_dir("nativeLibDir", "lib")?;
+    let bin_dir = output_dir("binDir", "bin")?;
+    let ir_dir = output_dir("irDir", "ir")?;
+    let mut base = formal_dir.clone();
     push_relative(
         &mut base,
         &config_text(&package, "srcDir", ".", "the package")?,
         "the package",
     )?;
-    let mut sources = vec![formal_dir.to_path_buf(), base.clone()];
+    let mut source_roots = vec![base.clone()];
     for kind in ["lean_lib", "lean_exe"] {
-        for target in lakefile
-            .get(kind)
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for target in lake_targets(lakefile, kind) {
             let mut dir = base.clone();
             push_relative(
                 &mut dir,
                 &config_text(target, "srcDir", ".", "a Lake target")?,
                 "a Lake target",
             )?;
-            sources.push(dir);
+            if !source_roots.contains(&dir) {
+                source_roots.push(dir);
+            }
         }
     }
+    let outputs = [&lean_lib_dir, &native_lib_dir, &bin_dir, &ir_dir];
     let holds_sources = outputs.iter().any(|output| {
-        sources.iter().any(|dir| dir.starts_with(output))
+        std::iter::once(&formal_dir)
+            .chain(&source_roots)
+            .any(|dir| dir.starts_with(output))
             || files_under(output).is_some_and(|files| {
                 files
                     .iter()
@@ -1584,7 +1583,191 @@ fn lake_output_dirs(formal_dir: &Path, lakefile: &toml::Table) -> Result<Vec<Pat
             "the package buildDir `{raw}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
         ));
     }
-    Ok(outputs)
+    let mut files = lake_executables(lakefile, &bin_dir)?;
+    files.extend(lake_native_libraries(
+        lakefile,
+        &native_lib_dir,
+        &lean_lib_dir,
+        &source_roots,
+    )?);
+    let relative = |path: PathBuf| {
+        path.strip_prefix(root)
+            .map(Path::to_path_buf)
+            .map_err(|_| format!("the Lake output {} is outside the project", path.display()))
+    };
+    Ok(Some(LakeOutputs {
+        lean_lib_dir: relative(lean_lib_dir)?,
+        ir_dir: relative(ir_dir)?,
+        source_roots: source_roots
+            .into_iter()
+            .map(relative)
+            .collect::<Result<_, _>>()?,
+        files: files.into_iter().map(relative).collect::<Result<_, _>>()?,
+    }))
+}
+
+fn lake_targets<'a>(
+    lakefile: &'a toml::Table,
+    kind: &str,
+) -> impl Iterator<Item = &'a toml::Value> {
+    lakefile
+        .get(kind)
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// Every declared executable in `bin_dir`. `lake build` in verify builds all of them, not only
+/// the oracle, so each one is a build output.
+fn lake_executables(lakefile: &toml::Table, bin_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for exe in lake_targets(lakefile, "lean_exe") {
+        let raw = config_text(exe, "name", "", "a Lake executable")?;
+        let default = lake_name(&raw).map_or_else(|| raw.clone(), |parts| parts.join("-"));
+        let mut path = bin_dir.to_path_buf();
+        push_relative(
+            &mut path,
+            &config_text(exe, "exeName", &default, "a Lake executable")?,
+            "a Lake executable `exeName`",
+        )?;
+        let mut path = path.into_os_string();
+        path.push(env::consts::EXE_SUFFIX);
+        files.push(PathBuf::from(path));
+    }
+    Ok(files)
+}
+
+/// The static and shared library of each declared library in `native_lib_dir`, and with
+/// `precompileModules` the shared library of each module in `lean_lib_dir`, named the way
+/// `Lake/Config/LeanLib.lean` and `Module.lean` name them. A package name Lake cannot parse
+/// accounts for none, so those files stay inputs.
+fn lake_native_libraries(
+    lakefile: &toml::Table,
+    native_lib_dir: &Path,
+    lean_lib_dir: &Path,
+    source_roots: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let package = toml::Value::Table(lakefile.clone());
+    let raw_package = config_text(&package, "name", "", "the package")?;
+    let Some(package_id) = lake_name(&raw_package).map(|parts| parts.join(".")) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{}_", mangle_text(&package_id));
+    let shared = env::consts::DLL_EXTENSION;
+    let lib_prefixes: &[&str] = if cfg!(windows) {
+        &["", "lib"]
+    } else {
+        &["lib"]
+    };
+    let mut files = Vec::new();
+    let mut precompiled = package.get("precompileModules") == Some(&toml::Value::Boolean(true));
+    for lib in lake_targets(lakefile, "lean_lib") {
+        precompiled |= lib.get("precompileModules") == Some(&toml::Value::Boolean(true));
+        let raw = config_text(lib, "name", "", "a Lake library")?;
+        let configured = config_text(lib, "libName", "", "a Lake library")?;
+        let name = if configured.is_empty() {
+            let Some(parts) = lake_name(&raw) else {
+                continue;
+            };
+            mangle_name(&parts, &prefix)
+        } else {
+            configured
+        };
+        for lib_prefix in lib_prefixes {
+            for file in [
+                format!("{lib_prefix}{name}.a"),
+                format!("{lib_prefix}{name}.a.export"),
+                format!("{lib_prefix}{name}.{shared}"),
+            ] {
+                let mut path = native_lib_dir.to_path_buf();
+                push_relative(&mut path, &file, "a Lake library `libName`")?;
+                files.push(path);
+            }
+        }
+    }
+    if precompiled {
+        for root in source_roots {
+            for source in files_under(root).unwrap_or_default() {
+                let Ok(relative) = source.strip_prefix(root) else {
+                    continue;
+                };
+                let module = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>();
+                let Some(mut module) = module.filter(|parts| !parts.contains(&".lake")) else {
+                    continue;
+                };
+                let Some(stem) = module.pop().and_then(|file| file.strip_suffix(".lean")) else {
+                    continue;
+                };
+                let parts = module
+                    .into_iter()
+                    .chain([stem])
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                files.push(lean_lib_dir.join(format!("{}.{shared}", mangle_name(&parts, &prefix))));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// `String.Internal.mangle` in Lean 4 `Lean/Compiler/NameMangling.lean`.
+fn mangle_text(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut mangled = String::new();
+    for ch in text.chars() {
+        let code = u32::from(ch);
+        if ch.is_ascii_alphanumeric() {
+            mangled.push(ch);
+        } else if ch == '_' {
+            mangled.push_str("__");
+        } else if code < 0x100 {
+            let _ = write!(mangled, "_x{code:02x}");
+        } else if code < 0x1_0000 {
+            let _ = write!(mangled, "_u{code:04x}");
+        } else {
+            let _ = write!(mangled, "_U{code:08x}");
+        }
+    }
+    mangled
+}
+
+/// `checkDisambiguation` in `NameMangling.lean`: whether a mangled component could be read as
+/// the escape that ends the component before it.
+fn mangled_needs_disambiguation(mangled: &str) -> bool {
+    let rest = mangled.trim_start_matches('_').as_bytes();
+    let hex = |digits: usize| {
+        rest.len() > digits
+            && rest[1..=digits]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    };
+    match rest.first() {
+        None => true,
+        Some(b'x') => hex(2),
+        Some(b'u') => hex(4),
+        Some(b'U') => hex(8),
+        Some(byte) => byte.is_ascii_digit(),
+    }
+}
+
+/// `Name.mangle` in `NameMangling.lean` for a name of string components.
+fn mangle_name(parts: &[String], prefix: &str) -> String {
+    let mut mangled = prefix.to_owned();
+    for (index, part) in parts.iter().enumerate() {
+        let text = mangle_text(part);
+        let ambiguous = mangled_needs_disambiguation(&text);
+        match index.checked_sub(1).map(|previous| &parts[previous]) {
+            None if ambiguous => mangled.push_str("00"),
+            None => {}
+            Some(previous) if ambiguous || previous.ends_with('_') => mangled.push_str("_00"),
+            Some(_) => mangled.push('_'),
+        }
+        mangled.push_str(&text);
+    }
+    mangled
 }
 
 /// Every file under `dir`, without following symlinks. `None` when `dir` does not exist.
@@ -1624,7 +1807,7 @@ fn snapshot_excluding_lake_outputs(
     root: &Path,
     config_path: Option<&Path>,
     outputs: &[PathBuf],
-    lake_outputs: &[PathBuf],
+    lake_outputs: Option<&LakeOutputs>,
 ) -> Result<String, String> {
     agents::fingerprint_with(root, config_path, outputs, lake_outputs)
 }
@@ -5784,41 +5967,106 @@ def main : IO Unit := do
     }
 
     #[test]
-    fn only_lake_outputs_under_a_custom_build_dir_are_left_out_of_the_input_snapshot() {
+    fn lake_outputs_follow_the_package_layout() {
         let project = tempfile::tempdir().expect("build dir project");
-        let formal = project.path().join("formal");
-        write(&formal.join("Main.lean"), "");
-        write(&formal.join("out/lib/lean/Main.olean"), "built");
-        write(&formal.join("out/cases.json"), "[1]");
+        let root = project.path();
+        let formal = root.join("formal");
         let lakefile = lake_table(
-            "name = \"f\"\nbuildDir = \"out\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
+            "name = \"f\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n[[lean_exe]]\nname = \"«+Worker»\"\nroot = \"Main\"\n",
         );
-        let outputs = lake_output_dirs(&formal, &lakefile).expect("output directories");
+        let outputs = lake_outputs(root, &lakefile)
+            .expect("output directories")
+            .expect("a custom buildDir");
+        let exe =
+            |name: &str| PathBuf::from(format!("formal/out/bin/{name}{}", env::consts::EXE_SUFFIX));
+        let shared = env::consts::DLL_EXTENSION;
+        let mut files = vec![exe("bluffproof-oracle"), exe("+Worker")];
+        let prefixes: &[&str] = if cfg!(windows) {
+            &["", "lib"]
+        } else {
+            &["lib"]
+        };
+        for prefix in prefixes {
+            for name in [
+                format!("{prefix}f_Specs.a"),
+                format!("{prefix}f_Specs.a.export"),
+                format!("{prefix}f_Specs.{shared}"),
+            ] {
+                files.push(PathBuf::from("formal/out/lib").join(name));
+            }
+        }
         assert_eq!(
             outputs,
-            ["out/lib/lean", "out/lib", "out/bin", "out/ir"].map(|dir| formal.join(dir))
+            LakeOutputs {
+                lean_lib_dir: PathBuf::from("formal/out/lib/lean"),
+                ir_dir: PathBuf::from("formal/out/ir"),
+                source_roots: vec![PathBuf::from("formal")],
+                files,
+            }
         );
         for default in [
             "name = \"f\"\n",
             "name = \"f\"\nbuildDir = \".lake/build\"\n",
         ] {
-            assert_eq!(
-                lake_output_dirs(&formal, &lake_table(default)),
-                Ok(Vec::new())
-            );
+            assert_eq!(lake_outputs(root, &lake_table(default)), Ok(None));
         }
+        write(&formal.join("src/models/Specs/Alpha.lean"), "");
+        let relocated = lake_outputs(
+            root,
+            &lake_table(
+                "name = \"f\"\nbuildDir = \"out\"\nbinDir = \"exe\"\nirDir = \"c\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Specs\"\nsrcDir = \"models\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\nexeName = \"./oracle\"\n",
+            ),
+        )
+        .expect("relocated outputs")
+        .expect("a custom buildDir");
+        let precompiled = lake_outputs(
+            root,
+            &lake_table(
+                "name = \"f\"\nbuildDir = \"out\"\nirDir = \"c\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Specs\"\nsrcDir = \"models\"\nprecompileModules = true\n",
+            ),
+        )
+        .expect("precompiled outputs")
+        .expect("a custom buildDir");
+        assert_eq!(relocated.ir_dir, PathBuf::from("formal/out/c"));
         assert_eq!(
-            lake_output_dirs(
-                &formal,
-                &lake_table("name = \"f\"\nbuildDir = \"out\"\nbinDir = \"exe\"\nirDir = \"c\"\n")
-            )
-            .expect("relocated outputs"),
-            ["out/lib/lean", "out/lib", "out/exe", "out/c"].map(|dir| formal.join(dir))
+            relocated.source_roots,
+            [
+                PathBuf::from("formal/src"),
+                PathBuf::from("formal/src/models")
+            ]
         );
+        let renamed = PathBuf::from(format!("formal/out/exe/oracle{}", env::consts::EXE_SUFFIX));
+        assert!(relocated.files.contains(&renamed), "{:?}", relocated.files);
+        let module_library = PathBuf::from(format!("formal/out/lib/lean/f_Specs_Alpha.{shared}"));
+        assert!(
+            precompiled.files.contains(&module_library),
+            "{:?}",
+            precompiled.files
+        );
+        let shared_module = PathBuf::from(format!("formal/out/lib/lean/f_Specs_Alpha.{shared}"));
+        assert!(
+            !relocated.files.contains(&shared_module),
+            "{:?}",
+            relocated.files
+        );
+    }
 
-        let snapshot = || {
-            snapshot_excluding_lake_outputs(project.path(), None, &[], &outputs).expect("snapshot")
-        };
+    #[test]
+    fn a_custom_build_dir_snapshot_leaves_out_only_what_lake_accounts_for() {
+        let project = tempfile::tempdir().expect("build dir project");
+        let root = project.path();
+        let formal = root.join("formal");
+        write(&formal.join("Main.lean"), "");
+        write(&formal.join("out/lib/lean/Main.olean"), "built");
+        write(&formal.join("out/cases.json"), "[1]");
+        let lakefile = lake_table(
+            "name = \"f\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
+        );
+        let outputs = lake_outputs(root, &lakefile)
+            .expect("output directories")
+            .expect("a custom buildDir");
+        let snapshot =
+            || snapshot_excluding_lake_outputs(root, None, &[], Some(&outputs)).expect("snapshot");
         write(&formal.join("out/lib/cases.json"), "[1]");
         let before = snapshot();
         write(
@@ -5828,36 +6076,61 @@ def main : IO Unit := do
         write(&formal.join("out/ir/Main.c"), "code");
         write(&formal.join("out/ir/Main.c.o.export.trace"), "{}");
         write(&formal.join("out/lib/lean/Main.olean"), "rebuilt");
+        write(&formal.join("out/lib/libf_Specs.a"), "archive");
         assert_eq!(snapshot(), before);
         write(&formal.join("out/cases.json"), "[2]");
         assert_ne!(snapshot(), before, "a data file under buildDir is an input");
-        let before = snapshot();
-        write(&formal.join("out/lib/cases.json"), "[2]");
-        assert_ne!(
-            snapshot(),
-            before,
-            "a data file inside a Lake output directory is an input"
-        );
+        for data in [
+            "out/lib/cases.json",
+            "out/lib/cases.olean",
+            "out/lib/lean/Cases.olean",
+            "out/lib/lean/cases.json.trace",
+            "out/bin/table",
+        ] {
+            write(&formal.join(data), "\u{7f}ELF [1]");
+            let before = snapshot();
+            write(&formal.join(data), "\u{7f}ELF [2]");
+            assert_ne!(snapshot(), before, "{data} is an input");
+        }
 
         for layout in ["buildDir = \".\"", "srcDir = \"out\"\nbuildDir = \"out\""] {
             let table = lake_table(&format!("name = \"f\"\n{layout}\n"));
-            assert!(lake_output_dirs(&formal, &table).is_ok(), "{layout}");
+            assert!(lake_outputs(root, &table).is_ok(), "{layout}");
         }
         for overlapping in [
             "srcDir = \"out/bin\"\nbuildDir = \"out\"",
             "buildDir = \"src\"\nsrcDir = \"src/lib\"",
             "buildDir = \"out\"\nbinDir = \".\"\nsrcDir = \"out/src\"",
         ] {
-            let err = lake_output_dirs(
-                &formal,
-                &lake_table(&format!("name = \"f\"\n{overlapping}\n")),
-            )
-            .expect_err("output directory holding sources");
+            let err = lake_outputs(root, &lake_table(&format!("name = \"f\"\n{overlapping}\n")))
+                .expect_err("output directory holding sources");
             assert!(err.contains("buildDir"), "{overlapping}: {err}");
         }
         write(&formal.join("out/ir/Stray.lean"), "");
-        let err = lake_output_dirs(&formal, &lakefile).expect_err("Lean source in an output");
+        let err = lake_outputs(root, &lakefile).expect_err("Lean source in an output");
         assert!(err.contains("holds Lake sources"), "{err}");
+    }
+
+    #[test]
+    fn lake_library_names_are_mangled_like_lean() {
+        // Expected values from `mkModuleInitializationStem` in Lean v4.36.0.
+        let name = |parts: &[&str]| {
+            mangle_name(
+                &parts
+                    .iter()
+                    .map(|part| (*part).to_owned())
+                    .collect::<Vec<_>>(),
+                "formal_",
+            )
+        };
+        assert_eq!(name(&["Specs", "Alpha"]), "formal_Specs_Alpha");
+        assert_eq!(name(&["Oracle.Main"]), "formal_Oracle_x2eMain");
+        assert_eq!(name(&["my_lib"]), "formal_my__lib");
+        assert_eq!(name(&["A", "1b"]), "formal_A_001b");
+        assert_eq!(name(&["a_", "b"]), "formal_a___00b");
+        assert_eq!(name(&["x", "_x41"]), "formal_x_00__x41");
+        assert_eq!(name(&["λ"]), "formal_00_u03bb");
+        assert_eq!(mangle_text("my-pkg"), "my_x2dpkg");
     }
 
     #[test]

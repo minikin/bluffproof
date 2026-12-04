@@ -549,6 +549,12 @@ produced it is proven to evaluate that spec. The reasons are:
   ``no declaration reachable from `main` replies with the result of processPayload`` and
   ``no declaration reachable from `main` prints the result of processLine`` mean that part
   is missing.
+- ``loop does not print the result of processLine for every request line, so parity cannot prove that each reply is the evaluator's result unchanged``
+  or ``main does not hand every request line to loop, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  the read loop and `main` must match the generated `Main.lean` statement for statement. A
+  print behind `if`, `when`, `unless` or a `match`, an early `return` or `continue`, an extra
+  branch, or a `main` that does anything besides running the loop is rejected. Names and
+  indentation may differ.
 - ``dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator in formal/Main.lean``:
   every branch of the route `match` must be a generated arm,
   `"slug" => Specs.<Module>.evalWireJson inputJson`, or the generated fallback that returns
@@ -602,10 +608,10 @@ another directory. Remove the `srcDir` settings, or keep that layout for hand-wr
 only.
 
 **``the package buildDir `<dir>` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources.``**
-`verify` leaves the Lake artifacts in a custom `buildDir`'s output directories out of its
-before and after snapshots, so it refuses a `buildDir` that holds `.lean` files or a source
-directory. Move `buildDir` to its own directory. Other files under `buildDir`, such as a data
-file a suite reads, are still checked.
+`verify` leaves the files Lake writes in a custom `buildDir` out of its before and after
+snapshots, so it refuses a `buildDir` that holds `.lean` files or a source directory. Move
+`buildDir` to its own directory. A file Lake does not account for, such as a data file a suite
+reads, is still checked, even when it is named like a Lake output.
 
 **Missing JavaScript or Python test runner.** When `vitest` or `pytest` is missing,
 `verify` exits with one of these messages.
@@ -728,6 +734,6 @@ Each item below is a known gap that this release does not fix.
 
 ### Compile transactions
 
-- On Windows, the staged replacement is filled by a copy that opens the staging path again,
-  so a link placed there in between is followed.
+- On Windows, a regenerated file loses its alternate data streams, and the Windows build is
+  compile-checked but not tested, since no release targets Windows.
 

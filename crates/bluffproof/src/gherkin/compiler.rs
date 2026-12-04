@@ -853,13 +853,19 @@ fn create_staged_file(
     target: &Path,
     counter: &mut usize,
 ) -> Result<(PathBuf, fs::File), std::io::Error> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Without FILE_SHARE_DELETE nobody can rename or delete the staged name while this
+        // handle is open, so it cannot be swapped for a link or junction during the fill.
+        const FILE_SHARE_READ: u32 = 0x1;
+        options.share_mode(FILE_SHARE_READ);
+    }
     loop {
         let candidate = staged_name(target, counter);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
@@ -919,6 +925,8 @@ fn stage_new(target: &Path, counter: &mut usize, source: &str) -> Result<PathBuf
         .write_all(source.as_bytes())
         .and_then(|()| file.flush())
     {
+        // Windows refuses to delete a name while a handle without FILE_SHARE_DELETE is open.
+        drop(file);
         let _ = fs::remove_file(&staged);
         return Err(err);
     }
@@ -985,36 +993,72 @@ fn ensure_staged_identity(staged: &Path, file: &fs::File) -> Result<(), std::io:
     }) {
         return Ok(());
     }
-    Err(std::io::Error::other(format!(
+    Err(staged_replaced(staged))
+}
+
+fn staged_replaced(staged: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
         "staged file {} was replaced while it was being written, so the write stops. Check for another process writing in {}, then run the command again.",
         staged.display(),
         staged.parent().unwrap_or_else(|| Path::new(".")).display()
-    )))
+    ))
 }
 
+/// Fills the staged file only through `file`, the handle `create_new` returned, and carries the
+/// file attributes of `original` (read-only included) through that handle. Nothing reopens the
+/// staged path for writing, so a link or junction placed there is never followed. Alternate data
+/// streams of `original` are not carried: std cannot list them.
 #[cfg(not(unix))]
 fn fill_replacement(
-    original: &Path,
+    _original: &Path,
     staged: &Path,
-    file: fs::File,
+    mut file: fs::File,
     source: &str,
     meta: &fs::Metadata,
     created: impl FnOnce(),
 ) -> Result<(), std::io::Error> {
-    drop(file);
     created();
-    fs::copy(original, staged)?;
-    let mut writable = meta.permissions();
-    writable.set_readonly(false);
-    fs::set_permissions(staged, writable)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(staged)?;
     file.write_all(source.as_bytes())?;
     file.flush()?;
-    drop(file);
-    fs::set_permissions(staged, meta.permissions())
+    ensure_staged_identity(staged, &file)?;
+    file.set_permissions(meta.permissions())
+}
+
+/// Fails with `ErrorKind::Other`, never `PermissionDenied`, so a swapped staged path stops the
+/// transaction instead of falling back to an in-place write. On Windows the swap itself is
+/// prevented by the share mode `create_staged_file` opens with. `MetadataExt::file_index` is
+/// still unstable, so this check compares only creation time and size, as a second line.
+#[cfg(not(unix))]
+fn ensure_staged_identity(staged: &Path, file: &fs::File) -> Result<(), std::io::Error> {
+    let held = file.metadata()?;
+    // On Windows `symlink_metadata` opens with FILE_FLAG_OPEN_REPARSE_POINT, so a link or
+    // junction at the staged name is reported as itself, not followed.
+    let on_disk = match fs::symlink_metadata(staged) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if on_disk.is_some_and(|meta| same_staged_file(&meta, &held)) {
+        return Ok(());
+    }
+    Err(staged_replaced(staged))
+}
+
+#[cfg(windows)]
+fn same_staged_file(on_disk: &fs::Metadata, held: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    on_disk.file_type().is_file()
+        && on_disk.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        && on_disk.file_size() == held.file_size()
+        && on_disk.creation_time() == held.creation_time()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_staged_file(on_disk: &fs::Metadata, held: &fs::Metadata) -> bool {
+    on_disk.file_type().is_file()
+        && on_disk.len() == held.len()
+        && matches!((on_disk.created(), held.created()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Copies every extended attribute of `original` to `staged`. An attribute that cannot be set is
@@ -4232,6 +4276,8 @@ fn reply_path(
         .map(|reference| reference.decl)
         .filter(|decl| decl.qualified != dispatcher.qualified)
         .collect();
+    // Reported only after every other reply-path check, which names a more specific cause.
+    let mut unreached = None;
     for payload in payloads {
         let name = &payload.qualified;
         let callers = references(entry, reachable, names, name);
@@ -4277,10 +4323,21 @@ fn reply_path(
                         printer.decl.qualified, line.qualified
                     ));
                 }
+                if !is_generated_loop(entry, &printer) {
+                    unreached.get_or_insert(format!(
+                        "{} does not print the result of {} for every request line, so parity cannot prove that each reply is the evaluator's result unchanged",
+                        printer.decl.qualified, line.qualified
+                    ));
+                } else if !main_runs_only(entry, reachable, names, printer.decl) {
+                    unreached.get_or_insert(format!(
+                        "main does not hand every request line to {}, so parity cannot prove that each reply is the evaluator's result unchanged",
+                        printer.decl.qualified
+                    ));
+                }
             }
         }
     }
-    Ok(())
+    unreached.map_or(Ok(()), Err)
 }
 
 fn no_compressed_reply(caller: &str, payload: &str) -> String {
@@ -4452,6 +4509,221 @@ fn printed_stream(tokens: &[CodeTok<'_>], at: usize) -> Option<String> {
         && simple_ident(tokens.get(at + 1)).is_some()
         && tokens[at + 1].line == tokens[put].line;
     whole.then(|| stream.to_owned())
+}
+
+/// The read loop of the generated oracle, in upper case where a name may differ. `REPLY` is the
+/// reply function, such as `processLine`. Any other path through a loop, a dead branch, an early
+/// exit or a print after the recursive call, could answer a request line without the reply.
+const GENERATED_LOOP: &str = "\
+def LOOP (STDIN STDOUT : IO.FS.Stream) : IO Unit := do
+  let LINE ← STDIN.getLine
+  if LINE.isEmpty then
+    pure ()
+  else
+    let TRIMMED := LINE.trimAscii.toString
+    if TRIMMED.isEmpty then
+      STDOUT.putStrLn (Json.mkObj [(\"error\", toJson \"empty request line\")]).compress
+      STDOUT.flush
+    else
+      STDOUT.putStrLn (REPLY TRIMMED)
+      STDOUT.flush
+    LOOP STDIN STDOUT
+";
+
+/// The generated loop without the empty-line reply, the shape hand-written oracles and test
+/// fixtures use.
+const UNGUARDED_LOOP: &str = "\
+def LOOP (STDIN STDOUT : IO.FS.Stream) : IO Unit := do
+  let LINE ← STDIN.getLine
+  if LINE.isEmpty then
+    pure ()
+  else
+    let TRIMMED := LINE.trimAscii.toString
+    STDOUT.putStrLn (REPLY TRIMMED)
+    STDOUT.flush
+    LOOP STDIN STDOUT
+";
+
+const GENERATED_MAIN: &str = "\
+def main : IO Unit := do
+  let STDIN ← IO.getStdin
+  let STDOUT ← IO.getStdout
+  LOOP STDIN STDOUT
+";
+
+const LAYOUT_NAMES: [&str; 6] = ["LOOP", "STDIN", "STDOUT", "LINE", "TRIMMED", "REPLY"];
+
+/// Modifiers of the next declaration, which the region of a declaration ends with.
+const DECL_MODIFIERS: [&str; 5] = ["private", "protected", "partial", "noncomputable", "unsafe"];
+
+/// Whether `printer`, which prints the reply function it names, is the generated read loop.
+fn is_generated_loop(entry: &EntryCode<'_>, printer: &Reference<'_>) -> bool {
+    let [at] = printer.found[..] else {
+        return false;
+    };
+    let CodeTokKind::Word(reply) = printer.tokens[at].kind else {
+        return false;
+    };
+    let code = &entry.with_literals[printer.decl.region.clone()];
+    [GENERATED_LOOP, UNGUARDED_LOOP].into_iter().any(|layout| {
+        match_layout(code, layout, BTreeMap::from([("REPLY", reply)]))
+            .is_some_and(|names| names.get("LOOP").is_some_and(|name| *name != reply))
+    })
+}
+
+/// Whether `main` is the generated entry point and the only declaration besides `loop` itself
+/// that names `loop`.
+fn main_runs_only(
+    entry: &EntryCode<'_>,
+    reachable: &[&TopDecl],
+    names: &BTreeSet<String>,
+    loop_decl: &TopDecl,
+) -> bool {
+    let callers = references(entry, reachable, names, &loop_decl.qualified);
+    let mut mains = 0;
+    for caller in &callers {
+        if caller.decl.qualified == loop_decl.qualified {
+            continue;
+        }
+        if caller.decl.qualified != "main" || !caller.unique {
+            return false;
+        }
+        let [at] = caller.found[..] else {
+            return false;
+        };
+        let CodeTokKind::Word(name) = caller.tokens[at].kind else {
+            return false;
+        };
+        let code = &entry.with_literals[caller.decl.region.clone()];
+        // The call is the first of the last three tokens, `LOOP STDIN STDOUT`.
+        let call = code_subtokens(GENERATED_MAIN, 0).len() - 3;
+        if at != call
+            || match_layout(code, GENERATED_MAIN, BTreeMap::from([("LOOP", name)])).is_none()
+        {
+            return false;
+        }
+        mains += 1;
+    }
+    mains == 1
+}
+
+/// The names `code` gives the upper-case names of `layout` when it is `layout` token for token:
+/// the same words, symbols and literals, the same line breaks, the same spacing within a line
+/// and the same order of line indents, so that Lean reads the same blocks. Distinct names stay
+/// distinct. Only the modifiers of the next declaration may follow.
+fn match_layout<'a>(
+    code: &'a str,
+    layout: &str,
+    mut bound: BTreeMap<&'static str, &'a str>,
+) -> Option<BTreeMap<&'static str, &'a str>> {
+    let want = code_subtokens(layout, 0);
+    let got = code_subtokens(code, 0);
+    if got.len() < want.len() {
+        return None;
+    }
+    let (got, rest) = got.split_at(want.len());
+    let tail_ok = rest
+        .first()
+        .is_none_or(|first| first.col == 0 && line_first_after(got, first))
+        && rest
+            .iter()
+            .all(|tok| matches!(tok.kind, CodeTokKind::Word(w) if DECL_MODIFIERS.contains(&w)));
+    if !tail_ok {
+        return None;
+    }
+    for (i, (w, g)) in want.iter().zip(got).enumerate() {
+        let same = match (w.kind, g.kind) {
+            (CodeTokKind::Word(pattern), CodeTokKind::Word(word)) => {
+                bind_layout_word(pattern, word, &mut bound)
+            }
+            (CodeTokKind::Op(a), CodeTokKind::Op(b)) => a == b,
+            (a, b) => {
+                std::mem::discriminant(&a) == std::mem::discriminant(&b)
+                    && layout[w.byte_offset..].chars().next()
+                        == code[g.byte_offset..].chars().next()
+            }
+        };
+        if !same {
+            return None;
+        }
+        if i > 0 {
+            let same_line = |toks: &[CodeTok<'_>]| toks[i].line == toks[i - 1].line;
+            if same_line(&want) != same_line(got) {
+                return None;
+            }
+            if same_line(got)
+                && layout[token_end(layout, &want[i - 1])..w.byte_offset]
+                    != code[token_end(code, &got[i - 1])..g.byte_offset]
+            {
+                return None;
+            }
+        }
+    }
+    let starts: Vec<usize> = (0..want.len())
+        .filter(|&i| i == 0 || want[i].line != want[i - 1].line)
+        .collect();
+    let indents_agree = starts.iter().all(|&a| {
+        starts
+            .iter()
+            .all(|&b| want[a].col.cmp(&want[b].col) == got[a].col.cmp(&got[b].col))
+    });
+    indents_agree.then_some(bound)
+}
+
+fn line_first_after(matched: &[CodeTok<'_>], next: &CodeTok<'_>) -> bool {
+    matched.last().is_none_or(|last| last.line < next.line)
+}
+
+/// The byte just past the token `tok` of `src`.
+fn token_end(src: &str, tok: &CodeTok<'_>) -> usize {
+    let len = match tok.kind {
+        CodeTokKind::Word(text) | CodeTokKind::Op(text) => text.len(),
+        _ if src[tok.byte_offset..].starts_with(":=")
+            || src[tok.byte_offset..].starts_with("=>") =>
+        {
+            2
+        }
+        _ => src[tok.byte_offset..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8),
+    };
+    tok.byte_offset + len
+}
+
+/// Whether `word` matches the layout word `pattern`. An upper-case name in the first segment of
+/// `pattern` matches a plain identifier, the same one at every use and a different one from
+/// every other name.
+fn bind_layout_word<'a>(
+    pattern: &str,
+    word: &'a str,
+    bound: &mut BTreeMap<&'static str, &'a str>,
+) -> bool {
+    let (head, rest) = pattern
+        .split_once('.')
+        .map_or((pattern, None), |(head, rest)| (head, Some(rest)));
+    let Some(&slot) = LAYOUT_NAMES.iter().find(|name| **name == head) else {
+        return pattern == word;
+    };
+    let (name, word_rest) = match rest {
+        None => (word, None),
+        Some(_) => match word.split_once('.') {
+            Some((name, word_rest)) => (name, Some(word_rest)),
+            None => return false,
+        },
+    };
+    let plain = matches!(lean_name_parts(name).as_slice(), [only] if only == name && !is_lean_keyword(name));
+    if rest != word_rest || !plain {
+        return false;
+    }
+    match bound.get(slot) {
+        Some(known) => *known == name,
+        None if bound.values().any(|known| *known == name) => false,
+        None => {
+            bound.insert(slot, name);
+            true
+        }
+    }
 }
 
 /// Whether `stream` in `decl` is the process's standard output: bound once by
@@ -7206,6 +7478,61 @@ mod tests {
         assert!(err.to_string().contains("was replaced"), "{err}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_staged_name_cannot_be_moved_or_removed_while_it_is_filled() {
+        let dir = tempfile::tempdir().expect("swap dir");
+        let original = dir.path().join("harness");
+        fs::write(&original, "old").expect("harness");
+        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
+        let meta = fs::metadata(&original).expect("meta");
+        let mut swapped = Vec::new();
+        fill_replacement(&original, &staged, file, "new", &meta, || {
+            swapped.push(fs::rename(&staged, dir.path().join("moved")).is_ok());
+            swapped.push(fs::remove_file(&staged).is_ok());
+        })
+        .expect("filled");
+        assert_eq!(swapped, [false, false]);
+        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows only, clears the attribute so the temp dir can be removed"
+    )]
+    fn filling_a_replacement_carries_the_read_only_attribute_through_the_handle() {
+        let dir = tempfile::tempdir().expect("readonly dir");
+        let original = dir.path().join("harness");
+        fs::write(&original, "old").expect("harness");
+        let mut readonly = fs::metadata(&original).expect("meta").permissions();
+        readonly.set_readonly(true);
+        fs::set_permissions(&original, readonly).expect("set read-only");
+        let meta = fs::metadata(&original).expect("meta");
+        let staged = stage_replacement(&original, &original, &mut 0, "new", &meta).expect("staged");
+        let staged_perms = fs::metadata(&staged).expect("staged meta").permissions();
+        assert!(staged_perms.readonly());
+        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
+        for path in [&original, &staged] {
+            let mut writable = fs::metadata(path).expect("meta").permissions();
+            writable.set_readonly(false);
+            fs::set_permissions(path, writable).expect("clear read-only");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filling_a_replacement_refuses_a_staged_name_that_is_no_longer_a_file() {
+        let dir = tempfile::tempdir().expect("swap dir");
+        let staged = dir.path().join("staged");
+        fs::create_dir(&staged).expect("directory at the staged name");
+        let other = fs::File::create(dir.path().join("other")).expect("other");
+        let err = ensure_staged_identity(&staged, &other).expect_err("a directory is refused");
+        assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+        assert!(err.to_string().contains("was replaced"), "{err}");
+    }
+
     fn no_hard_links(_: &Path, _: &Path) -> std::io::Result<()> {
         Err(std::io::Error::new(ErrorKind::Unsupported, "no hard links"))
     }
@@ -7879,6 +8206,257 @@ def main : IO Unit := do
             assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
             let reason = map.unproven.unwrap_or_default();
             assert!(reason.contains(why), "{to}: {reason}");
+        }
+    }
+
+    const PLAIN_PRINT: &str = "    let trimmed := line.trimAscii.toString\n    stdout.putStrLn (processLine trimmed)\n    stdout.flush\n";
+    const GUARDED_PRINT: &str = "    let trimmed := line.trimAscii.toString\n    if trimmed.isEmpty then\n      stdout.putStrLn (Json.mkObj [(\"error\", toJson \"empty request line\")]).compress\n      stdout.flush\n    else\n      stdout.putStrLn (processLine trimmed)\n      stdout.flush\n";
+
+    fn alpha_entry(main: &str) -> String {
+        format!(
+            "{HEADER}{}{main}",
+            dispatcher(
+                "dispatchSpec",
+                "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n"
+            )
+        )
+    }
+
+    fn alpha_routes(dir: &tempfile::TempDir, main: &str) -> MainRouteMap {
+        fs::write(dir.path().join("formal/Main.lean"), alpha_entry(main)).expect("write Main");
+        main_route_stems(dir.path(), Path::new("formal/Main.lean"))
+    }
+
+    #[test]
+    fn routes_stay_credited_for_the_generated_read_loop() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        assert!(MAIN.contains(PLAIN_PRINT));
+        let split = MAIN.find("private partial def loop").expect("loop");
+        let (head, tail) = MAIN.split_at(split);
+        let renamed = format!(
+            "{head}{}",
+            tail.replacen(PLAIN_PRINT, GUARDED_PRINT, 1)
+                .replace("stdin", "input")
+                .replace("stdout", "output")
+                .replace("line", "raw")
+                .replace("empty request raw", "empty request line")
+                .replace("trimmed", "request")
+                .replace("loop", "serve")
+        );
+        let mut wide = head.to_owned();
+        for line in tail.lines() {
+            let indent = line.len() - line.trim_start().len();
+            writeln!(wide, "{}{}", " ".repeat(indent * 2), line.trim_start()).expect("indent");
+        }
+        for credited in [
+            MAIN.to_owned(),
+            MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1),
+            renamed,
+            MAIN.replace("private partial def loop", "partial def loop"),
+            MAIN.replace("  loop stdin stdout\n", "  loop stdin stdout -- serve\n"),
+            wide,
+        ] {
+            let map = alpha_routes(&dir, &credited);
+            assert_eq!(
+                route(&map, "alpha").as_deref(),
+                Some("Alpha"),
+                "{credited}\n{:?}",
+                map.unproven
+            );
+        }
+    }
+
+    #[test]
+    fn routes_are_credited_only_when_every_request_line_reaches_the_print() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        let guarded = MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1);
+        let unreached = "loop does not print the result of processLine for every request line, so parity cannot prove that each reply is the evaluator's result unchanged";
+        let print = "    stdout.putStrLn (processLine trimmed)\n";
+        // A print that shares its line with a branch was already rejected by the statement check.
+        assert_unproven(
+            &dir,
+            MAIN,
+            print,
+            "    if false then stdout.putStrLn (processLine trimmed) else stdout.putStrLn \"{}\"\n",
+            "loop does not print the result of processLine to standard output, so parity cannot prove",
+        );
+        for (base, from, to, why) in [
+            (
+                MAIN,
+                print,
+                "    if false then\n      stdout.putStrLn (processLine trimmed)\n    else\n      stdout.putStrLn \"{}\"\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                print,
+                "    match trimmed with\n    | \"\" => stdout.putStrLn \"{}\"\n    | _ =>\n      stdout.putStrLn (processLine trimmed)\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                print,
+                "    when false do\n      stdout.putStrLn (processLine trimmed)\n    stdout.putStrLn \"{}\"\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                print,
+                "    unless true do\n      stdout.putStrLn (processLine trimmed)\n    stdout.putStrLn \"{}\"\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                print,
+                "    stdout.putStrLn \"{}\"\n    if true then return\n    stdout.putStrLn (processLine trimmed)\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                print,
+                "    for _ in [0:1] do\n      continue\n      stdout.putStrLn (processLine trimmed)\n    stdout.putStrLn \"{}\"\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                "    stdout.putStrLn (processLine trimmed)\n    stdout.flush\n    loop stdin stdout\n",
+                "    stdout.putStrLn \"{}\"\n    loop stdin stdout\n    stdout.putStrLn (processLine trimmed)\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                "  if line.isEmpty then\n",
+                "  if line.isEmpty || true then\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                "    pure ()\n",
+                "    pure ()\n  else if true then\n    stdout.putStrLn \"{}\"\n    loop stdin stdout\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                "    let trimmed := line.trimAscii.toString\n",
+                "    let trimmed := \"{}\"\n",
+                unreached,
+            ),
+            (
+                MAIN,
+                "    loop stdin stdout\n\ndef",
+                "    loop stdin stdout\n    stdout.putStrLn \"{}\"\n\ndef",
+                unreached,
+            ),
+            (
+                guarded.as_str(),
+                "    if trimmed.isEmpty then\n",
+                "    if trimmed.length < 4096 then\n",
+                unreached,
+            ),
+            (
+                guarded.as_str(),
+                "toJson \"empty request line\"",
+                "toJson \"busy\"",
+                unreached,
+            ),
+        ] {
+            assert_unproven(&dir, base, from, to, why);
+        }
+    }
+
+    #[test]
+    fn routes_are_credited_only_when_main_runs_the_read_loop_alone() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        let bypassed = "main does not hand every request line to loop, so parity cannot prove that each reply is the evaluator's result unchanged";
+        let call = "  let stdout ← IO.getStdout\n  loop stdin stdout\n";
+        for (base, from, to, why) in [
+            (
+                MAIN,
+                call,
+                "  let stdout ← IO.getStdout\n  if false then\n    loop stdin stdout\n  else\n    stdout.putStrLn \"{}\"\n",
+                bypassed,
+            ),
+            (
+                MAIN,
+                call,
+                "  let stdout ← IO.getStdout\n  stdout.putStrLn \"{}\"\n  loop stdin stdout\n",
+                bypassed,
+            ),
+            (
+                MAIN,
+                "def main : IO Unit := do\n  let stdin ← IO.getStdin\n  let stdout ← IO.getStdout\n  loop stdin stdout\n",
+                "def serve (stdin stdout : IO.FS.Stream) : IO Unit := do\n  if false then loop stdin stdout\n\ndef main : IO Unit := do\n  let stdin ← IO.getStdin\n  let stdout ← IO.getStdout\n  serve stdin stdout\n",
+                "does not hand every request line to loop",
+            ),
+        ] {
+            assert_unproven(&dir, base, from, to, why);
+        }
+    }
+
+    fn assert_unproven(dir: &tempfile::TempDir, base: &str, from: &str, to: &str, why: &str) {
+        assert!(base.contains(from), "{from}");
+        let map = alpha_routes(dir, &base.replacen(from, to, 1));
+        assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
+        let reason = map.unproven.unwrap_or_default();
+        assert!(reason.contains(why), "{to}: {reason}");
+    }
+
+    #[test]
+    fn shipped_oracle_entries_credit_every_route() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for root in [
+            repo.clone(),
+            repo.join("examples/bdd-rate-limit"),
+            repo.join("examples/python-cidr-acl"),
+            repo.join("examples/rust-semver"),
+            repo.join("examples/typescript-lru-cache"),
+        ] {
+            let map = main_route_stems(&root, Path::new("formal/Main.lean"));
+            assert_eq!(map.unproven, None, "{}", root.display());
+            assert!(!map.routes.is_empty(), "{}", root.display());
+            assert!(
+                map.routes.values().all(Option::is_some),
+                "{}: {:?}",
+                root.display(),
+                map.routes
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_oracle_entries_have_the_generated_read_loop() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut entries = vec![(
+            "template".to_owned(),
+            crate::verify::render_main_lean_template("| \"alpha\" => x", "Alpha"),
+        )];
+        for path in [
+            "formal/Main.lean",
+            "examples/bdd-rate-limit/formal/Main.lean",
+            "examples/python-cidr-acl/formal/Main.lean",
+            "examples/rust-semver/formal/Main.lean",
+            "examples/typescript-lru-cache/formal/Main.lean",
+        ] {
+            let source = fs::read_to_string(repo.join(path)).expect("oracle entry");
+            entries.push((path.to_owned(), source));
+        }
+        for (label, source) in entries {
+            let code = strip_comments_keep_idents(&source).expect("strip comments");
+            let loop_at = code.find("def loop").expect("loop");
+            let main_at = code.find("def main").expect("main");
+            let names = match_layout(
+                &code[loop_at..main_at],
+                GENERATED_LOOP,
+                BTreeMap::from([("REPLY", "processLine")]),
+            )
+            .unwrap_or_else(|| panic!("{label}: loop"));
+            assert_eq!(names.get("LOOP"), Some(&"loop"), "{label}");
+            match_layout(
+                &code[main_at..],
+                GENERATED_MAIN,
+                BTreeMap::from([("LOOP", "loop")]),
+            )
+            .unwrap_or_else(|| panic!("{label}: main"));
         }
     }
 

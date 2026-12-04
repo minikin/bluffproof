@@ -319,6 +319,47 @@ fn a_dispatcher_branch_that_can_answer_without_the_evaluator_is_not_credited() {
     }
 }
 
+/// Each oracle answers every request with `{}` from a path that skips `reply`, so the suite
+/// passes while no reply is the evaluator's.
+#[test]
+fn a_print_that_a_request_line_never_reaches_is_not_credited() {
+    let print = "    stdout.putStrLn (reply trimmed)\n";
+    let call = "  let stdout ← IO.getStdout\n  loop stdin stdout\n";
+    for (from, to, why) in [
+        (
+            print,
+            "    if false then\n      stdout.putStrLn (reply trimmed)\n    else\n      stdout.putStrLn \"{}\"\n",
+            "loop does not print the result of reply for every request line",
+        ),
+        (
+            print,
+            "    unless true do\n      stdout.putStrLn (reply trimmed)\n    stdout.putStrLn \"{}\"\n",
+            "loop does not print the result of reply for every request line",
+        ),
+        (
+            call,
+            "  let stdout ← IO.getStdout\n  if false then\n    loop stdin stdout\n  else\n    for _ in [0:120] do\n      stdout.putStrLn \"{}\"\n",
+            "main does not hand every request line to loop",
+        ),
+    ] {
+        let oracle = ORACLE.replacen(from, to, 1);
+        assert_ne!(oracle, ORACLE);
+        let project = toml_project(".", &[("Alpha", ALPHA)], &oracle);
+        let Some((ok, json)) = verify(project.path(), None, &[]) else {
+            return;
+        };
+        assert!(!ok, "{oracle}\n{json:#}");
+        assert_eq!(json["oracleParity"], "failed", "{json:#}");
+        let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+        assert!(
+            excerpt.contains(&format!(
+                "{why}, so parity cannot prove that each reply is the evaluator's result unchanged"
+            )),
+            "{oracle}\n{json:#}"
+        );
+    }
+}
+
 #[test]
 fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     let project = toml_project(".", &[("Alpha", ALPHA)], ORACLE);
@@ -412,4 +453,132 @@ fn verify_translates_a_lakefile_lean_once() {
         "{calls}\n{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// Whether the Claude Stop hook lets the agent stop, which it does only for a current stamp here:
+/// the project is not a git checkout, so the clean-workspace allowance never applies.
+fn stop_allowed(root: &Path) -> bool {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut child = bluffproof(root)
+        .expect("toolchain")
+        .args(["hook", "--agent", "claude", "--event", "Stop"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run the Stop hook");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(serde_json::json!({ "cwd": root }).to_string().as_bytes())
+        .expect("write payload");
+    let output = child.wait_with_output().expect("read hook output");
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).expect("hook response");
+    response.get("decision").is_none()
+}
+
+/// `lake` in `formal/` with the toolchain environment `bluffproof` uses.
+fn lake(root: &Path) -> std::process::Command {
+    let template = bluffproof(root).expect("toolchain");
+    let mut lake = std::process::Command::new("lake");
+    lake.current_dir(root.join("formal"));
+    for (key, value) in template.get_envs() {
+        match value {
+            Some(value) => lake.env(key, value),
+            None => lake.env_remove(key),
+        };
+    }
+    lake
+}
+
+#[test]
+fn a_rebuilt_custom_build_dir_keeps_the_stamp_current() {
+    let project = relocated_project();
+    let root = project.path();
+    write(
+        &root.join("formal/lakefile.lean"),
+        &LAKEFILE.replace(
+            "lean_lib Specs\n",
+            "lean_lib Specs where\n  precompileModules := true\n",
+        ),
+    );
+    let Some((ok, json)) = verify(root, None, &[]) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    assert_eq!(stamp(root)["complete"], true);
+    assert!(stop_allowed(root), "the stamp is current after verify");
+
+    fs::remove_dir_all(root.join("formal/out")).expect("remove the build directory");
+    let rebuilt = lake(root)
+        .args(["build", "Specs", "bluffproof-oracle", "«+Worker»"])
+        .output()
+        .expect("run lake build");
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    let built = |path: &str| root.join("formal/out").join(path).is_file();
+    assert!(built("lib/lean/Specs/Alpha.olean") && built("ir/Specs/Alpha.c"));
+    assert!(built("bin/bluffproof-oracle") && built("bin/+Worker"));
+    let module_library = format!(
+        "lib/lean/formal_Specs_Alpha.{}",
+        std::env::consts::DLL_EXTENSION
+    );
+    assert!(
+        built(&module_library),
+        "precompileModules builds {module_library}"
+    );
+    assert!(stop_allowed(root), "a rebuild keeps the stamp current");
+
+    write(&root.join("formal/out/lib/cases.olean"), "[1]");
+    assert!(
+        !stop_allowed(root),
+        "a file Lake does not account for is an input"
+    );
+}
+
+#[test]
+fn a_data_file_named_like_a_lake_artifact_is_an_input() {
+    let project = relocated_project();
+    let root = project.path();
+    let data = [
+        "formal/out/lib/cases.olean",
+        "formal/out/lib/lean/cases.json.trace",
+        "formal/out/bin/table",
+    ];
+    for file in data {
+        write(&root.join(file), "\u{7f}ELF [1]\n");
+    }
+    let reads = data.map(|file| format!("cat {file} >/dev/null\n")).concat();
+    write(&root.join("parity.sh"), &format!("{reads}{PARITY_SUITE}"));
+    let Some((ok, json)) = verify(root, None, &[]) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    assert!(stop_allowed(root));
+    for file in data {
+        write(&root.join(file), "\u{7f}ELF [2]\n");
+        assert!(
+            !stop_allowed(root),
+            "editing {file} after verify is noticed"
+        );
+        write(&root.join(file), "\u{7f}ELF [1]\n");
+        assert!(stop_allowed(root));
+    }
+
+    for file in data {
+        write(
+            &root.join("parity.sh"),
+            &format!("{reads}{PARITY_SUITE}printf x >> {file}\n"),
+        );
+        let (ok, json) = verify(root, None, &[]).expect("toolchain");
+        assert!(!ok, "{file}: {json:#}");
+        assert!(
+            json["failureExcerpt"]
+                .as_str()
+                .is_some_and(|excerpt| excerpt.contains("inputs changed during verification")),
+            "{file}: {json:#}"
+        );
+    }
 }

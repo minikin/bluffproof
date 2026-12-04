@@ -6735,6 +6735,106 @@ fn hook_denies_interpreter_stdin_programs_that_write_protected_files() {
     expect_decisions(root, &cases("allow"));
 }
 
+const STDIN_DEVICE_PROGRAM_WRITES: [&str; 14] = [
+    "python3 /dev/stdin <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 /dev/fd/0 <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 /proc/self/fd/0 <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -u /dev/stdin arg <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 <<'EOF' /dev/stdin\nopen('{W}', 'w').write('x')\nEOF",
+    "/usr/bin/python3 '/dev/stdin' <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 /dev/stdin -c x <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "node /dev/stdin <<'EOF'\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+    "ruby <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby /dev/stdin <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "perl /dev/fd/0 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "bash /dev/stdin <<'EOF'\nrm {W}\nEOF",
+    "sh /dev/fd/0 <<'EOF'\nrm {W}\nEOF",
+    "zsh /proc/self/fd/0 <<'EOF'\nrm {W}\nEOF",
+];
+
+#[test]
+fn hook_denies_stdin_device_programs_that_write_protected_files() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let cases = |want| {
+        STDIN_DEVICE_PROGRAM_WRITES
+            .iter()
+            .map(|cmd| ("deny", *cmd))
+            .chain([
+                (
+                    want,
+                    "python3 tool.py /dev/stdin <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+                ),
+                (
+                    want,
+                    "python3 /dev/stdin.py <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+                ),
+                (
+                    want,
+                    "node /dev/fd/01 <<'EOF'\nrequire('fs').writeFileSync('{W}', 'x')\nEOF",
+                ),
+            ])
+            .collect::<Vec<_>>()
+    };
+    expect_decisions(root, &cases("ask"));
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[hook]\nunsure = \"allow\"\n",
+    )
+    .expect("config");
+    expect_decisions(root, &cases("allow"));
+}
+
+const PERL_CLUSTER_STDIN_WRITES: [&str; 14] = [
+    "perl -Dte <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -MFile::Copy <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -Mstrict - <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -w -I/usr/share/perl5 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -I /usr/share/perl5 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -CSDE <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -d:Trace <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -wmFile::Temp=tempfile <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "ruby -rfileutils <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -Ke <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -I /usr/share/ruby - <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "python3 -Werror::DeprecationWarning <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -Ximporttime - <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -uW ignore <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+];
+
+const CLUSTER_CODE_OPTIONS: [&str; 10] = [
+    "perl -le 'print 1' <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -de 0 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -Mstrict -e 1 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -MFile::Copy -E 'say 1' <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -ne 'print' <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "perl -l012e 1 <<'EOF'\nopen(my $f, '>', '{W}');\nEOF",
+    "ruby -Ku -e 'p 1' <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "ruby -rjson -e 'p 1' <<'EOF'\nFile.write('{W}', 'x')\nEOF",
+    "python3 -Wignore -c 'import sys' <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+    "python3 -um tool <<'EOF'\nopen('{W}', 'w').write('x')\nEOF",
+];
+
+#[test]
+fn hook_parses_interpreter_option_clusters_before_stdin_programs() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    let cases = |want| {
+        PERL_CLUSTER_STDIN_WRITES
+            .iter()
+            .map(|cmd| ("deny", *cmd))
+            .chain(CLUSTER_CODE_OPTIONS.iter().map(move |cmd| (want, *cmd)))
+            .collect::<Vec<_>>()
+    };
+    expect_decisions(root, &cases("ask"));
+    fs::write(
+        root.join(".bluffproof.toml"),
+        "[hook]\nunsure = \"allow\"\n",
+    )
+    .expect("config");
+    expect_decisions(root, &cases("allow"));
+}
+
 #[test]
 fn hook_models_unzip_and_cpio_extraction_like_tar() {
     let project = hook_policy_fixture();

@@ -4928,50 +4928,139 @@ fn words_after_heredoc_op(rest: &str) -> Vec<Word> {
 }
 
 /// Whether an interpreter reads its program from stdin, so a heredoc it is fed is the program:
-/// no script operand is named, or the operand is `-`. Code given in an option such as `-c`, a
-/// module such as `python3 -m`, or a named script makes the heredoc plain input.
+/// no script operand is named, or the operand is `-` or a stdin device such as `/dev/stdin`.
+/// Code given in an option such as `-c`, a module such as `python3 -m`, or a named script makes
+/// the heredoc plain input. Words after the operand are the program's own arguments.
 fn reads_program_from_stdin(program: &str, before: &[Word], after: &[Word]) -> bool {
-    // Short options that take a value, then the letters of options that give the program.
-    let (takes_value, code_letters): (&[&str], &[char]) = match program {
-        "python" | "python3" => (&["-W", "-X", "--check-hash-based-pycs"], &['c', 'm']),
-        "node" => (
-            &[
-                "-r",
-                "--require",
-                "--import",
-                "--loader",
-                "--experimental-loader",
-                "-C",
-                "--conditions",
-                "--input-type",
-            ],
-            &['e', 'p'],
-        ),
-        "ruby" => (&["-I", "-r", "-E", "-C"], &['e']),
-        "perl" => (&[], &['e', 'E']),
-        _ => return false,
-    };
-    let gives_code = |word: &Word| {
-        let text = word.as_str();
-        !word.is_redirection()
-            && if let Some(long) = text.strip_prefix("--") {
-                ["eval", "print"]
-                    .iter()
-                    .any(|name| long == *name || long.starts_with(&format!("{name}=")))
-            } else {
-                text.len() > 1
-                    && text.starts_with('-')
-                    && text[1..].chars().any(|ch| code_letters.contains(&ch))
-            }
-    };
-    if before.iter().chain(after).any(gives_code) {
+    let Some(interpreter) = StdinInterpreter::of(program) else {
         return false;
+    };
+    let mut options = true;
+    let mut words = before.iter().chain(after);
+    while let Some(word) = words.next() {
+        let text = word.as_str();
+        if word.is_redirection() {
+            words.next();
+        } else if options && text == "--" {
+            options = false;
+        } else if options && text.len() > 1 && text.starts_with('-') {
+            match interpreter.option(text) {
+                OptionWord::Code => return false,
+                OptionWord::Switches { takes_next: true } => {
+                    words.next();
+                }
+                OptionWord::Switches { takes_next: false } => {}
+            }
+        } else {
+            return STDIN_SCRIPTS.contains(&text);
+        }
     }
-    non_options(before, takes_value)
-        .into_iter()
-        .chain(non_options(after, takes_value))
-        .next()
-        .is_none_or(|operand| operand.as_str() == "-")
+    true
+}
+
+/// Script operands that name the interpreter's own stdin.
+const STDIN_SCRIPTS: [&str; 4] = ["-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
+
+#[derive(Clone, Copy)]
+enum StdinInterpreter {
+    Python,
+    Node,
+    Ruby,
+    Perl,
+}
+
+/// What an option word does to where the interpreter takes its program from.
+enum OptionWord {
+    /// It gives the program, as `-c`, `-m`, `-e` or `--eval`.
+    Code,
+    /// Only switches. `takes_next` when its last option takes the next word as its value.
+    Switches { takes_next: bool },
+}
+
+impl StdinInterpreter {
+    fn of(program: &str) -> Option<Self> {
+        match program {
+            "python" | "python3" => Some(Self::Python),
+            "node" => Some(Self::Node),
+            "ruby" => Some(Self::Ruby),
+            "perl" => Some(Self::Perl),
+            _ => None,
+        }
+    }
+
+    fn option(self, text: &str) -> OptionWord {
+        let Some(long) = text.strip_prefix("--") else {
+            return self.short_cluster(&text[1..]);
+        };
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        if matches!(name, "eval" | "print") {
+            return OptionWord::Code;
+        }
+        let takes_value: &[&str] = match self {
+            Self::Python => &["check-hash-based-pycs"],
+            Self::Node => &[
+                "require",
+                "import",
+                "loader",
+                "experimental-loader",
+                "conditions",
+                "input-type",
+            ],
+            Self::Ruby | Self::Perl => &[],
+        };
+        OptionWord::Switches {
+            takes_next: !long.contains('=') && takes_value.contains(&name),
+        }
+    }
+
+    /// Reads a short option cluster letter by letter. An option with a value takes the rest of
+    /// the cluster, so `perl -MFile::Copy` loads a module and `ruby -Ke` sets an encoding, while
+    /// `perl -le` and `perl -de` still give code with `-e`, since `-l` and `-d` only take digits
+    /// or a `:module`.
+    fn short_cluster(self, cluster: &str) -> OptionWord {
+        use StdinInterpreter::{Node, Perl, Python, Ruby};
+        let digits = |rest: &str| rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let mut rest = cluster;
+        while let Some(letter) = rest.chars().next() {
+            rest = &rest[letter.len_utf8()..];
+            let skip = match (self, letter) {
+                (Python, 'c' | 'm') | (Node, 'e' | 'p') | (Ruby, 'e') | (Perl, 'e' | 'E') => {
+                    return OptionWord::Code;
+                }
+                (Python, 'W' | 'X')
+                | (Node, 'r' | 'C')
+                | (Ruby, 'I' | 'r' | 'E' | 'C')
+                | (Perl, 'I') => {
+                    return OptionWord::Switches {
+                        takes_next: rest.is_empty(),
+                    };
+                }
+                (Ruby, 'F' | 'x' | 'i') | (Perl, 'M' | 'm' | 'x' | 'i' | 'C' | 'F' | 'D') => break,
+                (Ruby, 'W') | (Perl, 'V') if rest.starts_with(':') => break,
+                (Ruby, 'K') => rest.chars().next().map_or(0, char::len_utf8),
+                (Ruby, '0' | 'T' | 'W') | (Perl, 'l') => rest.len() - digits(rest),
+                (Perl, '0') => match rest.strip_prefix(['x', 'X']) {
+                    Some(hex) => {
+                        rest.len()
+                            - hex
+                                .trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                                .len()
+                    }
+                    None => rest.len() - digits(rest),
+                },
+                (Perl, 'd') => {
+                    let module = rest.strip_prefix('t').unwrap_or(rest);
+                    if module.starts_with([':', '=']) {
+                        break;
+                    }
+                    rest.len() - module.len()
+                }
+                _ => 0,
+            };
+            rest = &rest[skip..];
+        }
+        OptionWord::Switches { takes_next: false }
+    }
 }
 
 /// Words of a program whose writes `shell_operands` models that the program only reads, or that
