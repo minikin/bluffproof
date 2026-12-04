@@ -120,72 +120,80 @@ bluffproof toolchain --local
 
 ## Quick start
 
-Write the behavior as a Gherkin feature, either classic Gherkin in `specs/<slug>.feature` or
-Cucumber Markdown in `specs/<slug>.feature.md`. `bluffproof compile` turns it into a Lean model
+Write the behavior as a Gherkin feature in Cucumber Markdown, `specs/<slug>.feature.md`: each
+keyword is a heading and each step a list item, so the feature reads as a normal document on
+GitHub. `bluffproof compile` turns it into a Lean model
 with a strict JSON decoder, one example per scenario that Lean checks as it builds, one theorem stub per
 `Rule:` and a parity test that runs 1,000 generated inputs against the compiled oracle. You
 or your coding agent then write the model, prove the rules and connect the test to the
 production code. This is the whole feature from
 [examples/bdd-rate-limit](examples/bdd-rate-limit):
 
-```gherkin
-@slug(01-rate-limit)
-Feature: Fixed-window rate limit
-  Charge each accepted request against the current window.
-  The caller supplies the limit, previous usage, and request cost.
+````markdown
+`@slug(01-rate-limit)`
+# Feature: Fixed-window rate limit
 
-  Rule: Allow requests within the limit
+Charge each accepted request against the current window.
+The caller supplies the limit, previous usage, and request cost.
 
-    Scenario: A request consumes the final token
-      Given limit is 10 and used is 8 and cost is 2
-      When the request is charged
-      Then allowed is true and rejected is false and remaining is 0
+## Rule: Allow requests within the limit
 
-    Scenario Outline: Decide requests at the capacity boundary
-      Given limit is <limit>, used is <used>, cost is <cost>
-      When the request is charged
-      Then allowed is <allowed>, rejected is <rejected>, remaining is <remaining>
+### Scenario: A request consumes the final token
 
-      Examples:
-        | limit            | used             | cost | allowed | rejected | remaining |
-        | 0                | 0                | 0    | true    | false    | 0         |
-        | 0                | 0                | 1    | false   | true     | 0         |
-        | 9007199254740991 | 9007199254740990 | 1    | true    | false    | 0         |
-        | 9007199254740991 | 9007199254740990 | 2    | false   | true     | 1         |
+- Given limit is 10 and used is 8 and cost is 2
+- When the request is charged
+- Then allowed is true and rejected is false and remaining is 0
 
-  Rule: Charge the cost of accepted requests
+### Scenario Outline: Decide requests at the capacity boundary
 
-    Scenario: An accepted request leaves unused tokens
-      Given limit is 10 and used is 3 and cost is 2
-      When the request is charged
-      Then allowed is true and rejected is false and remaining is 5
+- Given limit is <limit>, used is <used>, cost is <cost>
+- When the request is charged
+- Then allowed is <allowed>, rejected is <rejected>, remaining is <remaining>
 
-  Rule: Preserve available capacity when a request is rejected
+#### Examples:
 
-    Scenario: A rejected request leaves the previous capacity intact
-      Given limit is 10 and used is 8 and cost is 3
-      When the request is charged
-      Then allowed is false and rejected is true and remaining is 2
+| limit            | used             | cost | allowed | rejected | remaining |
+| ---------------- | ---------------- | ---- | ------- | -------- | --------- |
+| 0                | 0                | 0    | true    | false    | 0         |
+| 0                | 0                | 1    | false   | true     | 0         |
+| 9007199254740991 | 9007199254740990 | 1    | true    | false    | 0         |
+| 9007199254740991 | 9007199254740990 | 2    | false   | true     | 1         |
 
-    Scenario: Usage above the limit has no available capacity
-      Given limit is 1 and used is 2 and cost is 0
-      When the request is charged
-      Then allowed is false and rejected is true and remaining is 0
-```
+## Rule: Charge the cost of accepted requests
+
+### Scenario: An accepted request leaves unused tokens
+
+- Given limit is 10 and used is 3 and cost is 2
+- When the request is charged
+- Then allowed is true and rejected is false and remaining is 5
+
+## Rule: Preserve available capacity when a request is rejected
+
+### Scenario: A rejected request leaves the previous capacity intact
+
+- Given limit is 10 and used is 8 and cost is 3
+- When the request is charged
+- Then allowed is false and rejected is true and remaining is 2
+
+### Scenario: Usage above the limit has no available capacity
+
+- Given limit is 1 and used is 2 and cost is 0
+- When the request is charged
+- Then allowed is false and rejected is true and remaining is 0
+````
 
 `Given` sets fields of `SpecInput`, `Then` sets fields of `SpecOutput`, and `When` is free
-text. Save the file as `specs/01-rate-limit.feature` and, from the directory that holds your
+text. Save the file as `specs/01-rate-limit.feature.md` and, from the directory that holds your
 `Cargo.toml`, `package.json` or `pyproject.toml`, run:
 
 ```bash
-bluffproof init --from specs/01-rate-limit.feature --lang rust   # or --lang ts, --lang python
+bluffproof init 01-rate-limit --bdd --lang rust   # or --lang ts, --lang python
 bluffproof toolchain --local
 ```
 
-`bluffproof init 01-rate-limit --bdd` starts from a one-scenario Cucumber Markdown feature,
-`specs/01-rate-limit.feature.md`, instead. There each keyword is a heading, such as
-`## Rule:` or `### Scenario:`, and each step a list item, such as `- Given cost is 2`.
-Either way, `init` runs `compile`, which writes these files.
+`init` keeps the feature you saved and compiles it. Without one, it writes a one-scenario
+`specs/01-rate-limit.feature.md` for you to fill in. Classic Gherkin in
+`specs/<slug>.feature` compiles the same way. `compile` writes these files:
 
 | Path | Contents |
 |---|---|
@@ -248,7 +256,7 @@ Code, Codex and Antigravity. With them, an agent takes the three edits above fro
 prompt.
 
 ```text
-Implement specs/01-rate-limit.feature. Write evaluate in formal/Specs/RateLimit.lean,
+Implement specs/01-rate-limit.feature.md. Write evaluate in formal/Specs/RateLimit.lean,
 prove every rule without sorry, implement the limiter in src/lib.rs, connect
 tests/01_rate_limit_oracle.rs to it, and finish with bluffproof verify --require-suites.
 ```
