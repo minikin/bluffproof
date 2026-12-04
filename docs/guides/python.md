@@ -122,7 +122,7 @@ The oracle flushes one reply per request, so a blocking `readline` after each wr
 enough. The fixture is session-scoped because Hypothesis fails a `@given` test that uses a
 function-scoped fixture. Without `BLUFFPROOF_ORACLE_BIN`, the fixture falls back to the
 Lake build output, so `pytest` works on its own once a `bluffproof verify` run has built
-the oracle. `--proof-only` builds it only in a project with Gherkin features in `specs/`.
+the oracle. `bluffproof verify --proof-only` builds it too, without running the suites.
 
 ## The property test
 

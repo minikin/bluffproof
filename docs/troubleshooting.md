@@ -55,8 +55,10 @@ name (`Specs.TokenBucket`) or the file stem (`TokenBucket`), not of the slug
 fail the build too: an unused variable or a deprecated name is enough. A failing `example`
 shows the unsolved goal at its line.
 
-**`lake env leanchecker failed:`.** The output names the module. The pinned toolchain must
-ship `leanchecker`, as `v4.36.0` does. If it does, the kernel rejected a proof that the
+**`lake env leanchecker failed:`.** The output names the module and carries the checker's
+stderr. Read that first: the same heading covers a `leanchecker` that is missing from the
+pinned toolchain (`v4.36.0` ships it), one that fails to start, and any other nonzero exit.
+Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
 
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,

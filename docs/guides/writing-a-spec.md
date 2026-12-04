@@ -119,7 +119,10 @@ bluffproof init 01-rate-limit --bdd --lang rust
 bluffproof toolchain --local
 ```
 
-`init` keeps the feature you wrote, because it never overwrites a file, and compiles it.
+`init` keeps the feature you wrote and compiles it. Compiling resets the files `compile`
+owns to their generated form: `formal/Main.lean`, `formal/Specs.lean`,
+`formal/lakefile.toml` and `formal/Specs/OracleWire.lean`. Keep project settings out of
+those files.
 With neither `specs/01-rate-limit.feature.md` nor `specs/01-rate-limit.feature` present,
 it writes a one-scenario `specs/01-rate-limit.feature.md` instead, which you replace with
 your rules.
@@ -207,7 +210,9 @@ Without a `.bluffproof.toml`, `verify` runs the test with these commands:
 ``formal/Specs/RateLimit.lean is out of sync. Run `bluffproof compile`.`` when anything
 `compile` would write is stale, including a parity test that is missing for one of the
 manifests above, and with a missing-theorem message when a rule has no theorem, which
-makes it a cheap CI step. [Command line](../reference/cli.md#checks) lists every check.
+makes it a cheap CI step. It does not check the agent files, so a project that keeps them
+also runs `bluffproof agents --check`. [Command line](../reference/cli.md#checks) lists
+every check.
 
 ## 3. Write the model and prove the rules
 

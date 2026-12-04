@@ -18,34 +18,6 @@ continues from here.
 
 ## The CLI
 
-### Before the first release
-
-The first release, `v0.1.0`, is not published yet. Until it is, crates.io has no
-`bluffproof` package, `cargo binstall` and the archives below have nothing to download, and
-the `minikin/bluffproof@v1` Action tag does not exist.
-
-Build the CLI from a checkout of the `main` branch, which has every command and reads
-`.feature.md` files, with Rust 1.88 or later:
-
-```bash
-git clone https://github.com/minikin/bluffproof
-cd bluffproof
-cargo install --locked --path crates/bluffproof
-```
-
-Inside a checkout, `just install-cli` or `mise run install-cli` runs the same
-`cargo install`. Until `v0.1.0` is tagged, Cargo can also build a commit of `main` without
-a checkout. Pin the commit, so that every machine and CI run gets the same CLI:
-
-```bash
-cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit> bluffproof
-```
-
-In CI, pin the Action to the same `<commit>` and pass the CLI built in an earlier step
-through its `binary` input, as the [README](../README.md#github-action) shows.
-
-### After the first release
-
 **Pre-built binary.** `cargo-binstall` downloads the release archive for your platform:
 
 ```bash
@@ -72,14 +44,14 @@ four Unix targets and a `SHA256SUMS` file.
 On Windows, run Bluffproof inside WSL2 using the Linux target. Native Windows shells are
 not supported.
 
-For Linux x86_64 and release `v0.1.0`, this downloads the archive and `SHA256SUMS`, checks
-the archive against its line in `SHA256SUMS` and unpacks the `bluffproof` binary. Each
+For release `v0.1.0`, this downloads the archive for `target` and `SHA256SUMS`, checks the
+archive against its line in `SHA256SUMS`, unpacks the `bluffproof` binary and runs it. Each
 command runs only after the previous one succeeded, so a failed download stops the chain
 before stale files from an earlier attempt can be checked:
 
 ```bash
 tag=v0.1.0
-target=x86_64-unknown-linux-gnu
+target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin
 archive="bluffproof-$tag-$target.tar.gz"
 base="https://github.com/minikin/bluffproof/releases/download/$tag"
 curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
@@ -87,17 +59,27 @@ curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
   && hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
   && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c - \
   && mkdir -p ~/.local/bin \
-  && tar xzf "$archive" -C ~/.local/bin bluffproof
+  && tar xzf "$archive" -C ~/.local/bin bluffproof \
+  && "$HOME/.local/bin/bluffproof" --version
 ```
 
-On macOS, replace `sha256sum -c -` with `shasum -a 256 -c -`, and make sure `~/.local/bin`
-is on `PATH`.
-
-Check the install:
+On macOS, replace `sha256sum -c -` with `shasum -a 256 -c -`. When a bare `bluffproof`
+is not found afterwards, add `~/.local/bin` to `PATH` in your shell profile:
 
 ```bash
-bluffproof --version
+export PATH="$HOME/.local/bin:$PATH"
 ```
+
+**An unreleased commit of `main`.** Pin the commit, so that every machine and CI run gets
+the same CLI:
+
+```bash
+cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit> bluffproof
+```
+
+Inside a checkout, `just install-cli` or `mise run install-cli` builds the CLI from the
+working tree. In CI, pin the Action to the same `<commit>` and pass that CLI through its
+`binary` input, as [GitHub Action](guides/github-action.md) shows.
 
 ## Lean 4
 

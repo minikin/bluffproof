@@ -103,7 +103,7 @@ export class OracleClient {
 
 Without `BLUFFPROOF_ORACLE_BIN`, `oracleBin` falls back to the Lake build output, so
 `npx vitest run` works on its own once a `bluffproof verify` run has built the oracle.
-`--proof-only` builds it only in a project with Gherkin features in `specs/`.
+`bluffproof verify --proof-only` builds it too, without running the suites.
 
 ## The property test
 

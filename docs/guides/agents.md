@@ -470,7 +470,7 @@ stop through whatever the result, so the hook is a reminder to verify, not a loc
 A passing `bluffproof verify` writes `formal/.lake/bluffproof-verified.json`:
 
 ```json
-{"complete":true,"fingerprint":"fnv128:d105a3ab1a755a714392060797cbd2a2","mode":"require_suites","schema_version":1,"timestamp":1796176580}
+{"complete":true,"fingerprint":"fnv128:2d804cc90fe768db02bd52a5f7c1f33a","mode":"require_suites","schema_version":1,"timestamp":1796392060,"verifier":{"rules":2,"version":"0.1.0"}}
 ```
 
 `mode` is `require_suites` when suites ran and `proof_only` when the project has none.
