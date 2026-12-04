@@ -30,11 +30,23 @@ description = "Build Rust docs with warnings denied"
 env = { RUSTDOCFLAGS = "-D warnings" }
 run = "cargo doc --workspace --no-deps"
 
+[tasks.release-prep]
+description = "Write a release's version everywhere and date the CHANGELOG: mise run release-prep 0.2.0 [YYYY-MM-DD]"
+run = "bash scripts/release/prep.sh"
+
+[tasks.release-test]
+description = "Test the release-prep script, and shellcheck it when installed"
+run = [
+  "bash scripts/release/test.sh",
+  "if command -v shellcheck > /dev/null; then shellcheck -x scripts/release/*.sh; fi",
+]
+
 [tasks.check]
 description = "Run all static checks, Lean proof/axiom audits, and differential tests"
 run = [
   "mise run fmt",
   "mise run lint",
   "mise run doc",
+  "mise run release-test",
   "mise run verify-specs",
 ]

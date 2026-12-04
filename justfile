@@ -22,4 +22,14 @@ lint:
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-check: fmt lint doc verify-specs
+# Write a release's version everywhere and date the CHANGELOG:
+# just release-prep 0.2.0 (the date defaults to today). Prints what is left.
+release-prep VERSION DATE="":
+    bash scripts/release/prep.sh "{{VERSION}}" {{DATE}}
+
+# The release-prep script's tests, and shellcheck when it is installed.
+release-test:
+    bash scripts/release/test.sh
+    if command -v shellcheck > /dev/null; then shellcheck -x scripts/release/*.sh; fi
+
+check: fmt lint doc release-test verify-specs

@@ -72,6 +72,20 @@ release archives, smoke-tests the Linux archive through the Action, publishes th
 `SHA256SUMS`, publishes the crate to crates.io when `CARGO_REGISTRY_TOKEN` is configured,
 and moves the floating `v1` tag on stable releases.
 
+## Releasing
+
+1. Run `just release-prep X.Y.Z` on an up-to-date `main`. It writes the version into
+   `crates/bluffproof/Cargo.toml`, `Cargo.lock`, the install docs and the Action guide, and
+   moves the `[Unreleased]` notes in [CHANGELOG.md](CHANGELOG.md) under a dated heading. It
+   stops without changing a file when one of them no longer has the expected layout.
+2. Write a summary paragraph under the new heading.
+3. Run `just check` and `just verify-examples`, then open a `chore(release): X.Y.Z` pull
+   request.
+4. After it merges, tag `vX.Y.Z` on `main` and push the tag. Check that the
+   `CARGO_REGISTRY_TOKEN` secret is set, or the crate is not published.
+
+Pull requests add their user-visible changes under `[Unreleased]` in the CHANGELOG.
+
 ## Tests
 
 - **CLI unit tests** sit in `#[cfg(test)]` modules next to the code in
