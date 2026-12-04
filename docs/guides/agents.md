@@ -562,7 +562,7 @@ Edit the feature yourself, since the hooks make the agent ask before it touches 
 
 ```text
 I added the rule "Refund the cost of a cancelled request" to
-specs/01-rate-limit.feature. Run bluffproof compile, prove the new rule stub in
+specs/01-rate-limit.feature.md. Run bluffproof compile, prove the new rule stub in
 formal/Specs/RateLimit.lean, and update src/lib.rs until
 bluffproof verify --require-suites passes. Do not touch the other theorems.
 ```
