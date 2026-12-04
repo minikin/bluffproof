@@ -25,7 +25,7 @@ Every request and reply on this page was produced by
 |---|---|
 | `BLUFFPROOF_ORACLE_BIN` | Set by `bluffproof verify` for every suite it runs. Points at a recording shim, not at the binary itself. See [How it works](../explanation/how-it-works.md#oracle-parity). |
 | `LEAN_ORACLE_BIN` | Legacy alias. `verify` sets it to the same shim. |
-| `formal/.lake/build/bin/bluffproof-oracle` | Default build output. Harnesses fall back to it when neither variable is set, so `cargo test`, `vitest run` or `pytest` also work outside `verify`. |
+| `formal/.lake/build/bin/bluffproof-oracle` | Default build output. A hand-written harness may fall back to it when neither variable is set, as the language guides do, so its tests also run outside `verify`. The parity tests that `compile` generates have no fallback: without `BLUFFPROOF_ORACLE_BIN`, the Rust and TypeScript tests return early and the Python test is skipped. Run them through `bluffproof verify --require-suites`. |
 
 [tests/oracle_bin.ts](../../tests/oracle_bin.ts) and
 [tests/strict_json_eq.py](../../tests/strict_json_eq.py) show the resolution order in

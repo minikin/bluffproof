@@ -146,7 +146,7 @@ fn oracle_rejects_input_outside_the_wire_contract() {
 `ChildStdin` is unbuffered, so each `writeln!` reaches the oracle without a flush. Without
 `BLUFFPROOF_ORACLE_BIN`, the client falls back to the Lake build output beside
 `Cargo.toml`, so `cargo test` works on its own once a `bluffproof verify` run has built the
-oracle. `--proof-only` builds it only in a project with Gherkin features in `specs/`.
+oracle. `bluffproof verify --proof-only` builds it too, without running the suites.
 
 Three choices in this test decide what the report can show:
 

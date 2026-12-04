@@ -63,52 +63,47 @@ Counterexample (Rust suite)
 
 ## Install
 
-The first release, `v0.1.0`, is not published yet, so crates.io, the release archives and
-the `@v1` Action tag do not exist. Until then, build the CLI with Rust 1.88 or newer from a
-checkout of GitHub's `main` branch, which reads the Markdown features (`.feature.md`) that
-the Quick start uses:
-
-```bash
-git clone https://github.com/minikin/bluffproof
-cd bluffproof
-cargo install --locked --path crates/bluffproof
-```
-
-Before the release tag, you can also install a commit of `main` with
-`cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit> bluffproof`,
-and pin the Action to the same commit. [Install](docs/install.md#before-the-first-release)
-has the details.
-
-After the release, a pre-built binary or the crates.io package works as well:
+Install a pre-built binary from the GitHub release, or build the crate with Rust 1.88 or
+newer:
 
 ```bash
 cargo binstall bluffproof          # pre-built binary from the GitHub release
 cargo install --locked bluffproof  # from crates.io
 ```
 
-A TypeScript or Python project then needs no Rust. Each
+A TypeScript or Python project needs no Rust. Each
 [release](https://github.com/minikin/bluffproof/releases) carries archives for Linux and
-macOS with a `SHA256SUMS` file. These lines fetch the Linux x86_64 archive and the
-checksums, check one against the other and unpack `bluffproof` into `~/.local/bin`. Every
-step runs only when the one before it succeeded, so a failed download never gets checked
-against files left over from an earlier attempt.
+macOS with a `SHA256SUMS` file. These lines pick the archive for your OS and CPU, fetch it
+and the checksums, check one against the other, unpack `bluffproof` into `~/.local/bin` and
+run it. Every step runs only
+when the one before it succeeded, so a failed download never gets checked against files
+left over from an earlier attempt.
 
 ```bash
 tag=v0.1.0
-target=x86_64-unknown-linux-gnu
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+  Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
+  Darwin-x86_64) target=x86_64-apple-darwin ;;
+  Darwin-arm64) target=aarch64-apple-darwin ;;
+  *) target= ;;
+esac
+if command -v sha256sum >/dev/null; then check() { sha256sum -c -; }; else check() { shasum -a 256 -c -; }; fi
 archive="bluffproof-$tag-$target.tar.gz"
 base="https://github.com/minikin/bluffproof/releases/download/$tag"
-curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
+[ -n "$target" ] \
+  && curl --proto '=https' --tlsv1.2 -fsSLO "$base/$archive" \
   && curl --proto '=https' --tlsv1.2 -fsSLO "$base/SHA256SUMS" \
   && hash=$(awk -v f="$archive" '{ h = substr($0, 1, 64); s = substr($0, 65, 2) } length(h) == 64 && h !~ /[^0-9a-fA-F]/ && (s == "  " || s == " *") && substr($0, 67) == f { print h; n++ } END { exit (n == 1 ? 0 : 1) }' SHA256SUMS) \
-  && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c - \
+  && printf '%s  %s\n' "$hash" "$archive" | check \
   && mkdir -p ~/.local/bin \
-  && tar xzf "$archive" -C ~/.local/bin bluffproof
+  && tar xzf "$archive" -C ~/.local/bin bluffproof \
+  && "$HOME/.local/bin/bluffproof" --version
 ```
 
-[Install](docs/install.md#after-the-first-release) lists the other targets. On macOS,
-replace `sha256sum -c -` with `shasum -a 256 -c -`. On Windows, install and run inside
-WSL2.
+Add `~/.local/bin` to `PATH` if a bare `bluffproof` is not found. On Windows, install and run inside WSL2.
+[Install](docs/install.md) has the other options, including a build of an unreleased
+commit of `main`.
 
 Lean is installed per project, not globally. Once `init` has pinned the version in
 `formal/lean-toolchain`, this puts elan and that toolchain in `.elan/` at the project root,
@@ -220,7 +215,7 @@ remain. The model goes between the types block and the wire block.
       { allowed := false, rejected := true, remaining := input.limit - input.used }
 ```
 
-Each stub becomes a property of that model.
+Each stub becomes a property of that model. The first rule:
 
 ```lean
 -- Rule 1: Allow requests within the limit
@@ -231,8 +226,11 @@ theorem rule_1_allow_requests_within_the_limit (input : SpecInput) :
   · simp [evaluate, h]
 ```
 
-The last edit replaces the scenario lookup in the test's `evaluate` adapter with a call to
-your implementation. In a crate that `init` created that is
+The other two rules are proved the same way, and
+[RateLimit.lean](examples/bdd-rate-limit/formal/Specs/RateLimit.lean) in the example has
+all three. The last edit replaces the scenario lookup in the test's `evaluate` adapter with
+a call to your implementation, such as the example's
+[src/lib.rs](examples/bdd-rate-limit/src/lib.rs). In a crate that `init` created that is
 `bdd_01_rate_limit::evaluate(limit, used, cost)`, and in the example, whose crate is
 `bluffproof-bdd-rate-limit`, it is `bluffproof_bdd_rate_limit::evaluate`. Until then,
 `verify` refuses to run the suite with `uses the scaffolded SCENARIOS lookup`. Then the
@@ -710,27 +708,14 @@ and `--json-output` also write it to files, and `--github-output "$GITHUB_OUTPUT
 
 ## GitHub Action
 
-Once `v0.1.0` is released, two steps run verification on every push and pull request:
+Two steps run verification on every push and pull request:
 
 ```yaml
       - uses: actions/checkout@v4
       - uses: minikin/bluffproof@v1
 ```
 
-Until then `@v1` does not exist, and the Action cannot download a release build. Pin the
-Action to a commit SHA of this repository and hand it a CLI built from the same commit in
-an earlier step. A project with Gherkin features needs a commit that carries `compile`:
-
-```yaml
-      - uses: actions/checkout@v4
-      - run: cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit-sha> --root .bluffproof-cli bluffproof
-      - uses: minikin/bluffproof@<commit-sha>
-        with:
-          binary: .bluffproof-cli/bin/bluffproof
-```
-
-After the release, pin `@v1` to follow compatible updates, or a release tag or commit SHA
-to stay on one build.
+`@v1` follows compatible releases. `@v0.1.0` or a release commit SHA stays on one build.
 
 The Action installs the CLI and the Lean toolchain pinned in `formal/lean-toolchain`,
 caches `~/.elan` and `formal/.lake`, and runs `bluffproof verify`. Every verification run

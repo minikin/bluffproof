@@ -54,11 +54,12 @@ jobs:
         with:
           install: false
 
-      - name: Run static checks (fmt, lint, docs)
+      - name: Run static checks (fmt, lint, docs, release prep)
         run: |
           mise run fmt
           mise run lint
           mise run doc
+          mise run release-test
 
       - name: Build local bluffproof CLI
         run: cargo build --locked -p bluffproof --bin bluffproof

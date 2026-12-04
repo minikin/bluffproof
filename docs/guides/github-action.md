@@ -23,9 +23,11 @@ jobs:
       - uses: minikin/bluffproof@v1
 ```
 
-The `@v1` tag and the release builds it downloads exist once `v0.1.0` is published. Before
-that, pin the Action to a commit SHA and set its `binary` input to a CLI built from the
-same commit in an earlier step:
+`@v1` downloads the release build of the newest compatible `v0.x` or `v1.x` release.
+`@v0.1.0` or a commit SHA of a release keeps one build.
+
+To run an unreleased commit of `main`, pin the Action to that commit SHA and set its
+`binary` input to a CLI built from the same commit in an earlier step:
 
 ```yaml
       - uses: actions/checkout@v4
@@ -34,11 +36,6 @@ same commit in an earlier step:
         with:
           binary: .bluffproof-cli/bin/bluffproof
 ```
-
-Any commit of GitHub's `main` branch has `compile`, `agents`, `hook` and Markdown
-features. [Install](../install.md#before-the-first-release) covers building that CLI
-locally. After the release, `@v1` follows compatible updates, and a
-release tag or commit SHA keeps one build.
 
 `pull-requests: write` lets the Action post a pull request comment on failure and update an
 existing Bluffproof comment on later pushes. Without that permission, `verify` still writes
@@ -132,15 +129,21 @@ the oracle regardless of this input.
 | `specs-verified`, `theorems-verified`, `report` | Older names for `specs`, `theorems` and `report-path` |
 
 Read them from a later step with `if: always()`, because the Bluffproof step fails when
-verification does:
+verification does. Every output comes from the `bluffproof verify` run. When the Action fails
+before it, on an invalid input or while installing the CLI or Lean, every output is empty, so
+check the step's `outcome` before reading an empty `failed-stage` as success:
 
 ```yaml
       - uses: minikin/bluffproof@v1
         id: bluffproof
       - if: always()
         env:
+          OUTCOME: ${{ steps.bluffproof.outcome }}
+          STATUS: ${{ steps.bluffproof.outputs.status }}
           STAGE: ${{ steps.bluffproof.outputs.failed-stage }}
         run: |
+          echo "step outcome: $OUTCOME"
+          echo "verify status: ${STATUS:-none, verify did not run}"
           echo "failed stage: ${STAGE:-none}"
 ```
 

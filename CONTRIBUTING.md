@@ -26,7 +26,8 @@ with the code, and one of them needs fixing.
 
 ## Setup
 
-Rust 1.88 or later, Node 20.11 or later, Python 3.11 or later, and `uv`. From the
+Rust 1.88 or later, Node 22.12 or later on 22.x, Node 24, or Node 26 and later (the
+range Vitest 5 supports), Python 3.11 or later, and `uv`. From the
 repository root:
 
 ```bash
@@ -70,6 +71,23 @@ and then runs `verify-examples`. A `v*` tag triggers
 release archives, smoke-tests the Linux archive through the Action, publishes them with
 `SHA256SUMS`, publishes the crate to crates.io when `CARGO_REGISTRY_TOKEN` is configured,
 and moves the floating `v1` tag on stable releases.
+
+## Releasing
+
+1. Run `just release-prep X.Y.Z` on an up-to-date `main`. It writes the version into
+   `crates/bluffproof/Cargo.toml`, `Cargo.lock`, `README.md`, `docs/install.md`,
+   `docs/guides/github-action.md` and the stamp example in `docs/guides/agents.md`, and
+   moves the `[Unreleased]` notes in [CHANGELOG.md](CHANGELOG.md) under a dated heading.
+   The version must be newer than every release in the CHANGELOG. When an edit does not
+   find exactly one match, or a file cannot be written, the script stops and leaves every
+   file as it was.
+2. Write a summary paragraph under the new heading.
+3. Run `just check` and `just verify-examples`, then open a `chore(release): X.Y.Z` pull
+   request.
+4. After it merges, tag `vX.Y.Z` on `main` and push the tag. Check that the
+   `CARGO_REGISTRY_TOKEN` secret is set, or the crate is not published.
+
+Pull requests add their user-visible changes under `[Unreleased]` in the CHANGELOG.
 
 ## Tests
 
