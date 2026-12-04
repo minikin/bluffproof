@@ -70,6 +70,10 @@ pub(crate) const WRAPPER_PATH: &str = ".agents/hooks/bluffproof-hook.sh";
 const STAMP: &str = "formal/.lake/bluffproof-verified.json";
 static NEXT_STAMP: AtomicUsize = AtomicUsize::new(0);
 const STAMP_SCHEMA: u64 = 1;
+/// The verification rules epoch a stamp records with the crate version. A stamp from another
+/// version or epoch is stale. Bump it with every change to what verification accepts or to what
+/// the fingerprint covers, so a stamp an older, looser verifier wrote stops allowing a stop.
+const STAMP_RULES: u64 = 2;
 const SESSION: &str = "formal/.lake/bluffproof-sessions.json";
 const SESSION_LOCK: &str = "formal/.lake/bluffproof-sessions.lock";
 
@@ -401,10 +405,18 @@ fn ignored_entry(name: &std::ffi::OsStr) -> bool {
 }
 
 pub(crate) fn ignored_path(path: &Path) -> bool {
+    ignored_path_except(path, &|_| false)
+}
+
+/// `ignored_path`, except that a component is never ignored by name when `walked` holds for the
+/// path up to and including it.
+fn ignored_path_except(path: &Path, walked: &impl Fn(&Path) -> bool) -> bool {
+    let mut prefix = PathBuf::new();
     path.starts_with("docs")
-        || path
-            .components()
-            .any(|part| ignored_entry(part.as_os_str()))
+        || path.components().any(|part| {
+            prefix.push(part);
+            ignored_entry(part.as_os_str()) && !walked(&prefix)
+        })
 }
 
 fn paths(
@@ -492,9 +504,25 @@ fn input_files(
     config_path: Option<&Path>,
     include: &impl Fn(&Path) -> bool,
 ) -> Result<BTreeMap<PathBuf, bool>, String> {
+    input_files_from(root, config_path, &|_, relative| include(relative))
+}
+
+/// The files below each input path, walking an entry when `include` holds for the input path it
+/// is under and the entry's path relative to it.
+fn input_files_from(
+    root: &Path,
+    config_path: Option<&Path>,
+    include: &impl Fn(&Path, &Path) -> bool,
+) -> Result<BTreeMap<PathBuf, bool>, String> {
     let mut files = BTreeMap::new();
     for path in input_paths(root, config_path)? {
-        paths(&path, &path, &mut BTreeSet::new(), &mut files, include)?;
+        paths(
+            &path,
+            &path,
+            &mut BTreeSet::new(),
+            &mut files,
+            &|relative| include(&path, relative),
+        )?;
     }
     Ok(files)
 }
@@ -628,50 +656,64 @@ pub(crate) fn report_input_aliases(
     })
 }
 
+/// The input fingerprint of `root`. When the stamp records the `LakeOutputs` of a custom
+/// `buildDir`, it walks that directory and leaves out the same files the stamp does, so a session
+/// baseline sees a file in a `buildDir` named `target`.
 pub(crate) fn fingerprint(root: &Path) -> Result<String, String> {
-    fingerprint_with(root, None, &[], None)
+    let outputs = fs::read(root.join(STAMP))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|stamp| recorded_lake_outputs(&stamp).ok().flatten());
+    fingerprint_with(root, None, &[], outputs.as_ref())
 }
 
 /// What Lake writes to the output directories of a custom `buildDir`, as paths relative to the
 /// project root. Each `lake build` rewrites these files, so the snapshots and the stamp leave them
 /// out. A file is left out only when Lake accounts for it: a module artifact whose module has a
-/// source, an executable or native library the configuration declares, or the `.hash`, `.trace`
-/// or `.rsp` record of one of those. Any other file in those directories stays an input, even
-/// when it is named like an artifact.
+/// source, an executable or native library the configuration declares, or a record Lake keeps
+/// beside one of those. Any other file in those directories stays an input, even when it is named
+/// like an artifact.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LakeOutputs {
+    pub(crate) build_dir: PathBuf,
     pub(crate) lean_lib_dir: PathBuf,
     pub(crate) ir_dir: PathBuf,
+    pub(crate) bin_dir: PathBuf,
+    pub(crate) native_lib_dir: PathBuf,
     /// The directories Lake resolves module names in: the package `srcDir` and each target's.
     pub(crate) source_roots: Vec<PathBuf>,
     /// Executables, native libraries and precompiled module libraries, by exact path.
     pub(crate) files: Vec<PathBuf>,
 }
 
-/// The module artifacts Lake 4 writes to `leanLibDir` and `irDir`, after
-/// `Lake/Config/Module.lean`.
-const LEAN_LIB_ARTIFACTS: &[&str] = &[
-    ".olean",
-    ".olean.server",
-    ".olean.private",
-    ".ilean",
-    ".ir",
-    ".ir.sig",
-    ".trace",
-    ".ir.trace",
+/// The module artifacts Lake v4.36 writes to `leanLibDir`, after `Lake/Config/Module.lean`, each
+/// with the records Lake keeps beside it (`Module.cacheOutputHashes`).
+const LEAN_LIB_ARTIFACTS: &[(&str, &[&str])] = &[
+    (".olean", &[".hash"]),
+    (".olean.server", &[".hash"]),
+    (".olean.private", &[".hash"]),
+    (".ilean", &[".hash"]),
+    (".ir", &[".hash"]),
+    (".ir.sig", &[".hash"]),
+    (".trace", &[]),
+    (".ir.trace", &[]),
 ];
-const IR_ARTIFACTS: &[&str] = &[
-    ".c",
-    ".c.o.export",
-    ".c.o.noexport",
-    ".bc",
-    ".bc.o",
-    ".setup.json",
-    ".irsetup.json",
-    ".ltar",
+/// The module artifacts in `irDir`. Object files are built by `buildArtifactUnlessUpToDate`,
+/// which keeps a `.hash` and a `.trace` beside each.
+const IR_ARTIFACTS: &[(&str, &[&str])] = &[
+    (".c", &[".hash"]),
+    (".bc", &[".hash"]),
+    (".ltar", &[".hash"]),
+    (".c.o.export", &[".hash", ".trace"]),
+    (".c.o.noexport", &[".hash", ".trace"]),
+    (".bc.o", &[".hash", ".trace"]),
+    (".setup.json", &[]),
+    (".irsetup.json", &[]),
 ];
-/// The records Lake keeps beside an artifact it builds.
-const BUILD_RECORDS: &[&str] = &[".hash", ".trace", ".rsp"];
+/// The records beside an executable or library: `.hash` and `.trace` from
+/// `buildArtifactUnlessUpToDate`, and the `.rsp` response file `mkArgs` in
+/// `Lake/Build/Actions.lean` writes for each link.
+const LINKED_RECORDS: &[&str] = &[".hash", ".trace", ".rsp"];
 
 impl LakeOutputs {
     /// Whether Lake accounts for `relative`, a path below `root`.
@@ -679,30 +721,35 @@ impl LakeOutputs {
         let Some(name) = relative.to_str() else {
             return false;
         };
-        let records = BUILD_RECORDS
-            .iter()
-            .filter_map(|record| name.strip_suffix(record));
-        std::iter::once(name).chain(records).any(|artifact| {
-            let artifact = Path::new(artifact);
-            self.files.iter().any(|file| file == artifact)
-                || [
-                    (&self.lean_lib_dir, LEAN_LIB_ARTIFACTS),
-                    (&self.ir_dir, IR_ARTIFACTS),
-                ]
-                .into_iter()
-                .any(|(dir, kinds)| {
-                    artifact
-                        .strip_prefix(dir)
-                        .ok()
-                        .and_then(Path::to_str)
-                        .is_some_and(|module| {
-                            kinds
-                                .iter()
-                                .filter_map(|kind| module.strip_suffix(kind))
-                                .any(|stem| self.has_source(root, stem))
-                        })
-                })
-        })
+        let records = LINKED_RECORDS.iter().filter_map(|record| {
+            name.strip_suffix(record)
+                .map(|artifact| (artifact, Some(*record)))
+        });
+        std::iter::once((name, None))
+            .chain(records)
+            .any(|(artifact, record)| {
+                let artifact = Path::new(artifact);
+                self.files.iter().any(|file| file == artifact)
+                    || [
+                        (&self.lean_lib_dir, LEAN_LIB_ARTIFACTS),
+                        (&self.ir_dir, IR_ARTIFACTS),
+                    ]
+                    .into_iter()
+                    .any(|(dir, kinds)| {
+                        artifact
+                            .strip_prefix(dir)
+                            .ok()
+                            .and_then(Path::to_str)
+                            .is_some_and(|module| {
+                                kinds.iter().any(|(kind, records)| {
+                                    record.is_none_or(|record| records.contains(&record))
+                                        && module
+                                            .strip_suffix(kind)
+                                            .is_some_and(|stem| self.has_source(root, stem))
+                                })
+                            })
+                    })
+            })
     }
 
     /// Whether a source root holds `<stem>.lean`, the module Lake builds the artifact from.
@@ -718,6 +765,64 @@ impl LakeOutputs {
                 Path::new(&source).is_file()
             })
     }
+
+    fn output_dirs(&self) -> [&PathBuf; 5] {
+        [
+            &self.build_dir,
+            &self.lean_lib_dir,
+            &self.ir_dir,
+            &self.bin_dir,
+            &self.native_lib_dir,
+        ]
+    }
+
+    /// Whether `relative` is one of the output directories or leads to one. The walk never prunes
+    /// those by name, so a `buildDir` named `target` or `node_modules` is still classified file by
+    /// file.
+    fn walks(&self, relative: &Path) -> bool {
+        self.output_dirs()
+            .into_iter()
+            .any(|dir| dir.starts_with(relative))
+    }
+}
+
+/// The verification inputs at one moment: the fingerprint and, to name what changed, a digest
+/// of each input by its path.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InputSnapshot {
+    pub(crate) fingerprint: String,
+    files: BTreeMap<PathBuf, u128>,
+}
+
+impl InputSnapshot {
+    /// The inputs added, removed or changed between `self` and `later`, in path order.
+    pub(crate) fn changes(&self, later: &Self) -> Vec<PathBuf> {
+        let paths = self.files.keys().chain(later.files.keys());
+        paths
+            .filter(|path| self.files.get(*path) != later.files.get(*path))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+}
+
+/// 128-bit FNV-1a over length-prefixed chunks.
+struct Fnv(u128);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+            self.0 ^= u128::from(*byte);
+            self.0 = self
+                .0
+                .wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        }
+    }
 }
 
 /// The input fingerprint, leaving out each file in `excluded` and every file under an excluded
@@ -728,6 +833,16 @@ pub(crate) fn fingerprint_with(
     excluded: &[PathBuf],
     lake_outputs: Option<&LakeOutputs>,
 ) -> Result<String, String> {
+    snapshot_with(root, config_path, excluded, lake_outputs).map(|snapshot| snapshot.fingerprint)
+}
+
+/// The inputs `fingerprint_with` reads, with the digest of each.
+pub(crate) fn snapshot_with(
+    root: &Path,
+    config_path: Option<&Path>,
+    excluded: &[PathBuf],
+    lake_outputs: Option<&LakeOutputs>,
+) -> Result<InputSnapshot, String> {
     let canonical =
         fs::canonicalize(root).map_err(|err| format!("resolving {}: {err}", root.display()))?;
     let root = canonical.as_path();
@@ -754,20 +869,25 @@ pub(crate) fn fingerprint_with(
             .flatten()
             .any(|path| excluded.iter().any(|dir| path.starts_with(dir)) || built(path))
     };
-    let files = input_files(root, config_path, &fingerprint_input)?;
-    let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
-    let mut feed = |bytes: &[u8]| {
-        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
-            hash ^= u128::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-        }
-    };
+    let files = input_files_from(root, config_path, &|base, relative| {
+        let walked = |prefix: &Path| {
+            base == root && lake_outputs.is_some_and(|outputs| outputs.walks(prefix))
+        };
+        !ignored_path_except(relative, &walked)
+    })?;
+    let mut hash = Fnv::new();
+    let mut digests = BTreeMap::new();
     for (file, symlink) in files {
         if !(excluded.is_empty() && lake_outputs.is_none()) && skipped(&file) {
             continue;
         }
         let label = file.strip_prefix(root).unwrap_or(&file);
         let optional_config = config_path.is_none() && label == Path::new(".bluffproof.toml");
+        let mut digest = Fnv::new();
+        let mut feed = |bytes: &[u8]| {
+            hash.feed(bytes);
+            digest.feed(bytes);
+        };
         feed(label.as_os_str().as_encoded_bytes());
         feed(&[u8::from(symlink)]);
         if symlink {
@@ -794,8 +914,12 @@ pub(crate) fn fingerprint_with(
                 Err(err) => return Err(format!("reading {}: {err}", path.display())),
             }
         }
+        digests.insert(label.to_path_buf(), digest.0);
     }
-    Ok(format!("fnv128:{hash:032x}"))
+    Ok(InputSnapshot {
+        fingerprint: format!("fnv128:{:032x}", hash.0),
+        files: digests,
+    })
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -924,6 +1048,7 @@ impl PreparedStamp {
             "mode": if self.proof_only { "proof_only" } else { "require_suites" },
             "fingerprint": fingerprint,
             "complete": self.complete,
+            "verifier": verifier(),
         });
         if let Some(outputs) = lake_outputs {
             record[LAKE_OUTPUTS] = StampLakeOutputs::record(root, outputs)?;
@@ -1007,8 +1132,11 @@ const LAKE_OUTPUTS: &str = "lake_outputs";
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct StampLakeOutputs {
+    build_dir: String,
     lean_lib_dir: String,
     ir_dir: String,
+    bin_dir: String,
+    native_lib_dir: String,
     source_roots: Vec<String>,
     files: Vec<String>,
 }
@@ -1032,17 +1160,23 @@ impl StampLakeOutputs {
         };
         let texts = |paths: &[PathBuf]| paths.iter().map(text).collect::<Result<Vec<_>, _>>();
         let record = Self {
+            build_dir: text(&outputs.build_dir)?,
             lean_lib_dir: text(&outputs.lean_lib_dir)?,
             ir_dir: text(&outputs.ir_dir)?,
+            bin_dir: text(&outputs.bin_dir)?,
+            native_lib_dir: text(&outputs.native_lib_dir)?,
             source_roots: texts(&outputs.source_roots)?,
             files: texts(&outputs.files)?,
         };
         serde_json::to_value(record).map_err(|err| err.to_string())
     }
 
-    /// The recorded outputs, or `None` when a path is not a plain relative path in `formal/`,
-    /// where Lake reads and writes, so a stamp can leave out only files below `formal/`. Outputs
-    /// and their directories must be strictly below it.
+    /// The recorded outputs, or `None` when the record could hide a file Lake does not write:
+    /// every path must be a plain relative path in `formal/`, where Lake reads and writes. The
+    /// output directories must sit strictly below `formal/` in a `buildDir` outside
+    /// `formal/.lake`, and hold no source root. Each file must be in the bin, native library or
+    /// Lean library directory and must not be a Lean source or a Lake configuration file. These
+    /// are the layouts `lake_outputs` in `verify.rs` accepts.
     fn outputs(self) -> Option<LakeOutputs> {
         let path = |text: &str, below: bool| {
             let path = Path::new(text);
@@ -1059,27 +1193,79 @@ impl StampLakeOutputs {
                 .map(|text| path(text, below))
                 .collect::<Option<Vec<_>>>()
         };
-        Some(LakeOutputs {
+        let outputs = LakeOutputs {
+            build_dir: path(&self.build_dir, false)?,
             lean_lib_dir: path(&self.lean_lib_dir, true)?,
             ir_dir: path(&self.ir_dir, true)?,
+            bin_dir: path(&self.bin_dir, true)?,
+            native_lib_dir: path(&self.native_lib_dir, true)?,
             source_roots: paths(&self.source_roots, false)?,
             files: paths(&self.files, true)?,
-        })
+        };
+        let dirs = [
+            &outputs.lean_lib_dir,
+            &outputs.ir_dir,
+            &outputs.bin_dir,
+            &outputs.native_lib_dir,
+        ];
+        let linked_dirs = [
+            &outputs.bin_dir,
+            &outputs.native_lib_dir,
+            &outputs.lean_lib_dir,
+        ];
+        let build_dir_ok = !outputs.build_dir.starts_with("formal/.lake")
+            && dirs.iter().all(|dir| dir.starts_with(&outputs.build_dir))
+            && !outputs
+                .source_roots
+                .iter()
+                .any(|source| dirs.iter().any(|dir| source.starts_with(dir)));
+        let files_ok = outputs.files.iter().all(|file| {
+            let name = file.file_name().and_then(std::ffi::OsStr::to_str);
+            linked_dirs
+                .iter()
+                .any(|dir| file.starts_with(dir) && file != *dir)
+                && name.is_some_and(|name| {
+                    !(Path::new(name).extension().is_some_and(|ext| ext == "lean")
+                        || name.starts_with("lakefile.")
+                        || name == "lean-toolchain"
+                        || name == "lake-manifest.json")
+                })
+        });
+        (build_dir_ok && files_ok).then_some(outputs)
     }
 }
 
 /// The current fingerprint without the files Lake accounts for under the `LakeOutputs` a stamp
 /// records, or `None` when that record is malformed.
 fn stamp_fingerprint(root: &Path, stamp: &Value) -> Option<String> {
-    let outputs = match stamp.get(LAKE_OUTPUTS) {
-        None => None,
-        Some(entry) => Some(
-            serde_json::from_value::<StampLakeOutputs>(entry.clone())
-                .ok()?
-                .outputs()?,
-        ),
-    };
+    let outputs = recorded_lake_outputs(stamp).ok()?;
     fingerprint_with(root, None, &[], outputs.as_ref()).ok()
+}
+
+/// The `LakeOutputs` a stamp records, `Ok(None)` when it records none, or `Err` when the record
+/// is malformed.
+fn recorded_lake_outputs(stamp: &Value) -> Result<Option<LakeOutputs>, ()> {
+    stamp.get(LAKE_OUTPUTS).map_or(Ok(None), |entry| {
+        serde_json::from_value::<StampLakeOutputs>(entry.clone())
+            .ok()
+            .and_then(StampLakeOutputs::outputs)
+            .map(Some)
+            .ok_or(())
+    })
+}
+
+/// The `LakeOutputs` a stamp would give back after recording `outputs`.
+#[cfg(test)]
+pub(crate) fn stamp_round_trip(root: &Path, outputs: &LakeOutputs) -> Option<LakeOutputs> {
+    let record = StampLakeOutputs::record(root, outputs).ok()?;
+    serde_json::from_value::<StampLakeOutputs>(record)
+        .ok()?
+        .outputs()
+}
+
+/// The identity of this verifier, which a stamp must match to count.
+fn verifier() -> Value {
+    json!({"version": env!("CARGO_PKG_VERSION"), "rules": STAMP_RULES})
 }
 
 fn stamp_matches(root: &Path, require_suites: bool) -> bool {
@@ -1091,6 +1277,7 @@ fn stamp_matches(root: &Path, require_suites: bool) -> bool {
     };
     let current = stamp_fingerprint(root, &stamp);
     stamp["schema_version"].as_u64() == Some(STAMP_SCHEMA)
+        && stamp.get("verifier") == Some(&verifier())
         && (!require_suites || stamp["mode"] == "require_suites")
         && stamp["complete"].as_bool().unwrap_or(true)
         && current.is_some_and(|current| stamp["fingerprint"].as_str() == Some(current.as_str()))
@@ -1149,13 +1336,11 @@ mod tests {
 
     fn custom_build_dir_outputs() -> LakeOutputs {
         LakeOutputs {
-            lean_lib_dir: PathBuf::from("formal/out/lib/lean"),
-            ir_dir: PathBuf::from("formal/out/ir"),
-            source_roots: vec![PathBuf::from("formal/src")],
             files: vec![
                 PathBuf::from("formal/out/bin/bluffproof-oracle"),
                 PathBuf::from("formal/out/lib/libformal_Specs.a"),
             ],
+            ..outputs_in("formal/out")
         }
     }
 
@@ -1232,8 +1417,11 @@ mod tests {
         assert_eq!(
             stamp[LAKE_OUTPUTS],
             json!({
+                "build_dir": "formal/out",
                 "lean_lib_dir": "formal/out/lib/lean",
                 "ir_dir": "formal/out/ir",
+                "bin_dir": "formal/out/bin",
+                "native_lib_dir": "formal/out/lib",
                 "source_roots": ["formal/src"],
                 "files": ["formal/out/bin/bluffproof-oracle", "formal/out/lib/libformal_Specs.a"],
             })
@@ -1263,6 +1451,217 @@ mod tests {
         }
         fs::write(&stamp_path, stamp.to_string()).expect("restore stamp");
         assert!(stamp_matches(root, true));
+    }
+
+    fn stamp_record(root: &Path) -> Value {
+        serde_json::from_slice(&fs::read(root.join(STAMP)).expect("read stamp")).expect("stamp")
+    }
+
+    #[test]
+    fn a_stamp_from_another_verifier_is_stale() {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        fs::write(root.join("model.rs"), "model").expect("write input");
+        let hash = fingerprint(root).expect("fingerprint inputs");
+        prepare_stamp(root, false, true)
+            .expect("prepare stamp")
+            .persist(root, None, None, &hash)
+            .expect("stamp verification");
+        let stamp = stamp_record(root);
+        assert_eq!(
+            stamp["verifier"],
+            json!({"version": env!("CARGO_PKG_VERSION"), "rules": STAMP_RULES}),
+            "{stamp}"
+        );
+        assert!(stamp_matches(root, true));
+        let mut older = stamp.clone();
+        older
+            .as_object_mut()
+            .expect("stamp object")
+            .remove("verifier");
+        let mut earlier_rules = stamp.clone();
+        earlier_rules["verifier"]["rules"] = json!(STAMP_RULES - 1);
+        let mut other_version = stamp.clone();
+        other_version["verifier"]["version"] = json!("0.0.0");
+        let mut extra = stamp.clone();
+        extra["verifier"]["build"] = json!("dev");
+        for forged in [older, earlier_rules, other_version, extra] {
+            fs::write(root.join(STAMP), forged.to_string()).expect("write stamp");
+            assert!(!stamp_matches(root, true), "{forged}");
+        }
+        fs::write(root.join(STAMP), stamp.to_string()).expect("restore stamp");
+        assert!(stamp_matches(root, true));
+    }
+
+    /// `LakeOutputs` for a package whose `buildDir` is `build`, with Lake's default layout inside.
+    fn outputs_in(build: &str) -> LakeOutputs {
+        let build = PathBuf::from(build);
+        LakeOutputs {
+            lean_lib_dir: build.join("lib/lean"),
+            ir_dir: build.join("ir"),
+            bin_dir: build.join("bin"),
+            native_lib_dir: build.join("lib"),
+            source_roots: vec![PathBuf::from("formal/src")],
+            files: vec![build.join("bin/bluffproof-oracle")],
+            build_dir: build,
+        }
+    }
+
+    #[test]
+    fn a_build_dir_is_walked_whatever_its_name() {
+        for build in [
+            "formal/target",
+            "formal/node_modules",
+            "formal/.git",
+            "formal/.venv",
+            "formal/x/.lake",
+            "formal/target/out",
+        ] {
+            let project = tempfile::tempdir().expect("create project");
+            let root = project.path();
+            write_file(root, "formal/src/Specs/Alpha.lean", b"def x := 1");
+            let data = format!("{build}/lib/cases.json");
+            write_file(root, &data, b"[1]");
+            let outputs = outputs_in(build);
+            stamp_custom_build_dir(root, &outputs);
+            let baseline = fingerprint(root).expect("session fingerprint");
+            for built in [
+                format!("{build}/lib/lean/Specs/Alpha.olean"),
+                format!("{build}/bin/bluffproof-oracle"),
+            ] {
+                write_file(root, &built, b"built");
+                assert!(stamp_matches(root, true), "a `lake build` writes {built}");
+            }
+            assert_eq!(fingerprint(root).as_ref(), Ok(&baseline), "{build}");
+            write_file(root, &data, b"[2]");
+            assert!(!stamp_matches(root, true), "{data} is an input");
+            assert_ne!(
+                fingerprint(root).as_ref(),
+                Ok(&baseline),
+                "the session baseline notices {data}"
+            );
+        }
+
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        write_file(root, "formal/src/Specs/Alpha.lean", b"def x := 1");
+        write_file(root, "formal/out/target/cases.json", b"[1]");
+        write_file(root, "formal/target/cases.json", b"[1]");
+        stamp_custom_build_dir(root, &outputs_in("formal/out"));
+        write_file(root, "formal/out/target/cases.json", b"[2]");
+        write_file(root, "formal/target/cases.json", b"[2]");
+        assert!(
+            stamp_matches(root, true),
+            "only the configured directories are walked"
+        );
+    }
+
+    #[test]
+    fn build_records_follow_the_artifact_kind() {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        write_file(root, "formal/src/Specs/Alpha.lean", b"def x := 1");
+        let outputs = custom_build_dir_outputs();
+        stamp_custom_build_dir(root, &outputs);
+        // A real Lake v4.36 build writes each of these.
+        for built in [
+            "formal/out/lib/lean/Specs/Alpha.olean.hash",
+            "formal/out/lib/lean/Specs/Alpha.ilean.hash",
+            "formal/out/lib/lean/Specs/Alpha.trace",
+            "formal/out/ir/Specs/Alpha.c.hash",
+            "formal/out/ir/Specs/Alpha.c.o.export.hash",
+            "formal/out/ir/Specs/Alpha.c.o.export.trace",
+            "formal/out/bin/bluffproof-oracle.hash",
+            "formal/out/bin/bluffproof-oracle.rsp",
+            "formal/out/bin/bluffproof-oracle.trace",
+            "formal/out/lib/libformal_Specs.a.rsp",
+            "formal/out/lib/libformal_Specs.a.trace",
+        ] {
+            write_file(root, built, b"record");
+            assert!(stamp_matches(root, true), "a `lake build` writes {built}");
+        }
+        for data in [
+            "formal/out/lib/lean/Specs/Alpha.olean.rsp",
+            "formal/out/lib/lean/Specs/Alpha.olean.trace",
+            "formal/out/lib/lean/Specs/Alpha.trace.hash",
+            "formal/out/ir/Specs/Alpha.c.rsp",
+            "formal/out/ir/Specs/Alpha.c.trace",
+            "formal/out/ir/Specs/Alpha.setup.json.hash",
+            "formal/out/ir/Specs/Alpha.c.o.export.rsp",
+        ] {
+            write_file(root, data, b"[1]");
+            stamp_custom_build_dir(root, &outputs);
+            write_file(root, data, b"[2]");
+            assert!(!stamp_matches(root, true), "Lake never writes {data}");
+        }
+    }
+
+    #[test]
+    fn a_stamp_never_leaves_out_sources_or_files_outside_the_output_dirs() {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        write_file(root, "formal/src/Specs/Alpha.lean", b"def x := 1");
+        write_file(root, "formal/Main.lean", b"def main : IO Unit := pure ()");
+        write_file(root, "formal/lakefile.toml", b"name = \"f\"");
+        write_file(root, "formal/lean-toolchain", b"leanprover/lean4:v4.36.0");
+        write_file(root, "formal/lake-manifest.json", b"{}");
+        write_file(root, "formal/out/bin/Main.lean", b"");
+        write_file(root, "formal/out/cases.json", b"[1]");
+        let outputs = custom_build_dir_outputs();
+        stamp_custom_build_dir(root, &outputs);
+        let stamp = stamp_record(root);
+        let field = |key: &str, value: Value| {
+            let mut forged = stamp[LAKE_OUTPUTS].clone();
+            forged[key] = value;
+            forged
+        };
+        for hidden in [
+            field("files", json!(["formal/Main.lean"])),
+            field("files", json!(["formal/lakefile.toml"])),
+            field("files", json!(["formal/lean-toolchain"])),
+            field("files", json!(["formal/lake-manifest.json"])),
+            field("files", json!(["formal/out/bin/Main.lean"])),
+            field("files", json!(["formal/out/cases.json"])),
+            field("bin_dir", json!("formal")),
+            field("bin_dir", json!("formal/src")),
+            field("native_lib_dir", json!("formal/elsewhere")),
+            field("lean_lib_dir", json!("formal/src")),
+            field("build_dir", json!("formal/.lake/out")),
+            field("source_roots", json!(["formal/out/lib"])),
+        ] {
+            let mut forged = stamp.clone();
+            forged[LAKE_OUTPUTS] = hidden.clone();
+            fs::write(root.join(STAMP), forged.to_string()).expect("forge stamp");
+            assert!(!stamp_matches(root, true), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_names_the_inputs_that_changed() {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        write_file(root, "formal/src/Specs/Alpha.lean", b"def x := 1");
+        write_file(root, "formal/out/bin/bluffproof-oracle.pdb", b"[1]");
+        write_file(root, "formal/out/lib/gone.json", b"[1]");
+        let outputs = custom_build_dir_outputs();
+        let before = snapshot_with(root, None, &[], Some(&outputs)).expect("snapshot");
+        assert_eq!(
+            before.fingerprint,
+            fingerprint_with(root, None, &[], Some(&outputs)).expect("fingerprint")
+        );
+        write_file(root, "formal/out/bin/bluffproof-oracle", b"built");
+        write_file(root, "formal/out/bin/bluffproof-oracle.pdb", b"[2]");
+        write_file(root, "formal/out/bin/added.json", b"[1]");
+        fs::remove_file(root.join("formal/out/lib/gone.json")).expect("remove input");
+        let after = snapshot_with(root, None, &[], Some(&outputs)).expect("snapshot");
+        assert_eq!(
+            before.changes(&after),
+            [
+                PathBuf::from("formal/out/bin/added.json"),
+                PathBuf::from("formal/out/bin/bluffproof-oracle.pdb"),
+                PathBuf::from("formal/out/lib/gone.json"),
+            ]
+        );
     }
 
     #[test]

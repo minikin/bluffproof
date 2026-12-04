@@ -42,6 +42,7 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Result<Self, String> {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
@@ -1493,7 +1494,7 @@ fn verify_and_stamp(
             && config_path.is_none()
             && !report.oracle_override_unmatched;
         let prepared = before.and_then(|before| {
-            require_snapshot(&before, &snapshot)?;
+            require_snapshot(&before, &snapshot, lake_outputs.clone()?.as_ref())?;
             Ok((before, agents::prepare_stamp(root, !has_suites, complete)?))
         });
         match prepared {
@@ -1512,7 +1513,7 @@ fn verify_and_stamp(
             let lake_outputs = lake_outputs.clone()?;
             let final_hash =
                 agents::fingerprint_with(root, config_path, &[], lake_outputs.as_ref())?;
-            require_snapshot(&before, &snapshot)?;
+            require_snapshot(&before, &snapshot, lake_outputs.as_ref())?;
             stamp.persist(root, config_path, lake_outputs.as_ref(), &final_hash)?;
         }
         Ok(())
@@ -1588,7 +1589,7 @@ fn lake_outputs(root: &Path, lakefile: &toml::Table) -> Result<Option<LakeOutput
         lakefile,
         &native_lib_dir,
         &lean_lib_dir,
-        &source_roots,
+        &base,
     )?);
     let relative = |path: PathBuf| {
         path.strip_prefix(root)
@@ -1596,8 +1597,11 @@ fn lake_outputs(root: &Path, lakefile: &toml::Table) -> Result<Option<LakeOutput
             .map_err(|_| format!("the Lake output {} is outside the project", path.display()))
     };
     Ok(Some(LakeOutputs {
+        build_dir: relative(build)?,
         lean_lib_dir: relative(lean_lib_dir)?,
         ir_dir: relative(ir_dir)?,
+        bin_dir: relative(bin_dir)?,
+        native_lib_dir: relative(native_lib_dir)?,
         source_roots: source_roots
             .into_iter()
             .map(relative)
@@ -1637,15 +1641,15 @@ fn lake_executables(lakefile: &toml::Table, bin_dir: &Path) -> Result<Vec<PathBu
     Ok(files)
 }
 
-/// The static and shared library of each declared library in `native_lib_dir`, and with
-/// `precompileModules` the shared library of each module in `lean_lib_dir`, named the way
-/// `Lake/Config/LeanLib.lean` and `Module.lean` name them. A package name Lake cannot parse
-/// accounts for none, so those files stay inputs.
+/// The static and shared library of each declared library in `native_lib_dir`, and the shared
+/// library in `lean_lib_dir` of each module that belongs to a library with `precompileModules`,
+/// named the way `Lake/Config/LeanLib.lean` and `Module.lean` name them. `base` is the package
+/// `srcDir`. A package name Lake cannot parse accounts for none, so those files stay inputs.
 fn lake_native_libraries(
     lakefile: &toml::Table,
     native_lib_dir: &Path,
     lean_lib_dir: &Path,
-    source_roots: &[PathBuf],
+    base: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     let package = toml::Value::Table(lakefile.clone());
     let raw_package = config_text(&package, "name", "", "the package")?;
@@ -1660,10 +1664,26 @@ fn lake_native_libraries(
         &["lib"]
     };
     let mut files = Vec::new();
-    let mut precompiled = package.get("precompileModules") == Some(&toml::Value::Boolean(true));
+    // `LeanLib.precompileModules` in Lake v4.36 is the package flag or the library's own.
+    let package_precompiled = package.get("precompileModules") == Some(&toml::Value::Boolean(true));
     for lib in lake_targets(lakefile, "lean_lib") {
-        precompiled |= lib.get("precompileModules") == Some(&toml::Value::Boolean(true));
         let raw = config_text(lib, "name", "", "a Lake library")?;
+        if package_precompiled || lib.get("precompileModules") == Some(&toml::Value::Boolean(true))
+        {
+            let mut src_dir = base.to_path_buf();
+            push_relative(
+                &mut src_dir,
+                &config_text(lib, "srcDir", ".", "a Lake target")?,
+                "a Lake target",
+            )?;
+            for module in LibraryModules::of(lib, &raw)
+                .map(|modules| modules.under(&src_dir))
+                .unwrap_or_default()
+            {
+                files
+                    .push(lean_lib_dir.join(format!("{}.{shared}", mangle_name(&module, &prefix))));
+            }
+        }
         let configured = config_text(lib, "libName", "", "a Lake library")?;
         let name = if configured.is_empty() {
             let Some(parts) = lake_name(&raw) else {
@@ -1685,32 +1705,102 @@ fn lake_native_libraries(
             }
         }
     }
-    if precompiled {
-        for root in source_roots {
-            for source in files_under(root).unwrap_or_default() {
-                let Ok(relative) = source.strip_prefix(root) else {
-                    continue;
-                };
-                let module = relative
-                    .components()
-                    .map(|part| part.as_os_str().to_str())
-                    .collect::<Option<Vec<_>>>();
-                let Some(mut module) = module.filter(|parts| !parts.contains(&".lake")) else {
-                    continue;
-                };
-                let Some(stem) = module.pop().and_then(|file| file.strip_suffix(".lean")) else {
-                    continue;
-                };
-                let parts = module
-                    .into_iter()
-                    .chain([stem])
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                files.push(lean_lib_dir.join(format!("{}.{shared}", mangle_name(&parts, &prefix))));
+    Ok(files)
+}
+
+/// A Lake library's `roots` and `globs`, which decide the modules it holds: those
+/// `LeanLibConfig.isBuildableModule` accepts, the predicate `LeanLib.findModule?` uses in Lake
+/// v4.36.
+struct LibraryModules {
+    roots: Vec<Vec<String>>,
+    globs: Vec<(Vec<String>, ModuleGlob)>,
+}
+
+#[derive(Clone, Copy)]
+enum ModuleGlob {
+    One,
+    Submodules,
+    AndSubmodules,
+}
+
+impl LibraryModules {
+    /// The configuration of `lib`, named `raw`, or `None` when a root or glob is not a name Lake
+    /// would parse, so its module libraries stay inputs.
+    fn of(lib: &toml::Value, raw: &str) -> Option<Self> {
+        let names = |key: &str, default: Vec<String>| match lib.get(key) {
+            None => Some(default),
+            Some(toml::Value::Array(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect(),
+            Some(_) => None,
+        };
+        let roots = names("roots", vec![raw.to_owned()])?;
+        let globs = names("globs", roots.clone())?;
+        Some(Self {
+            roots: roots
+                .iter()
+                .map(|root| lake_name(root))
+                .collect::<Option<_>>()?,
+            globs: globs
+                .iter()
+                .map(|glob| {
+                    let (name, kind) = if let Some(name) = glob.strip_suffix(".+") {
+                        (name, ModuleGlob::Submodules)
+                    } else if let Some(name) = glob.strip_suffix(".*") {
+                        (name, ModuleGlob::AndSubmodules)
+                    } else {
+                        (glob.as_str(), ModuleGlob::One)
+                    };
+                    Some((lake_name(name)?, kind))
+                })
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    fn holds(&self, module: &[String]) -> bool {
+        let matched = |module: &[String]| {
+            self.globs.iter().any(|(name, kind)| match kind {
+                ModuleGlob::One => module == name.as_slice(),
+                ModuleGlob::Submodules => module.len() > name.len() && module.starts_with(name),
+                ModuleGlob::AndSubmodules => module.starts_with(name),
+            })
+        };
+        matched(module)
+            || self
+                .roots
+                .iter()
+                .any(|root| module.starts_with(root) && matched(root))
+    }
+
+    /// The modules with a source under `src_dir` that the library holds.
+    fn under(&self, src_dir: &Path) -> Vec<Vec<String>> {
+        let mut modules = Vec::new();
+        for source in files_under(src_dir).unwrap_or_default() {
+            let Ok(relative) = source.strip_prefix(src_dir) else {
+                continue;
+            };
+            let parts = relative
+                .components()
+                .map(|part| part.as_os_str().to_str())
+                .collect::<Option<Vec<_>>>();
+            let Some(mut parts) = parts.filter(|parts| !parts.contains(&".lake")) else {
+                continue;
+            };
+            let Some(stem) = parts.pop().and_then(|file| file.strip_suffix(".lean")) else {
+                continue;
+            };
+            let module = parts
+                .into_iter()
+                .chain([stem])
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if self.holds(&module) {
+                modules.push(module);
             }
         }
+        modules
     }
-    Ok(files)
 }
 
 /// `String.Internal.mangle` in Lean 4 `Lean/Compiler/NameMangling.lean`.
@@ -1808,19 +1898,43 @@ fn snapshot_excluding_lake_outputs(
     config_path: Option<&Path>,
     outputs: &[PathBuf],
     lake_outputs: Option<&LakeOutputs>,
-) -> Result<String, String> {
-    agents::fingerprint_with(root, config_path, outputs, lake_outputs)
+) -> Result<agents::InputSnapshot, String> {
+    agents::snapshot_with(root, config_path, outputs, lake_outputs)
 }
 
+/// Fails with `INPUTS_CHANGED` and the changed inputs when `snapshot` no longer matches
+/// `expected`. A file in the Lake `buildDir` gets a note, because there it is usually one Lake
+/// wrote that verification does not know about, such as a Windows `.pdb`.
 fn require_snapshot(
-    expected: &str,
-    snapshot: &impl Fn() -> Result<String, String>,
+    expected: &agents::InputSnapshot,
+    snapshot: &impl Fn() -> Result<agents::InputSnapshot, String>,
+    lake_outputs: Option<&LakeOutputs>,
 ) -> Result<(), String> {
-    if snapshot()? == expected {
-        Ok(())
-    } else {
-        Err(INPUTS_CHANGED.into())
+    const SHOWN: usize = 5;
+    let current = snapshot()?;
+    if current.fingerprint == expected.fingerprint {
+        return Ok(());
     }
+    let changes = expected.changes(&current);
+    if changes.is_empty() {
+        return Err(INPUTS_CHANGED.into());
+    }
+    let mut named = changes
+        .iter()
+        .take(SHOWN)
+        .map(|path| match lake_outputs {
+            Some(outputs) if path.starts_with(&outputs.build_dir) => format!(
+                "`{}` (in the Lake buildDir `{}`, but not a file verification knows Lake writes)",
+                path.display(),
+                outputs.build_dir.display()
+            ),
+            _ => format!("`{}`", path.display()),
+        })
+        .collect::<Vec<_>>();
+    if changes.len() > SHOWN {
+        named.push(format!("and {} more", changes.len() - SHOWN));
+    }
+    Err(format!("{INPUTS_CHANGED} Changed: {}.", named.join(", ")))
 }
 
 /// Writes the manifest Lake would create on its first build of a package without dependencies,
@@ -5998,8 +6112,11 @@ def main : IO Unit := do
         assert_eq!(
             outputs,
             LakeOutputs {
+                build_dir: PathBuf::from("formal/out"),
                 lean_lib_dir: PathBuf::from("formal/out/lib/lean"),
                 ir_dir: PathBuf::from("formal/out/ir"),
+                bin_dir: PathBuf::from("formal/out/bin"),
+                native_lib_dir: PathBuf::from("formal/out/lib"),
                 source_roots: vec![PathBuf::from("formal")],
                 files,
             }
@@ -6048,6 +6165,138 @@ def main : IO Unit := do
             !relocated.files.contains(&shared_module),
             "{:?}",
             relocated.files
+        );
+    }
+
+    #[test]
+    fn precompiled_module_libraries_belong_to_their_library() {
+        let project = tempfile::tempdir().expect("build dir project");
+        let root = project.path();
+        let formal = root.join("formal");
+        for module in [
+            "Specs",
+            "Specs/Alpha",
+            "Worker",
+            "Other",
+            "Tools/Gen",
+            "D",
+            "D/Sub",
+            "E",
+            "E/Sub",
+            "F",
+            "F/Sub",
+            "B/C/Deep",
+            "B/Other",
+        ] {
+            write(&formal.join(format!("src/{module}.lean")), "");
+        }
+        let shared = env::consts::DLL_EXTENSION;
+        let module_libraries = |config: &str| {
+            let outputs = lake_outputs(root, &lake_table(config))
+                .expect("output directories")
+                .expect("a custom buildDir");
+            outputs
+                .files
+                .iter()
+                .filter_map(|file| file.strip_prefix("formal/out/lib/lean").ok())
+                .filter_map(|file| file.to_str()?.strip_suffix(&format!(".{shared}")))
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        };
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let layout = "name = \"f\"\nbuildDir = \"out\"\nsrcDir = \"src\"\n";
+        let others = "[[lean_lib]]\nname = \"Other\"\n[[lean_exe]]\nname = \"«+Worker»\"\nroot = \"Worker\"\n";
+        assert_eq!(
+            module_libraries(&format!(
+                "{layout}[[lean_lib]]\nname = \"Specs\"\nprecompileModules = true\n{others}"
+            )),
+            names(&["f_Specs", "f_Specs_Alpha"])
+        );
+        assert_eq!(
+            module_libraries(&format!(
+                "{layout}precompileModules = true\n[[lean_lib]]\nname = \"Specs\"\n{others}"
+            )),
+            names(&["f_Specs", "f_Specs_Alpha", "f_Other"])
+        );
+        assert_eq!(
+            module_libraries(&format!(
+                "{layout}[[lean_lib]]\nname = \"Globbed\"\nroots = [\"A\", \"B.C\"]\nglobs = [\"D.+\", \"E.*\", \"F\"]\nprecompileModules = true\n{others}"
+            )),
+            names(&["f_D_Sub", "f_E", "f_E_Sub", "f_F"]),
+            "a root counts only when a glob matches it, as in `isBuildableModule`"
+        );
+        write(&formal.join("src/tools/Tools/Gen.lean"), "");
+        assert_eq!(
+            module_libraries(&format!(
+                "{layout}[[lean_lib]]\nname = \"Tools\"\nsrcDir = \"tools\"\nglobs = [\"Tools.*\"]\nprecompileModules = true\n{others}"
+            )),
+            names(&["f_Tools_Gen"]),
+            "only modules under the library's own srcDir"
+        );
+        assert_eq!(
+            module_libraries(&format!(
+                "{layout}[[lean_lib]]\nname = \"Specs\"\nglobs = 3\nprecompileModules = true\n{others}"
+            )),
+            names(&[]),
+            "an unreadable glob accounts for no module libraries"
+        );
+    }
+
+    #[test]
+    fn every_accepted_layout_survives_the_stamp() {
+        let project = tempfile::tempdir().expect("build dir project");
+        let root = project.path();
+        write(&root.join("formal/src/Specs/Alpha.lean"), "");
+        let targets = "[[lean_lib]]\nname = \"Specs\"\nprecompileModules = true\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n";
+        for layout in [
+            "buildDir = \"out\"",
+            "buildDir = \".\"",
+            "buildDir = \"target\"\nsrcDir = \"src\"",
+            "buildDir = \"out\"\nsrcDir = \"out\"",
+            "buildDir = \"out\"\nsrcDir = \"out/src\"",
+            "buildDir = \"out\"\nbinDir = \"exe/bin\"\nleanLibDir = \"lean\"\nnativeLibDir = \"native\"\nirDir = \"c\"",
+        ] {
+            for extra in ["", "exeName = \"sub/oracle\"\n"] {
+                let config = format!("name = \"f\"\n{layout}\n{targets}{extra}");
+                let outputs = lake_outputs(root, &lake_table(&config))
+                    .expect("an accepted layout")
+                    .expect("a custom buildDir");
+                assert_eq!(
+                    agents::stamp_round_trip(root, &outputs).as_ref(),
+                    Some(&outputs),
+                    "{config}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inputs_changed_during_verification_are_named() {
+        let project = tempfile::tempdir().expect("build dir project");
+        let root = project.path();
+        let formal = root.join("formal");
+        write(&formal.join("Main.lean"), "");
+        write(&formal.join("out/bin/bluffproof-oracle.pdb"), "[1]");
+        let lakefile = lake_table(
+            "name = \"f\"\nbuildDir = \"out\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
+        );
+        let outputs = lake_outputs(root, &lakefile)
+            .expect("output directories")
+            .expect("a custom buildDir");
+        let snapshot = || snapshot_excluding_lake_outputs(root, None, &[], Some(&outputs));
+        let before = snapshot().expect("snapshot");
+        require_snapshot(&before, &snapshot, Some(&outputs)).expect("unchanged inputs");
+        write(&formal.join("out/bin/bluffproof-oracle.pdb"), "[2]");
+        write(&root.join("model.rs"), "changed");
+        let err = require_snapshot(&before, &snapshot, Some(&outputs)).expect_err("changed");
+        assert_eq!(
+            err,
+            "verification inputs changed during verification. Run `bluffproof verify` again. Changed: `formal/out/bin/bluffproof-oracle.pdb` (in the Lake buildDir `formal/out`, but not a file verification knows Lake writes), `model.rs`."
         );
     }
 

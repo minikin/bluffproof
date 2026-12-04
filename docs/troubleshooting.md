@@ -395,6 +395,8 @@ next stop goes through even if `verify` still fails, so read its final message, 
 
 **``verification inputs changed during verification. Run `bluffproof verify` again.``**
 A fingerprinted file changed while `verify` ran, often an editor or a second agent saving.
+The `Changed:` list after the message names up to five of those files. A file in a custom Lake
+`buildDir` that verification does not know Lake writes, such as a `.pdb` file, is marked as one.
 The fingerprint covers every file under the project root apart from build output,
 dependency folders, `docs/`, files such as `README.md` and the agent files. It hashes each
 file's execute bits, a symbolic link's target and the content it resolves to, and it walks a suite's `cwd` and a
@@ -555,6 +557,13 @@ produced it is proven to evaluate that spec. The reasons are:
   print behind `if`, `when`, `unless` or a `match`, an early `return` or `continue`, an extra
   branch, or a `main` that does anything besides running the loop is rejected. Names and
   indentation may differ.
+- ``loop is not the read loop `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged``
+  or ``main is not the entry point `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  the `do` block matches the generated one, but the signature or a command after the block
+  does not. Restore the signature from the generated `Main.lean`.
+- ``formal/Main.lean declares `initialize`, which runs before `main` and can print replies ahead of the evaluator's, so parity cannot prove that each reply is the evaluator's result unchanged``:
+  remove the `initialize`, `builtin_initialize` or `@[init]` declaration from the oracle entry
+  and the modules it imports. Code that runs before `main` is outside what parity can check.
 - ``dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator in formal/Main.lean``:
   every branch of the route `match` must be a generated arm,
   `"slug" => Specs.<Module>.evalWireJson inputJson`, or the generated fallback that returns

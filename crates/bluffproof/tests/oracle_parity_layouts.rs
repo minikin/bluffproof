@@ -146,12 +146,18 @@ fn relocated_lakefile_lean_project_passes_parity_on_its_first_run() {
     assert!(first.status.success(), "{parsed:#}");
     assert_eq!(parsed["oracleParity"], "passed", "{parsed:#}");
     assert!(parsed.get("oracleOverride").is_none(), "{parsed:#}");
+    let exe = |name: &str| {
+        root.join(format!(
+            "formal/out/bin/{name}{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+    };
     assert!(
-        root.join("formal/out/bin/bluffproof-oracle").is_file(),
+        exe("bluffproof-oracle").is_file(),
         "the oracle is built in the custom buildDir"
     );
     assert!(
-        root.join("formal/out/bin/+Worker").is_file(),
+        exe("+Worker").is_file(),
         "`+Worker` is built as an executable, not as the module `Worker`"
     );
 
@@ -166,7 +172,7 @@ fn relocated_lakefile_lean_project_passes_parity_on_its_first_run() {
         "{stdout}"
     );
 
-    let built = root.join("formal/out/bin/bluffproof-oracle");
+    let built = exe("bluffproof-oracle");
     let overridden = bluffproof(root)
         .expect("toolchain")
         .env("BLUFFPROOF_ORACLE_BIN", &built)
@@ -360,6 +366,118 @@ fn a_print_that_a_request_line_never_reaches_is_not_credited() {
     }
 }
 
+/// Like `verify`, but kills `bluffproof` and fails when it runs past `limit`, so a scan that
+/// stops advancing fails the test instead of hanging it.
+fn verify_within(root: &Path, limit: std::time::Duration) -> Option<(bool, Value)> {
+    let mut command = bluffproof(root)?;
+    let out = tempfile::NamedTempFile::new().expect("report file");
+    let mut child = command
+        .args(["verify", "--require-suites", "--format", "json"])
+        .stdout(out.reopen().expect("report handle"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run verify");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll verify") {
+            break status;
+        }
+        if started.elapsed() > limit {
+            child.kill().expect("stop verify");
+            child.wait().expect("reap verify");
+            panic!("verify did not finish within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let stdout = fs::read(out.path()).expect("read report");
+    let json = serde_json::from_slice(&stdout).unwrap_or_else(|err| {
+        panic!("{err}\n{}", String::from_utf8_lossy(&stdout));
+    });
+    Some((status.success(), json))
+}
+
+const VERIFY_LIMIT: std::time::Duration = std::time::Duration::from_secs(900);
+
+#[test]
+fn an_unclosed_guillemet_in_an_oracle_string_finishes_verification() {
+    let credited = ORACLE
+        .replacen(
+            "[(\"error\", toJson msg)]",
+            "[(\"error «\", toJson msg)]",
+            1,
+        )
+        .replacen(
+            "s!\"unknown spec '{other}'\"",
+            "s!\"unknown «spec '{other}'\"",
+            1,
+        );
+    assert_ne!(credited, ORACLE);
+    let project = toml_project(".", &[("Alpha", ALPHA)], &credited);
+    let Some((ok, json)) = verify_within(project.path(), VERIFY_LIMIT) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    assert_eq!(json["oracleParity"], "passed", "{json:#}");
+
+    let in_loop = ORACLE.replacen(
+        "    stdout.putStrLn (reply trimmed)\n",
+        "    if trimmed.isEmpty then\n      stdout.putStrLn \"«\"\n    stdout.putStrLn (reply trimmed)\n",
+        1,
+    );
+    assert_ne!(in_loop, ORACLE);
+    let project = toml_project(".", &[("Alpha", ALPHA)], &in_loop);
+    let (ok, json) = verify_within(project.path(), VERIFY_LIMIT).expect("toolchain");
+    assert!(!ok, "{json:#}");
+    assert_eq!(json["oracleParity"], "failed", "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("loop does not print the result of reply for every request line, so parity cannot prove that each reply is the evaluator's result unchanged"),
+        "{json:#}"
+    );
+}
+
+/// The oracle prints `{}` before `main` reads a line, so the first reply is not the evaluator's.
+#[test]
+fn an_initialize_block_in_the_oracle_entry_fails_verification() {
+    let oracle = ORACLE.replacen(
+        "partial def loop",
+        "initialize do (← IO.getStdout).putStrLn \"{}\"\n\npartial def loop",
+        1,
+    );
+    let project = toml_project(".", &[("Alpha", ALPHA)], &oracle);
+    let Some((ok, json)) = verify(project.path(), None, &[]) else {
+        return;
+    };
+    assert!(!ok, "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("Main.lean:29: forbidden 'initialize'"),
+        "{json:#}"
+    );
+}
+
+#[test]
+fn a_read_loop_with_other_binders_is_reported_as_a_shape_mismatch() {
+    let oracle = ORACLE.replacen(
+        "partial def loop (stdin stdout : IO.FS.Stream)",
+        "partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream)",
+        1,
+    );
+    assert_ne!(oracle, ORACLE);
+    let project = toml_project(".", &[("Alpha", ALPHA)], &oracle);
+    let Some((ok, json)) = verify(project.path(), None, &[]) else {
+        return;
+    };
+    assert!(!ok, "{json:#}");
+    assert_eq!(json["oracleParity"], "failed", "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("loop is not the read loop `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged in formal/Main.lean"),
+        "{json:#}"
+    );
+    assert!(!excerpt.contains("for every request line"), "{json:#}");
+}
+
 #[test]
 fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     let project = toml_project(".", &[("Alpha", ALPHA)], ORACLE);
@@ -519,23 +637,88 @@ fn a_rebuilt_custom_build_dir_keeps_the_stamp_current() {
         .expect("run lake build");
     assert!(rebuilt.status.success(), "{rebuilt:?}");
     let built = |path: &str| root.join("formal/out").join(path).is_file();
+    let exe = |name: &str| format!("bin/{name}{}", std::env::consts::EXE_SUFFIX);
     assert!(built("lib/lean/Specs/Alpha.olean") && built("ir/Specs/Alpha.c"));
-    assert!(built("bin/bluffproof-oracle") && built("bin/+Worker"));
-    let module_library = format!(
-        "lib/lean/formal_Specs_Alpha.{}",
-        std::env::consts::DLL_EXTENSION
-    );
+    assert!(built(&exe("bluffproof-oracle")) && built(&exe("+Worker")));
+    let shared = std::env::consts::DLL_EXTENSION;
+    let module_library = format!("lib/lean/formal_Specs_Alpha.{shared}");
     assert!(
         built(&module_library),
         "precompileModules builds {module_library}"
     );
     assert!(stop_allowed(root), "a rebuild keeps the stamp current");
 
-    write(&root.join("formal/out/lib/cases.olean"), "[1]");
+    for data in [
+        "lib/cases.olean".to_owned(),
+        format!("lib/lean/formal_Worker.{shared}"),
+        "lib/lean/Specs/Alpha.olean.rsp".to_owned(),
+    ] {
+        let path = root.join("formal/out").join(&data);
+        write(&path, "[1]");
+        assert!(
+            !stop_allowed(root),
+            "{data} is a file Lake does not account for, so it is an input"
+        );
+        fs::remove_file(&path).expect("remove the data file");
+        assert!(stop_allowed(root));
+    }
+}
+
+/// A `buildDir` named like a directory the fingerprint skips is still walked: Lake outputs in it
+/// are left out and every other file in it is an input.
+#[test]
+fn a_build_dir_named_target_keeps_its_data_files_inputs() {
+    let project = relocated_project();
+    let root = project.path();
+    write(
+        &root.join("formal/lakefile.lean"),
+        &LAKEFILE.replace("buildDir := \"out\"", "buildDir := \"target\""),
+    );
+    let cases = "formal/target/lib/cases.json";
+    write(&root.join(cases), "[1]\n");
+    write(
+        &root.join("parity.sh"),
+        &format!("cat {cases} >/dev/null\n{PARITY_SUITE}"),
+    );
+    let Some((ok, json)) = verify(root, None, &[]) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    assert_eq!(stamp(root)["lake_outputs"]["build_dir"], "formal/target");
+    assert!(stop_allowed(root), "the stamp is current after verify");
+    let rebuilt = lake(root)
+        .args(["build", "Specs", "bluffproof-oracle", "«+Worker»"])
+        .output()
+        .expect("run lake build");
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    assert!(stop_allowed(root), "a rebuild keeps the stamp current");
+
+    write(&root.join(cases), "[2]\n");
     assert!(
         !stop_allowed(root),
-        "a file Lake does not account for is an input"
+        "editing {cases} after verify is noticed"
     );
+    write(&root.join(cases), "[1]\n");
+    assert!(stop_allowed(root));
+
+    let path = root.join(STAMP);
+    let current = stamp(root);
+    let mut older = current.clone();
+    older
+        .as_object_mut()
+        .expect("stamp object")
+        .remove("verifier");
+    fs::write(&path, older.to_string()).expect("write an older stamp");
+    assert!(
+        !stop_allowed(root),
+        "a stamp without the verifier identity is stale"
+    );
+    let mut earlier = current.clone();
+    earlier["verifier"]["rules"] = serde_json::json!(0);
+    fs::write(&path, earlier.to_string()).expect("write an earlier rules stamp");
+    assert!(!stop_allowed(root), "a stamp from earlier rules is stale");
+    fs::write(&path, current.to_string()).expect("restore the stamp");
+    assert!(stop_allowed(root));
 }
 
 #[test]
@@ -575,9 +758,10 @@ fn a_data_file_named_like_a_lake_artifact_is_an_input() {
         let (ok, json) = verify(root, None, &[]).expect("toolchain");
         assert!(!ok, "{file}: {json:#}");
         assert!(
-            json["failureExcerpt"]
-                .as_str()
-                .is_some_and(|excerpt| excerpt.contains("inputs changed during verification")),
+            json["failureExcerpt"].as_str().is_some_and(|excerpt| {
+                excerpt.contains("inputs changed during verification")
+                    && excerpt.contains(&format!("`{file}` (in the Lake buildDir `formal/out`"))
+            }),
             "{file}: {json:#}"
         );
     }

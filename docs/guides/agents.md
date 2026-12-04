@@ -524,9 +524,11 @@ The walk skips:
   `LICENSE`, at any depth
 - `docs/` at the project root
 
-Any later edit to an input makes the stamp stale. When an input changes while `verify`
-runs, the run fails with
-``verification inputs changed during verification. Run `bluffproof verify` again.``
+Any later edit to an input makes the stamp stale, and so does an upgrade of Bluffproof that
+changes what verification checks, since the stamp records the verifier that wrote it. When an
+input changes while `verify` runs, the run fails with
+``verification inputs changed during verification. Run `bluffproof verify` again.``, followed
+by `Changed:` and up to five of the changed files.
 
 `formal/.lake/` is Lake's build directory, so the stamp, the session baselines and their
 lock stay out of version control whenever `.lake/` is ignored.

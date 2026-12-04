@@ -13,8 +13,9 @@ use crate::lean_audit::{
     bdd_rules, bdd_theorem_rules, canonical_lean_ident_segment, canonical_lean_name,
     check_bdd_theorems, extract_theorems_and_examples, format_spec_module_name, is_lean_id_first,
     is_lean_id_rest, is_lean_keyword, lean_code_tokens_with_offsets, line_offsets,
-    parse_lean_ident_segment, require_bdd_rule_coverage, restore_escaped_idents, split_lean_dots,
-    strip_lean_comments, strip_lean_comments_and_literals, strip_lean_decl_suffix,
+    parse_lean_ident_segment, require_bdd_rule_coverage, restore_escaped_idents,
+    runtime_initializer, split_lean_dots, strip_lean_comments, strip_lean_comments_and_literals,
+    strip_lean_decl_suffix,
 };
 use crate::verify::{
     DEFAULT_LEAN_TOOLCHAIN, EMPTY_LAKE_MANIFEST, InitLanguage, LAKEFILE_TEMPLATE,
@@ -362,6 +363,7 @@ fn planned_write_size<'a>(
 
 /// Creates a directory under the system temp dir that did not exist before, so cleanup can never
 /// remove a file this run did not create.
+#[cfg(unix)]
 fn create_owned_temp_dir(label: &str) -> Result<PathBuf, String> {
     let base = std::env::temp_dir();
     for idx in 0..1000 {
@@ -1005,9 +1007,12 @@ fn staged_replaced(staged: &Path) -> std::io::Error {
 }
 
 /// Fills the staged file only through `file`, the handle `create_new` returned, and carries the
-/// file attributes of `original` (read-only included) through that handle. Nothing reopens the
-/// staged path for writing, so a link or junction placed there is never followed. Alternate data
-/// streams of `original` are not carried: std cannot list them.
+/// permissions of `original` through that handle. std documents only the read-only bit of
+/// Windows permissions, so that is the only attribute this relies on carrying. Its
+/// `set_permissions` happens to write back the whole attribute word `metadata` read, so hidden,
+/// system and archive usually follow, but nothing checks that. The ACL, compression, encryption
+/// and alternate data streams of `original` are not carried. Nothing reopens the staged path for
+/// writing, so a link or junction placed there is never followed.
 #[cfg(not(unix))]
 fn fill_replacement(
     _original: &Path,
@@ -3898,7 +3903,7 @@ fn top_level_decls(restored_all: &str) -> Vec<TopDecl> {
             }
             (
                 "theorem" | "lemma" | "example" | "structure" | "inductive" | "class" | "instance"
-                | "open" | "mutual",
+                | "open" | "mutual" | "initialize" | "builtin_initialize",
                 _,
             ) if tok.col == 0 => close(&mut current, tok.byte_offset),
             _ => {
@@ -4323,15 +4328,28 @@ fn reply_path(
                         printer.decl.qualified, line.qualified
                     ));
                 }
-                if !is_generated_loop(entry, &printer) {
+                let loop_name = &printer.decl.qualified;
+                let why = match generated_loop_fit(entry, &printer) {
+                    LayoutFit::Generated => match main_fit(entry, reachable, names, printer.decl) {
+                        LayoutFit::Generated => None,
+                        LayoutFit::BodyOnly => Some(String::from(
+                            "main is not the entry point `bluffproof compile` generates",
+                        )),
+                        LayoutFit::Other => Some(format!(
+                            "main does not hand every request line to {loop_name}"
+                        )),
+                    },
+                    LayoutFit::BodyOnly => Some(format!(
+                        "{loop_name} is not the read loop `bluffproof compile` generates"
+                    )),
+                    LayoutFit::Other => Some(format!(
+                        "{loop_name} does not print the result of {} for every request line",
+                        line.qualified
+                    )),
+                };
+                if let Some(why) = why {
                     unreached.get_or_insert(format!(
-                        "{} does not print the result of {} for every request line, so parity cannot prove that each reply is the evaluator's result unchanged",
-                        printer.decl.qualified, line.qualified
-                    ));
-                } else if !main_runs_only(entry, reachable, names, printer.decl) {
-                    unreached.get_or_insert(format!(
-                        "main does not hand every request line to {}, so parity cannot prove that each reply is the evaluator's result unchanged",
-                        printer.decl.qualified
+                        "{why}, so parity cannot prove that each reply is the evaluator's result unchanged"
                     ));
                 }
             }
@@ -4556,55 +4574,101 @@ const LAYOUT_NAMES: [&str; 6] = ["LOOP", "STDIN", "STDOUT", "LINE", "TRIMMED", "
 /// Modifiers of the next declaration, which the region of a declaration ends with.
 const DECL_MODIFIERS: [&str; 5] = ["private", "protected", "partial", "noncomputable", "unsafe"];
 
-/// Whether `printer`, which prints the reply function it names, is the generated read loop.
-fn is_generated_loop(entry: &EntryCode<'_>, printer: &Reference<'_>) -> bool {
-    let [at] = printer.found[..] else {
-        return false;
-    };
-    let CodeTokKind::Word(reply) = printer.tokens[at].kind else {
-        return false;
-    };
-    let code = &entry.with_literals[printer.decl.region.clone()];
-    [GENERATED_LOOP, UNGUARDED_LOOP].into_iter().any(|layout| {
-        match_layout(code, layout, BTreeMap::from([("REPLY", reply)]))
-            .is_some_and(|names| names.get("LOOP").is_some_and(|name| *name != reply))
-    })
+/// How a declaration compares with a generated layout. `BodyOnly` is a declaration whose `do`
+/// block is the layout's but whose signature or trailing commands differ, which cannot change
+/// the lines that reach the print, so it is reported as a shape mismatch.
+enum LayoutFit {
+    Generated,
+    BodyOnly,
+    Other,
 }
 
-/// Whether `main` is the generated entry point and the only declaration besides `loop` itself
-/// that names `loop`.
-fn main_runs_only(
+/// How `printer`, which prints the reply function it names, compares with the generated read
+/// loop.
+fn generated_loop_fit(entry: &EntryCode<'_>, printer: &Reference<'_>) -> LayoutFit {
+    let [at] = printer.found[..] else {
+        return LayoutFit::Other;
+    };
+    let CodeTokKind::Word(reply) = printer.tokens[at].kind else {
+        return LayoutFit::Other;
+    };
+    let code = &entry.with_literals[printer.decl.region.clone()];
+    let fits = |body_only: bool| {
+        [GENERATED_LOOP, UNGUARDED_LOOP].into_iter().any(|layout| {
+            let bound = BTreeMap::from([("REPLY", reply)]);
+            if body_only {
+                match_layout_body(code, layout, bound)
+            } else {
+                match_layout(code, layout, bound)
+            }
+            .is_some_and(|names| names.get("LOOP").is_some_and(|name| *name != reply))
+        })
+    };
+    if fits(false) {
+        LayoutFit::Generated
+    } else if fits(true) {
+        LayoutFit::BodyOnly
+    } else {
+        LayoutFit::Other
+    }
+}
+
+/// How `main` compares with the generated entry point. Only `main` and `loop` itself may name
+/// `loop`, and `main` only in its call.
+fn main_fit(
     entry: &EntryCode<'_>,
     reachable: &[&TopDecl],
     names: &BTreeSet<String>,
     loop_decl: &TopDecl,
-) -> bool {
+) -> LayoutFit {
     let callers = references(entry, reachable, names, &loop_decl.qualified);
-    let mut mains = 0;
+    let mut fit = None;
     for caller in &callers {
         if caller.decl.qualified == loop_decl.qualified {
             continue;
         }
-        if caller.decl.qualified != "main" || !caller.unique {
-            return false;
+        if caller.decl.qualified != "main" || !caller.unique || fit.is_some() {
+            return LayoutFit::Other;
         }
         let [at] = caller.found[..] else {
-            return false;
+            return LayoutFit::Other;
         };
         let CodeTokKind::Word(name) = caller.tokens[at].kind else {
-            return false;
+            return LayoutFit::Other;
         };
         let code = &entry.with_literals[caller.decl.region.clone()];
+        let want = code_subtokens(GENERATED_MAIN, 0);
         // The call is the first of the last three tokens, `LOOP STDIN STDOUT`.
-        let call = code_subtokens(GENERATED_MAIN, 0).len() - 3;
-        if at != call
-            || match_layout(code, GENERATED_MAIN, BTreeMap::from([("LOOP", name)])).is_none()
-        {
-            return false;
-        }
-        mains += 1;
+        let call = want.len() - 3;
+        let bound = || BTreeMap::from([("LOOP", name)]);
+        let body_call =
+            body_start(GENERATED_MAIN, &want).zip(body_start(code, &code_subtokens(code, 0)));
+        fit = Some(
+            if at == call && match_layout(code, GENERATED_MAIN, bound()).is_some() {
+                LayoutFit::Generated
+            } else if body_call
+                .is_some_and(|(want_body, got_body)| at + want_body == call + got_body)
+                && match_layout_body(code, GENERATED_MAIN, bound()).is_some()
+            {
+                LayoutFit::BodyOnly
+            } else {
+                return LayoutFit::Other;
+            },
+        );
     }
-    mains == 1
+    fit.unwrap_or(LayoutFit::Other)
+}
+
+/// The index of the first token after the first `:= do` of `tokens`, read from `src`.
+fn body_start(src: &str, tokens: &[CodeTok<'_>]) -> Option<usize> {
+    tokens
+        .windows(2)
+        .position(|pair| {
+            matches!(pair[0].kind, CodeTokKind::Assign)
+                && src[pair[0].byte_offset..].starts_with(":=")
+                && matches!(pair[1].kind, CodeTokKind::Word("do"))
+        })
+        .map(|at| at + 2)
 }
 
 /// The names `code` gives the upper-case names of `layout` when it is `layout` token for token:
@@ -4614,7 +4678,7 @@ fn main_runs_only(
 fn match_layout<'a>(
     code: &'a str,
     layout: &str,
-    mut bound: BTreeMap<&'static str, &'a str>,
+    bound: BTreeMap<&'static str, &'a str>,
 ) -> Option<BTreeMap<&'static str, &'a str>> {
     let want = code_subtokens(layout, 0);
     let got = code_subtokens(code, 0);
@@ -4631,6 +4695,42 @@ fn match_layout<'a>(
     if !tail_ok {
         return None;
     }
+    same_tokens(layout, &want, code, got, bound)
+}
+
+/// Like `match_layout` for the `do` block of `layout` alone: what comes before the block may
+/// differ, and so may what follows it from the next line at column 0, past the end of the block.
+fn match_layout_body<'a>(
+    code: &'a str,
+    layout: &str,
+    bound: BTreeMap<&'static str, &'a str>,
+) -> Option<BTreeMap<&'static str, &'a str>> {
+    let want = code_subtokens(layout, 0);
+    let got = code_subtokens(code, 0);
+    let want = &want[body_start(layout, &want)?..];
+    let got = &got[body_start(code, &got)?..];
+    if got.len() < want.len() {
+        return None;
+    }
+    let (got, rest) = got.split_at(want.len());
+    let ends_block = rest
+        .first()
+        .is_none_or(|first| first.col == 0 && line_first_after(got, first));
+    if !ends_block {
+        return None;
+    }
+    same_tokens(layout, want, code, got, bound)
+}
+
+/// The names `got`, tokens of `code`, gives the upper-case names of `want`, tokens of `layout`,
+/// when the two are the same token for token, line for line and in the order of their indents.
+fn same_tokens<'a>(
+    layout: &str,
+    want: &[CodeTok<'_>],
+    code: &'a str,
+    got: &[CodeTok<'a>],
+    mut bound: BTreeMap<&'static str, &'a str>,
+) -> Option<BTreeMap<&'static str, &'a str>> {
     for (i, (w, g)) in want.iter().zip(got).enumerate() {
         let same = match (w.kind, g.kind) {
             (CodeTokKind::Word(pattern), CodeTokKind::Word(word)) => {
@@ -4648,7 +4748,7 @@ fn match_layout<'a>(
         }
         if i > 0 {
             let same_line = |toks: &[CodeTok<'_>]| toks[i].line == toks[i - 1].line;
-            if same_line(&want) != same_line(got) {
+            if same_line(want) != same_line(got) {
                 return None;
             }
             if same_line(got)
@@ -5334,6 +5434,13 @@ pub(crate) fn main_route_stems(root: &Path, entry: &Path) -> MainRouteMap {
     oracle_route_stems(root, entry, &root.join("formal/Specs"))
 }
 
+fn runs_before_main(path: &Path, initializer: &str) -> String {
+    format!(
+        "{} declares `{initializer}`, which runs before `main` and can print replies ahead of the evaluator's, so parity cannot prove that each reply is the evaluator's result unchanged",
+        path.display()
+    )
+}
+
 /// The one route table reachable from `main`. None, or several, leave every route unproven.
 fn single_route_table<T>(mut tables: impl Iterator<Item = T>, entry: &Path) -> Result<T, String> {
     match (tables.next(), tables.next()) {
@@ -5368,6 +5475,9 @@ pub(crate) fn oracle_route_stems(root: &Path, entry: &Path, specs_root: &Path) -
             format!("cannot parse the oracle entry {}", entry.display()),
         );
     };
+    if let Some(initializer) = runtime_initializer(&stripped_all) {
+        return MainRouteMap::unproven(entry, runs_before_main(entry, initializer));
+    }
     let restored_all = restore_escaped_idents(&source, &stripped_all);
     let decls = top_level_decls(&restored_all);
     // A `Specs.<Module>.evalWireJson` declared here would make an arm look like the generated
@@ -5415,7 +5525,16 @@ pub(crate) fn oracle_route_stems(root: &Path, entry: &Path, specs_root: &Path) -
     };
     let specs_label = specs_root.strip_prefix(root).unwrap_or(specs_root);
     if let Some(reason) = EntrySpecs::load(specs_root, &source, &stripped_all)
-        .and_then(|specs| unreached_eval_wire(entry, specs_label, &specs, &table.arms, &input))
+        .and_then(|specs| {
+            // Lean runs the initializers of every imported module before `main`.
+            if let Some((spec, initializer)) = specs.sources.iter().find_map(|spec| {
+                runtime_initializer(&spec.stripped).map(|initializer| (spec, initializer))
+            }) {
+                let path = format!("{}/{}.lean", specs_label.display(), spec.fs_stem);
+                return Ok(Some(runs_before_main(Path::new(&path), initializer)));
+            }
+            unreached_eval_wire(entry, specs_label, &specs, &table.arms, &input)
+        })
         .unwrap_or_else(|err| {
             Some(format!(
                 "cannot read the spec modules {}: {err}",
@@ -6146,10 +6265,16 @@ fn scan_subtoken_word<'a>(restored: &'a str, i: &mut usize) -> &'a str {
         let Some(ch) = rest.chars().next() else {
             break;
         };
-        if ch == '«'
-            && let Some(end) = rest['«'.len_utf8()..].find('»')
-        {
-            *i += '«'.len_utf8() + end + '»'.len_utf8();
+        if ch == '«' {
+            // Lean rejects an unclosed `«`, so it only becomes a word of its own here.
+            match rest['«'.len_utf8()..].find('»') {
+                Some(end) => *i += '«'.len_utf8() + end + '»'.len_utf8(),
+                None if *i == start => {
+                    *i += '«'.len_utf8();
+                    break;
+                }
+                None => break,
+            }
         } else if ch == '.' {
             let next = rest[1..].chars().next();
             if next.is_some_and(|c| c == '«' || is_lean_id_first(c) || c.is_ascii_digit()) {
@@ -6169,7 +6294,12 @@ fn scan_subtoken_word<'a>(restored: &'a str, i: &mut usize) -> &'a str {
 fn scan_subtoken_op<'a>(restored: &'a str, i: &mut usize) -> &'a str {
     let start = *i;
     while let Some(ch) = restored[*i..].chars().next() {
-        if *i > start && (is_subtoken_delimiter(restored, *i) || is_word_start_char(ch)) {
+        if *i > start
+            && (is_subtoken_delimiter(restored, *i)
+                || is_word_start_char(ch)
+                || ch == '"'
+                || char_literal_len(&restored[*i..]).is_some())
+        {
             break;
         }
         *i += ch.len_utf8();
@@ -6180,13 +6310,131 @@ fn scan_subtoken_op<'a>(restored: &'a str, i: &mut usize) -> &'a str {
     &restored[start..*i]
 }
 
+/// The length of the Lean character literal at the start of `rest`, such as `'a'` or `'\n'`.
+fn char_literal_len(rest: &str) -> Option<usize> {
+    let body = rest.strip_prefix('\'')?;
+    let mut chars = body.char_indices();
+    let (_, first) = chars.next()?;
+    let close = match first {
+        '\'' | '\n' => return None,
+        '\\' => {
+            chars
+                .take(10)
+                .take_while(|&(_, ch)| ch != '\n')
+                .find(|&(at, ch)| ch == '\'' && at > 1)?
+                .0
+        }
+        _ => chars.next().filter(|&(_, ch)| ch == '\'')?.0,
+    };
+    Some(1 + close + 1)
+}
+
+/// The length of the raw string literal `r"..."` or `r#"..."#` at the start of `rest`, up to the
+/// end of `rest` when it never closes.
+fn raw_string_len(rest: &str) -> Option<usize> {
+    let after_r = rest.strip_prefix('r')?;
+    let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+    let body = after_r[hashes..].strip_prefix('"')?;
+    let close = format!("\"{}", "#".repeat(hashes));
+    let open = 2 + hashes;
+    Some(
+        body.find(&close)
+            .map_or(rest.len(), |end| open + end + close.len()),
+    )
+}
+
+/// The end of the string literal text that starts at `start`, just past an opening quote or past
+/// the `}` that closes an interpolation hole, and whether it stops before the `{` of a hole. An
+/// escape always takes the character after its backslash, and an unclosed literal runs to the end.
+fn string_segment_end(src: &str, start: usize, interpolated: bool) -> (usize, bool) {
+    let mut chars = src[start..].char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '"' => return (start + at + 1, false),
+            '{' if interpolated => return (start + at, true),
+            _ => {}
+        }
+    }
+    (src.len(), false)
+}
+
+fn advance_position(text: &str, line: &mut usize, line_col: &mut usize) {
+    match text.rfind('\n') {
+        Some(last) => {
+            *line += text.matches('\n').count();
+            *line_col = text[last + 1..].chars().count();
+        }
+        None => *line_col += text.chars().count(),
+    }
+}
+
+/// The interpolation holes `code_subtokens` is inside.
+#[derive(Default)]
+struct InterpolationHoles {
+    /// The brace depth inside each open hole, innermost last.
+    depths: Vec<usize>,
+    /// Set when string text stopped before a hole, so the next `{` opens it.
+    opens_next: bool,
+}
+
+impl InterpolationHoles {
+    fn open_brace(&mut self) {
+        if std::mem::take(&mut self.opens_next) {
+            self.depths.push(0);
+        } else if let Some(depth) = self.depths.last_mut() {
+            *depth += 1;
+        }
+    }
+
+    /// Whether this `}` closes a hole, so that string text follows it.
+    fn close_brace(&mut self) -> bool {
+        match self.depths.last_mut() {
+            Some(0) => {
+                self.depths.pop();
+                true
+            }
+            Some(depth) => {
+                *depth -= 1;
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// Splits code into tokens. On code with its literals kept, each string or character literal is
+/// one `Op` token, and the code in a hole of an interpolated string such as `s!"{x}"` is
+/// tokenized as code between an `Open` and a `Close`, with the text around it as `Op` tokens.
+/// Every step consumes input, so no source text can stall the scan.
 fn code_subtokens(restored: &str, initial_col: usize) -> Vec<CodeTok<'_>> {
     let bytes = restored.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     let mut line = 0usize;
     let mut line_col = initial_col;
+    let mut holes = InterpolationHoles::default();
+    // Set when string text resumes after the `}` that closes a hole.
+    let mut resume_string = false;
     while i < bytes.len() {
+        if std::mem::take(&mut resume_string) {
+            let (end, opens) = string_segment_end(restored, i, true);
+            if end > i {
+                let kind = CodeTokKind::Op(&restored[i..end]);
+                out.push(CodeTok {
+                    line,
+                    col: line_col,
+                    byte_offset: i,
+                    kind,
+                });
+                advance_position(&restored[i..end], &mut line, &mut line_col);
+                i = end;
+            }
+            holes.opens_next = opens;
+            continue;
+        }
         let ch = bytes[i];
         if ch == b'\n' {
             line += 1;
@@ -6202,12 +6450,26 @@ fn code_subtokens(restored: &str, initial_col: usize) -> Vec<CodeTok<'_>> {
         let col = line_col;
         let byte_offset = i;
         let rest = &restored[i..];
-        let kind = if rest.starts_with('⟨') || matches!(ch, b'(' | b'[' | b'{') {
+        let mut kind = if ch == b'"' {
+            // `s!"..."`, `m!"..."` and the like interpolate, a plain `"..."` does not.
+            let interpolated = i > 0 && bytes[i - 1] == b'!';
+            let (end, opens) = string_segment_end(restored, i + 1, interpolated);
+            i = end;
+            holes.opens_next = opens;
+            CodeTokKind::Op(&restored[byte_offset..end])
+        } else if rest.starts_with('⟨') || matches!(ch, b'(' | b'[' | b'{') {
+            if ch == b'{' {
+                holes.open_brace();
+            }
             i += rest.chars().next().map_or(1, char::len_utf8);
             CodeTokKind::Open
         } else if rest.starts_with('⟩') || matches!(ch, b')' | b']' | b'}') {
+            resume_string = ch == b'}' && holes.close_brace();
             i += rest.chars().next().map_or(1, char::len_utf8);
             CodeTokKind::Close
+        } else if let Some(len) = raw_string_len(rest).or_else(|| char_literal_len(rest)) {
+            i += len;
+            CodeTokKind::Op(&restored[byte_offset..i])
         } else if ch == b';' {
             i += 1;
             CodeTokKind::Semi
@@ -6238,7 +6500,11 @@ fn code_subtokens(restored: &str, initial_col: usize) -> Vec<CodeTok<'_>> {
         } else {
             CodeTokKind::Op(scan_subtoken_op(restored, &mut i))
         };
-        line_col += restored[byte_offset..i].chars().count();
+        if i == byte_offset {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            kind = CodeTokKind::Op(&restored[byte_offset..i]);
+        }
+        advance_position(&restored[byte_offset..i], &mut line, &mut line_col);
         out.push(CodeTok {
             line,
             col,
@@ -7679,6 +7945,7 @@ mod tests {
         assert!(!target.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn owned_temp_dirs_never_reuse_an_existing_path() {
         let first = create_owned_temp_dir("owned-test").expect("first");
@@ -8399,6 +8666,257 @@ def main : IO Unit := do
         assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
         let reason = map.unproven.unwrap_or_default();
         assert!(reason.contains(why), "{to}: {reason}");
+    }
+
+    /// Runs `read` on its own thread and aborts the test binary when it outlives `limit`: a
+    /// scanner that stops advancing allocates tokens without bound, so a plain failed test would
+    /// leave it running.
+    fn finishes_within<T: Send + 'static>(
+        limit: std::time::Duration,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(read()));
+        receiver.recv_timeout(limit).unwrap_or_else(|_| {
+            eprintln!("route scanning did not finish within {limit:?}");
+            std::process::abort()
+        })
+    }
+
+    fn alpha_routes_in_time(dir: &tempfile::TempDir, entry: String) -> MainRouteMap {
+        fs::write(dir.path().join("formal/Main.lean"), entry).expect("write Main");
+        let root = dir.path().to_path_buf();
+        finishes_within(std::time::Duration::from_secs(20), move || {
+            main_route_stems(&root, Path::new("formal/Main.lean"))
+        })
+    }
+
+    #[test]
+    fn an_unclosed_guillemet_in_a_loop_string_is_rejected_by_name() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        let loop_string = MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1).replacen(
+            "\"empty request line\"",
+            "\"empty «request line\"",
+            1,
+        );
+        let map = alpha_routes_in_time(&dir, alpha_entry(&loop_string));
+        assert!(map.routes.is_empty(), "{:?}", map.routes);
+        let reason = map.unproven.unwrap_or_default();
+        assert!(
+            reason.contains("loop does not print the result of processLine for every request line"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_guillemet_in_a_process_line_string_keeps_the_route() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        let reply = MAIN.replacen(
+            "[(\"error\", toJson msg)]",
+            "[(\"error «\", toJson msg)]",
+            1,
+        );
+        let map = alpha_routes_in_time(&dir, alpha_entry(&reply));
+        assert_eq!(
+            route(&map, "alpha").as_deref(),
+            Some("Alpha"),
+            "{:?}",
+            map.unproven
+        );
+    }
+
+    #[test]
+    fn an_unclosed_guillemet_in_a_dispatcher_string_keeps_the_route() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        let alpha = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
+        for fallback in [
+            "  | other => Except.error s!\"unknown «spec '{other}'\"\n\n",
+            "  | _ => Except.error \"unknown «spec \\\"x\\\"\"\n\n",
+        ] {
+            let entry = format!(
+                "{HEADER}private def dispatchSpec (slug : String) (inputJson : Json) : Except String Json :=\n  match slug with\n{alpha}{fallback}{MAIN}"
+            );
+            let map = alpha_routes_in_time(&dir, entry);
+            assert_eq!(
+                route(&map, "alpha").as_deref(),
+                Some("Alpha"),
+                "{fallback}: {:?}",
+                map.unproven
+            );
+        }
+    }
+
+    #[test]
+    fn an_unclosed_guillemet_in_a_route_pattern_or_arm_string_finishes() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        for arms in [
+            "  | \"al«pha\" => Specs.Alpha.evalWireJson inputJson\n",
+            "  | \"alpha\" => Specs.Alpha.evalWireJson (if \"«\" == \"\" then inputJson else inputJson)\n",
+            "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"beta\" => Except.error \"«\"\n",
+        ] {
+            let entry = format!("{HEADER}{}{MAIN}", dispatcher("dispatchSpec", arms));
+            let map = alpha_routes_in_time(&dir, entry);
+            assert!(
+                map.unproven.is_some() == map.routes.is_empty(),
+                "{arms}: {:?} {:?}",
+                map.routes,
+                map.unproven
+            );
+        }
+    }
+
+    #[test]
+    fn string_literals_are_single_tokens_and_every_scan_step_advances() {
+        let code = "f \"a\\\"«b\" s!\"n{g \"«\" 1}m{x}\" r#\"«\"# '\"' '«' «unclosed y";
+        let tokens = finishes_within(std::time::Duration::from_secs(20), move || {
+            code_subtokens(code, 0)
+                .into_iter()
+                .map(|tok| match tok.kind {
+                    CodeTokKind::Word(text) | CodeTokKind::Op(text) => text.to_owned(),
+                    CodeTokKind::Open => String::from("("),
+                    CodeTokKind::Close => String::from(")"),
+                    _ => String::from("?"),
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            tokens,
+            [
+                "f",
+                "\"a\\\"«b\"",
+                "s!",
+                "\"n",
+                "(",
+                "g",
+                "\"«\"",
+                "1",
+                ")",
+                "m",
+                "(",
+                "x",
+                ")",
+                "\"",
+                "r#\"«\"#",
+                "'\"'",
+                "'«'",
+                "«",
+                "unclosed",
+                "y",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_runtime_initializer_leaves_every_route_unproven() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        let at = "private partial def loop";
+        for (before, kw) in [
+            (
+                "initialize do (← IO.getStdout).putStrLn \"{}\"\n\n",
+                "initialize",
+            ),
+            (
+                "builtin_initialize do (← IO.getStdout).putStrLn \"{}\"\n\n",
+                "builtin_initialize",
+            ),
+            (
+                "@[init] def canned : IO Unit := (← IO.getStdout).putStrLn \"{}\"\n\n",
+                "@[init]",
+            ),
+            (
+                "@[builtin_init canned] def cannedRef : IO Unit := pure ()\n\n",
+                "@[builtin_init]",
+            ),
+        ] {
+            let entry = MAIN.replacen(at, &format!("{before}{at}"), 1);
+            let map = alpha_routes(&dir, &entry);
+            assert!(map.routes.is_empty(), "{before}: {:?}", map.routes);
+            assert_eq!(
+                map.unproven.as_deref(),
+                Some(
+                    format!("formal/Main.lean declares `{kw}`, which runs before `main` and can print replies ahead of the evaluator's, so parity cannot prove that each reply is the evaluator's result unchanged").as_str()
+                ),
+                "{before}"
+            );
+        }
+        fs::write(
+            dir.path().join("formal/Specs/Alpha.lean"),
+            "namespace Specs.Alpha\ninitialize do (← IO.getStdout).putStrLn \"{}\"\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n",
+        )
+        .expect("write Alpha");
+        let map = alpha_routes(&dir, MAIN);
+        assert!(map.routes.is_empty(), "{:?}", map.routes);
+        assert_eq!(
+            map.unproven.as_deref(),
+            Some(
+                "formal/Specs/Alpha.lean declares `initialize`, which runs before `main` and can print replies ahead of the evaluator's, so parity cannot prove that each reply is the evaluator's result unchanged"
+            ),
+        );
+    }
+
+    #[test]
+    fn an_initializer_ends_the_declaration_before_it() {
+        let decls = top_level_decls(
+            "def a : Nat := 1\ninitialize helper\ndef b : Nat := 2\nbuiltin_initialize other\n",
+        );
+        let regions: Vec<(&str, usize)> = decls
+            .iter()
+            .map(|decl| (decl.qualified.as_str(), decl.region.end))
+            .collect();
+        assert_eq!(regions, [("a", 17), ("b", 52)]);
+        assert!(
+            decls
+                .iter()
+                .all(|decl| !decl.callees.iter().any(|c| c == "helper" || c == "other"))
+        );
+    }
+
+    #[test]
+    fn a_read_loop_or_main_that_differs_outside_its_body_is_a_shape_mismatch() {
+        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
+        let loop_shape = "loop is not the read loop `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged in formal/Main.lean";
+        let main_shape = "main is not the entry point `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged in formal/Main.lean";
+        let header = "private partial def loop (stdin stdout : IO.FS.Stream) : IO Unit := do\n";
+        let guarded = MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1);
+        for (base, from, to, why) in [
+            (
+                MAIN,
+                header,
+                "private partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do\n",
+                loop_shape,
+            ),
+            (
+                guarded.as_str(),
+                header,
+                "private partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do\n",
+                loop_shape,
+            ),
+            (
+                MAIN,
+                "    loop stdin stdout\n\ndef main",
+                "    loop stdin stdout\nwhere\n  unused : Nat := 0\n\ndef main",
+                loop_shape,
+            ),
+            (
+                MAIN,
+                "\ndef main",
+                "\nset_option maxRecDepth 1000 in\ndef main",
+                loop_shape,
+            ),
+            (
+                MAIN,
+                "def main : IO Unit := do\n",
+                "def main : IO Unit :=\n do\n",
+                main_shape,
+            ),
+        ] {
+            assert!(base.contains(from), "{from}");
+            let map = alpha_routes(&dir, &base.replacen(from, to, 1));
+            assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
+            assert_eq!(map.unproven.as_deref(), Some(why), "{to}");
+        }
+        let map = alpha_routes(&dir, &format!("{MAIN}where\n  unused : Nat := 0\n"));
+        assert_eq!(map.unproven.as_deref(), Some(main_shape));
     }
 
     #[test]
