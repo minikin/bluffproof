@@ -5,7 +5,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 if [[ -n "${BLUFFPROOF_ELAN_HOME:-}" ]]; then
-  export PATH="$BLUFFPROOF_ELAN_HOME/bin:$PATH"
+  if [[ "$BLUFFPROOF_ELAN_HOME" != /* ]]; then
+    echo "error: BLUFFPROOF_ELAN_HOME must be an absolute path" >&2
+    exit 2
+  fi
+  export ELAN_HOME="$BLUFFPROOF_ELAN_HOME"
+  export PATH="$ELAN_HOME/bin:$PATH"
 elif [[ -d "$REPO_ROOT/.elan/bin" ]]; then
   export ELAN_HOME="$REPO_ROOT/.elan"
   export PATH="$REPO_ROOT/.elan/bin:$PATH"

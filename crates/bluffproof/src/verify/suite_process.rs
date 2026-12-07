@@ -11,17 +11,52 @@ mod unix {
     use std::time::{Duration, Instant};
 
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    use rustix::process::{Pid, Signal, kill_process_group};
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
 
     static ACTIVE_GROUPS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
     static SIGNAL_HANDLER: OnceLock<io::Result<()>> = OnceLock::new();
 
+    fn signal_is_trappable(name: &str) -> io::Result<bool> {
+        // A non-interactive POSIX shell cannot trap signals it inherited as ignored.
+        // Exec resets caught handlers, so this also distinguishes a catch from SIG_IGN.
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"trap 'exit 1' "$1" || exit 2; kill -s "$1" "$$" || exit 2; exit 0"#,
+                "bluffproof-signals",
+                name,
+            ])
+            .stdin(Stdio::null())
+            .status()?;
+        match status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(io::Error::other(format!(
+                "cannot probe SIG{name}: {status}"
+            ))),
+        }
+    }
+
+    fn kill_suite(group: Pid) {
+        let _ = kill_process_group(group, Signal::KILL);
+        let _ = kill_process(group, Signal::KILL);
+    }
+
     fn handle_termination() -> Result<(), String> {
         SIGNAL_HANDLER
             .get_or_init(|| {
-                let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+                let mut trappable = Vec::new();
+                for (name, signal) in [("HUP", SIGHUP), ("INT", SIGINT), ("TERM", SIGTERM)] {
+                    if signal_is_trappable(name)? {
+                        trappable.push(signal);
+                    }
+                }
+                if trappable.is_empty() {
+                    return Ok(());
+                }
+                let mut signals = Signals::new(trappable)?;
                 thread::Builder::new()
                     .name("bluffproof-signals".into())
                     .spawn(move || {
@@ -29,7 +64,7 @@ mod unix {
                             // Suites run outside the foreground group and do not receive Ctrl-C.
                             let groups = ACTIVE_GROUPS.lock().expect("suite process groups");
                             for &group in groups.iter() {
-                                let _ = kill_process_group(group, Signal::KILL);
+                                kill_suite(group);
                             }
                             let _ = signal_hook::low_level::emulate_default_handler(signal);
                         }
@@ -41,38 +76,48 @@ mod unix {
             .copied()
     }
 
-    fn spawn(cmd: &mut Command) -> io::Result<Child> {
-        let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
-        let child = cmd.spawn()?;
-        groups.push(Pid::from_child(&child));
-        Ok(child)
-    }
+    struct RunningSuite(Option<Child>);
 
-    fn try_reap(child: &mut Child) -> io::Result<Option<ExitStatus>> {
-        let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
-        let status = child.try_wait()?;
-        if status.is_some() {
-            let group = Pid::from_child(child);
-            groups.retain(|&active| active != group);
+    impl RunningSuite {
+        fn spawn(mut cmd: Command) -> io::Result<Self> {
+            let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
+            let child = cmd.spawn()?;
+            groups.push(Pid::from_child(&child));
+            Ok(Self(Some(child)))
         }
-        Ok(status)
-    }
 
-    fn stop(child: &mut Child) {
-        let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
-        let group = Pid::from_child(child);
-        if kill_process_group(group, Signal::KILL).is_err() {
-            let _ = child.kill();
-        }
-        groups.retain(|&active| active != group);
-        drop(groups);
-
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(100) {
-            if !matches!(child.try_wait(), Ok(None)) {
-                break;
+        fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
+            let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
+            let child = self.0.as_mut().expect("unreaped suite");
+            let status = child.try_wait()?;
+            if status.is_some() {
+                let group = Pid::from_child(child);
+                groups.retain(|&active| active != group);
+                self.0 = None;
             }
-            thread::sleep(Duration::from_millis(5));
+            Ok(status)
+        }
+    }
+
+    impl Drop for RunningSuite {
+        fn drop(&mut self) {
+            let Some(mut child) = self.0.take() else {
+                return;
+            };
+            {
+                let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
+                let group = Pid::from_child(&child);
+                kill_suite(group);
+                groups.retain(|&active| active != group);
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                // Kernel teardown can outlast the suite deadline.
+                let _ = thread::Builder::new()
+                    .name("bluffproof-suite-reaper".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
         }
     }
 
@@ -116,7 +161,7 @@ mod unix {
     }
 
     fn wait(
-        child: &mut Child,
+        child: &mut RunningSuite,
         stdout: &mut Stream,
         stderr: &mut Stream,
         timeout: Duration,
@@ -129,7 +174,7 @@ mod unix {
             // Keep the leader unreaped while a descendant still holds an output pipe.
             if stdout.reader.is_none()
                 && stderr.reader.is_none()
-                && let Some(status) = try_reap(child)?
+                && let Some(status) = child.try_reap()?
             {
                 return Ok(status);
             }
@@ -143,7 +188,7 @@ mod unix {
         ))
     }
 
-    pub(super) fn output(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+    pub(super) fn output(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
         let (mut stdout, stdout_writer) = Stream::pipe().map_err(|err| err.to_string())?;
         let (mut stderr, stderr_writer) = Stream::pipe().map_err(|err| err.to_string())?;
         handle_termination()?;
@@ -151,10 +196,8 @@ mod unix {
             .stdin(Stdio::null())
             .stdout(stdout_writer)
             .stderr(stderr_writer);
-        let child = spawn(cmd);
-        // Command retains copies of the writers after spawn, so close them before reading.
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let mut child = child.map_err(|err| format!("failed spawning suite: {err}"))?;
+        let mut child =
+            RunningSuite::spawn(cmd).map_err(|err| format!("failed spawning suite: {err}"))?;
 
         match wait(&mut child, &mut stdout, &mut stderr, timeout) {
             Ok(status) => Ok(Output {
@@ -163,7 +206,9 @@ mod unix {
                 stderr: stderr.bytes,
             }),
             Err(err) => {
-                stop(&mut child);
+                drop(stdout.reader.take());
+                drop(stderr.reader.take());
+                drop(child);
                 let mut detail = err.to_string();
                 for bytes in [&stdout.bytes, &stderr.bytes] {
                     if !bytes.is_empty() {
@@ -175,9 +220,40 @@ mod unix {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Command, handle_termination, signal_is_trappable};
+        use std::env;
+
+        #[test]
+        fn respects_ignored_termination_signals() {
+            const PROBE: &str = "BLUFFPROOF_TEST_IGNORED_SIGNALS";
+            if env::var_os(PROBE).is_some() {
+                handle_termination().expect("install suite signal handler");
+                for signal in ["HUP", "INT"] {
+                    assert!(!signal_is_trappable(signal).expect("probe ignored signal"));
+                }
+                return;
+            }
+
+            let output = Command::new("/bin/sh")
+                .args(["-c", r#"trap '' HUP INT; exec "$@""#, "bluffproof-signals"])
+                .arg(env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "verify::suite_process::unix::tests::respects_ignored_termination_signals",
+                ])
+                .env(PROBE, "1")
+                .output()
+                .expect("run signal test with ignored dispositions");
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
 }
 
-pub(super) fn output(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+pub(super) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {
     #[cfg(unix)]
     return unix::output(cmd, timeout);
     #[cfg(not(unix))]

@@ -131,8 +131,13 @@ runs:
           echo "::error::Expected one Lean toolchain identifier in formal/lean-toolchain"
           exit 1
         fi
-        if [[ -n "${BLUFFPROOF_ELAN_HOME:-}" && ( "$BLUFFPROOF_ELAN_HOME" != /* || "$BLUFFPROOF_ELAN_HOME" == *$'\n'* || "$BLUFFPROOF_ELAN_HOME" == *$'\r'* ) ]]; then
+        if [[ -n "${BLUFFPROOF_ELAN_HOME:-}" && "$BLUFFPROOF_ELAN_HOME" != /* ]]; then
           echo "::error::BLUFFPROOF_ELAN_HOME must be an absolute path"
+          exit 2
+        fi
+        elan_home="${BLUFFPROOF_ELAN_HOME:-${ELAN_HOME:-$HOME/.elan}}"
+        if [[ "$elan_home" == *$'\n'* || "$elan_home" == *$'\r'* ]]; then
+          echo "::error::The elan cache path must fit on one line"
           exit 2
         fi
         echo "version=$version" >> "$GITHUB_OUTPUT"

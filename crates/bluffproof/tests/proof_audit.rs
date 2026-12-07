@@ -182,4 +182,5 @@ end Specs.Policy
 
     let (ok, json) = proof_only(root).expect("Lean toolchain");
     assert!(ok, "satisfiable enum hypotheses must pass: {json:#}");
+    assert_eq!(spec_entry(&json, "Specs.Policy")["theoremCount"], 3);
 }

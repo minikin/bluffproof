@@ -45,10 +45,13 @@ pub(crate) fn bluffproof(root: &Path) -> Option<Command> {
     if local.join("bin/lake").is_file() {
         let paths = std::env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(local.join("bin")).chain(std::env::split_paths(&paths));
-        command.env("ELAN_HOME", &local).env(
-            "PATH",
-            std::env::join_paths(paths).expect("Lean toolchain PATH"),
-        );
+        command
+            .env_remove("BLUFFPROOF_ELAN_HOME")
+            .env("ELAN_HOME", &local)
+            .env(
+                "PATH",
+                std::env::join_paths(paths).expect("Lean toolchain PATH"),
+            );
         return Some(command);
     }
     if Command::new("lake")

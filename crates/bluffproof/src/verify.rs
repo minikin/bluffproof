@@ -431,9 +431,12 @@ fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String
 fn shared_elan_home() -> Result<Option<PathBuf>, String> {
     env::var_os(SHARED_ELAN_HOME)
         .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
         .map(|path| {
-            std::path::absolute(path)
-                .map_err(|err| format!("cannot resolve {SHARED_ELAN_HOME}: {err}"))
+            if !path.is_absolute() {
+                return Err(format!("{SHARED_ELAN_HOME} must be an absolute path"));
+            }
+            Ok(path)
         })
         .transpose()
 }
@@ -3873,7 +3876,7 @@ fn run_suite_cmd(
         if let Some(spec) = &suite.spec {
             cmd.env("BLUFFPROOF_SPEC", spec);
         }
-        let out = suite_process::output(&mut cmd, suite.timeout)
+        let out = suite_process::output(cmd, suite.timeout)
             .map_err(|err| format!("{}: {err}", suite.program().display()))?;
         let combined = format!(
             "{}{}",
