@@ -7,14 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Accept satisfiable enum guards in the Lean theorem audit. Only a verified
-  proof can establish a contradiction.
-- Stop a parity suite that exceeds its configured deadline and report its output.
-- Share the elan cache across worktrees and CI jobs with `BLUFFPROOF_ELAN_HOME`.
-- Warn before `init` updates managed sections in existing agent files.
-- Build the CLI from the workspace root with `cargo build --release --bin bluffproof`.
-
-## [0.1.0] - 2026-12-04
+## [0.1.0] - 2026-12-07
 
 First release. Bluffproof checks code against a reference compiled from a Lean 4
 model whose rules are proved, by running property-based parity tests in the
@@ -46,7 +39,21 @@ project's own test runner.
 - A GitHub Action that installs the CLI and Lean, runs `verify` and writes the
   job summary. On a failure it posts a pull request comment, and updates that
   comment once a later push passes.
+- A deadline for each parity suite. `timeout_seconds` overrides the 600-second
+  default. On timeout, Bluffproof stops the runner and reports its captured output.
+- An opt-in shared elan cache across worktrees and CI jobs through
+  `BLUFFPROOF_ELAN_HOME`.
 - Release archives for Linux and macOS on x86_64 and aarch64, with `SHA256SUMS`.
+
+### Changed
+
+- `init` warns before it updates managed sections in existing agent files.
+- The workspace root builds the CLI with `cargo build --release --bin bluffproof`.
+
+### Fixed
+
+- The Lean theorem audit accepts satisfiable enum guards and requires a
+  kernel-checked proof before it reports a contradiction.
 
 [Unreleased]: https://github.com/minikin/bluffproof/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/minikin/bluffproof/releases/tag/v0.1.0
