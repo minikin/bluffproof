@@ -557,6 +557,7 @@ fn verify_translates_a_lakefile_lean_once() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_bluffproof"))
         .current_dir(root)
         .env_remove("ELAN_HOME")
+        .env_remove("BLUFFPROOF_ELAN_HOME")
         .env("BLUFFPROOF_TEST_LAKE_LOG", &log)
         .args(["verify", "--format", "json"])
         .output()

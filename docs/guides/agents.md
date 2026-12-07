@@ -15,7 +15,8 @@ code and runs `bluffproof verify --require-suites` until it passes.
 ## Install the agent files
 
 `bluffproof init` and `bluffproof compile` install the files after every successful run.
-`--no-agents` skips them.
+`--no-agents` skips them. Bluffproof preserves text outside its marked section in
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md`.
 
 ```bash
 bluffproof init 01-rate-limit --bdd --lang ts --no-agents
@@ -470,7 +471,7 @@ stop through whatever the result, so the hook is a reminder to verify, not a loc
 A passing `bluffproof verify` writes `formal/.lake/bluffproof-verified.json`:
 
 ```json
-{"complete":true,"fingerprint":"fnv128:2d804cc90fe768db02bd52a5f7c1f33a","mode":"require_suites","schema_version":1,"timestamp":1796392060,"verifier":{"rules":2,"version":"0.1.0"}}
+{"complete":true,"fingerprint":"fnv128:2d804cc90fe768db02bd52a5f7c1f33a","mode":"require_suites","schema_version":1,"timestamp":1796392060,"verifier":{"rules":3,"version":"0.1.0"}}
 ```
 
 `mode` is `require_suites` when suites ran and `proof_only` when the project has none.

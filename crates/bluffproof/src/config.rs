@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ pub(crate) struct SuiteConfig {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) spec: Option<String>,
     pub(crate) env: Option<BTreeMap<String, String>>,
+    pub(crate) timeout_seconds: Option<NonZeroU32>,
 }
 
 impl Config {
@@ -95,6 +97,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suite_timeout_requires_positive_whole_seconds() {
+        let prefix = "[suites.rust]\ncommand = [\"cargo\", \"test\"]\n";
+        assert!(Config::parse(prefix).is_ok());
+        assert!(Config::parse(&format!("{prefix}timeout_seconds = 1")).is_ok());
+        for invalid in ["0", "-1", "1.5", "\"120\""] {
+            assert!(Config::parse(&format!("{prefix}timeout_seconds = {invalid}")).is_err());
+        }
+    }
 
     #[test]
     fn hook_unsure_accepts_ask_and_allow_only() {

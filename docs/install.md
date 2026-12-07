@@ -108,6 +108,20 @@ with `sh`.
 The command is idempotent. A second run prints
 `leanprover/lean4:v4.36.0 is already installed.`
 
+To share one elan cache across worktrees or CI jobs, set `BLUFFPROOF_ELAN_HOME`
+to the same absolute path in each job or shell:
+
+```bash
+export BLUFFPROOF_ELAN_HOME="$HOME/.cache/bluffproof/elan"
+bluffproof toolchain --local
+bluffproof verify --require-suites
+```
+
+`toolchain --local`, `verify` and `doctor` use this location ahead of the checkout's
+`.elan/`. The GitHub Action also uses this location when the job sets the variable.
+Install the toolchain before starting parallel worktrees. Each project uses its own
+`formal/lean-toolchain` pin.
+
 ## Test runners
 
 `verify` runs your tests with the tools you already use. Without a `.bluffproof.toml`, it

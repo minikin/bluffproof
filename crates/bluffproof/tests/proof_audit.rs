@@ -103,3 +103,84 @@ fn a_private_theorem_the_declaration_scan_misses_fails_the_audit() {
     let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
     assert!(excerpt.contains("Shared.sound"), "{json:#}");
 }
+
+#[test]
+fn bdd_audit_accepts_satisfiable_enum_hypotheses() {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    let Some(mut compile) = bluffproof(root) else {
+        return;
+    };
+    compile.args(["compile", "--no-agents"]);
+    write(
+        &root.join("specs/01-policy.feature"),
+        r#"@slug(01-policy)
+@enum(layer1: pass, fail)
+@enum(layer2Mode: advisory, required)
+@enum(layer2: pass, fail)
+@enum(policy: unset, hold, deterministic_wins, visual_blocks)
+@enum(resolution: none, upheld, overturned, waived)
+Feature: Policy
+  Rule: Return the layer1 result
+    Scenario: Failed layer
+      Given an input
+        """json
+        {"layer1":"fail","layer2Mode":"advisory","layer2":"pass","policy":"unset","resolution":"none"}
+        """
+      When evaluated
+      Then result is 0
+"#,
+    );
+    let mut compile_spec = || {
+        let output = compile.output().expect("compile policy spec");
+        assert!(output.status.success(), "{output:?}");
+    };
+    compile_spec();
+
+    let model = root.join("formal/Specs/Policy.lean");
+    let source = std::fs::read_to_string(&model).expect("read generated model");
+    let (generated, _) = source.split_once("-- Rule 1:").expect("rule stub");
+    write(
+        &model,
+        &format!(
+            r"{generated}
+def witness : SpecInput :=
+  ⟨.fail, .pass, .advisory, .unset, .none⟩
+
+example : witness.layer1 = .fail ∧
+    ¬(witness.layer2Mode = .required ∧ witness.policy = .unset) := by decide
+
+example : witness.layer1 = .fail ∧
+    (witness.layer2Mode == .advisory || witness.policy != .unset) = true := by decide
+
+example : witness.layer1 = .fail ∧
+    (witness.layer2Mode = .advisory ∨ witness.policy ≠ .unset) := by decide
+
+theorem rule_1_return_the_layer1_result (input : SpecInput) :
+    input.layer1 = .fail → ¬(input.layer2Mode = .required ∧ input.policy = .unset) →
+    (evaluate input).result = 0 := by
+  intros
+  rfl
+
+theorem boolean_guard (input : SpecInput) :
+    input.layer1 = .fail → (input.layer2Mode == .advisory || input.policy != .unset) = true →
+    (evaluate input).result = 0 := by
+  intros
+  rfl
+
+theorem disjunctive_guard (input : SpecInput) :
+    (input.layer1 = .fail ∧ (input.layer2Mode = .advisory ∨ input.policy ≠ .unset)) →
+    (evaluate input).result = 0 := by
+  intros
+  rfl
+
+end Specs.Policy
+",
+        ),
+    );
+    compile_spec();
+
+    let (ok, json) = proof_only(root).expect("Lean toolchain");
+    assert!(ok, "satisfiable enum hypotheses must pass: {json:#}");
+    assert_eq!(spec_entry(&json, "Specs.Policy")["theoremCount"], 3);
+}

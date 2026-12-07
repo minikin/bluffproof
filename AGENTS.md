@@ -8,3 +8,7 @@
 - Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
 
 <!-- END BLUFFPROOF -->
+
+## Contributions
+
+Use Conventional Commits for commit subjects and pull request titles. See [Contributing](CONTRIBUTING.md#pull-requests).

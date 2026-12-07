@@ -55,6 +55,7 @@ just verify-examples  # or: mise run verify-examples
 | `fmt` | `cargo fmt --check` |
 | `lint` | `cargo clippy` over the workspace with warnings as errors, then `tsc` with no emit |
 | `doc` | `cargo doc` over the workspace with `RUSTDOCFLAGS="-D warnings"` |
+| `release-test` | The release preparation tests and ShellCheck when installed |
 | `verify-specs` | [scripts/verify-specs.sh](scripts/verify-specs.sh), which runs `bluffproof verify` on this repository: the five stages over all 36 specs and the Rust, TypeScript and Python suites |
 
 `verify-examples` builds the CLI and runs
@@ -147,8 +148,10 @@ implementation passes.
 ## Pull requests
 
 - One fix, feature or spec per pull request.
-- Subject lines in the imperative, as in the existing history: "Add MIT license and package
-  license metadata".
+- Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for commit
+  subjects and pull request titles. Use `type: description` or `type(scope): description`
+  with an imperative description, such as `fix(verify): stop timed-out suites`.
+- Use the pull request title as the squash commit subject.
 - Say what changes for someone running `bluffproof`, and which stage or suite proves it.
 
 Contributions are licensed under the [MIT license](LICENSE).

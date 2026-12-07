@@ -2,9 +2,16 @@ open Lean Meta Elab in
 private def tacticCloses (goal : MVarId) (tactic : Syntax) : MetaM Bool :=
   withoutModifyingState do
     try
-      let remaining ← Term.TermElabM.run' <|
+      let remaining ← Term.TermElabM.run' <| Term.withoutErrToSorry <|
         Tactic.run goal (Tactic.withoutRecover (Tactic.evalTactic tactic))
-      return remaining.isEmpty && (← goal.isAssigned)
+      unless remaining.isEmpty && (← goal.isAssigned) do return false
+      goal.withContext do
+        let proof ← instantiateMVars (mkMVar goal)
+        -- Tactic evaluation can still close a goal with a synthetic sorry after an error.
+        if proof.hasSorry || proof.hasMVar then return false
+        match Kernel.check (← getEnv) (← getLCtx) proof with
+        | .ok proofType => isDefEq proofType (← goal.getType)
+        | .error _ => return false
     catch _ =>
       return false
 
