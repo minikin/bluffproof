@@ -486,6 +486,9 @@ Installs the toolchain named in `formal/lean-toolchain`, or `leanprover/lean4:st
 when the file is missing. With `--local` the elan home is `.elan/` in the project root.
 Without it, `$ELAN_HOME`, else `~/.elan`.
 
+Set `BLUFFPROOF_ELAN_HOME` to share a cache used by `toolchain --local`, `verify` and
+`doctor`. See [Lean 4 installation](../install.md#lean-4).
+
 When elan is already there, `toolchain` runs `elan toolchain install` for the pinned
 version, or prints `<toolchain> is already installed.` and exits 0. Otherwise it downloads
 `elan-init.sh` with `curl` and installs elan with the pinned version as its default,

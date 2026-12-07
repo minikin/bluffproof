@@ -271,6 +271,15 @@ fn parse_hook_args(
 }
 
 fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
+    if !options.compile.no_agents
+        && ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+            .iter()
+            .any(|name| root.join(name).exists())
+    {
+        eprintln!(
+            "warning: init can update Bluffproof-managed sections in existing agent files. Use --no-agents to skip agent installation."
+        );
+    }
     if options.bdd || options.from.is_some() {
         if let Err(message) = init_bdd(
             root,

@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/bluffproof"]
+default-members = [".", "crates/bluffproof"]
 # Example packages maintain independent manifests so external adoption mirrors real repos.
 exclude = ["examples"]
 resolver = "2"

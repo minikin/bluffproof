@@ -1,3 +1,5 @@
+mod suite_process;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -31,6 +33,8 @@ use crate::{agents, gherkin};
 const BDD_GENERATED_CASES: usize = 1_000;
 const CLASSIC_MIN_REPLIES: usize = 100;
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_SUITE_TIMEOUT: Duration = Duration::from_secs(600);
+const SHARED_ELAN_HOME: &str = "BLUFFPROOF_ELAN_HOME";
 
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -100,6 +104,7 @@ struct Suite {
     argv: Vec<String>,
     spec: Option<String>,
     env: BTreeMap<String, String>,
+    timeout: Duration,
 }
 
 impl Suite {
@@ -110,6 +115,7 @@ impl Suite {
             argv: argv.iter().map(|arg| (*arg).into()).collect(),
             spec: None,
             env: BTreeMap::new(),
+            timeout: DEFAULT_SUITE_TIMEOUT,
         }
     }
 
@@ -188,6 +194,11 @@ impl SuitePlan {
                     argv: suite.command,
                     spec: suite.spec,
                     env: suite.env.unwrap_or_default(),
+                    timeout: suite
+                        .timeout_seconds
+                        .map_or(DEFAULT_SUITE_TIMEOUT, |seconds| {
+                            Duration::from_secs(u64::from(seconds.get()))
+                        }),
                 })
                 .collect()
         } else {
@@ -395,8 +406,11 @@ fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String
     let mut entries: Vec<PathBuf> = Vec::new();
     let explicit_elan = env::var_os("ELAN_HOME");
     let home = env::var_os("HOME");
-    let (elan_bin, elan_home) =
-        resolve_elan_dirs(repo_root, explicit_elan.as_deref(), home.as_deref());
+    let (elan_bin, elan_home) = if let Some(shared) = shared_elan_home()? {
+        (Some(shared.join("bin")), Some(shared))
+    } else {
+        resolve_elan_dirs(repo_root, explicit_elan.as_deref(), home.as_deref())
+    };
     if let Some(bin) = elan_bin {
         entries.push(bin);
     }
@@ -412,6 +426,16 @@ fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String
     let joined = env::join_paths(entries)
         .map_err(|err| format!("failed constructing PATH entries: {err}"))?;
     Ok((joined, elan_home))
+}
+
+fn shared_elan_home() -> Result<Option<PathBuf>, String> {
+    env::var_os(SHARED_ELAN_HOME)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            std::path::absolute(path)
+                .map_err(|err| format!("cannot resolve {SHARED_ELAN_HOME}: {err}"))
+        })
+        .transpose()
 }
 
 fn read_toolchain(repo_root: &Path) -> String {
@@ -602,7 +626,13 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
 pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     let toolchain = read_toolchain(repo_root);
     let home = match scope {
-        InstallScope::Local => Some(repo_root.join(".elan")),
+        InstallScope::Local => match shared_elan_home() {
+            Ok(shared) => Some(shared.unwrap_or_else(|| repo_root.join(".elan"))),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return 1;
+            }
+        },
         InstallScope::Global => env::var_os("ELAN_HOME").map(PathBuf::from),
     };
     let default_home = env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan"));
@@ -3843,9 +3873,8 @@ fn run_suite_cmd(
         if let Some(spec) = &suite.spec {
             cmd.env("BLUFFPROOF_SPEC", spec);
         }
-        let out = cmd
-            .output()
-            .map_err(|err| format!("failed spawning {}: {err}", suite.program().display()))?;
+        let out = suite_process::output(&mut cmd, suite.timeout)
+            .map_err(|err| format!("{}: {err}", suite.program().display()))?;
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -4597,6 +4626,46 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
     }
 
     #[test]
+    #[cfg(unix)]
+    fn suite_timeout_bounds_a_runner_and_a_descendant_holding_its_pipes() {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        let oracle = root.join("oracle");
+        write_script(&oracle, "#!/bin/sh\nexit 0\n");
+        let path_env = env::var_os("PATH").unwrap_or_default();
+        let script = root.join("suite.sh");
+        fs::write(
+            root.join(".bluffproof.toml"),
+            "[suites.shell]\ncommand = [\"./suite.sh\"]\ntimeout_seconds = 1\n",
+        )
+        .expect("write config");
+        let plan = SuitePlan::resolve(root, &SuiteOptions::default(), false).expect("suite plan");
+        for action in ["exec sleep 6", "sleep 6 & exit 0"] {
+            write_script(
+                &script,
+                &format!(
+                    "#!/bin/sh\nprintf 'stdout marker\\n'\nprintf 'stderr marker\\n' >&2\n{action}\n"
+                ),
+            );
+            let entry = run_suite_cmd(&plan.suites[0], &oracle, &path_env, None, &single_reply());
+            assert!(!entry.passed);
+            assert!(
+                entry.detail.contains("suite timed out (1s limit)"),
+                "{}",
+                entry.detail
+            );
+            assert!(entry.detail.contains("stdout marker"), "{}", entry.detail);
+            assert!(entry.detail.contains("stderr marker"), "{}", entry.detail);
+            assert!(
+                entry.duration_ms < 5_000,
+                "{action}: {}ms",
+                entry.duration_ms
+            );
+            assert_eq!(entry.oracle_replies, None);
+        }
+    }
+
+    #[test]
     fn oracle_shim_reports_the_signal_that_ended_the_oracle() {
         let root = temp_test_dir("oracle-shim-death");
         let oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
@@ -4652,13 +4721,9 @@ for mode, signal_shim, expected in cases:
         child.stdin.close()
 "#;
         let path_env = env::var_os("PATH").unwrap_or_default();
-        let entry = run_suite_cmd(
-            &Suite::new("Python", &root, &["python3", "-c", probe]),
-            &oracle,
-            &path_env,
-            None,
-            &single_reply(),
-        );
+        let mut suite = Suite::new("Python", &root, &["python3", "-c", probe]);
+        suite.timeout = Duration::from_secs(15);
+        let entry = run_suite_cmd(&suite, &oracle, &path_env, None, &single_reply());
         assert!(entry.passed, "detail: {}", entry.detail);
 
         let _ = fs::remove_dir_all(&root);

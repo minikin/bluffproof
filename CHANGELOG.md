@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Accept satisfiable enum guards in the Lean theorem audit. Only a verified
+  proof can establish a contradiction.
+- Stop a parity suite that exceeds its configured deadline and report its output.
+- Share the elan cache across worktrees and CI jobs with `BLUFFPROOF_ELAN_HOME`.
+- Warn before `init` updates managed sections in existing agent files.
+- Build the CLI from the workspace root with `cargo build --release --bin bluffproof`.
+
 ## [0.1.0] - 2026-12-04
 
 First release. Bluffproof checks code against a reference compiled from a Lean 4

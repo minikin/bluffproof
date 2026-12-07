@@ -29,6 +29,7 @@ cwd = "services/api"
 [suites.engine]
 command = ["cargo", "test", "--locked", "-p", "engine", "--test", "01_clamp_oracle"]
 spec = "clamp"
+timeout_seconds = 180
 env = { RUST_BACKTRACE = "1" }
 ```
 
@@ -42,6 +43,7 @@ env = { RUST_BACKTRACE = "1" }
 | `cwd` | string | the config file's directory | Working directory, resolved relative to the directory holding the config file (relative segments such as `..` are allowed). Absolute paths are rejected. |
 | `spec` | string | none | Exported to the suite as `BLUFFPROOF_SPEC`, for a harness that serves several specs and picks the `spec` slug of its wire requests from the environment. |
 | `env` | table of strings | none | Extra environment variables for the suite. |
+| `timeout_seconds` | positive integer | `600` | Time limit for the suite process and for its output streams to close. |
 | `[hook]` | table | none | Settings for the agent hook. |
 | `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](../guides/agents.md#allowing-commands-the-hook-cannot-model). |
 
@@ -62,7 +64,8 @@ the scenario count for each compiled feature the suite covers. For a compiled fe
 with `spec` set to a feature's slug covers only that feature. See
 [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
-Suites run one at a time, in name order.
+Suites run one at a time, in name order. If a suite exceeds its time limit, `verify` stops
+its process group and reports the timeout and any output it captured.
 
 ## Automatic detection
 

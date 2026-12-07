@@ -15,7 +15,8 @@ code and runs `bluffproof verify --require-suites` until it passes.
 ## Install the agent files
 
 `bluffproof init` and `bluffproof compile` install the files after every successful run.
-`--no-agents` skips them.
+`--no-agents` skips them. Bluffproof preserves text outside its marked section in
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md`.
 
 ```bash
 bluffproof init 01-rate-limit --bdd --lang ts --no-agents

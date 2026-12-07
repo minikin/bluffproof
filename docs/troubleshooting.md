@@ -7,7 +7,8 @@ Each entry starts with the text `bluffproof` prints. In `human` output it follow
 ## Toolchain
 
 **``'lake' not found. Install Lean 4 (leanprover/lean4:v4.36.0) with `bluffproof toolchain --local`.``**
-`verify` looks for `lake` in `.elan/bin` at the repository root, then `$ELAN_HOME/bin`,
+`verify` checks `$BLUFFPROOF_ELAN_HOME/bin` when set. Otherwise it looks in `.elan/bin`
+at the repository root, then `$ELAN_HOME/bin`,
 then `.elan/bin` in a parent directory up to the enclosing git checkout, then
 `~/.elan/bin`, then `PATH`. Run `bluffproof toolchain --local` to install into `.elan/`,
 or `bluffproof toolchain` to install into `$ELAN_HOME` or `~/.elan`. The run exits with 2.

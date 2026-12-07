@@ -4,7 +4,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-if [[ -d "$REPO_ROOT/.elan/bin" ]]; then
+if [[ -n "${BLUFFPROOF_ELAN_HOME:-}" ]]; then
+  export PATH="$BLUFFPROOF_ELAN_HOME/bin:$PATH"
+elif [[ -d "$REPO_ROOT/.elan/bin" ]]; then
   export ELAN_HOME="$REPO_ROOT/.elan"
   export PATH="$REPO_ROOT/.elan/bin:$PATH"
 elif [[ -d "$HOME/.elan/bin" ]]; then

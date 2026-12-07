@@ -52,6 +52,7 @@ fn cli(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bluffproof"));
     command
         .current_dir(root)
+        .env_remove("BLUFFPROOF_ELAN_HOME")
         .env_remove("BLUFFPROOF_ORACLE_BIN")
         .env_remove("LEAN_ORACLE_BIN");
     command
@@ -1554,7 +1555,7 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
-        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 2},
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 3},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
     let stop = || {
@@ -2302,7 +2303,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
-            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 2},
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 3},
         })
         .to_string(),
     )
