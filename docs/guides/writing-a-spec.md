@@ -396,8 +396,10 @@ you trust it, the way you would review any test.
 
 The generated test starts `BLUFFPROOF_ORACLE_BIN` once and keeps it open. It sends every
 scenario and checks both the oracle and your implementation against the feature's output,
-then compares the two on 1,000 generated inputs, then sends malformed inputs and expects an
-error reply for each. The file has two generated blocks and your adapter between them:
+then compares the two on 1,000 generated inputs, or on every combination when the input
+is only booleans, enums and objects of those and there are at most 1,000 of them, then
+sends malformed inputs and expects an error reply for each. The file has two generated
+blocks and your adapter between them:
 
 ```text
 // BEGIN GENERATED PARITY HARNESS             rewritten by every compile
@@ -418,12 +420,18 @@ a non-error reply that its oracle shim recorded for the same input, one reply pe
 and checks `actual` against that reply itself. The suite fails unless `verify` finds:
 
 - at least 1,008 suite-reported comparisons that match the oracle, 1,000 generated inputs
-  plus one per scenario row
+  plus one per scenario row. `01-rate-limit` has number fields, so it samples. A feature
+  whose fields are only booleans, enums and objects of those, with at most 1,000
+  combinations, sends each combination once, and the minimum is that count plus the
+  scenario rows
 - a comparison for every scenario row of the feature
-- at least 16 distinct inputs, or as many as the input schema allows when it has fewer
-  possible values, such as two for a single `Bool` field
-- at least 1,008 non-error oracle replies to requests naming `01-rate-limit`. Replies on
-  the `rate-limit` alias can back a comparison but do not count here.
+- every combination, when the feature is one of those small finite domains, so a repeated
+  input cannot hide a missing cell. Any other schema needs at least 16 distinct inputs, or
+  as many as the input schema allows when it has fewer possible values, such as two for a
+  single `Bool` field
+- at least as many non-error oracle replies to requests naming `01-rate-limit` as
+  comparisons. For this feature that is 1,008. Replies on the `rate-limit` alias can back a
+  comparison but do not count here.
 
 The adapter starts as a lookup of the scenario outputs. A `verify` run that runs the suites
 refuses to start them while live code between the two generated blocks still names
