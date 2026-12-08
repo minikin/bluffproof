@@ -10,32 +10,32 @@ const SLUG: &str = "01-access";
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 const TIMEOUT: Duration = Duration::from_secs(5);
 #[rustfmt::skip]
-const SCHEMA: Shape = Shape::Object(&[("confirmed", Shape::Bool),("mode", Shape::Enum(&["off", "read", "write"])),]);
+const SCHEMA: Shape = Shape::Object(&[("confirmed", Shape::Bool),("scope", Shape::Enum(&["read", "write", "admin"])),]);
 #[rustfmt::skip]
 const CELLS: &[&str] = &[
-    "{\"confirmed\":false,\"mode\":\"off\"}",
-    "{\"confirmed\":false,\"mode\":\"read\"}",
-    "{\"confirmed\":false,\"mode\":\"write\"}",
-    "{\"confirmed\":true,\"mode\":\"off\"}",
-    "{\"confirmed\":true,\"mode\":\"read\"}",
-    "{\"confirmed\":true,\"mode\":\"write\"}",
+    "{\"confirmed\":false,\"scope\":\"read\"}",
+    "{\"confirmed\":false,\"scope\":\"write\"}",
+    "{\"confirmed\":false,\"scope\":\"admin\"}",
+    "{\"confirmed\":true,\"scope\":\"read\"}",
+    "{\"confirmed\":true,\"scope\":\"write\"}",
+    "{\"confirmed\":true,\"scope\":\"admin\"}",
 ];
 #[rustfmt::skip]
 const SCENARIOS: &[(&str, &str)] = &[
-    ("{\"confirmed\":false,\"mode\":\"read\"}", "{\"allowed\":true}"),
-    ("{\"confirmed\":true,\"mode\":\"off\"}", "{\"allowed\":false}"),
-    ("{\"confirmed\":true,\"mode\":\"write\"}", "{\"allowed\":true}"),
-    ("{\"confirmed\":false,\"mode\":\"write\"}", "{\"allowed\":false}"),
+    ("{\"confirmed\":false,\"scope\":\"read\"}", "{\"issued\":true}"),
+    ("{\"confirmed\":true,\"scope\":\"admin\"}", "{\"issued\":false}"),
+    ("{\"confirmed\":true,\"scope\":\"write\"}", "{\"issued\":true}"),
+    ("{\"confirmed\":false,\"scope\":\"write\"}", "{\"issued\":false}"),
 ];
 #[rustfmt::skip]
 const INVALID_INPUTS: &[&str] = &[
     "[]",
-    "{\"__unexpected\":null,\"confirmed\":false,\"mode\":\"read\"}",
-    "{\"mode\":\"read\"}",
-    "{\"confirmed\":1,\"mode\":\"read\"}",
+    "{\"__unexpected\":null,\"confirmed\":false,\"scope\":\"read\"}",
+    "{\"scope\":\"read\"}",
+    "{\"confirmed\":1,\"scope\":\"read\"}",
     "{\"confirmed\":false}",
-    "{\"confirmed\":false,\"mode\":{\"tag\":null}}",
-    "{\"confirmed\":false,\"mode\":\"__invalid_enum__\"}",
+    "{\"confirmed\":false,\"scope\":{\"tag\":null}}",
+    "{\"confirmed\":false,\"scope\":\"__invalid_enum__\"}",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,17 +324,17 @@ fn evaluate(input: &Json) -> Json {
     let Json::Object(fields) = input else {
         panic!("access input is an object");
     };
-    let mode = match fields.get("mode") {
-        Some(Json::String(mode)) => mode.as_str(),
-        value => panic!("expected mode to be a string, got {value:?}"),
+    let scope = match fields.get("scope") {
+        Some(Json::String(scope)) => scope.as_str(),
+        value => panic!("expected scope to be a string, got {value:?}"),
     };
     let confirmed = match fields.get("confirmed") {
         Some(Json::Bool(value)) => *value,
         value => panic!("expected confirmed to be a boolean, got {value:?}"),
     };
     Json::Object(BTreeMap::from([(
-        "allowed".into(),
-        Json::Bool(bdd_01_access::allowed(mode, confirmed)),
+        "issued".into(),
+        Json::Bool(bdd_01_access::issued(scope, confirmed)),
     )]))
 }
 

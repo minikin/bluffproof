@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `examples/bdd-access` is a boolean and enum feature small enough that Oracle Parity
-  compares every input. A passing run reports 10 suite-reported comparisons: 6
-  combinations and 4 scenario rows.
+- `examples/bdd-access` decides which API token a signed-in user may create.
+  The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
+  six requests in all. A passing run reports 10 suite-reported comparisons:
+  those six plus 4 scenario rows.
 
 ### Fixed
 

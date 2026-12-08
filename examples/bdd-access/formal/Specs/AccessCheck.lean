@@ -1,4 +1,4 @@
 import Specs.Access
 
-#print axioms Specs.Access.rule_1_read_is_allowed_and_off_is_refused
-#print axioms Specs.Access.rule_2_write_requires_confirmation
+#print axioms Specs.Access.rule_1_a_read_token_is_issued_and_an_admin_token_is_refused
+#print axioms Specs.Access.rule_2_a_write_token_requires_confirmation

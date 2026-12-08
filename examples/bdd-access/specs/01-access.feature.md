@@ -1,33 +1,35 @@
-`@slug(01-access)` `@enum(mode: off, read, write)`
-# Feature: Access
+`@slug(01-access)` `@enum(scope: read, write, admin)`
+# Feature: API token
 
-Read is allowed. Off is refused. Write is allowed only when the caller confirmed it.
-The input is one of three modes and a boolean, so there are six possible requests.
+A signed-in user can create a token for themselves.
+A read token is issued with no extra step.
+A write token is issued only after they confirm the dialog.
+The page never issues an admin token, even when they confirm.
 
-## Rule: Read is allowed and off is refused
+## Rule: A read token is issued and an admin token is refused
 
-### Scenario: Read without confirmation
+### Scenario: Read token without confirmation
 
-- Given mode is read and confirmed is false
-- When the request is decided
-- Then allowed is true
+- Given scope is read and confirmed is false
+- When the token is requested
+- Then issued is true
 
-### Scenario: Off even when confirmed
+### Scenario: Admin token even when confirmed
 
-- Given mode is off and confirmed is true
-- When the request is decided
-- Then allowed is false
+- Given scope is admin and confirmed is true
+- When the token is requested
+- Then issued is false
 
-## Rule: Write requires confirmation
+## Rule: A write token requires confirmation
 
-### Scenario: Confirmed write
+### Scenario: Confirmed write token
 
-- Given mode is write and confirmed is true
-- When the request is decided
-- Then allowed is true
+- Given scope is write and confirmed is true
+- When the token is requested
+- Then issued is true
 
-### Scenario: Unconfirmed write
+### Scenario: Unconfirmed write token
 
-- Given mode is write and confirmed is false
-- When the request is decided
-- Then allowed is false
+- Given scope is write and confirmed is false
+- When the token is requested
+- Then issued is false

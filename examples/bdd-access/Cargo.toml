@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 license = "MIT"
-description = "Access decision verified against a boolean and enum Gherkin feature"
+description = "Self-serve API token issuance verified against a Gherkin feature"
 
 [workspace]
 
