@@ -64,6 +64,15 @@ echo "==> Verifying examples/python-cidr-acl"
   "$BLUFFPROOF_BIN" verify --require-suites
 )
 
+echo "==> Verifying examples/bdd-access"
+(
+  cd "$REPO_ROOT/examples/bdd-access"
+  "$BLUFFPROOF_BIN" compile --check
+  cargo fmt --check
+  cargo clippy --all-targets --all-features -- -D warnings
+  "$BLUFFPROOF_BIN" verify --require-suites
+)
+
 echo "==> Verifying examples/bdd-rate-limit"
 (
   cd "$REPO_ROOT/examples/bdd-rate-limit"

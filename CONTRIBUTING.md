@@ -60,8 +60,9 @@ just verify-examples  # or: mise run verify-examples
 
 `verify-examples` builds the CLI and runs
 [scripts/verify-examples.sh](scripts/verify-examples.sh), which runs
-`bluffproof verify --require-suites` in all four projects under `examples/`, plus
-`bluffproof compile --check` and `bluffproof agents --check` in `examples/bdd-rate-limit`,
+`bluffproof verify --require-suites` in all five projects under `examples/`, plus
+`bluffproof compile --check` in `examples/bdd-access` and `examples/bdd-rate-limit`,
+`bluffproof agents --check` in `examples/bdd-rate-limit`,
 `cargo fmt --check` and `cargo clippy` in the Rust examples, and `tsc --noEmit` in the
 TypeScript example.
 

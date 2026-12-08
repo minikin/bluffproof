@@ -13,9 +13,13 @@ then `.elan/bin` in a parent directory up to the enclosing git checkout, then
 `~/.elan/bin`, then `PATH`. Run `bluffproof toolchain --local` to install into `.elan/`,
 or `bluffproof toolchain` to install into `$ELAN_HOME` or `~/.elan`. The run exits with 2.
 
-**`doctor` prints `Toolchain: not installed via elan`.** elan is present but the version
-in `formal/lean-toolchain` is not. `bluffproof toolchain` installs it and does nothing when
-it is already there.
+**`doctor` prints `Not ready:`.** The rest of that line is the first problem. `lean is missing`
+or `lake is missing` means `bluffproof toolchain --local` has not finished: elan may be
+present while the pinned toolchain is not downloaded yet. `pinned toolchain <name> is not
+installed` means elan is present but `formal/lean-toolchain` is not in `elan toolchain list`.
+`toolchain --local` downloads that toolchain and does not return until `lean --version` and
+`lake --version` both succeed. When the last line is `Ready.`, Lean, Lake, the oracle and
+the selected suites are all available.
 
 **A Lean build is slow the first time in CI.** Lake compiles every module once. The GitHub
 Action caches `~/.elan` and `formal/.lake`, so later runs rebuild only changed modules.

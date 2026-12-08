@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `examples/bdd-access` decides which API token a signed-in user may create.
+  The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
+  six requests in all. A passing run reports 10 suite-reported comparisons:
+  those six plus 4 scenario rows.
+
+### Fixed
+
+- `bluffproof toolchain --local` now downloads the pinned Lean toolchain and returns
+  only after `lean --version` and `lake --version` succeed. `bluffproof doctor` ends
+  with `Ready.` or one `Not ready:` reason.
+
 ### Changed
 
 - Compiled features whose inputs are only booleans, enums and objects of those, with at

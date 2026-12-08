@@ -10,7 +10,7 @@ project root take a TypeScript project from nothing to a checked setup:
 ```bash
 bluffproof init 01-clamp --bdd --lang ts    # a .feature.md, its Lean module, agent files
 bluffproof toolchain --local                # elan and the pinned Lean, into .elan/
-bluffproof doctor                           # Lean, Lake, config, oracle and suites
+bluffproof doctor                           # last line is Ready. or Not ready: <reason>
 ```
 
 Use `--lang python` or `--lang rust` for those projects. [Getting started](getting-started.md)
