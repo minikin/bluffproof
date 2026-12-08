@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Compiled features whose inputs are only booleans, enums and objects of those, with at
+  most 1,000 combinations, compare every combination in the generated Rust, TypeScript
+  and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.
+  Oracle Parity requires every cell of a small finite domain, so a repeated input cannot
+  cover a missing one. Scenario rows are still required on top of those comparisons.
+
 ## [0.1.0] - 2026-12-08
 
 First release. Bluffproof checks code against a reference compiled from a Lean 4

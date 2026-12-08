@@ -57,8 +57,9 @@ value for the suite.
 
 `env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN` or
 `BLUFFPROOF_PARITY_REPORT`. `verify` always points the first two at its recording shim,
-which counts the suite's non-error replies from the oracle: at least 100, or 1,000 plus
-the scenario count for each compiled feature the suite covers. For a compiled feature,
+which counts the suite's non-error replies from the oracle: at least 100, or, for each
+compiled feature the suite covers, the scenario count plus either every combination of a
+boolean and enum domain of at most 1,000 values or 1,000 generated inputs. For a compiled feature,
 `verify` also reads the JSON comparison lines that generated tests append to
 `BLUFFPROOF_PARITY_REPORT` and checks each one against a recorded oracle reply. A suite
 with `spec` set to a feature's slug covers only that feature. See

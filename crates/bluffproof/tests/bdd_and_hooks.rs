@@ -1,5 +1,6 @@
 mod lean_support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -1555,7 +1556,7 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
-        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 3},
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 4},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
     let stop = || {
@@ -2303,7 +2304,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
-            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 3},
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 4},
         })
         .to_string(),
     )
@@ -8383,4 +8384,160 @@ fn hook_unsure_setting_allows_unmodelled_commands_but_keeps_denies_and_config_as
     )
     .expect("config");
     expect_decisions(root, &[("ask", unsure[0])]);
+}
+
+#[cfg(unix)]
+const FLAGS_FEATURE: &str = r#"
+@slug(01-flags)
+Feature: Flags
+  Rule: Accept
+    Scenario: All clear
+      Given an input
+        """json
+        {"a":false,"b":false,"c":false,"d":false,"e":false,"f":false,"g":false}
+        """
+      When evaluated
+      Then an output
+        """json
+        {"ok":true}
+        """
+    Scenario: All set
+      Given an input
+        """json
+        {"a":true,"b":true,"c":true,"d":true,"e":true,"f":true,"g":true}
+        """
+      When evaluated
+      Then an output
+        """json
+        {"ok":true}
+        """
+"#;
+
+#[cfg(unix)]
+const FLAGS_ORACLE: &str = r#"#!/usr/bin/env python3
+import json, sys
+keys = ["a", "b", "c", "d", "e", "f", "g"]
+for line in sys.stdin:
+    good = False
+    try:
+        value = json.loads(line).get("input")
+        good = isinstance(value, dict) and set(value) == set(keys) and all(isinstance(value.get(key), bool) for key in keys)
+    except json.JSONDecodeError:
+        good = False
+    print('{"ok":true}' if good else '{"error":"rejected"}', flush=True)
+"#;
+
+#[cfg(unix)]
+fn prepare_flags_project(root: &Path) {
+    fs::create_dir(root.join("specs")).expect("specs");
+    fs::write(root.join("specs/01-flags.feature"), FLAGS_FEATURE).expect("feature");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"flags\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.88\"\npublish = false\n",
+    )
+    .expect("cargo");
+    fs::create_dir(root.join("src")).expect("src");
+    fs::write(root.join("src/lib.rs"), "").expect("lib");
+    fs::write(
+        root.join("package.json"),
+        "{\"private\":true,\"type\":\"module\"}\n",
+    )
+    .expect("package");
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"flags\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("pyproject");
+    succeeded(&run(root, &["compile", "--no-agents"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn exhaustive_128_cell_harnesses_compare_every_cell_plus_scenarios() {
+    let project = tempfile::tempdir().expect("128-cell project");
+    let root = project.path();
+    prepare_flags_project(root);
+
+    let rust = text(root, "tests/01_flags_oracle.rs");
+    let typescript = text(root, "tests/01_flags.oracle.test.ts");
+    let python = text(root, "tests/test_01_flags_oracle.py");
+    for source in [&rust, &typescript, &python] {
+        assert!(source.contains("CELLS"));
+        assert!(!source.contains("numRuns: 1000"));
+        assert!(!source.contains("cases: 1_000"));
+        assert!(!source.contains("max_examples=1000"));
+    }
+    let cell_block = rust
+        .split_once("const CELLS: &[&str] = &[\n")
+        .expect("rust cells")
+        .1
+        .split_once("\n];")
+        .expect("rust cells end")
+        .0;
+    assert_eq!(
+        cell_block.lines().filter(|line| !line.is_empty()).count(),
+        128
+    );
+
+    let oracle = root.join("oracle.py");
+    executable(&oracle, FLAGS_ORACLE);
+    let report = root.join("report.ndjson");
+    let run_harness = |command: &mut Command, label: &str| {
+        let _ = fs::remove_file(&report);
+        let output = command
+            .current_dir(root)
+            .env("BLUFFPROOF_ORACLE_BIN", &oracle)
+            .env("BLUFFPROOF_PARITY_REPORT", &report)
+            .output()
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert!(
+            output.status.success(),
+            "{label}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<_> = fs::read_to_string(&report)
+            .unwrap_or_else(|err| panic!("{label} report: {err}"))
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 130, "{label}");
+        let mut distinct = BTreeSet::new();
+        for line in &lines {
+            let row: Value = serde_json::from_str(line).expect(label);
+            distinct.insert(row["input"].to_string());
+        }
+        assert_eq!(distinct.len(), 128, "{label}");
+    };
+    run_harness(
+        Command::new("python3").args([
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tests",
+            "-p",
+            "test_01_flags_oracle.py",
+        ]),
+        "python",
+    );
+    run_harness(
+        Command::new("cargo").args([
+            "test",
+            "--test",
+            "01_flags_oracle",
+            "--",
+            "--exact",
+            "matches_lean_oracle",
+        ]),
+        "rust",
+    );
+    run_harness(
+        Command::new("node").args([
+            "--experimental-strip-types",
+            "--test",
+            "tests/01_flags.oracle.test.ts",
+        ]),
+        "typescript",
+    );
 }

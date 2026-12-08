@@ -3,8 +3,7 @@ import json
 import os
 from pathlib import Path
 import queue
-import random
-import subprocess
+@random_import@import subprocess
 import sys
 import threading
 import time
@@ -20,26 +19,12 @@ if (PROJECT_ROOT / "src").is_dir():
 SLUG = "@slug@"
 MAX_SAFE_INT = 9007199254740991
 SCHEMA = json.loads(@schema@)
-SCENARIOS = json.loads(@scenarios@)
+@cells@SCENARIOS = json.loads(@scenarios@)
 INVALID_INPUTS = json.loads(@invalid@)
 TIMEOUT_SECONDS = 5
 
 
-def sample(shape, rng):
-    if shape == "Nat":
-        return rng.choice([0, MAX_SAFE_INT, rng.randrange(16), rng.randrange(MAX_SAFE_INT + 1)])
-    if shape == "Bool":
-        return bool(rng.getrandbits(1))
-    if shape == "String":
-        return rng.choice(["", 'a"b\\é\n😀', str(rng.getrandbits(32))])
-    if isinstance(shape, list):
-        return [sample(shape[0], rng) for _ in range(rng.randrange(16))]
-    if "$enum" in shape:
-        return rng.choice(shape["$enum"])
-    return {key: sample(field, rng) for key, field in shape.items()}
-
-
-def canonical(value):
+@sampler@def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 

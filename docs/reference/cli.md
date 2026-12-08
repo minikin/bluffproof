@@ -77,11 +77,15 @@ ignored under `--proof-only`.
 Every suite that runs must reach a minimum through `BLUFFPROOF_ORACLE_BIN`, or it fails
 Oracle Parity even when its tests pass:
 
-- With compiled features, each feature the suite covers needs 1,000 plus its scenario count
-  of non-error replies to requests that name its full slug, such as `01-clamp`, and as
-  many suite-reported comparisons in `BLUFFPROOF_PARITY_REPORT` whose `actual` value
-  `verify` matches against those replies. The comparisons must cover every scenario row and at least 16 distinct
-  inputs, or every possible input when the schema has fewer. A suite with a `spec` key
+- With compiled features, each feature the suite covers needs one non-error reply to
+  requests that name its full slug, such as `01-clamp`, and one matching suite-reported
+  comparison in `BLUFFPROOF_PARITY_REPORT`, for every scenario row plus the generated
+  inputs. When every field is a boolean, an enum, or an object of those, and there are at
+  most 1,000 combinations, the generated inputs are those combinations, each once.
+  Otherwise the suite generates 1,000 inputs. The comparisons must cover every scenario
+  row. A small finite feature must also cover every combination, so a repeated input
+  cannot stand in for a missing cell. Any other feature must cover at least 16 distinct
+  inputs, or every input the schema can express when it has fewer. A suite with a `spec` key
   covers that feature only. When compiled features are present, a run without `--suite`
   must cover every selected feature across its suites, and under `--spec` a `--suite` run
   must still cover the selected features.

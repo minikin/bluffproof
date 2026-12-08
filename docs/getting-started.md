@@ -276,8 +276,11 @@ input and your code's `actual` output to the file named by `BLUFFPROOF_PARITY_RE
 input. The value comes from your `evaluate` adapter, so the adapter is part of the trusted
 test harness. Oracle Parity needs at least 1,005 suite-reported comparisons that match the
 oracle, 1,000 plus one per scenario row,
-covering every scenario row and at least 16 distinct inputs. It also needs as many
-non-error oracle replies to requests naming `01-clamp`. A hand-written suite for a Markdown
+covering every scenario row and at least 16 distinct inputs, and the same number of
+non-error oracle replies to requests naming `01-clamp`. `01-clamp` has number fields, so it
+stays on that sample. A feature whose fields are only booleans, enums and objects of those,
+with at most 1,000 combinations, compares each combination once instead, and the minimum is
+that count plus the scenario rows. Every combination has to appear. A hand-written suite for a Markdown
 spec, without a feature, needs at least 100 non-error replies instead.
 
 `compile` writes one parity test for each of `Cargo.toml`, `package.json` and

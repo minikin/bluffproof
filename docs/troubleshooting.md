@@ -462,8 +462,12 @@ smaller count means it was cut down or replaced by a smaller smoke test. Use a p
 of 100 cases or more, as the [language guides](guides/typescript.md) show.
 
 **`spec "01-clamp" needs at least 1005 non-error oracle replies, found 1003`.** With a
-compiled feature, each suite that covers it needs 1,000 plus one non-error reply per
-scenario row, counted only for requests whose `spec` is the full slug. Requests to the
+compiled feature, each suite that covers it needs one non-error reply per scenario row plus
+the generated inputs, counted only for requests whose `spec` is the full slug. `01-clamp`
+has number fields, so it generates 1,000 inputs and the minimum is 1,000 plus the scenario
+rows. A feature of only booleans, enums and objects of those, with at most 1,000
+combinations, generates each combination once: 128 combinations and 5 scenarios need 133
+replies. Requests to the
 `clamp` alias, wire rejections and generated inputs that the oracle rejects do not count.
 A generated parity test meets the minimum unless its loop was shortened or its generator
 was changed to produce invalid input. A hand-written suite in a project with compiled
@@ -485,7 +489,7 @@ Related failures from the same check:
 | `BLUFFPROOF_PARITY_REPORT has no matching oracle reply for spec "01-clamp", input <input>` | A line names an input that the oracle never answered, or more lines than replies name it |
 | `spec "01-clamp" disagrees with the compiled oracle` | A line's `actual` differs from the oracle's reply. The `counterexample input:`, `expected:` and `actual:` lines follow. |
 | `spec "01-clamp" is missing the implementation comparison for scenario "<title>"` | No matching line covers that scenario row's input |
-| `spec "01-clamp" needs at least 16 distinct parity inputs, found 1` | The comparisons repeat too few inputs. The minimum is 16, or the number of possible inputs when the schema has fewer. |
+| `spec "01-clamp" needs at least 16 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 16, or fewer when the schema itself has fewer. A boolean and enum schema of at most 1,000 combinations needs every combination, so a repeated input cannot hide a missing cell. |
 | `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with exactly `spec`, `input` and `actual` |
 
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**

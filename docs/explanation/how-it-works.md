@@ -215,10 +215,14 @@ differs fails the suite with `counterexample input:`, `expected:` (the oracle) a
 
 A suite passes only when it exits 0, invoked the shim and reached its minimum:
 
-- for each compiled feature it covers, 1,000 plus the feature's scenario count of
-  non-error replies to requests naming the full slug, and at least as many suite-reported
-  comparisons that match the oracle. The comparisons must include every scenario row of the feature and at
-  least 16 distinct inputs, or every possible input when the schema has fewer.
+- for each compiled feature it covers, one non-error reply to a request naming the full
+  slug, and one suite-reported comparison that matches the oracle, for every scenario row
+  plus the generated inputs. A domain of only booleans, enums and objects of those, with
+  at most 1,000 combinations, generates every combination. Every other domain generates
+  1,000 inputs. The comparisons must include every scenario row. A small finite domain
+  must also include every combination, so duplicate comparisons cannot hide a missing
+  cell. Any other schema needs at least 16 distinct inputs, or every possible input when
+  it has fewer.
 - otherwise, at least 100 non-error replies in total
 
 With compiled features, a generated parity test whose adapter still names `SCENARIOS`

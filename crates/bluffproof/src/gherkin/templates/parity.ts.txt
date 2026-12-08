@@ -10,7 +10,7 @@ type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { 
 
 const SLUG = '@slug@';
 const SCHEMA: Shape = @schema@;
-const SCENARIOS: [Json, Json][] = @scenarios@;
+@cells@const SCENARIOS: [Json, Json][] = @scenarios@;
 const INVALID_INPUTS: string[] = @invalid@;
 const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;
 const TIMEOUT_MS = 5000;
