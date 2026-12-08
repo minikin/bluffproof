@@ -737,7 +737,7 @@ fn language_fixtures(
             rust_object(&feature.input),
             rust_scenarios(scenarios),
             if framework {
-                "use proptest::prelude::any;\nuse proptest::test_runner::{Config, TestCaseError, TestRunner};\n"
+                "#[rustfmt::skip]\nuse proptest::prelude::any;\n#[rustfmt::skip]\nuse proptest::test_runner::{Config, TestCaseError, TestRunner};\n"
             } else {
                 ""
             },
@@ -1417,5 +1417,123 @@ mod tests {
         assert!(python.contains("max_examples=1000"));
         assert!(python.contains("import random\n"));
         assert!(python.contains("def sample"));
+    }
+
+    fn generated_rust(source: &str) -> String {
+        let [header, footer] = regions(source, InitLanguage::Rust).expect("rust markers");
+        format!("{}{}", &source[header], &source[footer])
+    }
+
+    fn assert_rustfmt_keeps_generated_rust(source: &str) {
+        let dir = tempfile::tempdir().expect("rustfmt directory");
+        let path = dir.path().join("adapter.rs");
+        fs::write(&path, source).expect("write adapter");
+        let check = Command::new("rustfmt")
+            .args(["--edition", "2024", "--check"])
+            .arg(&path)
+            .output()
+            .expect("rustfmt --check");
+        assert!(
+            check.status.success(),
+            "rustfmt --check\n{}{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let narrow = dir.path().join("narrow.rs");
+        fs::write(&narrow, source).expect("write narrow copy");
+        let formatted = Command::new("rustfmt")
+            .args([
+                "--edition",
+                "2024",
+                "--config",
+                "max_width=40,imports_granularity=Crate",
+            ])
+            .arg(&narrow)
+            .output()
+            .expect("narrow rustfmt");
+        assert!(
+            formatted.status.success(),
+            "narrow rustfmt\n{}",
+            String::from_utf8_lossy(&formatted.stderr)
+        );
+        let after = fs::read_to_string(&narrow).expect("read formatted adapter");
+        assert_eq!(generated_rust(source), generated_rust(&after));
+    }
+
+    #[test]
+    fn generated_rust_adapters_pass_strict_clippy_and_keep_rustfmt_output() {
+        let bare = tempfile::tempdir().expect("render directory");
+        let exhaustive = render(bare.path(), &spec(bools(&["a", "b"])), InitLanguage::Rust);
+        let mut numeric = Fields::new();
+        numeric.insert("value".into(), KnownWireType::Nat);
+        let sampled = render(bare.path(), &spec(numeric), InitLanguage::Rust);
+        assert!(sampled.contains("fn sample"));
+        assert!(!exhaustive.contains("fn sample"));
+        let proptest_root = tempfile::tempdir().expect("proptest render directory");
+        fs::write(
+            proptest_root.path().join("Cargo.toml"),
+            "[dev-dependencies]\nproptest = \"1\"\n",
+        )
+        .expect("proptest manifest");
+        let mut numeric = Fields::new();
+        numeric.insert("value".into(), KnownWireType::Nat);
+        let with_proptest = render(proptest_root.path(), &spec(numeric), InitLanguage::Rust);
+        assert!(with_proptest.contains("TestRunner"));
+        for source in [&exhaustive, &sampled, &with_proptest] {
+            assert!(source.contains("clippy::expect_used"), "{source}");
+            assert!(source.contains("clippy::panic"), "{source}");
+            assert_rustfmt_keeps_generated_rust(source);
+        }
+
+        let project = tempfile::tempdir().expect("clippy project");
+        fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"generated-adapter\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+        )
+        .expect("manifest");
+        fs::create_dir(project.path().join("src")).expect("src");
+        fs::write(project.path().join("src/lib.rs"), "").expect("lib");
+        fs::create_dir(project.path().join("tests")).expect("tests");
+        fs::write(
+            project.path().join("tests/exhaustive_oracle.rs"),
+            &exhaustive,
+        )
+        .expect("exhaustive adapter");
+        fs::write(project.path().join("tests/sampled_oracle.rs"), &sampled)
+            .expect("sampled adapter");
+        let clippy = Command::new("cargo")
+            .current_dir(project.path())
+            .args([
+                "clippy",
+                "--offline",
+                "--all-targets",
+                "--",
+                "-D",
+                "clippy::expect_used",
+                "-D",
+                "clippy::panic",
+                "-D",
+                "warnings",
+            ])
+            .output()
+            .expect("cargo clippy");
+        assert!(
+            clippy.status.success(),
+            "cargo clippy\n{}{}",
+            String::from_utf8_lossy(&clippy.stdout),
+            String::from_utf8_lossy(&clippy.stderr)
+        );
+
+        let feature = spec(bools(&["ready"]));
+        let preserved = tempfile::tempdir().expect("preserve directory");
+        let generated = render(preserved.path(), &feature, InitLanguage::Rust);
+        let path = path(preserved.path(), &feature, InitLanguage::Rust);
+        fs::create_dir_all(path.parent().expect("tests parent")).expect("tests");
+        fs::write(&path, format!("#![allow(dead_code)]\n{generated}")).expect("prefixed adapter");
+        let (_, updated) =
+            plan_with_fallback(preserved.path(), &feature, InitLanguage::Rust, false, None)
+                .expect("preserve the prefix");
+        assert!(updated.starts_with("#![allow(dead_code)]\n// BEGIN GENERATED PARITY HARNESS\n"));
+        assert_eq!(generated_rust(&generated), generated_rust(&updated));
     }
 }
