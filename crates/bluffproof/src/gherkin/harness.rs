@@ -665,6 +665,7 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
         ("@sampler@", parts.sampler),
         ("@random_import@", parts.random_import),
         ("@generator@", parts.generator),
+        ("@max_safe@", parts.max_safe),
     ];
     // Replace placeholders in the template only, since fixtures can contain the same text.
     substitute(template, &replacements)
@@ -679,6 +680,7 @@ struct RenderParts {
     sampler: &'static str,
     random_import: &'static str,
     generator: &'static str,
+    max_safe: &'static str,
 }
 
 fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> RenderParts {
@@ -712,6 +714,11 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
             TS_ARBITRARY
         } else {
             TS_SAMPLE
+        },
+        max_safe: if exhaustive {
+            ""
+        } else {
+            "const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;\n"
         },
     }
 }
@@ -1368,6 +1375,9 @@ mod tests {
                 source.contains("for raw in CELLS") || source.contains("for (const raw of CELLS)"),
                 "{language:?}"
             );
+            if language == InitLanguage::TypeScript {
+                assert!(!source.contains("MAX_SAFE_INT"), "{source}");
+            }
             let literal = match language {
                 InitLanguage::Rust => {
                     for cell in &expected {
@@ -1413,6 +1423,7 @@ mod tests {
         let typescript = render(root.path(), &numeric, InitLanguage::TypeScript);
         assert!(typescript.contains("numRuns: 1000"));
         assert!(typescript.contains("function arbitrary"));
+        assert!(typescript.contains("const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;"));
         let python = render(root.path(), &numeric, InitLanguage::Python);
         assert!(python.contains("max_examples=1000"));
         assert!(python.contains("import random\n"));

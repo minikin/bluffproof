@@ -83,8 +83,9 @@ Oracle Parity even when its tests pass:
   inputs. When every field is a boolean, an enum, or an object of those, and there are at
   most 1,000 combinations, the generated inputs are those combinations, each once.
   Otherwise the suite generates 1,000 inputs. The comparisons must cover every scenario
-  row. A small finite feature must also cover every combination, so a repeated input
-  cannot stand in for a missing cell. Any other feature must cover at least 16 distinct
+  row. A small finite feature must also cover every combination, plus one more
+  comparison for each scenario row, so repeating one input cannot stand in for a missing
+  cell or for another scenario. Any other feature must cover at least 16 distinct
   inputs, or every input the schema can express when it has fewer. A suite with a `spec` key
   covers that feature only. When compiled features are present, a run without `--suite`
   must cover every selected feature across its suites, and under `--spec` a `--suite` run
@@ -493,8 +494,9 @@ Without it, `$ELAN_HOME`, else `~/.elan`.
 Set `BLUFFPROOF_ELAN_HOME` to share a cache used by `toolchain --local`, `verify` and
 `doctor`. See [Lean 4 installation](../install.md#lean-4).
 
-When elan is already there and `lean --version` and `lake --version` both succeed,
-`toolchain` prints `<toolchain> is already installed.` and exits 0. Otherwise it runs
+When elan is already there and `lean --version` and `lake --version` both succeed for the
+pinned toolchain, through `elan run`, `toolchain` prints `<toolchain> is already installed.`
+and exits 0. A global install uses `$ELAN_HOME` or `~/.elan` for those checks. Otherwise it runs
 `elan toolchain install` for the pinned version, including when elan only has that name
 recorded and has not downloaded it. The command does not return until both binaries run.
 If elan is missing, it downloads `elan-init.sh` with `curl` and installs elan with the
@@ -529,7 +531,7 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 | Line | Checks |
 |---|---|
 | `lean`, `lake` | The binaries are on the `PATH` that `verify` builds |
-| `Toolchain` | elan lists the pinned version as installed |
+| `Toolchain` | elan lists the pinned version as installed, and its `lean --version` and `lake --version` succeed |
 | `Config` | `.bluffproof.toml`, or the `--config` file, parses |
 | `Oracle` | `built` with its path, `ready to build` with the target and its entry file when the Lake configuration declares the oracle executable and its root module exists, the override note when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` is set, or the problem |
 | `Suite <name>` | The working directory exists and the program is found |
@@ -540,8 +542,9 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 `lake translate-config` when that file exists, else from `formal/lakefile.toml`. See
 [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
-`doctor` exits 0 when everything is ready, 1 when the oracle, a suite or a required suite
-is not, and 2 when Lean, Lake or the pinned toolchain is missing or the config is invalid.
+`doctor` exits 0 when everything is ready, 1 when the toolchain is ready but the config,
+oracle, or a suite is not, and 2 when Lean, Lake, or the pinned toolchain is missing.
+A missing `--config` file is `Not ready:`, with that same exit.
 
 ## Exit codes
 

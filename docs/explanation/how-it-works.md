@@ -220,9 +220,9 @@ A suite passes only when it exits 0, invoked the shim and reached its minimum:
   plus the generated inputs. A domain of only booleans, enums and objects of those, with
   at most 1,000 combinations, generates every combination. Every other domain generates
   1,000 inputs. The comparisons must include every scenario row. A small finite domain
-  must also include every combination, so duplicate comparisons cannot hide a missing
-  cell. Any other schema needs at least 16 distinct inputs, or every possible input when
-  it has fewer.
+  must also include every combination, plus one more comparison for each scenario row,
+  so repeating one input cannot hide a missing cell or another scenario. Any other schema
+  needs at least 16 distinct inputs, or every possible input when it has fewer.
 - otherwise, at least 100 non-error replies in total
 
 With compiled features, a generated parity test whose adapter still names `SCENARIOS`
