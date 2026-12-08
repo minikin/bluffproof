@@ -650,7 +650,7 @@ Counterexample (Python suite)
 The report takes `Input` from the `counterexample input:` line of the failure message.
 `Expected` and `Actual` come from the `expected:` and `actual:` lines in the Python and
 Rust tests, and from vitest's own diff in the TypeScript one. A suite that exits 0
-with fewer than 100 non-error replies from `BLUFFPROOF_ORACLE_BIN` fails as well, which
+without enough non-error replies from `BLUFFPROOF_ORACLE_BIN` fails as well, which
 catches ordinary unit tests, wire-rejection-only runs, smoke tests and tests that skipped
 themselves.
 
@@ -689,8 +689,8 @@ the toolchain. The `Proofs | Corpus | Parity` line groups the five stages.
 failing suite adds a `Counterexample` section with the input, the oracle's value as
 `Expected` and your implementation's as `Actual`.
 
-Every suite that runs must receive at least 100 non-error replies from
-`BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: one non-error
+A suite in a project without compiled features must receive at least 100 non-error
+replies from `BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: one non-error
 reply and one matching comparison for every scenario row plus the generated inputs. A
 boolean and enum domain of at most 1,000 combinations generates every combination; every
 other domain generates 1,000 inputs. `verify` points the oracle variable at a shim

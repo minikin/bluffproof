@@ -22,16 +22,22 @@ finished only when `lean` and `lake` actually run.
 ### Fixed
 
 - `bluffproof toolchain --local` now downloads the pinned Lean toolchain and returns
-  only after `lean --version` and `lake --version` succeed. `bluffproof doctor` ends
-  with `Ready.` or one `Not ready:` reason.
+  only after `lean --version` and `lake --version` succeed for that toolchain.
+  A global install uses `~/.elan` when `ELAN_HOME` is unset. `bluffproof doctor`
+  ends with `Ready.` or one `Not ready:` reason, including a missing config file
+  or a toolchain whose version commands fail.
+- Oracle Parity for a small finite domain requires every enumerated input, and one
+  extra comparison for each scenario row. An input outside the domain cannot stand
+  in for a missing cell, and repeating one scenario cannot cover the others.
 
 ### Changed
 
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
   most 1,000 combinations, compare every combination in the generated Rust, TypeScript
   and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.
-  Oracle Parity requires every cell of a small finite domain, so a repeated input cannot
-  cover a missing one. Scenario rows are still required on top of those comparisons.
+  Oracle Parity requires every enumerated input, plus one more comparison for each
+  scenario row. A verification stamp from an earlier rules epoch does not satisfy the
+  stop hook.
 
 ## [0.1.0] - 2026-12-08
 
