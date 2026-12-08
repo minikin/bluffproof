@@ -80,7 +80,7 @@ when the one before it succeeded, so a failed download never gets checked agains
 left over from an earlier attempt.
 
 ```bash
-tag=v0.1.0
+tag=v0.2.0
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
   Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
@@ -719,7 +719,7 @@ Two steps run verification on every push and pull request:
       - uses: minikin/bluffproof@v1
 ```
 
-`@v1` follows compatible releases. `@v0.1.0` or a release commit SHA stays on one build.
+`@v1` follows compatible releases. `@v0.2.0` or a release commit SHA stays on one build.
 
 The Action installs the CLI and the Lean toolchain pinned in `formal/lean-toolchain`,
 caches `~/.elan` and `formal/.lake`, and runs `bluffproof verify`. Every verification run

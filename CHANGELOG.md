@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+Small boolean and enum features are compared in full, and a fresh install is
+finished only when `lean` and `lake` actually run.
+
 ### Added
 
 - `examples/bdd-access` decides which API token a signed-in user may create.
@@ -76,5 +81,6 @@ project's own test runner.
 - The Lean theorem audit accepts satisfiable enum guards and requires a
   kernel-checked proof before it reports a contradiction.
 
-[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/minikin/bluffproof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/minikin/bluffproof/releases/tag/v0.1.0

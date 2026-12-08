@@ -24,7 +24,7 @@ jobs:
 ```
 
 `@v1` downloads the release build of the newest compatible `v0.x` or `v1.x` release.
-`@v0.1.0` or a commit SHA of a release keeps one build.
+`@v0.2.0` or a commit SHA of a release keeps one build.
 
 To run an unreleased commit of `main`, pin the Action to that commit SHA and set its
 `binary` input to a CLI built from the same commit in an earlier step:
