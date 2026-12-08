@@ -16,6 +16,12 @@ use crate::verify::{InitLanguage, canonical_target};
 const RUST: &str = include_str!("templates/parity.rs.txt");
 const PYTHON: &str = include_str!("templates/parity.py.txt");
 const TYPESCRIPT: &str = include_str!("templates/parity.ts.txt");
+const RUST_SAMPLER: &str = include_str!("templates/parity-sampler.rs.txt");
+const PYTHON_SAMPLER: &str = include_str!("templates/parity-sampler.py.txt");
+
+/// Generated parity enumerates every input of a boolean and enum domain up to this
+/// size, and draws this many samples for every larger or unbounded domain.
+const GENERATED_INPUTS: usize = 1_000;
 
 const LANGUAGES: [InitLanguage; 3] = [
     InitLanguage::Rust,
@@ -411,19 +417,84 @@ pub(crate) fn check_production_adapters(
     Ok(())
 }
 
-pub(crate) fn min_distinct_bdd_inputs(feature: &FeatureSpec) -> usize {
-    fn object_size(fields: &Fields) -> usize {
-        fields.values().fold(1, |size, field| {
-            let field_size = match field {
-                KnownWireType::Bool => 2,
-                KnownWireType::Enum { variants, .. } => variants.len().min(16),
-                KnownWireType::Object { fields, .. } => object_size(fields),
-                KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => 16,
-            };
-            (size * field_size).min(16)
-        })
+pub(crate) fn generated_case_count(feature: &FeatureSpec) -> usize {
+    exhaustive_inputs(feature).map_or(GENERATED_INPUTS, |cells| cells.len())
+}
+
+/// Every input of a domain made only of booleans, enums and objects of those, when
+/// that domain has between 1 and 1,000 values. `None` keeps sampling.
+pub(crate) fn exhaustive_inputs(feature: &FeatureSpec) -> Option<Vec<Value>> {
+    let count = finite_input_count(&feature.input)?;
+    let cells = enumerate_fields(&feature.input);
+    (cells.len() == count).then_some(cells)
+}
+
+fn finite_input_count(fields: &Fields) -> Option<usize> {
+    let mut size = 1usize;
+    for field in fields.values() {
+        size = size.checked_mul(finite_type_size(field)?)?;
+        if size > GENERATED_INPUTS {
+            return None;
+        }
     }
-    object_size(&feature.input)
+    (1..=GENERATED_INPUTS).contains(&size).then_some(size)
+}
+
+fn finite_type_size(ty: &KnownWireType) -> Option<usize> {
+    match ty {
+        KnownWireType::Bool => Some(2),
+        KnownWireType::Enum { variants, .. } => Some(variants.len()).filter(|len| *len > 0),
+        KnownWireType::Object { fields, .. } => finite_input_count(fields),
+        KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => None,
+    }
+}
+
+fn enumerate_fields(fields: &Fields) -> Vec<Value> {
+    let mut rows = vec![serde_json::Map::new()];
+    for (key, ty) in fields {
+        let values = enumerate_type(ty);
+        let mut next = Vec::with_capacity(rows.len().saturating_mul(values.len()));
+        for row in &rows {
+            for value in &values {
+                let mut copy = row.clone();
+                copy.insert(key.clone(), value.clone());
+                next.push(copy);
+            }
+        }
+        rows = next;
+    }
+    rows.into_iter().map(Value::Object).collect()
+}
+
+fn enumerate_type(ty: &KnownWireType) -> Vec<Value> {
+    match ty {
+        KnownWireType::Bool => vec![Value::Bool(false), Value::Bool(true)],
+        KnownWireType::Enum { variants, .. } => variants
+            .iter()
+            .map(|variant| Value::String(variant.clone()))
+            .collect(),
+        KnownWireType::Object { fields, .. } => enumerate_fields(fields),
+        KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => Vec::new(),
+    }
+}
+
+fn sampled_distinct_floor(fields: &Fields) -> usize {
+    fields.values().fold(1, |size, field| {
+        let field_size = match field {
+            KnownWireType::Bool => 2,
+            KnownWireType::Enum { variants, .. } => variants.len().min(16),
+            KnownWireType::Object { fields, .. } => sampled_distinct_floor(fields),
+            KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => 16,
+        };
+        (size * field_size).min(16)
+    })
+}
+
+pub(crate) fn min_distinct_bdd_inputs(feature: &FeatureSpec) -> usize {
+    exhaustive_inputs(feature).map_or_else(
+        || sampled_distinct_floor(&feature.input),
+        |cells| cells.len(),
+    )
 }
 
 fn blocks_are_live(source: &str, ranges: &[Range<usize>], language: InitLanguage) -> bool {
@@ -581,51 +652,177 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
         InitLanguage::TypeScript => TYPESCRIPT,
         InitLanguage::Python => PYTHON,
     };
+    let parts = render_parts(root, feature, language);
+    let invalid = rendered_invalid(feature, language);
+    let replacements = [
+        ("@slug@", feature.slug.as_str()),
+        ("@schema@", parts.schema.as_str()),
+        ("@scenarios@", parts.scenarios.as_str()),
+        ("@invalid@", invalid.as_str()),
+        ("@imports@", parts.imports),
+        ("@random_test@", parts.random_test),
+        ("@cells@", parts.cells.as_str()),
+        ("@sampler@", parts.sampler),
+        ("@random_import@", parts.random_import),
+        ("@generator@", parts.generator),
+    ];
+    // Replace placeholders in the template only, since fixtures can contain the same text.
+    substitute(template, &replacements)
+}
+
+struct RenderParts {
+    schema: String,
+    scenarios: String,
+    imports: &'static str,
+    random_test: &'static str,
+    cells: String,
+    sampler: &'static str,
+    random_import: &'static str,
+    generator: &'static str,
+}
+
+fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> RenderParts {
     let scenarios: Vec<_> = feature
         .scenarios
         .iter()
         .map(|case| json!([case.input, case.output]))
         .collect();
-    let framework = match language {
+    let generated = exhaustive_inputs(feature);
+    let exhaustive = generated.is_some();
+    let cell_json: Vec<String> = generated
+        .unwrap_or_default()
+        .iter()
+        .map(|cell| serde_json::to_string(cell).expect("finite parity cell"))
+        .collect();
+    let framework = !exhaustive && uses_framework(root, language);
+    let (schema, scenarios, imports, random_test) =
+        language_fixtures(root, feature, language, &scenarios, framework, exhaustive);
+    let (cells, sampler, random_import) = cell_placeholders(language, exhaustive, &cell_json);
+    RenderParts {
+        schema,
+        scenarios,
+        imports,
+        random_test,
+        cells,
+        sampler,
+        random_import,
+        generator: if exhaustive {
+            ""
+        } else if framework {
+            TS_ARBITRARY
+        } else {
+            TS_SAMPLE
+        },
+    }
+}
+
+fn uses_framework(root: &Path, language: InitLanguage) -> bool {
+    match language {
         InitLanguage::Rust => toml_has_dependency(root, "Cargo.toml", "proptest"),
         InitLanguage::TypeScript => npm_has_dependency(root, "fast-check"),
         InitLanguage::Python => python_has_hypothesis(root),
-    };
-    let (schema, scenarios, imports, random_test) = match language {
+    }
+}
+
+fn language_fixtures(
+    root: &Path,
+    feature: &FeatureSpec,
+    language: InitLanguage,
+    scenarios: &[Value],
+    framework: bool,
+    exhaustive: bool,
+) -> (String, String, &'static str, &'static str) {
+    match language {
         InitLanguage::Rust => (
             rust_object(&feature.input),
-            rust_scenarios(&scenarios),
+            rust_scenarios(scenarios),
             if framework {
                 "use proptest::prelude::any;\nuse proptest::test_runner::{Config, TestCaseError, TestRunner};\n"
             } else {
                 ""
             },
-            if framework { RUST_PROPTEST } else { RUST_PRNG },
+            if exhaustive {
+                RUST_EXHAUSTIVE
+            } else if framework {
+                RUST_PROPTEST
+            } else {
+                RUST_PRNG
+            },
         ),
         InitLanguage::TypeScript => (
             shape_object(&feature.input).to_string(),
-            Value::Array(scenarios).to_string(),
+            Value::Array(scenarios.to_vec()).to_string(),
             match (npm_has_dependency(root, "vitest"), framework) {
                 (true, true) => "import { test } from 'vitest';\nimport fc from 'fast-check';",
                 (true, false) => "import { test } from 'vitest';",
                 (false, true) => "import { test } from 'node:test';\nimport fc from 'fast-check';",
                 (false, false) => "import { test } from 'node:test';",
             },
-            if framework { TS_FAST_CHECK } else { TS_PRNG },
+            if exhaustive {
+                TS_EXHAUSTIVE
+            } else if framework {
+                TS_FAST_CHECK
+            } else {
+                TS_PRNG
+            },
         ),
         InitLanguage::Python => (
             json!(shape_object(&feature.input).to_string()).to_string(),
-            json!(Value::Array(scenarios).to_string()).to_string(),
+            json!(Value::Array(scenarios.to_vec()).to_string()).to_string(),
             if framework {
                 "from hypothesis import given, settings, strategies as st"
             } else {
                 ""
             },
-            if framework { PY_HYPOTHESIS } else { PY_PRNG },
+            if exhaustive {
+                PY_EXHAUSTIVE
+            } else if framework {
+                PY_HYPOTHESIS
+            } else {
+                PY_PRNG
+            },
+        ),
+    }
+}
+
+fn cell_placeholders(
+    language: InitLanguage,
+    exhaustive: bool,
+    cell_json: &[String],
+) -> (String, &'static str, &'static str) {
+    if !exhaustive {
+        return (
+            String::new(),
+            match language {
+                InitLanguage::Rust => RUST_SAMPLER,
+                InitLanguage::Python => PYTHON_SAMPLER,
+                InitLanguage::TypeScript => "",
+            },
+            "import random\n",
+        );
+    }
+    let cells = match language {
+        InitLanguage::Rust => rust_cells(cell_json),
+        InitLanguage::TypeScript => format!(
+            "const CELLS: string[] = {};\nvoid SCHEMA;\n",
+            serde_json::to_string(cell_json).expect("finite parity cells")
+        ),
+        InitLanguage::Python => format!(
+            "CELLS = {}\n",
+            serde_json::to_string(cell_json).expect("finite parity cells")
         ),
     };
+    let sampler = if language == InitLanguage::Rust {
+        "\n"
+    } else {
+        ""
+    };
+    (cells, sampler, "")
+}
+
+fn rendered_invalid(feature: &FeatureSpec, language: InitLanguage) -> String {
     let invalid = invalid_inputs(feature);
-    let invalid = match language {
+    match language {
         InitLanguage::Rust => {
             let mut lines = String::new();
             for raw in invalid {
@@ -635,20 +832,10 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
         }
         InitLanguage::TypeScript => json!(invalid).to_string(),
         InitLanguage::Python => json!(json!(invalid).to_string()).to_string(),
-    };
-    let replacements = [
-        ("@slug@", feature.slug.as_str()),
-        ("@schema@", schema.as_str()),
-        ("@scenarios@", scenarios.as_str()),
-        ("@invalid@", invalid.as_str()),
-        ("@imports@", imports),
-        ("@random_test@", random_test),
-        (
-            "@generator@",
-            if framework { TS_ARBITRARY } else { TS_SAMPLE },
-        ),
-    ];
-    // Replace placeholders in the template only, since fixtures can contain the same text.
+    }
+}
+
+fn substitute(template: &str, replacements: &[(&str, &str)]) -> String {
     let mut rest = template;
     let mut output = String::new();
     while let Some((offset, key, value)) = replacements
@@ -682,6 +869,15 @@ fn shape(ty: &KnownWireType) -> Value {
         KnownWireType::Array(element) => json!([shape(element)]),
         KnownWireType::Object { fields, .. } => shape_object(fields),
     }
+}
+
+fn rust_cells(cells: &[String]) -> String {
+    let mut out = String::from("#[rustfmt::skip]\nconst CELLS: &[&str] = &[\n");
+    for cell in cells {
+        let _ = writeln!(out, "    {cell:?},");
+    }
+    out.push_str("];\n");
+    out
 }
 
 fn rust_object(fields: &Fields) -> String {
@@ -881,9 +1077,21 @@ const TS_FAST_CHECK: &str =
     "    await fc.assert(fc.asyncProperty(arbitrary(SCHEMA), compare), { numRuns: 1000 });";
 const PY_PRNG: &str = "        for seed in range(1000):\n            self.compare(sample(SCHEMA, random.Random(seed)))";
 const PY_HYPOTHESIS: &str = "        @settings(max_examples=1000, deadline=None)\n        @given(st.integers(min_value=0, max_value=MAX_SAFE_INT))\n        def check(seed):\n            self.compare(sample(SCHEMA, random.Random(seed)))\n\n        check()";
+const RUST_EXHAUSTIVE: &str = r#"    let _ = SCHEMA;
+    for raw in CELLS {
+        let input = Json::parse(raw).expect("generated parity cell");
+        compare(&mut oracle, &input, report.as_mut())
+            .unwrap_or_else(|message| panic!("{message}"));
+    }"#;
+const TS_EXHAUSTIVE: &str =
+    "    for (const raw of CELLS) {\n      await compare(JSON.parse(raw) as Json);\n    }";
+const PY_EXHAUSTIVE: &str = "        for raw in CELLS:\n            self.compare(json.loads(raw))";
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
+    use super::super::Scenario;
     use super::*;
 
     #[test]
@@ -971,5 +1179,244 @@ mod tests {
             b"# BEGIN GENERATED PARITY HARNESSES\n",
             InitLanguage::Python
         ));
+    }
+
+    fn bools(names: &[&str]) -> Fields {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), KnownWireType::Bool))
+            .collect()
+    }
+
+    fn spec(input: Fields) -> FeatureSpec {
+        let mut scenario_input = serde_json::Map::new();
+        for (key, ty) in &input {
+            scenario_input.insert(key.clone(), sample_value(ty));
+        }
+        let mut output = serde_json::Map::new();
+        output.insert("ok".into(), Value::Bool(true));
+        FeatureSpec {
+            slug: "01-flags".into(),
+            module: "Flags".into(),
+            rules: Vec::new(),
+            scenarios: vec![Scenario {
+                line: 1,
+                title: "Sample".into(),
+                input: scenario_input,
+                output,
+            }],
+            input,
+            output: Fields::new(),
+        }
+    }
+
+    fn enumeration(names: &[&str]) -> KnownWireType {
+        KnownWireType::Enum {
+            name: "Word".into(),
+            variants: names.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn cell_text(cells: &[Value]) -> Vec<String> {
+        cells
+            .iter()
+            .map(|cell| serde_json::to_string(cell).expect("cell"))
+            .collect()
+    }
+
+    #[test]
+    fn exhaustive_domains_list_every_boolean_and_enum_cell_until_1000() {
+        let two = exhaustive_inputs(&spec(bools(&["a", "b"]))).expect("four cells");
+        assert_eq!(
+            cell_text(&two),
+            [
+                r#"{"a":false,"b":false}"#,
+                r#"{"a":false,"b":true}"#,
+                r#"{"a":true,"b":false}"#,
+                r#"{"a":true,"b":true}"#,
+            ]
+        );
+        assert_eq!(min_distinct_bdd_inputs(&spec(bools(&["a", "b"]))), 4);
+        assert_eq!(generated_case_count(&spec(bools(&["a", "b"]))), 4);
+
+        let mut nested = Fields::new();
+        nested.insert("p".into(), KnownWireType::Bool);
+        let mut outer = bools(&["flag"]);
+        outer.insert(
+            "box".into(),
+            KnownWireType::Object {
+                type_name: "Box".into(),
+                fields: nested,
+            },
+        );
+        assert_eq!(exhaustive_inputs(&spec(outer)).expect("nested").len(), 4);
+
+        assert_eq!(
+            exhaustive_inputs(&spec(Fields::new()))
+                .expect("empty object")
+                .len(),
+            1
+        );
+        let seven = cell_text(
+            &exhaustive_inputs(&spec(bools(&["a", "b", "c", "d", "e", "f", "g"]))).expect("128"),
+        );
+        assert_eq!(seven.len(), 128);
+        assert_eq!(seven.iter().collect::<BTreeSet<_>>().len(), 128);
+        assert_eq!(
+            generated_case_count(&spec(bools(&["a", "b", "c", "d", "e", "f", "g"]))),
+            128
+        );
+        assert_eq!(generated_case_count(&spec(bools(&["ready"]))), 2);
+
+        let mut thousand = Fields::new();
+        for name in ["a", "b", "c"] {
+            let variants: Vec<_> = (0..10).map(|index| format!("{name}{index}")).collect();
+            thousand.insert(
+                name.into(),
+                KnownWireType::Enum {
+                    name: name.into(),
+                    variants,
+                },
+            );
+        }
+        let cells = exhaustive_inputs(&spec(thousand.clone())).expect("1000");
+        assert_eq!(cells.len(), 1_000);
+        assert_eq!(
+            cell_text(&cells).into_iter().collect::<BTreeSet<_>>().len(),
+            1_000
+        );
+        thousand.insert("d".into(), KnownWireType::Bool);
+        assert!(exhaustive_inputs(&spec(thousand)).is_none());
+        assert_eq!(
+            min_distinct_bdd_inputs(&spec({
+                let mut wide = Fields::new();
+                wide.insert("d".into(), KnownWireType::Bool);
+                wide.insert("n".into(), KnownWireType::Nat);
+                wide
+            })),
+            16
+        );
+        let mut unbounded = Fields::new();
+        unbounded.insert("n".into(), KnownWireType::Nat);
+        unbounded.insert("s".into(), KnownWireType::String);
+        unbounded.insert(
+            "xs".into(),
+            KnownWireType::Array(Box::new(KnownWireType::Bool)),
+        );
+        assert!(exhaustive_inputs(&spec(unbounded.clone())).is_none());
+        assert_eq!(min_distinct_bdd_inputs(&spec(unbounded)), 16);
+        assert_eq!(
+            generated_case_count(&spec(bools(&[
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"
+            ]))),
+            1_000
+        );
+        assert_eq!(
+            min_distinct_bdd_inputs(&spec(bools(&[
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"
+            ]))),
+            16
+        );
+        let mut quoted = Fields::new();
+        quoted.insert("word".into(), enumeration(&[r#"a"b"#, r"c\d"]));
+        let quoted_cells = exhaustive_inputs(&spec(quoted)).expect("quoted enum");
+        assert_eq!(
+            cell_text(&quoted_cells),
+            [r#"{"word":"a\"b"}"#, r#"{"word":"c\\d"}"#]
+        );
+    }
+
+    #[test]
+    fn rendered_harnesses_enumerate_small_domains_and_keep_sampling_the_rest() {
+        let flags = spec(bools(&["a", "b", "c", "d", "e", "f", "g"]));
+        let expected = cell_text(&exhaustive_inputs(&flags).expect("128"));
+        assert_eq!(expected.len(), 128);
+        let root = tempfile::tempdir().expect("render dir");
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[dev-dependencies]\nproptest = \"1\"\n",
+        )
+        .expect("proptest manifest");
+        fs::write(
+            root.path().join("package.json"),
+            "{\"devDependencies\":{\"fast-check\":\"*\",\"vitest\":\"*\"}}\n",
+        )
+        .expect("fast-check manifest");
+        fs::write(
+            root.path().join("pyproject.toml"),
+            "[project]\ndependencies = [\"hypothesis>=6\"]\n",
+        )
+        .expect("hypothesis manifest");
+
+        let mut embedded = None;
+        for language in [
+            InitLanguage::Rust,
+            InitLanguage::TypeScript,
+            InitLanguage::Python,
+        ] {
+            let source = render(root.path(), &flags, language);
+            assert!(
+                !source.contains("numRuns: 1000")
+                    && !source.contains("cases: 1_000")
+                    && !source.contains("max_examples=1000")
+                    && !source.contains("fn sample")
+                    && !source.contains("def sample")
+                    && !source.contains("function sample")
+                    && !source.contains("function arbitrary"),
+                "{language:?}"
+            );
+            assert!(
+                source.contains("for raw in CELLS") || source.contains("for (const raw of CELLS)"),
+                "{language:?}"
+            );
+            let literal = match language {
+                InitLanguage::Rust => {
+                    for cell in &expected {
+                        assert!(source.contains(&format!("    {cell:?},")), "{cell}");
+                    }
+                    continue;
+                }
+                InitLanguage::TypeScript => {
+                    let rest = source
+                        .split_once("const CELLS: string[] = ")
+                        .expect("ts cells")
+                        .1;
+                    rest.split_once(";\n").expect("ts cells end").0.to_owned()
+                }
+                InitLanguage::Python => {
+                    let rest = source.split_once("CELLS = ").expect("py cells").1;
+                    rest.split_once('\n').expect("py cells end").0.to_owned()
+                }
+            };
+            match &embedded {
+                None => embedded = Some(literal),
+                Some(previous) => assert_eq!(previous, &literal),
+            }
+        }
+        let literal = embedded.expect("cell literal");
+        let parsed = Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                "import json; cells = {literal}; assert len(cells) == len(set(cells)) == 128; print(json.dumps(cells))"
+            ))
+            .output()
+            .expect("python3");
+        assert!(parsed.status.success(), "{parsed:?}");
+        let round_trip: Vec<String> = serde_json::from_slice(&parsed.stdout).expect("python cells");
+        assert_eq!(round_trip, expected);
+
+        let mut numeric = Fields::new();
+        numeric.insert("value".into(), KnownWireType::Nat);
+        let numeric = spec(numeric);
+        let rust = render(root.path(), &numeric, InitLanguage::Rust);
+        assert!(rust.contains("cases: 1_000"));
+        assert!(!rust.contains("const CELLS"));
+        let typescript = render(root.path(), &numeric, InitLanguage::TypeScript);
+        assert!(typescript.contains("numRuns: 1000"));
+        assert!(typescript.contains("function arbitrary"));
+        let python = render(root.path(), &numeric, InitLanguage::Python);
+        assert!(python.contains("max_examples=1000"));
+        assert!(python.contains("import random\n"));
+        assert!(python.contains("def sample"));
     }
 }

@@ -237,7 +237,10 @@ a call to your implementation, such as the example's
 whole check passes. The test writes one `{"spec","input","actual"}` JSON line per
 comparison to `BLUFFPROOF_PARITY_REPORT`, and `verify` checks each `actual` against the
 oracle reply it recorded, requiring at least 1,008 matching comparisons, 1,000 plus one
-per scenario row, that cover every scenario and at least 16 distinct inputs.
+per scenario row, that cover every scenario and at least 16 distinct inputs. A feature
+whose fields are only booleans, enums and objects of those, with at most 1,000
+combinations, lists every combination once instead, and that count plus the scenario rows
+is the minimum. A repeated input cannot fill in a missing combination.
 
 ```text
 $ bluffproof verify --require-suites
@@ -687,9 +690,10 @@ failing suite adds a `Counterexample` section with the input, the oracle's value
 `Expected` and your implementation's as `Actual`.
 
 Every suite that runs must receive at least 100 non-error replies from
-`BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: 1,000 plus its
-scenario count of non-error replies, and as many comparisons that the generated test
-writes to `BLUFFPROOF_PARITY_REPORT` and `verify` matches against those replies. `verify` points the oracle variable at a shim
+`BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: one non-error
+reply and one matching comparison for every scenario row plus the generated inputs. A
+boolean and enum domain of at most 1,000 combinations generates every combination; every
+other domain generates 1,000 inputs. `verify` points the oracle variable at a shim
 that records calls and replies, so ordinary unit tests or error-only runs that exit 0 fail
 Oracle Parity.
 `--require-suites` covers the other case: a run in which no suite is selected fails,

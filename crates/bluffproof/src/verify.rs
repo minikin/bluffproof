@@ -30,7 +30,6 @@ use crate::report::{
 };
 use crate::{agents, gherkin};
 
-const BDD_GENERATED_CASES: usize = 1_000;
 const CLASSIC_MIN_REPLIES: usize = 100;
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_SUITE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -3584,7 +3583,7 @@ fn escape_sh_single_quote(path: &Path) -> Vec<u8> {
 }
 
 fn comparison_minimum(feature: &FeatureSpec) -> usize {
-    BDD_GENERATED_CASES + feature.scenarios.len()
+    gherkin::harness::generated_case_count(feature) + feature.scenarios.len()
 }
 
 struct ParityRequirements<'a> {
@@ -4901,6 +4900,124 @@ Feature: Example
             }
         }
         fs::remove_dir_all(root).expect("remove parity test directory");
+    }
+
+    const FLAGS_FEATURE: &str = r#"
+@slug(01-flags)
+Feature: Flags
+  Rule: Accept
+    Scenario: All clear
+      Given an input
+        """json
+        {"a":false,"b":false,"c":false,"d":false,"e":false,"f":false,"g":false}
+        """
+      When evaluated
+      Then an output
+        """json
+        {"ok":true}
+        """
+    Scenario: All set
+      Given an input
+        """json
+        {"a":true,"b":true,"c":true,"d":true,"e":true,"f":true,"g":true}
+        """
+      When evaluated
+      Then an output
+        """json
+        {"ok":true}
+        """
+"#;
+
+    #[test]
+    fn exhaustive_parity_requires_every_cell_and_keeps_scenario_rows() {
+        let root = temp_test_dir("exhaustive-cells");
+        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
+        write_script(
+            &binary,
+            "#!/bin/sh\nwhile IFS= read -r _; do printf '%s\\n' '{\"ok\":true}'; done\n",
+        );
+        let feature = gherkin::parse_feature(Some("01-flags"), FLAGS_FEATURE)
+            .expect("parse 128-cell feature");
+        let cells = gherkin::harness::exhaustive_inputs(&feature).expect("128 cells");
+        assert_eq!(cells.len(), 128);
+        assert_eq!(cells.len() + feature.scenarios.len(), 130);
+        let features = [feature];
+        let suite = root.join("suite.sh");
+        write_script(
+            &suite,
+            r#"#!/bin/sh
+while IFS= read -r input; do
+  printf '%s\n' "{\"spec\":\"01-flags\",\"input\":${input}}"
+done < "$1" | "$BLUFFPROOF_ORACLE_BIN" || exit 1
+while IFS= read -r input; do
+  printf '%s\n' "{\"spec\":\"01-flags\",\"input\":${input},\"actual\":{\"ok\":true}}"
+done < "$1" >> "$BLUFFPROOF_PARITY_REPORT"
+"#,
+        );
+        let mut duplicated = cells.clone();
+        duplicated.remove(1);
+        while duplicated.len() < cells.len() + 2 {
+            duplicated.push(cells[0].clone());
+        }
+        let mut covered = cells.clone();
+        covered.push(cells[0].clone());
+        covered.push(cells[127].clone());
+        let path_env = env::var_os("PATH").unwrap_or_default();
+        for (name, rows, failure) in [
+            (
+                "duplicate",
+                &duplicated,
+                Some("128 distinct parity inputs, found 127"),
+            ),
+            ("covered", &covered, None),
+        ] {
+            let rows_path = root.join(format!("{name}.ndjson"));
+            let body = rows
+                .iter()
+                .map(|row| serde_json::to_string(row).expect("row"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&rows_path, body).expect("write rows");
+            let plan = SuitePlan {
+                config_path: None,
+                require_suites: true,
+                filtered_by_name: false,
+                suites: vec![Suite::new(
+                    "BDD",
+                    &root,
+                    &[
+                        "sh",
+                        suite.to_str().expect("suite path"),
+                        rows_path.to_str().expect("rows path"),
+                    ],
+                )],
+            };
+            let mut report = VerifyReport::default();
+            let code = run_parity(
+                &root,
+                Ok(binary.clone()),
+                &plan,
+                ParityFeatures::slice(&features),
+                &path_env,
+                None,
+                &mut report,
+            );
+            assert_eq!(code, i32::from(failure.is_some()), "{name}: {report:?}");
+            if let Some(expected) = failure {
+                assert!(
+                    report.suites[0].detail.contains(expected),
+                    "{name}: {report:?}"
+                );
+            } else {
+                let human = render_human(&report);
+                assert!(
+                    human.contains("130 suite-reported comparisons matched oracle"),
+                    "{human}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).expect("remove exhaustive parity directory");
     }
 
     #[test]

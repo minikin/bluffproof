@@ -61,7 +61,7 @@ Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.l
 
 ### 4. Wire parity tests and verify before stopping
 
-1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across 1,000 or more generated inputs and wire-rejection checks.
+1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across every input of a boolean and enum domain of at most 1,000 values, or across 1,000 or more generated inputs otherwise, plus the wire-rejection checks.
 2. Run `bluffproof verify --require-suites` after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
 3. When a counterexample appears, fix the implementation divergence rather than relaxing the oracle or tests, or ask the user before revising `specs/`.
 ";
@@ -73,7 +73,7 @@ const STAMP_SCHEMA: u64 = 1;
 /// The verification rules epoch a stamp records with the crate version. A stamp from another
 /// version or epoch is stale. Bump it with every change to what verification accepts or to what
 /// the fingerprint covers, so a stamp an older, looser verifier wrote stops allowing a stop.
-const STAMP_RULES: u64 = 3;
+const STAMP_RULES: u64 = 4;
 const SESSION: &str = "formal/.lake/bluffproof-sessions.json";
 const SESSION_LOCK: &str = "formal/.lake/bluffproof-sessions.lock";
 

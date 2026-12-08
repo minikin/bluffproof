@@ -1,0 +1,44 @@
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+}
+
+fn sample(shape: &Shape, rng: &mut Rng) -> Json {
+    match shape {
+        Shape::Nat => Json::Nat(match rng.next() % 6 {
+            0 => 0,
+            1 => MAX_SAFE_INT,
+            2 => rng.next() % 16,
+            _ => rng.next() & MAX_SAFE_INT,
+        }),
+        Shape::Bool => Json::Bool(rng.next().is_multiple_of(2)),
+        Shape::String => Json::String(match rng.next() % 4 {
+            0 => String::new(),
+            1 => String::from("a\"b\\é\n😀"),
+            _ => rng.next().to_string(),
+        }),
+        Shape::Enum(variants) => {
+            let index =
+                usize::try_from(rng.next() % variants.len() as u64).expect("enum index fits usize");
+            Json::String(variants[index].into())
+        }
+        Shape::Object(fields) => Json::Object(
+            fields
+                .iter()
+                .map(|(key, field)| ((*key).into(), sample(field, rng)))
+                .collect(),
+        ),
+        Shape::Array(item) => {
+            Json::Array((0..rng.next() % 16).map(|_| sample(item, rng)).collect())
+        }
+    }
+}
+

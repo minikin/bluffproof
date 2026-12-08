@@ -1,0 +1,14 @@
+def sample(shape, rng):
+    if shape == "Nat":
+        return rng.choice([0, MAX_SAFE_INT, rng.randrange(16), rng.randrange(MAX_SAFE_INT + 1)])
+    if shape == "Bool":
+        return bool(rng.getrandbits(1))
+    if shape == "String":
+        return rng.choice(["", 'a"b\\é\n😀', str(rng.getrandbits(32))])
+    if isinstance(shape, list):
+        return [sample(shape[0], rng) for _ in range(rng.randrange(16))]
+    if "$enum" in shape:
+        return rng.choice(shape["$enum"])
+    return {key: sample(field, rng) for key, field in shape.items()}
+
+
