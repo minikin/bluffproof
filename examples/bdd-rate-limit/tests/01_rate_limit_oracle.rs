@@ -1,13 +1,22 @@
 // BEGIN GENERATED PARITY HARNESS
+#[rustfmt::skip]
 use std::collections::BTreeMap;
+#[rustfmt::skip]
 use std::fmt::Write as _;
+#[rustfmt::skip]
 use std::io::{self, BufRead, BufReader, Write as _};
+#[rustfmt::skip]
 use std::process::{Child, Command, Stdio};
+#[rustfmt::skip]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+#[rustfmt::skip]
 use std::time::{Duration, Instant};
 
+#[rustfmt::skip]
 const SLUG: &str = "01-rate-limit";
+#[rustfmt::skip]
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+#[rustfmt::skip]
 const TIMEOUT: Duration = Duration::from_secs(5);
 #[rustfmt::skip]
 const SCHEMA: Shape = Shape::Object(&[("cost", Shape::Nat),("limit", Shape::Nat),("used", Shape::Nat),]);
@@ -43,6 +52,7 @@ const INVALID_INPUTS: &[&str] = &[
     "{\"cost\":2,\"limit\":10,\"used\":9007199254740992}",
 ];
 
+#[rustfmt::skip]
 #[derive(Debug, PartialEq, Eq)]
 enum Json {
     Nat(u64),
@@ -52,6 +62,7 @@ enum Json {
     Array(Vec<Self>),
 }
 
+#[rustfmt::skip]
 impl Json {
     fn encode(&self) -> String {
         match self {
@@ -136,6 +147,8 @@ impl Json {
     }
 }
 
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 fn quote(value: &str) -> String {
     let mut result = String::from("\"");
     for ch in value.chars() {
@@ -154,6 +167,7 @@ fn quote(value: &str) -> String {
     result
 }
 
+#[rustfmt::skip]
 fn take(rest: &mut &str, ch: char) -> bool {
     if let Some(after) = rest.trim_start().strip_prefix(ch) {
         *rest = after;
@@ -162,18 +176,21 @@ fn take(rest: &mut &str, ch: char) -> bool {
     false
 }
 
+#[rustfmt::skip]
 fn next_char(rest: &mut &str) -> Option<char> {
     let ch = rest.chars().next()?;
     *rest = &rest[ch.len_utf8()..];
     Some(ch)
 }
 
+#[rustfmt::skip]
 fn hex(rest: &mut &str) -> Option<u32> {
     let code = u32::from_str_radix(rest.get(..4)?, 16).ok()?;
     *rest = &rest[4..];
     Some(code)
 }
 
+#[rustfmt::skip]
 fn read_string(rest: &mut &str) -> Option<String> {
     if !take(rest, '"') {
         return None;
@@ -209,6 +226,7 @@ fn read_string(rest: &mut &str) -> Option<String> {
     }
 }
 
+#[rustfmt::skip]
 #[allow(
     dead_code,
     reason = "generated schemas can use any subset of the wire types"
@@ -222,8 +240,10 @@ enum Shape {
     Array(&'static Shape),
 }
 
+#[rustfmt::skip]
 struct Rng(u64);
 
+#[rustfmt::skip]
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -234,6 +254,8 @@ impl Rng {
     }
 }
 
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 fn sample(shape: &Shape, rng: &mut Rng) -> Json {
     match shape {
         Shape::Nat => Json::Nat(match rng.next() % 6 {
@@ -265,6 +287,7 @@ fn sample(shape: &Shape, rng: &mut Rng) -> Json {
     }
 }
 
+#[rustfmt::skip]
 struct Oracle {
     child: Child,
     requests: Option<SyncSender<String>>,
@@ -272,6 +295,8 @@ struct Oracle {
     replies: Receiver<io::Result<String>>,
 }
 
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 impl Oracle {
     fn start() -> Option<Self> {
         let binary = std::env::var_os("BLUFFPROOF_ORACLE_BIN")?;
@@ -358,6 +383,7 @@ impl Oracle {
     }
 }
 
+#[rustfmt::skip]
 impl Drop for Oracle {
     fn drop(&mut self) {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -386,6 +412,7 @@ fn evaluate(input: &Json) -> Json {
 }
 
 // BEGIN GENERATED PARITY TESTS
+#[rustfmt::skip]
 fn parity_result(input: &str, actual: &Json, expected: &Json) -> Result<(), String> {
     if actual == expected {
         return Ok(());
@@ -397,6 +424,7 @@ fn parity_result(input: &str, actual: &Json, expected: &Json) -> Result<(), Stri
     ))
 }
 
+#[rustfmt::skip]
 fn record_comparison(
     report: Option<&mut std::fs::File>,
     input: &str,
@@ -414,6 +442,7 @@ fn record_comparison(
     Ok(())
 }
 
+#[rustfmt::skip]
 fn compare(
     oracle: &mut Oracle,
     input: &Json,
@@ -426,6 +455,8 @@ fn compare(
 }
 
 #[test]
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 fn matches_lean_oracle() {
     let Some(mut oracle) = Oracle::start() else {
         return;
