@@ -80,7 +80,7 @@ when the one before it succeeded, so a failed download never gets checked agains
 left over from an earlier attempt.
 
 ```bash
-tag=v0.1.0
+tag=v0.2.0
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
   Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
@@ -650,7 +650,7 @@ Counterexample (Python suite)
 The report takes `Input` from the `counterexample input:` line of the failure message.
 `Expected` and `Actual` come from the `expected:` and `actual:` lines in the Python and
 Rust tests, and from vitest's own diff in the TypeScript one. A suite that exits 0
-with fewer than 100 non-error replies from `BLUFFPROOF_ORACLE_BIN` fails as well, which
+without enough non-error replies from `BLUFFPROOF_ORACLE_BIN` fails as well, which
 catches ordinary unit tests, wire-rejection-only runs, smoke tests and tests that skipped
 themselves.
 
@@ -689,8 +689,8 @@ the toolchain. The `Proofs | Corpus | Parity` line groups the five stages.
 failing suite adds a `Counterexample` section with the input, the oracle's value as
 `Expected` and your implementation's as `Actual`.
 
-Every suite that runs must receive at least 100 non-error replies from
-`BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: one non-error
+A suite in a project without compiled features must receive at least 100 non-error
+replies from `BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: one non-error
 reply and one matching comparison for every scenario row plus the generated inputs. A
 boolean and enum domain of at most 1,000 combinations generates every combination; every
 other domain generates 1,000 inputs. `verify` points the oracle variable at a shim
@@ -719,7 +719,7 @@ Two steps run verification on every push and pull request:
       - uses: minikin/bluffproof@v1
 ```
 
-`@v1` follows compatible releases. `@v0.1.0` or a release commit SHA stays on one build.
+`@v1` follows compatible releases. `@v0.2.0` or a release commit SHA stays on one build.
 
 The Action installs the CLI and the Lean toolchain pinned in `formal/lean-toolchain`,
 caches `~/.elan` and `formal/.lake`, and runs `bluffproof verify`. Every verification run

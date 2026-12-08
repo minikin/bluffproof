@@ -28,7 +28,7 @@ cargo binstall bluffproof
 
 ```bash
 cargo install --locked bluffproof
-cargo install --locked --git https://github.com/minikin/bluffproof --tag v0.1.0 bluffproof
+cargo install --locked --git https://github.com/minikin/bluffproof --tag v0.2.0 bluffproof
 ```
 
 **Release archive**, which needs no Rust toolchain. Each `v*` release carries archives for
@@ -44,7 +44,7 @@ four Unix targets and a `SHA256SUMS` file.
 On Windows, run Bluffproof inside WSL2 using the Linux target. Native Windows shells are
 not supported.
 
-For release `v0.1.0`, this picks the target from `uname`, downloads its archive and
+For release `v0.2.0`, this picks the target from `uname`, downloads its archive and
 `SHA256SUMS`, checks the archive against its line in `SHA256SUMS` with `sha256sum` or
 `shasum`, unpacks the `bluffproof` binary and runs it. On any other OS or CPU, the chain
 stops before the download. Each
@@ -52,7 +52,7 @@ command runs only after the previous one succeeded, so a failed download stops t
 before stale files from an earlier attempt can be checked:
 
 ```bash
-tag=v0.1.0
+tag=v0.2.0
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
   Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;

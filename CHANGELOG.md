@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+Small boolean and enum features are compared in full, and a fresh install is
+finished only when `lean` and `lake` actually run.
+
 ### Added
 
 - `examples/bdd-access` decides which API token a signed-in user may create.
@@ -17,16 +22,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `bluffproof toolchain --local` now downloads the pinned Lean toolchain and returns
-  only after `lean --version` and `lake --version` succeed. `bluffproof doctor` ends
-  with `Ready.` or one `Not ready:` reason.
+  only after `lean --version` and `lake --version` succeed for that toolchain.
+  A global install uses `~/.elan` when `ELAN_HOME` is unset. `bluffproof doctor`
+  ends with `Ready.` or one `Not ready:` reason, including a missing config file
+  or a toolchain whose version commands fail.
+- Oracle Parity for a small finite domain requires every enumerated input, and one
+  extra comparison for each scenario row. An input outside the domain cannot stand
+  in for a missing cell, and repeating one scenario cannot cover the others.
 
 ### Changed
 
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
   most 1,000 combinations, compare every combination in the generated Rust, TypeScript
   and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.
-  Oracle Parity requires every cell of a small finite domain, so a repeated input cannot
-  cover a missing one. Scenario rows are still required on top of those comparisons.
+  Oracle Parity requires every enumerated input, plus one more comparison for each
+  scenario row. A verification stamp from an earlier rules epoch does not satisfy the
+  stop hook.
 
 ## [0.1.0] - 2026-12-08
 
@@ -76,5 +87,6 @@ project's own test runner.
 - The Lean theorem audit accepts satisfiable enum guards and requires a
   kernel-checked proof before it reports a contradiction.
 
-[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/minikin/bluffproof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/minikin/bluffproof/releases/tag/v0.1.0

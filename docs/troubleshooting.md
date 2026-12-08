@@ -18,7 +18,11 @@ or `lake is missing` means `bluffproof toolchain --local` has not finished: elan
 present while the pinned toolchain is not downloaded yet. `pinned toolchain <name> is not
 installed` means elan is present but `formal/lean-toolchain` is not in `elan toolchain list`.
 `toolchain --local` downloads that toolchain and does not return until `lean --version` and
-`lake --version` both succeed. When the last line is `Ready.`, Lean, Lake, the oracle and
+`lake --version` both succeed for the pinned toolchain. Those checks use `elan run`, so a
+default toolchain that does not match the pin is not enough. A global `bluffproof toolchain`
+installs into `$ELAN_HOME` or `~/.elan` and checks the same commands there. When `lean` or
+`lake` is on `PATH` but `--version` fails, `doctor` still ends with `Not ready:`. A missing
+`--config` file does too. When the last line is `Ready.`, Lean, Lake, the oracle and
 the selected suites are all available.
 
 **A Lean build is slow the first time in CI.** Lake compiles every module once. The GitHub
@@ -493,7 +497,7 @@ Related failures from the same check:
 | `BLUFFPROOF_PARITY_REPORT has no matching oracle reply for spec "01-clamp", input <input>` | A line names an input that the oracle never answered, or more lines than replies name it |
 | `spec "01-clamp" disagrees with the compiled oracle` | A line's `actual` differs from the oracle's reply. The `counterexample input:`, `expected:` and `actual:` lines follow. |
 | `spec "01-clamp" is missing the implementation comparison for scenario "<title>"` | No matching line covers that scenario row's input |
-| `spec "01-clamp" needs at least 16 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 16, or fewer when the schema itself has fewer. A boolean and enum schema of at most 1,000 combinations needs every combination, so a repeated input cannot hide a missing cell. |
+| `spec "01-clamp" needs at least 16 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 16, or fewer when the schema itself has fewer. A boolean and enum schema of at most 1,000 combinations needs every combination, plus one more comparison for each scenario, so repeating one input cannot hide a missing cell. |
 | `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with exactly `spec`, `input` and `actual` |
 
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
