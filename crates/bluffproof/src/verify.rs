@@ -541,13 +541,13 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
 
     println!("Repository: {}", repo_root.display());
     println!("Pinned Lean toolchain: {toolchain}");
-    let mut ready = true;
-    for tool in ["lean", "lake"] {
-        let found = command_in_path(Path::new(tool), &path_env, repo_root);
-        let status = if found { "available" } else { "missing" };
-        println!("  {tool}: {status}");
-        ready &= found;
-    }
+    let mut blocker: Option<String> = None;
+    let mut block = |reason: String| {
+        if blocker.is_none() {
+            blocker = Some(reason);
+        }
+    };
+    let mut ready = toolchain_tools_available(&path_env, repo_root, &mut block);
     if command_in_path(Path::new("elan"), &path_env, repo_root) {
         let mut elan = Command::new("elan");
         elan.env("PATH", &path_env).current_dir(repo_root);
@@ -559,15 +559,16 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
             Ok(false) => {
                 println!("  Toolchain: not installed via elan");
                 ready = false;
+                block(format!(
+                    "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
+                ));
             }
             Err(err) => {
                 println!("  Toolchain: {err}");
                 ready = false;
+                block(err);
             }
         }
-    }
-    if !ready {
-        eprintln!("Install Lean and Lake with `bluffproof toolchain --local`.");
     }
 
     let plan = match SuitePlan::resolve(repo_root, options, false) {
@@ -583,7 +584,6 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
         println!("  Config: no .bluffproof.toml");
     }
 
-    let mut project_ready = true;
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
     match oracle_build_readiness(
@@ -596,7 +596,7 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
         Ok(status) => println!("  Oracle: {status}"),
         Err(err) => {
             println!("  Oracle: {err}");
-            project_ready = false;
+            block(err);
         }
     }
     if plan.suites.is_empty() {
@@ -606,7 +606,9 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
             "none selected"
         };
         println!("  Parity suites: {status}");
-        project_ready &= !plan.require_suites;
+        if plan.require_suites {
+            block("parity suites are required but none are selected.".into());
+        }
     }
     for suite in &plan.suites {
         match suite.check(&path_env) {
@@ -618,11 +620,40 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
             ),
             Err(err) => {
                 println!("  Suite {}: {err}", suite.name);
-                project_ready = false;
+                block(err);
             }
         }
     }
-    if ready { i32::from(!project_ready) } else { 2 }
+    doctor_verdict(ready, blocker)
+}
+
+fn toolchain_tools_available(
+    path_env: &OsStr,
+    repo_root: &Path,
+    block: &mut impl FnMut(String),
+) -> bool {
+    let mut ready = true;
+    for tool in ["lean", "lake"] {
+        let found = command_in_path(Path::new(tool), path_env, repo_root);
+        let status = if found { "available" } else { "missing" };
+        println!("  {tool}: {status}");
+        if !found {
+            ready = false;
+            block(format!(
+                "{tool} is missing. Run `bluffproof toolchain --local`."
+            ));
+        }
+    }
+    ready
+}
+
+fn doctor_verdict(toolchain_ready: bool, blocker: Option<String>) -> i32 {
+    let Some(reason) = blocker else {
+        println!("Ready.");
+        return 0;
+    };
+    eprintln!("Not ready: {reason}");
+    if toolchain_ready { 1 } else { 2 }
 }
 
 pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
@@ -653,30 +684,7 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     });
 
     if let Some(bin) = elan_bin {
-        let new_command = || {
-            let mut cmd = Command::new(&bin);
-            if let Some(home) = &home {
-                cmd.env("ELAN_HOME", home);
-            }
-            cmd
-        };
-        match toolchain_installed(&mut new_command(), &toolchain) {
-            Ok(true) => {
-                println!("{toolchain} is already installed.");
-                return 0;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                eprintln!("error: {err}");
-                return 1;
-            }
-        }
-        return print_install_result(
-            &toolchain,
-            new_command()
-                .args(["toolchain", "install", &toolchain])
-                .status(),
-        );
+        return finish_toolchain(&bin, home.as_deref(), &toolchain);
     }
 
     let temp_dir = match TempDirGuard::new("bluffproof-elan-init") {
@@ -715,27 +723,101 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     cmd.arg(&tmp_script)
         .args(["-y", "--no-modify-path", "--default-toolchain"])
         .arg(&toolchain);
-    if let Some(home) = home {
+    if let Some(home) = &home {
         cmd.env("ELAN_HOME", home);
     }
-    print_install_result(&toolchain, cmd.status())
-}
-
-fn print_install_result(toolchain: &str, result: std::io::Result<std::process::ExitStatus>) -> i32 {
-    match result {
-        Ok(status) if status.success() => {
-            println!("Installed {toolchain}.");
-            0
-        }
+    match cmd.status() {
+        Ok(status) if status.success() => {}
         Ok(status) => {
             eprintln!("error: installation failed ({status})");
-            1
+            return 1;
         }
         Err(err) => {
             eprintln!("error: failed to install {toolchain}: {err}");
-            1
+            return 1;
         }
     }
+    let Some(bin) = home.as_ref().map(|home| {
+        home.join("bin")
+            .join(format!("elan{}", env::consts::EXE_SUFFIX))
+    }) else {
+        eprintln!("error: elan was installed without a home directory");
+        return 1;
+    };
+    finish_toolchain(&bin, home.as_deref(), &toolchain)
+}
+
+fn apply_elan_env(cmd: &mut Command, home: Option<&Path>) {
+    let Some(home) = home else {
+        return;
+    };
+    cmd.env("ELAN_HOME", home);
+    let mut path = home.join("bin").into_os_string();
+    path.push(if cfg!(windows) { ";" } else { ":" });
+    if let Some(existing) = env::var_os("PATH") {
+        path.push(existing);
+    }
+    cmd.env("PATH", path);
+}
+
+/// Downloads the pinned toolchain when elan only recorded its name, then runs `lean` and `lake`.
+fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
+    let mut elan = Command::new(bin);
+    apply_elan_env(&mut elan, home);
+    let listed = match toolchain_installed(&mut elan, toolchain) {
+        Ok(listed) => listed,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
+    if listed && toolchain_commands_run(home).is_ok() {
+        println!("{toolchain} is already installed.");
+        return 0;
+    }
+    let mut install = Command::new(bin);
+    apply_elan_env(&mut install, home);
+    match install.args(["toolchain", "install", toolchain]).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("error: installation failed ({status})");
+            return 1;
+        }
+        Err(err) => {
+            eprintln!("error: failed to install {toolchain}: {err}");
+            return 1;
+        }
+    }
+    if let Err(err) = toolchain_commands_run(home) {
+        eprintln!("error: {err}");
+        return 1;
+    }
+    println!("Installed {toolchain}.");
+    0
+}
+
+fn toolchain_commands_run(home: Option<&Path>) -> Result<(), String> {
+    for tool in ["lean", "lake"] {
+        let mut cmd = Command::new(tool);
+        apply_elan_env(&mut cmd, home);
+        cmd.arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        match cmd.output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let detail = String::from_utf8_lossy(&output.stderr);
+                let detail = detail.trim();
+                return Err(if detail.is_empty() {
+                    format!("{tool} --version failed ({})", output.status)
+                } else {
+                    format!("{tool} --version failed: {detail}")
+                });
+            }
+            Err(err) => return Err(format!("cannot run {tool}: {err}")),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn is_valid_slug(slug: &str) -> bool {

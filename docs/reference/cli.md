@@ -493,10 +493,13 @@ Without it, `$ELAN_HOME`, else `~/.elan`.
 Set `BLUFFPROOF_ELAN_HOME` to share a cache used by `toolchain --local`, `verify` and
 `doctor`. See [Lean 4 installation](../install.md#lean-4).
 
-When elan is already there, `toolchain` runs `elan toolchain install` for the pinned
-version, or prints `<toolchain> is already installed.` and exits 0. Otherwise it downloads
-`elan-init.sh` with `curl` and installs elan with the pinned version as its default,
-without editing shell profiles. Running it twice is safe.
+When elan is already there and `lean --version` and `lake --version` both succeed,
+`toolchain` prints `<toolchain> is already installed.` and exits 0. Otherwise it runs
+`elan toolchain install` for the pinned version, including when elan only has that name
+recorded and has not downloaded it. The command does not return until both binaries run.
+If elan is missing, it downloads `elan-init.sh` with `curl` and installs elan with the
+pinned version as its default, without editing shell profiles, then installs and checks
+the toolchain the same way. Running it twice is safe.
 
 ## doctor
 
@@ -517,9 +520,11 @@ Pinned Lean toolchain: leanprover/lean4:v4.36.0
   Oracle: ready to build `bluffproof-oracle` from formal/Main.lean
   Suite python: program pytest is missing; install pytest in PATH or .venv/bin
   Suite rust: cargo test (/home/dev/app)
+Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 ```
 
-This run exits with 1.
+`Not ready:` is the one problem that has to be fixed first. It is printed on stderr.
+`Ready.` is printed on stdout when there is nothing to fix. This run exits with 1.
 
 | Line | Checks |
 |---|---|
@@ -529,6 +534,7 @@ This run exits with 1.
 | `Oracle` | `built` with its path, `ready to build` with the target and its entry file when the Lake configuration declares the oracle executable and its root module exists, the override note when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` is set, or the problem |
 | `Suite <name>` | The working directory exists and the program is found |
 | `Parity suites` | Printed when no suite is selected, as `none selected` or `required but none selected` |
+| `Ready.` / `Not ready:` | `Ready.` when every check passed. Otherwise the first failure, on stderr |
 
 `doctor` resolves the oracle the way `verify` does, from `formal/lakefile.lean` through
 `lake translate-config` when that file exists, else from `formal/lakefile.toml`. See

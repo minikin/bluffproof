@@ -521,6 +521,7 @@ Each directory under [examples/](../examples) is a standalone project:
 
 | Example | Under test | Harness |
 |---|---|---|
+| [bdd-access](../examples/bdd-access) | Allow read always, and write only when confirmed | Generated Rust test, all 6 inputs |
 | [bdd-rate-limit](../examples/bdd-rate-limit) | A fixed-window rate limiter, from a Gherkin feature | Generated Rust test, 1,000 cases |
 | [typescript-lru-cache](../examples/typescript-lru-cache) | npm `lru-cache` (`LRUCache`) | `fast-check`, 1,000 cases |
 | [python-cidr-acl](../examples/python-cidr-acl) | Python `netaddr` (`IPNetwork`) | `hypothesis`, 1,000 cases |

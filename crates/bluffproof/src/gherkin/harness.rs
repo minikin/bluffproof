@@ -1080,8 +1080,7 @@ const PY_HYPOTHESIS: &str = "        @settings(max_examples=1000, deadline=None)
 const RUST_EXHAUSTIVE: &str = r#"    let _ = SCHEMA;
     for raw in CELLS {
         let input = Json::parse(raw).expect("generated parity cell");
-        compare(&mut oracle, &input, report.as_mut())
-            .unwrap_or_else(|message| panic!("{message}"));
+        compare(&mut oracle, &input, report.as_mut()).unwrap_or_else(|message| panic!("{message}"));
     }"#;
 const TS_EXHAUSTIVE: &str =
     "    for (const raw of CELLS) {\n      await compare(JSON.parse(raw) as Json);\n    }";
