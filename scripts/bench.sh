@@ -58,7 +58,9 @@ command -v lake >/dev/null || {
 bin="${BLUFFPROOF_BIN:-}"
 if [[ -z "$bin" ]]; then
   (cd "$REPO_ROOT" && cargo build --release --quiet --locked -p bluffproof)
-  bin="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/bluffproof"
+  target_dir="${CARGO_TARGET_DIR:-target}"
+  [[ "$target_dir" == /* ]] || target_dir="$REPO_ROOT/$target_dir"
+  bin="$target_dir/release/bluffproof"
 fi
 # An override would make parity run a stale oracle instead of the one built here.
 unset BLUFFPROOF_ORACLE_BIN LEAN_ORACLE_BIN
