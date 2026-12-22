@@ -33,3 +33,8 @@ proptest = "1"
 
 [lints]
 workspace = true
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

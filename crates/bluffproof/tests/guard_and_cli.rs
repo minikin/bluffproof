@@ -711,6 +711,7 @@ fn help_and_usage_errors_point_the_way() {
         "toolchain",
         "init",
         "compile",
+        "diff",
         "agents",
         "hook",
     ] {
@@ -737,6 +738,11 @@ fn help_and_usage_errors_point_the_way() {
         ),
         (vec!["init", "01-x", "--bd"], "Did you mean '--bdd'?"),
         (vec!["compile", "--chekc"], "Did you mean '--check'?"),
+        (
+            vec!["diff", "--base", "x", "--fail-on-weakning"],
+            "Did you mean '--fail-on-weakening'?",
+        ),
+        (vec!["dif"], "Did you mean 'diff'?"),
         (vec!["agents", "--chek"], "Did you mean '--check'?"),
         (vec!["hook", "--agnet", "claude"], "Did you mean '--agent'?"),
         (

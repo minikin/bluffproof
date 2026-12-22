@@ -4,6 +4,7 @@ mod gherkin;
 mod help;
 mod lean_audit;
 mod report;
+mod spec_diff;
 mod verify;
 
 use std::env;
@@ -12,6 +13,7 @@ use std::process::ExitCode;
 
 use gherkin::compiler::{CompileOptions, init_bdd, run_compile};
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
+use spec_diff::{DiffOptions, run_diff};
 use verify::{
     InitLanguage, InstallScope, SuiteOptions, VerifyOptions, find_init_root, find_repo_root,
     run_doctor, run_init, run_toolchain, run_verify,
@@ -171,6 +173,26 @@ fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, Str
     Ok(ParseOutcome::Ready(options))
 }
 
+fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
+    let mut options = DiffOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--base" => options.base = next_value(&mut args, flag)?.into(),
+            "--head" => options.head = Some(next_value(&mut args, flag)?.into()),
+            "--config" => options.config = Some(next_value(&mut args, flag)?.into()),
+            "--format" => options.format = next_value(&mut args, flag)?.parse()?,
+            "--fail-on-weakening" => options.fail_on_weakening = true,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("diff", other)),
+        }
+    }
+    if options.base.is_empty() {
+        return Err("diff requires --base <ref>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
 fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<bool>, String> {
     match args {
         [] => Ok(ParseOutcome::Ready(false)),
@@ -321,6 +343,9 @@ fn run(args: &[&str]) -> i32 {
         }),
         ["compile", args @ ..] => dispatch("compile", parse_compile_args(args), |opts| {
             run_compile(&find_init_root(&cwd), &opts)
+        }),
+        ["diff", args @ ..] => dispatch("diff", parse_diff_args(args), |opts| {
+            run_diff(&cwd, &repo_root, &opts)
         }),
         ["agents", args @ ..] => dispatch("agents", parse_agents_args(args), |check| {
             agents::run_agents(&find_init_root(&cwd), check)

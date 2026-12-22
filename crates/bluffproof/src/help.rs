@@ -7,12 +7,13 @@ EXIT CODES
   1  Verification, setup, or output failed
   2  Invalid arguments, invalid config, or missing Lean tools";
 
-pub(crate) const COMMANDS: [&str; 7] = [
+pub(crate) const COMMANDS: [&str; 8] = [
     "verify",
     "doctor",
     "toolchain",
     "init",
     "compile",
+    "diff",
     "agents",
     "hook",
 ];
@@ -31,6 +32,7 @@ COMMANDS
   toolchain  Install the pinned Lean toolchain (--local uses .elan/)
   init       Scaffold a Lean spec and a parity test
   compile    Generate Lean models and tests from Gherkin features
+  diff       List spec, theorem and settings changes since a base commit
   agents     Install or check agent rules, skills, and hooks
   hook       Handle an agent lifecycle event
   help       Print help for a command
@@ -60,6 +62,7 @@ pub(crate) fn command(name: &str) -> Option<String> {
         "toolchain" => TOOLCHAIN,
         "init" => INIT,
         "compile" => COMPILE,
+        "diff" => DIFF,
         "agents" => AGENTS,
         "hook" => HOOK,
         _ => return None,
@@ -160,6 +163,27 @@ OPTIONS
 
 Models and proofs you wrote are kept. When one no longer fits the feature, compile
 exits 1 and names the lines to change.";
+
+const DIFF: &str = "\
+Compare specs, theorems and settings with the merge base of a branch.
+
+USAGE
+  bluffproof diff --base <ref> [options]
+
+Changed text is flagged for a human to review. Its meaning is not judged.
+
+OPTIONS
+  --base <ref>         Branch, tag or commit the change will merge into
+  --head <ref>         Compare this commit instead of the working tree
+  --config <path>      Also compare this config file, next to .bluffproof.toml
+  --format <format>    Render human, json, or github (default: human)
+  --fail-on-weakening  Exit 1 when something was removed, changed or loosened
+  -h, --help           Print help
+
+EXIT CODES
+  0  The comparison was made
+  1  A possible weakening was found, with --fail-on-weakening
+  2  Invalid arguments, or the comparison could not be made";
 
 const AGENTS: &str = "\
 Install or check the rules, skills, and hooks for Claude Code, Codex, and Antigravity.

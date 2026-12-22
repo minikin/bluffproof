@@ -1801,6 +1801,46 @@ fn top_level_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     })
 }
 
+/// The full name of each public theorem in `source` with its statement as written, without
+/// comments: the text from its name to the `:=` that starts the proof. A theorem defined by
+/// pattern matching has no such `:=`, so its text may run into the proof, never short of it.
+pub(crate) fn theorem_statements(source: &str) -> Result<Vec<(String, String)>, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let theorems = scan_declarations(&restore_escaped_idents(source, &stripped)).theorems;
+    let shown = restore_escaped_idents(source, &strip_lean_comments(source)?);
+    let mut statements = Vec::with_capacity(theorems.len());
+    for (index, theorem) in theorems.iter().enumerate() {
+        let start = theorem.name_offset;
+        let next = theorems
+            .get(index + 1)
+            .map_or(source.len(), |next| next.head_line.max(start));
+        let end = start + statement_len(&stripped[start..next]);
+        statements.push((theorem.name.clone(), shown[start..end].to_owned()));
+    }
+    Ok(statements)
+}
+
+/// The length of the text before the first `:=` that does not belong to a `let` or `have`.
+fn statement_len(tail: &str) -> usize {
+    let mut bindings = 0_usize;
+    let mut word_end = 0;
+    for (offset, ch) in top_level_chars(tail) {
+        if tail[offset..].starts_with(":=") {
+            if bindings == 0 {
+                return offset;
+            }
+            bindings -= 1;
+        } else if offset >= word_end && is_ident_char(ch) {
+            let word = &tail[offset..];
+            let len = word.find(|ch| !is_ident_char(ch)).unwrap_or(word.len());
+            word_end = offset + len;
+            let word = &word[..len];
+            bindings += usize::from(word.starts_with("let") || matches!(word, "have" | "haveI"));
+        }
+    }
+    tail.len()
+}
+
 fn theorem_conclusion(tail: &str) -> Option<std::ops::Range<usize>> {
     let mut start = None;
     for (offset, ch) in top_level_chars(tail) {
