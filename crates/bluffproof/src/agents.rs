@@ -26,6 +26,11 @@ const RULES: &str = "\
 - While proving one spec, run `bluffproof verify --proof-only --spec <Name>` for a faster check. It does not replace the full verify.
 - Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
 ";
+/// Added to the rules of a project that compiles `OpenSpec` capabilities.
+const OPENSPEC_RULES: &str = "\
+- Treat the OpenSpec specs listed under `[openspec]` in `.bluffproof.toml` like features: get human approval before changing one, and write typed values in its scenarios (`- **GIVEN** weightGrams is 500`).
+- List a change under `[openspec] changes` to verify its deltas before `openspec archive`. Remove it from the list after archiving.
+";
 const SKILL_HEADER: &str = "\
 ---
 name: bluffproof
@@ -134,6 +139,11 @@ pub(crate) fn plan_install(root: &Path) -> Result<Installation, String> {
             "Verify with Bluffproof",
         ),
     ];
+    let openspec = if matches!(crate::gherkin::openspec::configured(root), Ok(Some(_))) {
+        OPENSPEC_RULES
+    } else {
+        ""
+    };
     let mut files = Vec::new();
     for (name, header, title) in docs {
         let path = root.join(name);
@@ -148,7 +158,7 @@ pub(crate) fn plan_install(root: &Path) -> Result<Installation, String> {
         } else {
             RULES
         };
-        let managed = format!("{BEGIN}\n\n## {title}\n\n{pointer}{body}\n{END}");
+        let managed = format!("{BEGIN}\n\n## {title}\n\n{pointer}{body}{openspec}\n{END}");
         let updated = merge_markdown(source.as_deref(), header, &managed)
             .map_err(|message| format!("{name}: {message}"))?;
         files.push((path, source.as_deref() != Some(&updated), updated));

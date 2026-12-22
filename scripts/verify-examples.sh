@@ -82,3 +82,12 @@ echo "==> Verifying examples/bdd-rate-limit"
   cargo clippy --all-targets --all-features -- -D warnings
   "$BLUFFPROOF_BIN" verify --require-suites
 )
+
+echo "==> Verifying examples/openspec-shipping"
+(
+  cd "$REPO_ROOT/examples/openspec-shipping"
+  "$BLUFFPROOF_BIN" compile --check
+  cargo fmt --check
+  cargo clippy --all-targets --all-features -- -D warnings
+  "$BLUFFPROOF_BIN" verify --require-suites
+)

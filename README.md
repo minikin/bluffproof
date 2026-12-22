@@ -188,7 +188,8 @@ bluffproof toolchain --local
 
 `init` keeps the feature you saved and compiles it. Without one, it writes a one-scenario
 `specs/01-rate-limit.feature.md` for you to fill in. Classic Gherkin in
-`specs/<slug>.feature` compiles the same way. `compile` writes these files:
+`specs/<slug>.feature` compiles the same way, and a project that uses OpenSpec can
+[compile its capabilities in place](docs/guides/openspec.md). `compile` writes these files:
 
 | Path | Contents |
 |---|---|
@@ -772,6 +773,9 @@ Quick start and checks the fixed-window limiter in its `src/lib.rs`. It commits 
 compiled Lean module, the generated Rust parity test and the agent files that `compile`
 installs.
 
+[examples/openspec-shipping](examples/openspec-shipping) does the same from an OpenSpec
+capability, with no `specs/` directory.
+
 The repository root is Bluffproof's own test corpus and a library of specs to copy. It
 holds **36 specs, 316 theorems and 139 examples** (`example` declarations) for rate
 limiters, encoders, clocks, consensus steps, CRDTs, caches and schedulers, and every spec
@@ -787,6 +791,7 @@ all of it on every change. None of these specs ship inside the `bluffproof` bina
 - Language guides: [TypeScript](docs/guides/typescript.md),
   [Python](docs/guides/python.md) and [Rust](docs/guides/rust.md).
 - Guides: [writing a spec](docs/guides/writing-a-spec.md),
+  [OpenSpec projects](docs/guides/openspec.md),
   [coding agents](docs/guides/agents.md), [the GitHub Action](docs/guides/github-action.md).
 - Reference: [command line](docs/reference/cli.md),
   [configuration file](docs/reference/config.md),

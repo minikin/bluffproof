@@ -12,6 +12,85 @@ pub(crate) struct Config {
     pub(crate) require_suites: Option<bool>,
     pub(crate) suites: Option<BTreeMap<String, SuiteConfig>>,
     pub(crate) hook: Option<HookConfig>,
+    pub(crate) openspec: Option<OpenSpecConfig>,
+}
+
+/// The `OpenSpec` capabilities `compile` and `verify` read, and the changes applied to them.
+#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenSpecConfig {
+    root: Option<PathBuf>,
+    pub(crate) capabilities: Capabilities,
+    #[serde(default)]
+    pub(crate) changes: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(
+    untagged,
+    expecting = "expected \"all\" or an array of capability paths"
+)]
+pub(crate) enum Capabilities {
+    /// The word `all`.
+    All(String),
+    Listed(Vec<String>),
+}
+
+impl OpenSpecConfig {
+    pub(crate) fn root(&self) -> &Path {
+        self.root.as_deref().unwrap_or(Path::new("openspec"))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let plain = |path: &Path| {
+            path.components().next().is_some()
+                && path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        };
+        if !plain(self.root()) {
+            return Err(
+                "openspec root must be a directory inside the project, without `..`".into(),
+            );
+        }
+        match &self.capabilities {
+            Capabilities::All(word) if word == "all" => {}
+            Capabilities::All(_) => {
+                return Err("openspec capabilities must be \"all\" or an array".into());
+            }
+            Capabilities::Listed(ids) if ids.is_empty() => {
+                return Err("openspec capabilities is empty; list a capability path, or remove the [openspec] table".into());
+            }
+            Capabilities::Listed(ids) => {
+                for (index, id) in ids.iter().enumerate() {
+                    if id.split('/').any(|part| !plain_name(part)) {
+                        return Err(format!(
+                            "openspec capability {id:?} must be a path under specs/, such as \"identity/user-auth\""
+                        ));
+                    }
+                    if ids[..index].contains(id) {
+                        return Err(format!("openspec capability {id:?} is listed twice"));
+                    }
+                }
+            }
+        }
+        for (index, change) in self.changes.iter().enumerate() {
+            if !plain_name(change) || change == "archive" {
+                return Err(format!(
+                    "openspec change {change:?} must name a directory under changes/"
+                ));
+            }
+            if self.changes[..index].contains(change) {
+                return Err(format!("openspec change {change:?} is listed twice"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One directory name: `OpenSpec` skips the names that start with a dot.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
@@ -80,6 +159,9 @@ impl Config {
                     "suite {name:?} cwd must be relative to the config directory"
                 ));
             }
+        }
+        if let Some(openspec) = &config.openspec {
+            openspec.validate()?;
         }
         Ok(config)
     }
