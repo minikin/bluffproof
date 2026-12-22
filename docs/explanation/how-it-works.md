@@ -18,10 +18,10 @@ longer counts: the expected value comes from a definition with proofs attached.
 
 | Stage | Runs | Fails on |
 |---|---|---|
-| Forbidden Scan | A scanner over every `.lean` file under `formal/` | A forbidden keyword in code |
+| Forbidden Scan | A scanner over every `.lean` file under `formal/` and in its path dependencies | A forbidden keyword in code |
 | Lake Build | `lake build --wfail` in `formal/` | A type error, a failing `example`, any warning |
-| Kernel Check | `lake env leanchecker <Module>` for each spec module | The standalone kernel rejecting a compiled proof |
-| Axiom Audit | One generated Lean script through `lake env lean --stdin` | A disallowed axiom or a forbidden elaborated declaration |
+| Kernel Check | `leanchecker <Module>` for every module the project builds | The standalone kernel rejecting a compiled proof |
+| Axiom Audit | A Lean program that reads the compiled modules as data | A disallowed axiom, a forbidden elaborated declaration, or a spec that proves nothing |
 | Oracle Parity | Your test suites, with `BLUFFPROOF_ORACLE_BIN` set | A failing suite, a reported output that differs from the oracle's answer, or a suite below its minimum of oracle replies and reported comparisons |
 
 A project with Gherkin features in `specs/`, Cucumber Markdown `*.feature.md` files or
@@ -46,10 +46,16 @@ count. It then splits each line into identifier tokens and rejects:
 - `native_decide`, `bv_decide`, `set_option`
 - `run_cmd`, `run_elab`, `run_meta`, `elab`, `elab_rules`, `macro`, `macro_rules`,
   `syntax`, `initialize`, `builtin_initialize`
+- the other ways to run code in the elaborator, such as `command_elab`, `term_elab`,
+  `by_elab`, `run_tac`, `simproc`, `declare_syntax_cat` and `register_option`, and the
+  option name `skipKernelTC`
+- the names `_unsafe_rec` and `_redArg`, which the compiler uses in place of the definition
+  they extend
 - the substrings `+native` and `#eval`
 - the attributes `init`, `builtin_init`, `export` and `csimp` inside `@[...]` or an
   `attribute [...]` command, reported as `forbidden 'csimp' attribute`. An identifier or
-  constructor named `init` elsewhere is allowed.
+  constructor named `init` elsewhere is allowed. Attributes that register code with Lean,
+  such as `tactic`, `delab` and `term_parser`, are rejected the same way.
 
 `partial` has one exception. `formal/Main.lean` may declare exactly one
 `partial def loop` (optionally `private`), the stdin read loop, which cannot be proven to
@@ -87,32 +93,50 @@ fails the build. `--wfail` turns every warning into a failure.
 ### Kernel Check
 
 `leanchecker` replays each compiled module's `.olean` through Lean's kernel, outside the
-elaborator that produced it. It runs once per spec module, with up to eight modules in
-parallel. A proof that the elaborator accepted but the kernel rejects fails this stage.
+elaborator that produced it. It checks every module the specs, their Check files and the
+oracle import, except those of the Lean toolchain: helper modules, `Specs.OracleWire`,
+`Main` and dependencies included. With `--spec`, it checks what the selected specs and
+their Check files import. One process checks one module, with as many at a time as the
+machine has processors. A proof that the elaborator accepted but the kernel rejects fails
+this stage.
+
+`verify` runs `leanchecker` and the audit below straight from the pinned toolchain, not
+through `lake env`, and looks modules up in the toolchain first, so a file in the project
+cannot stand in for either.
 
 ### Axiom Audit
 
-`verify` builds one Lean script that imports every spec module, collects the axioms of
-every theorem it discovered, public and private, and inspects each declaration in the
-compiled environment. It resolves each theorem among the constants its own module declares,
-so a private `Shared.sound` in `Specs.Basic` and a public `Shared.sound` in `Specs.Other`
-are audited separately. The axioms of private theorems appear in the module's `axioms` in
-the JSON report. The stage fails when:
+`verify` runs a Lean program that imports only the toolchain and loads the compiled modules
+as data. No code of the project runs in it. The program reports every theorem with the
+axioms it depends on and every declaration that breaks a rule, and ends with a record that
+counts the others, so output that was cut short fails. It takes each theorem from the
+module that declares it, so a private `Shared.sound` in `Specs.Basic` and a public
+`Shared.sound` in `Specs.Other` are audited separately. The axioms of private theorems
+appear in the module's `axioms` in the JSON report. The stage fails when:
 
 - a theorem depends on an axiom other than `propext`, `Classical.choice` or `Quot.sound`.
-  A `sorry` shows up here as `sorryAx`, also in a private helper.
+  A `sorry` shows up here as `sorryAx`, also in a private helper. The rule covers every
+  declaration of every module the project builds, not only theorems.
+- a spec has no theorem, or a public theorem holds by its form alone, such as `True`,
+  `x = x`, or a conclusion that repeats a hypothesis. A private helper may be trivial, but
+  it does not count as the spec's theorem.
 - a theorem is missing from the audit output, reported as
-  `missing #print axioms output for theorem(s): <theorem> (<module>)`.
-- two audited theorems resolve to the same Lean constant, reported as
-  `ambiguous axiom audit: theorem '<a>' in <module> and theorem '<b>' in <module> both resolve to '<name>'`.
-- a line of the script's output does not parse, reported as `malformed audit line: <line>`.
+  `missing audit records for theorem(s): <theorem> (<module>)`.
+- a module declares two theorems that share one source name, reported as
+  `ambiguous axiom audit: theorem <name> resolves to 2 declarations in <module>`.
+- a line of the program's output does not parse, reported as `malformed audit line: <line>`.
 - the compiled module holds a public theorem that discovery did not find in the source, or a
   private theorem it did not find, such as `open Nat in private theorem ...` on one line.
 - a declaration carries `@[implemented_by]`, `@[extern]`, `@[export]` or `@[csimp]`, is a
   regular or builtin initializer, or is an `axiom`, an `opaque` constant or `unsafe`. This
-  catches declarations that a macro produced and the token scan could not see.
+  catches declarations that a macro produced and the token scan could not see. The audit
+  recognizes toolchain modules by the directory their files are in, not by their names.
+- a module changes the meaning of existing syntax, uses Lean's elaborator, or adds an entry
+  to a Lean environment extension that is not on the audit's list of harmless data.
+- a definition has a name the compiler reserves, such as `evaluate._unsafe_rec`, which the
+  compiled oracle would run in place of `evaluate`.
 - a public theorem of a compiled feature's module is vacuous. With
-  `Specs.<Module>.evaluate` and `evalWireJson` opaque, the script prints
+  `Specs.<Module>.evaluate` and `evalWireJson` opaque, the audit reports
   `VACUOUS_THM:<theorem>:<reason>` when no hypothesis and not the conclusion applies
   `evaluate` itself, so a decoy definition does not count (`missing model reference`),
   when no call takes a term built from a universally bound non-`Prop` parameter
@@ -122,11 +146,49 @@ the JSON report. The stage fails when:
   (`tautological conclusion`).
 - a compiled feature's decoder is not the generated one. The generated
   `Specs.<Module>.evalWireJson` calls `_root_.Specs.<Module>.evaluate` by its full name. The
-  script walks the constants it uses and prints `INVALID_WIRE:<module>:<reason>` when it
+  audit walks the constants it uses and reports `INVALID_WIRE:<module>:<reason>` when it
   does not reference `Specs.<Module>.evaluate`, when it reaches a declaration of the module
   outside the `GENERATED TYPES` block, such as a handwritten `FromJson` or `ToJson`
   instance or a `local notation` rebinding, or when it uses a declaration from a module
   other than Lean, `Std` or `Specs.OracleWire`.
+
+The last two checks run tactics, which need the simp lemmas and instances of the project. They
+run in a second process, only after everything above has passed, and can only add failures.
+
+### Lake configuration
+
+A Lake setting can replace proven code at link time, turn the kernel off, or run a program
+during the build. So `verify` accepts only `formal/lakefile.toml`, checks it before the build
+and rejects every setting that is not on this list:
+
+| Table | Settings |
+|---|---|
+| Package | `name`, `version`, `versionTags`, `description`, `keywords`, `homepage`, `license`, `licenseFiles`, `readmeFile`, `reservoir`, `defaultTargets`, `srcDir`, `buildDir`, `leanLibDir`, `nativeLibDir`, `binDir`, `irDir`, `testDriver`, `testDriverArgs`, `lintDriver`, `lintDriverArgs`, `fixedToolchain`, `leanOptions` |
+| `[[lean_lib]]` | `name`, `srcDir`, `roots`, `globs`, `libName`, `leanOptions` |
+| `[[lean_exe]]` | `name`, `srcDir`, `root`, `exeName`, `supportInterpreter`, `leanOptions` |
+| `[[require]]` | `name`, `path` |
+
+`leanOptions` may set `autoImplicit`, `relaxedAutoImplicit`, `maxHeartbeats`, `maxRecDepth`,
+`maxSynthPendingDepth`, `synthInstance.maxHeartbeats`, `synthInstance.maxSize`, `pp.*` and
+`linter.*`. Library and executable roots cannot use a name of the toolchain, such as `Std`.
+
+`verify` does not support `lakefile.lean`, because Lake runs it as a program. Convert it with
+`cd formal && lake translate-config toml`, then delete it.
+
+A dependency must be a `path` dependency inside the project, outside directories the
+verification stamp skips such as `target` and `docs`. Its Lake configuration and Lean sources
+follow the same rules as yours. `verify` does not support Git and registry dependencies. Copy
+the package into the project, for example as a Git submodule. That does not help for a package
+that defines tactics or macros, such as Mathlib, because the scan rejects them.
+
+`formal/lean-toolchain` must name an official Lean release, such as
+`leanprover/lean4:v4.36.0`, `leanprover/lean4:stable` or a nightly.
+
+### Time limits
+
+`lake build` may run for 30 minutes and every other Lean process for 10 minutes. At the limit
+`verify` stops the process with all its children and fails. `BLUFFPROOF_LEAN_TIMEOUT` sets one
+limit in seconds for all of them.
 
 ### Scenario replay
 
@@ -141,11 +203,9 @@ JSON values on the wire, within the time limit. A failure stops the run under `C
 
 ### Oracle Parity
 
-`verify` reads the Lake configuration that Lake itself uses, `formal/lakefile.lean` before
-`formal/lakefile.toml`. It turns a `lakefile.lean` into TOML with `lake translate-config`,
-and when Lake fails, the error starts with
-`cannot read the effective Lake configuration in formal/ (Lake reads lakefile.lean before lakefile.toml)`
-and ends with Lake's own message. `doctor` reads the configuration the same way. From it
+`verify` and `doctor` read `formal/lakefile.toml` under the rules in
+[Lake configuration](#lake-configuration). An unreadable file fails with an error that starts
+with `cannot read the effective Lake configuration in formal/`. From it
 `verify` resolves the oracle executable: `bluffproof-oracle`, or the older `spec-oracle`,
 with its entry file from the package `srcDir`, the executable's `srcDir` and its `root`.
 Escaped names and roots such as `«bluffproof-oracle»` and `«Oracle.Main»`, and other
@@ -349,7 +409,7 @@ feature that is sampled, `verify` therefore reads constants from four places:
 - the numbers and strings in the scenario rows
 - the numbers in the rule titles
 
-Constants in Lean itself and in downloaded packages do not count. A constant that only
+Constants in Lean itself do not count. A constant that only
 appears after arithmetic with an input is not solved for: `input.minutes * 60 ≥ 3600` gives
 60 and 3600, not the boundary at 60 minutes unless 60 is itself a constant, as it is here.
 

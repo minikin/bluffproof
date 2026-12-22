@@ -1,0 +1,385 @@
+//! Runs `lake build`, the audit programs and `leanchecker`. Only the build runs through Lake. The
+//! checks run binaries from the resolved toolchain by path, with a module search path this file
+//! sets, so nothing in the project can stand in for them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::{TempDirGuard, lake_name, suite_process};
+use crate::lake_policy::LakePackage;
+use crate::lean_audit::{AuditedModule, DiscoveredSpec};
+
+const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const TIMEOUT_VAR: &str = "BLUFFPROOF_LEAN_TIMEOUT";
+
+const AUDIT_PROGRAM: &str = concat!(
+    include_str!("../lean_audit/common.lean"),
+    include_str!("../lean_audit/audit.lean")
+);
+const BDD_PROGRAM: &str = concat!(
+    include_str!("../lean_audit/common.lean"),
+    include_str!("../lean_audit/bdd.lean")
+);
+
+/// The limit for one Lean process: the default, or `BLUFFPROOF_LEAN_TIMEOUT` in seconds.
+fn timeout(default: Duration) -> Result<Duration, String> {
+    let Some(raw) = env::var_os(TIMEOUT_VAR).filter(|raw| !raw.is_empty()) else {
+        return Ok(default);
+    };
+    raw.to_str()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&seconds| seconds > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{TIMEOUT_VAR} must be a whole number of seconds above 0"))
+}
+
+fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, String> {
+    suite_process::tool_output(cmd, timeout(default_timeout)?, what).map_err(|err| {
+        if err.contains("timed out") {
+            format!("{err}\nSet {TIMEOUT_VAR} to a number of seconds to allow more time.")
+        } else {
+            err
+        }
+    })
+}
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn elan_command(
+    program: &str,
+    formal_dir: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(formal_dir).env("PATH", path_env);
+    if let Some(home) = elan_home {
+        cmd.env("ELAN_HOME", home);
+    }
+    cmd
+}
+
+pub(super) fn run_lake_build(
+    formal_dir: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    targets: &[String],
+) -> Result<(), String> {
+    let mut cmd = elan_command("lake", formal_dir, path_env, elan_home);
+    cmd.args(["build", "--wfail"]).args(targets);
+    let output = run(cmd, BUILD_TIMEOUT, "`lake build --wfail`")?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(combined(&output))
+    }
+}
+
+/// The toolchain that built the project, and the directories its checks read modules from.
+pub(super) struct LeanTools {
+    sysroot: PathBuf,
+    project_libs: Vec<PathBuf>,
+}
+
+impl LeanTools {
+    pub(super) fn resolve(
+        repo_root: &Path,
+        packages: &[LakePackage],
+        path_env: &OsStr,
+        elan_home: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut cmd = elan_command("lean", &repo_root.join("formal"), path_env, elan_home);
+        cmd.arg("--print-prefix").env_remove("LEAN_SYSROOT");
+        let output = run(cmd, CHECK_TIMEOUT, "`lean --print-prefix`")?;
+        if !output.status.success() {
+            return Err(format!(
+                "`lean --print-prefix` failed:\n{}",
+                combined(&output)
+            ));
+        }
+        let prefix = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let sysroot = Path::new(&prefix).canonicalize().map_err(|err| {
+            format!("cannot resolve the Lean toolchain directory `{prefix}`: {err}")
+        })?;
+        let tools = Self {
+            sysroot,
+            project_libs: packages
+                .iter()
+                .map(|package| package.lib_dir.clone())
+                .collect(),
+        };
+        for tool in ["lean", "leanchecker"] {
+            if !tools.tool(tool).is_file() {
+                return Err(format!(
+                    "the Lean toolchain at {prefix} has no `{tool}`. Install an official release with `bluffproof toolchain --local`."
+                ));
+            }
+        }
+        tools.check_location(repo_root, elan_home)?;
+        tools.check_module_roots()?;
+        Ok(tools)
+    }
+
+    fn tool(&self, name: &str) -> PathBuf {
+        self.sysroot
+            .join("bin")
+            .join(format!("{name}{}", env::consts::EXE_SUFFIX))
+    }
+
+    fn toolchain_lib(&self) -> PathBuf {
+        self.sysroot.join("lib/lean")
+    }
+
+    /// A toolchain checked into the project could hold any `lean`. Only an elan home may be there.
+    fn check_location(&self, repo_root: &Path, elan_home: Option<&Path>) -> Result<(), String> {
+        let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let in_elan = [
+            Some(repo_root.join(".elan")),
+            elan_home.map(Path::to_path_buf),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|home| self.sysroot.starts_with(resolved(&home)));
+        if self.sysroot.starts_with(resolved(repo_root)) && !in_elan {
+            return Err(format!(
+                "`lean` comes from {}, inside the project. Install an official release with `bluffproof toolchain --local`.",
+                self.sysroot.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lean picks the first search directory that holds the first part of a module name, so each
+    /// may exist in one directory only.
+    fn check_module_roots(&self) -> Result<(), String> {
+        let mut owners: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for dir in std::iter::once(self.toolchain_lib()).chain(self.project_libs.iter().cloned()) {
+            for root in module_roots(&dir)? {
+                if let Some(owner) = owners.insert(root.clone(), dir.clone()) {
+                    return Err(format!(
+                        "module root `{root}` is built in both {} and {}, so Lean cannot tell them apart. Rename one, and delete stale build output with `lake clean`.",
+                        owner.display(),
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A command for a tool of this toolchain that reads no environment the project can set.
+    fn command(&self, tool: &str) -> Result<Command, String> {
+        let mut cmd = Command::new(self.tool(tool));
+        let path = env::var_os("PATH").unwrap_or_default();
+        let path = env::join_paths(
+            std::iter::once(self.sysroot.join("bin")).chain(env::split_paths(&path)),
+        )
+        .map_err(|err| format!("failed constructing PATH entries: {err}"))?;
+        let modules = env::join_paths(
+            std::iter::once(self.toolchain_lib()).chain(self.project_libs.iter().cloned()),
+        )
+        .map_err(|err| format!("failed constructing LEAN_PATH entries: {err}"))?;
+        cmd.env("PATH", path)
+            .env("LEAN_PATH", modules)
+            .env("LEAN_SYSROOT", &self.sysroot)
+            .env_remove("LEAN_SRC_PATH");
+        Ok(cmd)
+    }
+
+    /// Runs one audit program over `specs` and returns its records. The program gets its input
+    /// from a file in a private directory and imports only the toolchain.
+    fn run_program(
+        &self,
+        program: &str,
+        specs: &[DiscoveredSpec],
+        type_ranges: &BTreeMap<String, (usize, usize)>,
+        entry: Option<&str>,
+    ) -> Result<String, String> {
+        let input = json!({
+            "toolchainLib": self.toolchain_lib(),
+            "projectLibs": self.project_libs,
+            "specs": specs
+                .iter()
+                .map(|spec| json!({
+                    "module": spec.module_name,
+                    "types": type_ranges.get(&spec.module_name),
+                }))
+                .collect::<Vec<_>>(),
+            "checks": specs.iter().map(DiscoveredSpec::check_module).collect::<Vec<_>>(),
+            "entry": entry,
+        });
+        let dir = TempDirGuard::new("bluffproof-audit")?;
+        let path = dir.path().join("input.json");
+        fs::write(&path, input.to_string())
+            .map_err(|err| format!("failed writing the audit input: {err}"))?;
+        self.run_lean(program, [path], "the Lean audit")
+    }
+
+    /// Runs a Lean program that imports only the toolchain and returns what it prints. The
+    /// program runs in a private directory and finds the project's modules through `LEAN_PATH`.
+    pub(super) fn run_lean(
+        &self,
+        program: &str,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        what: &str,
+    ) -> Result<String, String> {
+        let dir = TempDirGuard::new("bluffproof-lean")?;
+        let script = dir.path().join("program.lean");
+        fs::write(&script, program)
+            .map_err(|err| format!("failed writing the program of {what}: {err}"))?;
+        let mut cmd = self.command("lean")?;
+        cmd.arg("--run")
+            .arg(script)
+            .args(args)
+            .current_dir(dir.path());
+        let output = run(cmd, CHECK_TIMEOUT, what)?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(combined(&output))
+        }
+    }
+
+    pub(super) fn audit(
+        &self,
+        specs: &[DiscoveredSpec],
+        entry: Option<&str>,
+    ) -> Result<String, String> {
+        self.run_program(AUDIT_PROGRAM, specs, &BTreeMap::new(), entry)
+    }
+
+    pub(super) fn bdd_audit(
+        &self,
+        specs: &[DiscoveredSpec],
+        type_ranges: &BTreeMap<String, (usize, usize)>,
+    ) -> Result<String, String> {
+        self.run_program(BDD_PROGRAM, specs, type_ranges, None)
+    }
+
+    /// Replays every module of the audit through the kernel, except, when `proofs_only`, those no
+    /// selected proof imports.
+    pub(super) fn check_kernel(
+        &self,
+        modules: &[AuditedModule],
+        proofs_only: bool,
+    ) -> Result<(), String> {
+        let selected: Vec<&str> = modules
+            .iter()
+            .filter(|module| module.declarations > 0 && (!proofs_only || module.proves))
+            .map(|module| module.name.as_str())
+            .collect();
+        let workers = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(selected.len());
+        let next = AtomicUsize::new(0);
+        let failures = Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(module) = selected.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Err(err) = self.leanchecker(module) {
+                            failures
+                                .lock()
+                                .expect("leanchecker worker lock poisoned")
+                                .push(format!("{module}:\n{err}"));
+                        }
+                    }
+                });
+            }
+        });
+        let mut failures = failures
+            .into_inner()
+            .expect("leanchecker worker lock poisoned");
+        if failures.is_empty() {
+            return Ok(());
+        }
+        failures.sort();
+        Err(failures.join("\n\n"))
+    }
+
+    fn leanchecker(&self, module: &str) -> Result<(), String> {
+        let mut cmd = self.command("leanchecker")?;
+        // `leanchecker A` also takes every module `A.*`, and Lean 4.36 crashes on more than one
+        // module per run. `--fresh` takes exactly `A`, but replays its imports too, which is slow.
+        if self.has_submodules(module) {
+            cmd.arg("--fresh");
+        }
+        cmd.arg(module);
+        let output = run(cmd, CHECK_TIMEOUT, "leanchecker")?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("{}{}", combined(&output), output.status))
+        }
+    }
+
+    fn has_submodules(&self, module: &str) -> bool {
+        let Some(parts) = lake_name(module) else {
+            return true;
+        };
+        let relative: PathBuf = parts.iter().collect();
+        self.project_libs
+            .iter()
+            .any(|dir| dir.join(&relative).is_dir())
+    }
+}
+
+/// The first name components of the modules below `dir`.
+fn module_roots(dir: &Path) -> Result<BTreeSet<String>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+    };
+    let mut roots = BTreeSet::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|err| format!("cannot read {}: {err}", dir.display()))?
+            .path();
+        let root = if path.is_dir() {
+            path.file_name()
+        } else if path.extension().is_some_and(|ext| ext == "olean") {
+            path.file_stem()
+        } else {
+            None
+        };
+        roots.extend(root.map(|root| root.to_string_lossy().into_owned()));
+    }
+    Ok(roots)
+}
+
+/// Runs an audit program over fixture modules compiled into `root`.
+#[cfg(test)]
+pub(crate) fn audit_fixture(
+    root: &Path,
+    print_prefix: Command,
+    specs: &[DiscoveredSpec],
+    type_ranges: Option<&BTreeMap<String, (usize, usize)>>,
+) -> Result<String, String> {
+    let output = run(print_prefix, CHECK_TIMEOUT, "`lean --print-prefix`")?;
+    let tools = LeanTools {
+        sysroot: PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()),
+        project_libs: vec![root.to_path_buf()],
+    };
+    match type_ranges {
+        Some(ranges) => tools.bdd_audit(specs, ranges),
+        None => tools.audit(specs, None),
+    }
+}

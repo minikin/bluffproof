@@ -1,3 +1,8 @@
+
+/-! The checks of compiled features. They run tactics, which need the simp lemmas and instances of
+the loaded modules, so this program loads environment extensions. It runs after the main audit has
+found no entry that would run project code here, and it can only add failures. -/
+
 open Lean Meta Elab in
 private def tacticCloses (goal : MVarId) (tactic : Syntax) : MetaM Bool :=
   withoutModifyingState do
@@ -114,6 +119,9 @@ private def modelIndependent (model : Name) (isModel : Expr → Bool) (hyps : Ar
           if locals.contains old then some var.fvarId! else none
         solveGeneralized fresh target
 
+private def reject (code : String) (subject : Name) (reason : String) : IO Unit :=
+  emit "rejected" [("message", .str s!"{code}:{subject}:{reason}")]
+
 open Lean Meta in
 private def auditBddTheorem (model : Name) (name : Name) (type : Expr) : MetaM Unit := do
   withCanUnfoldPred (fun cfg info =>
@@ -125,17 +133,17 @@ private def auditBddTheorem (model : Name) (name : Name) (type : Expr) : MetaM U
       let statements := hyps.push body
       let isModel := fun (expr : Expr) => expr.getAppFn.constName?.any (isEvaluateConst model)
       if !statements.any (fun expr => expr.getUsedConstants.any (isEvaluateConst model)) then
-        IO.println s!"VACUOUS_THM:{name}:missing model reference"
+        reject "VACUOUS_THM" name "missing model reference"
       else if !statements.any (fun statement => (statement.find? fun expr => expr.isApp && isModel expr
           && expr.getAppArgs.any fun arg => valueFVars.any fun var => arg.containsFVar var.fvarId!).isSome) then
-        IO.println s!"VACUOUS_THM:{name}:missing universal input parameter"
+        reject "VACUOUS_THM" name "missing universal input parameter"
       else
         let falseGoal ← mkFreshExprSyntheticOpaqueMVar (mkConst ``False)
         let contradict ← `(tactic| first | (contradiction; done) | (trivial; done) | (omega; done) | (simp_all; done))
         if ← tacticCloses falseGoal.mvarId! contradict then
-          IO.println s!"VACUOUS_THM:{name}:contradictory hypothesis"
+          reject "VACUOUS_THM" name "contradictory hypothesis"
         else if ← modelIndependent model (fun expr => !expr.hasLooseBVars && isModel expr) hyps body then
-          IO.println s!"VACUOUS_THM:{name}:tautological conclusion"
+          reject "VACUOUS_THM" name "tautological conclusion"
 
 open Lean Meta in
 private def wireDeclarationRange (name : Name) : MetaM (Option DeclarationRanges) := do
@@ -145,15 +153,16 @@ private def wireDeclarationRange (name : Name) : MetaM (Option DeclarationRanges
   return none
 
 open Lean Meta in
-private def auditBddWire (model : Name) (typesStart typesEnd : Nat) : MetaM Unit := do
+private def auditBddWire (fromToolchain : Array Bool) (model : Name) (typesStart typesEnd : Nat) :
+    MetaM Unit := do
   let env ← getEnv
   let wire := model ++ `evalWireJson
   let evaluate := model ++ `evaluate
   let some (.defnInfo wireInfo) := env.find? wire
-    | IO.println s!"INVALID_WIRE:{model}:missing evalWireJson definition"
+    | reject "INVALID_WIRE" model "missing evalWireJson definition"
   let mut pending := wireInfo.value.getUsedConstants
   unless pending.contains evaluate do
-    IO.println s!"INVALID_WIRE:{model}:evalWireJson does not reference {evaluate}"
+    reject "INVALID_WIRE" model s!"evalWireJson does not reference {evaluate}"
     return
   let mut seen : Std.HashSet Name := {}
   while let some name := pending.back? do
@@ -163,19 +172,44 @@ private def auditBddWire (model : Name) (typesStart typesEnd : Nat) : MetaM Unit
     seen := seen.insert name
     let some idx := env.getModuleIdxFor? name | continue
     let owner := env.header.moduleNames[idx.toNat]!
-    if (`Init).isPrefixOf owner || (`Std).isPrefixOf owner || (`Lean).isPrefixOf owner
-        || owner == `Specs.OracleWire then
+    if fromToolchain[idx.toNat]! || owner == `Specs.OracleWire then
       continue
     let userName := privateToUserName name
     if owner != model then
-      IO.println s!"INVALID_WIRE:{model}:evalWireJson uses external declaration {userName}"
+      reject "INVALID_WIRE" model s!"evalWireJson uses external declaration {userName}"
       return
     let ranges ← wireDeclarationRange name
     unless ranges.any (fun ranges =>
         typesStart ≤ ranges.range.pos.line && ranges.range.pos.line ≤ typesEnd) do
-      IO.println s!"INVALID_WIRE:{model}:evalWireJson uses handwritten declaration {userName}"
+      reject "INVALID_WIRE" model s!"evalWireJson uses handwritten declaration {userName}"
       return
     match env.find? name with
     | some (.defnInfo info) => pending := pending ++ info.value.getUsedConstants
     | some (.thmInfo info) => pending := pending ++ info.value.getUsedConstants
     | _ => pure ()
+
+open Lean Meta in
+unsafe def main (args : List String) : IO UInt32 := do
+  let [path] := args | throw <| IO.userError "expected one input file"
+  let input ← readInput path
+  enableInitializersExecution
+  let modules := input.specs.map (·.module)
+  let (env, fromToolchain) ← loadModules input (#[`Lean] ++ modules) (loadExts := true)
+  let run (check : MetaM Unit) : IO Unit := do
+    let ctx := { fileName := "<audit>", fileMap := default, initHeartbeats := ← IO.getNumHeartbeats }
+    discard <| check.run'.toIO ctx { env }
+  let mut specs : Nat := 0
+  let mut theorems : Nat := 0
+  for { module, types? } in input.specs, position in [0:input.specs.size] do
+    let some (first, last) := types? | continue
+    specs := specs + 1
+    run <| auditBddWire fromToolchain module first last
+    let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
+    for name in env.header.moduleData[index.toNat]!.constNames do
+      if isPrivateName name || isGeneratedTheorem env name then continue
+      let some (.thmInfo info) := env.find? name | continue
+      theorems := theorems + 1
+      run <| auditBddTheorem module name info.type
+      emit "theorem" [("spec", position), ("name", jsonName name)]
+  emit "complete" [("specs", specs), ("theorems", theorems)]
+  return 0
