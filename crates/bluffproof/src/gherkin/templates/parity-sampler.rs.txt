@@ -3,7 +3,7 @@
 /// Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
 /// with the constants of the Lean model; without one, the constants of the feature are used.
 #[derive(Debug)]
-struct Guide {
+struct InputGuide {
     inputs: Vec<Json>,
     nats: Vec<u64>,
     strings: Vec<String>,
@@ -11,7 +11,7 @@ struct Guide {
 
 #[rustfmt::skip]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-impl Guide {
+impl InputGuide {
     fn load() -> Self {
         let text = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").map_or_else(
             || format!("{{\"{SLUG}\":{GUIDE}}}"),
@@ -44,16 +44,16 @@ impl Guide {
 #[rustfmt::skip]
 /// Draws one input. `nats` and `strings` hold the values already placed in it, so fields can
 /// equal each other, differ by one, or add up to one another.
-struct Sampler<'a> {
+struct InputSampler<'a> {
     state: u64,
-    guide: &'a Guide,
+    guide: &'a InputGuide,
     nats: Vec<u64>,
     strings: Vec<String>,
 }
 
 #[rustfmt::skip]
-impl<'a> Sampler<'a> {
-    fn draw(guide: &'a Guide, seed: u64) -> Json {
+impl<'a> InputSampler<'a> {
+    fn draw(guide: &'a InputGuide, seed: u64) -> Json {
         Self { state: seed, guide, nats: Vec::new(), strings: Vec::new() }.sample(&SCHEMA)
     }
 
@@ -137,7 +137,7 @@ impl<'a> Sampler<'a> {
 
 #[rustfmt::skip]
 /// `items` without one run of neighbours, longest runs first.
-fn shorter<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+fn shorter_values<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
     let mut found = Vec::new();
     let mut size = items.len();
     while size > 0 {
@@ -151,7 +151,7 @@ fn shorter<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 
 #[rustfmt::skip]
 /// The values one step simpler than `value`, the largest steps first.
-fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
+fn simpler_values(shape: &Shape, value: &Json) -> Vec<Json> {
     match (shape, value) {
         (Shape::Nat, Json::Nat(value)) => std::iter::successors(Some(*value), |step| Some(step / 2))
             .take_while(|step| *step > 0)
@@ -165,7 +165,7 @@ fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
                 copy[index] = 'a';
                 copy
             });
-            let shorter = shorter(&chars).into_iter();
+            let shorter = shorter_values(&chars).into_iter();
             shorter.chain(plain).map(|chars| Json::String(chars.into_iter().collect())).collect()
         }
         (Shape::Enum(variants), Json::String(value)) => variants
@@ -174,9 +174,9 @@ fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
             .map(|variant| Json::String((*variant).into()))
             .collect(),
         (Shape::Array(item), Json::Array(items)) => {
-            let mut found: Vec<Json> = shorter(items).into_iter().map(Json::Array).collect();
+            let mut found: Vec<Json> = shorter_values(items).into_iter().map(Json::Array).collect();
             for (index, old) in items.iter().enumerate() {
-                for new in simpler(item, old) {
+                for new in simpler_values(item, old) {
                     let mut copy = items.clone();
                     copy[index] = new;
                     found.push(Json::Array(copy));
@@ -187,7 +187,7 @@ fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
         (Shape::Object(shapes), Json::Object(fields)) => {
             let mut found = Vec::new();
             for (key, field) in *shapes {
-                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler(field, old)) {
+                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler_values(field, old)) {
                     let mut copy = fields.clone();
                     copy.insert((*key).into(), new);
                     found.push(Json::Object(copy));

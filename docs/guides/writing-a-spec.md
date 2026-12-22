@@ -477,7 +477,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (1.8s, 1008 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  [ok] Rust (1.8s, 1292 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 4.1s
 ```
 

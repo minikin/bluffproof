@@ -4,13 +4,13 @@
         if message is None:
             raise AssertionError(f"evaluate gave two different results for input {canonical(value)}")
         budget = 10_000
-        candidates = simpler(SCHEMA, value)
+        candidates = simpler_values(SCHEMA, value)
         while budget > 0 and (candidate := next(candidates, None)) is not None:
             budget -= 1
             found = self.mismatch(candidate)
             if found is not None:
                 value, message = candidate, found
-                candidates = simpler(SCHEMA, value)
+                candidates = simpler_values(SCHEMA, value)
         return value, message
 
     def fail_with(self, value, seed):
@@ -20,5 +20,5 @@
         if path:
             with open(path, "a", encoding="utf-8") as file:
                 file.write(canonical({"spec": SLUG, "input": value}) + "\n")
-        self.fail(message + repeat_hint(seed))
+        self.fail(message + repeat_parity_hint(seed))
 

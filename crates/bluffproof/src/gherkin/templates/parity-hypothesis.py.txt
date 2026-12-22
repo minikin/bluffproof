@@ -1,6 +1,6 @@
 @st.composite
-def inputs(draw, guide):
+def parity_inputs(draw, guide):
     """A Hypothesis strategy over SCHEMA: each value is its own draw, so Hypothesis shrinks it."""
-    return sample(SCHEMA, lambda limit: draw(st.integers(0, limit - 1)), guide, [], [])
+    return sample_input(SCHEMA, lambda limit: draw(st.integers(0, limit - 1)), guide, [], [])
 
 

@@ -399,15 +399,15 @@ In the TypeScript project:
 ```text
 bluffproof verify PASSED: 1/1 specs, 2 theorems, 5 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (1.1s, 1005 suite-reported comparisons matched oracle): node --test tests/01_clamp.oracle.test.ts
+  [ok] TypeScript (1.1s, 1218 suite-reported comparisons matched oracle): node --test tests/01_clamp.oracle.test.ts
   Duration: 4.9s
 ```
 
 The suite line names the command that `verify` ran and the number of comparisons it
-matched against the oracle. The Python project reports
-`[ok] Python (915ms, 1005 suite-reported comparisons matched oracle): python3 -m unittest discover -s tests -p test_*_oracle.py`,
+matched against the oracle: 5 scenario rows, 213 inputs at constants and 1,000 samples. The Python project reports
+`[ok] Python (915ms, 1218 suite-reported comparisons matched oracle): python3 -m unittest discover -s tests -p test_*_oracle.py`,
 or the same with `pytest` once `.venv/bin/pytest` exists, and the Rust project
-`[ok] Rust (2.1s, 1005 suite-reported comparisons matched oracle): cargo test --locked --workspace`.
+`[ok] Rust (2.1s, 1218 suite-reported comparisons matched oracle): cargo test --locked --workspace`.
 Tests elsewhere, or
 another command, need a [`.bluffproof.toml`](reference/config.md). `--require-suites`
 fails the run when no suite is found.
@@ -449,8 +449,8 @@ all three languages, and the report turns them into `Input`, `Expected` (the ora
 Node's own assertion error. The Python and Rust projects report the same input and
 values. The scenario for rule 2 catches the bug first, when the test replays it against
 your code. Without that scenario, the generated inputs reach
-the same case, because the generator draws 0, small numbers, `9007199254740991` and wide
-random values for each field independently.
+the same case, because `verify` puts 0 and the values next to each constant in every number
+field, and the generator draws small and large values for each field independently.
 
 ## 9. Ask the oracle directly
 

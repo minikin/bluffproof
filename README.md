@@ -247,7 +247,7 @@ is the minimum. A repeated input cannot fill in a missing combination.
 $ bluffproof verify --require-suites
 bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (430ms, 1008 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  [ok] Rust (430ms, 1292 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 1.6s
 ```
 

@@ -1,19 +1,19 @@
 #[rustfmt::skip]
 /// Shrinks `input` to the simplest input that still disagrees, with its message.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn minimize(oracle: &mut Oracle, input: &Json) -> (Json, String) {
+fn minimize_input(oracle: &mut Oracle, input: &Json) -> (Json, String) {
     let mut best = input.clone();
     let Err(mut message) = compare(oracle, &best, None) else {
         panic!("evaluate gave two different results for input {}", best.encode());
     };
     let mut budget = 10_000;
-    let mut candidates = simpler(&SCHEMA, &best).into_iter();
+    let mut candidates = simpler_values(&SCHEMA, &best).into_iter();
     while let Some(candidate) = candidates.next().filter(|_| budget > 0) {
         budget -= 1;
         if let Err(simpler_message) = compare(oracle, &candidate, None) {
             message = simpler_message;
             best = candidate;
-            candidates = simpler(&SCHEMA, &best).into_iter();
+            candidates = simpler_values(&SCHEMA, &best).into_iter();
         }
     }
     (best, message)
@@ -22,7 +22,7 @@ fn minimize(oracle: &mut Oracle, input: &Json) -> (Json, String) {
 #[rustfmt::skip]
 /// Runs `work` without printing the panics it catches, such as one per shrinking step.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn quietly<T>(work: impl FnOnce() -> T) -> T {
+fn without_panic_output<T>(work: impl FnOnce() -> T) -> T {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = catch_unwind(AssertUnwindSafe(work));
@@ -33,8 +33,8 @@ fn quietly<T>(work: impl FnOnce() -> T) -> T {
 #[rustfmt::skip]
 /// Shrinks a failing input, hands it to `bluffproof verify` to save, and fails the test.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn fail(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
-    let (input, message) = quietly(|| minimize(oracle, input));
+fn fail_parity(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
+    let (input, message) = without_panic_output(|| minimize_input(oracle, input));
     if let Some(path) = std::env::var_os("BLUFFPROOF_PARITY_FAILURES") {
         let line = format!("{{\"spec\":\"{SLUG}\",\"input\":{}}}\n", input.encode());
         std::fs::OpenOptions::new()
@@ -50,7 +50,7 @@ fn fail(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
 #[rustfmt::skip]
 /// A new 32-bit seed for each run, or the one in `BLUFFPROOF_PARITY_SEED`.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn fresh_seed() -> u64 {
+fn fresh_parity_seed() -> u64 {
     use std::hash::{BuildHasher as _, Hasher as _};
     let seed = std::env::var("BLUFFPROOF_PARITY_SEED").map_or_else(
         |_| std::collections::hash_map::RandomState::new().build_hasher().finish() >> 32,

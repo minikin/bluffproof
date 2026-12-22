@@ -248,7 +248,7 @@ enum Shape {
 /// Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
 /// with the constants of the Lean model; without one, the constants of the feature are used.
 #[derive(Debug)]
-struct Guide {
+struct InputGuide {
     inputs: Vec<Json>,
     nats: Vec<u64>,
     strings: Vec<String>,
@@ -256,7 +256,7 @@ struct Guide {
 
 #[rustfmt::skip]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-impl Guide {
+impl InputGuide {
     fn load() -> Self {
         let text = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").map_or_else(
             || format!("{{\"{SLUG}\":{GUIDE}}}"),
@@ -289,16 +289,16 @@ impl Guide {
 #[rustfmt::skip]
 /// Draws one input. `nats` and `strings` hold the values already placed in it, so fields can
 /// equal each other, differ by one, or add up to one another.
-struct Sampler<'a> {
+struct InputSampler<'a> {
     state: u64,
-    guide: &'a Guide,
+    guide: &'a InputGuide,
     nats: Vec<u64>,
     strings: Vec<String>,
 }
 
 #[rustfmt::skip]
-impl<'a> Sampler<'a> {
-    fn draw(guide: &'a Guide, seed: u64) -> Json {
+impl<'a> InputSampler<'a> {
+    fn draw(guide: &'a InputGuide, seed: u64) -> Json {
         Self { state: seed, guide, nats: Vec::new(), strings: Vec::new() }.sample(&SCHEMA)
     }
 
@@ -382,7 +382,7 @@ impl<'a> Sampler<'a> {
 
 #[rustfmt::skip]
 /// `items` without one run of neighbours, longest runs first.
-fn shorter<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+fn shorter_values<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
     let mut found = Vec::new();
     let mut size = items.len();
     while size > 0 {
@@ -396,7 +396,7 @@ fn shorter<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 
 #[rustfmt::skip]
 /// The values one step simpler than `value`, the largest steps first.
-fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
+fn simpler_values(shape: &Shape, value: &Json) -> Vec<Json> {
     match (shape, value) {
         (Shape::Nat, Json::Nat(value)) => std::iter::successors(Some(*value), |step| Some(step / 2))
             .take_while(|step| *step > 0)
@@ -410,7 +410,7 @@ fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
                 copy[index] = 'a';
                 copy
             });
-            let shorter = shorter(&chars).into_iter();
+            let shorter = shorter_values(&chars).into_iter();
             shorter.chain(plain).map(|chars| Json::String(chars.into_iter().collect())).collect()
         }
         (Shape::Enum(variants), Json::String(value)) => variants
@@ -419,9 +419,9 @@ fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
             .map(|variant| Json::String((*variant).into()))
             .collect(),
         (Shape::Array(item), Json::Array(items)) => {
-            let mut found: Vec<Json> = shorter(items).into_iter().map(Json::Array).collect();
+            let mut found: Vec<Json> = shorter_values(items).into_iter().map(Json::Array).collect();
             for (index, old) in items.iter().enumerate() {
-                for new in simpler(item, old) {
+                for new in simpler_values(item, old) {
                     let mut copy = items.clone();
                     copy[index] = new;
                     found.push(Json::Array(copy));
@@ -432,7 +432,7 @@ fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
         (Shape::Object(shapes), Json::Object(fields)) => {
             let mut found = Vec::new();
             for (key, field) in *shapes {
-                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler(field, old)) {
+                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler_values(field, old)) {
                     let mut copy = fields.clone();
                     copy.insert((*key).into(), new);
                     found.push(Json::Object(copy));
@@ -626,19 +626,19 @@ fn compare(
 #[rustfmt::skip]
 /// Shrinks `input` to the simplest input that still disagrees, with its message.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn minimize(oracle: &mut Oracle, input: &Json) -> (Json, String) {
+fn minimize_input(oracle: &mut Oracle, input: &Json) -> (Json, String) {
     let mut best = input.clone();
     let Err(mut message) = compare(oracle, &best, None) else {
         panic!("evaluate gave two different results for input {}", best.encode());
     };
     let mut budget = 10_000;
-    let mut candidates = simpler(&SCHEMA, &best).into_iter();
+    let mut candidates = simpler_values(&SCHEMA, &best).into_iter();
     while let Some(candidate) = candidates.next().filter(|_| budget > 0) {
         budget -= 1;
         if let Err(simpler_message) = compare(oracle, &candidate, None) {
             message = simpler_message;
             best = candidate;
-            candidates = simpler(&SCHEMA, &best).into_iter();
+            candidates = simpler_values(&SCHEMA, &best).into_iter();
         }
     }
     (best, message)
@@ -647,7 +647,7 @@ fn minimize(oracle: &mut Oracle, input: &Json) -> (Json, String) {
 #[rustfmt::skip]
 /// Runs `work` without printing the panics it catches, such as one per shrinking step.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn quietly<T>(work: impl FnOnce() -> T) -> T {
+fn without_panic_output<T>(work: impl FnOnce() -> T) -> T {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = catch_unwind(AssertUnwindSafe(work));
@@ -658,8 +658,8 @@ fn quietly<T>(work: impl FnOnce() -> T) -> T {
 #[rustfmt::skip]
 /// Shrinks a failing input, hands it to `bluffproof verify` to save, and fails the test.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn fail(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
-    let (input, message) = quietly(|| minimize(oracle, input));
+fn fail_parity(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
+    let (input, message) = without_panic_output(|| minimize_input(oracle, input));
     if let Some(path) = std::env::var_os("BLUFFPROOF_PARITY_FAILURES") {
         let line = format!("{{\"spec\":\"{SLUG}\",\"input\":{}}}\n", input.encode());
         std::fs::OpenOptions::new()
@@ -675,7 +675,7 @@ fn fail(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
 #[rustfmt::skip]
 /// A new 32-bit seed for each run, or the one in `BLUFFPROOF_PARITY_SEED`.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn fresh_seed() -> u64 {
+fn fresh_parity_seed() -> u64 {
     use std::hash::{BuildHasher as _, Hasher as _};
     let seed = std::env::var("BLUFFPROOF_PARITY_SEED").map_or_else(
         |_| std::collections::hash_map::RandomState::new().build_hasher().finish() >> 32,
@@ -708,18 +708,18 @@ fn matches_lean_oracle() {
         record_comparison(report.as_mut(), input, &actual)
             .unwrap_or_else(|message| panic!("{message}"));
     }
-    let guide = Guide::load();
-    let fresh = fresh_seed();
+    let guide = InputGuide::load();
+    let fresh = fresh_parity_seed();
     for input in &guide.inputs {
         if compare(&mut oracle, input, report.as_mut()).is_err() {
-            fail(&mut oracle, input, fresh);
+            fail_parity(&mut oracle, input, fresh);
         }
     }
     for start in [0, fresh] {
         for offset in 0..500 {
-            let input = Sampler::draw(&guide, start << 32 | offset);
+            let input = InputSampler::draw(&guide, start << 32 | offset);
             if compare(&mut oracle, &input, report.as_mut()).is_err() {
-                fail(&mut oracle, &input, fresh);
+                fail_parity(&mut oracle, &input, fresh);
             }
         }
     }

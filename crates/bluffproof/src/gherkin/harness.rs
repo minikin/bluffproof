@@ -834,7 +834,7 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
         guide_type: if exhaustive {
             ""
         } else {
-            "type Guide = { inputs: Json[]; nats: number[]; strings: string[] };\n"
+            "type InputGuide = { inputs: Json[]; nats: number[]; strings: string[] };\n"
         },
         generator: if exhaustive {
             ""
@@ -855,7 +855,7 @@ fn guide_fixture(feature: &FeatureSpec, language: InitLanguage) -> String {
     let guide = Constants::of_feature(feature).guide(&[]).to_string();
     match language {
         InitLanguage::Rust => format!("#[rustfmt::skip]\nconst GUIDE: &str = {guide:?};\n"),
-        InitLanguage::TypeScript => format!("const GUIDE: Guide = {guide};\n"),
+        InitLanguage::TypeScript => format!("const GUIDE: InputGuide = {guide};\n"),
         InitLanguage::Python => format!("GUIDE = json.loads({})\n", json!(guide)),
     }
 }
@@ -914,7 +914,7 @@ fn language_fixtures(
             json!(shape_object(&feature.input).to_string()).to_string(),
             json!(Value::Array(scenarios.to_vec()).to_string()).to_string(),
             if framework {
-                "from hypothesis import HealthCheck, Phase, Verbosity, given, seed, settings\nfrom hypothesis import strategies as st"
+                "from hypothesis import HealthCheck, Phase, Verbosity, given, settings\nfrom hypothesis import seed as hypothesis_seed\nfrom hypothesis import strategies as st"
             } else {
                 ""
             },
@@ -1193,26 +1193,26 @@ fn python_has_hypothesis(root: &Path) -> bool {
         || value.get("dependency-groups").is_some_and(groups)
 }
 
-const RUST_PRNG: &str = r"    let guide = Guide::load();
-    let fresh = fresh_seed();
+const RUST_PRNG: &str = r"    let guide = InputGuide::load();
+    let fresh = fresh_parity_seed();
     for input in &guide.inputs {
         if compare(&mut oracle, input, report.as_mut()).is_err() {
-            fail(&mut oracle, input, fresh);
+            fail_parity(&mut oracle, input, fresh);
         }
     }
     for start in [0, fresh] {
         for offset in 0..500 {
-            let input = Sampler::draw(&guide, start << 32 | offset);
+            let input = InputSampler::draw(&guide, start << 32 | offset);
             if compare(&mut oracle, &input, report.as_mut()).is_err() {
-                fail(&mut oracle, &input, fresh);
+                fail_parity(&mut oracle, &input, fresh);
             }
         }
     }";
-const RUST_PROPTEST: &str = r#"    let guide = Guide::load();
-    let fresh = fresh_seed();
+const RUST_PROPTEST: &str = r#"    let guide = InputGuide::load();
+    let fresh = fresh_parity_seed();
     for input in &guide.inputs {
         if compare(&mut oracle, input, report.as_mut()).is_err() {
-            fail(&mut oracle, input, fresh);
+            fail_parity(&mut oracle, input, fresh);
         }
     }
     for start in [0, fresh] {
@@ -1227,7 +1227,7 @@ const RUST_PROPTEST: &str = r#"    let guide = Guide::load();
         let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
         let mut runner = TestRunner::new_with_rng(config, rng);
         let state = std::cell::RefCell::new((&mut oracle, &mut report, false));
-        let result = quietly(|| runner.run(&Inputs(&guide), |input| {
+        let result = without_panic_output(|| runner.run(&ParityInputs(&guide), |input| {
             let (oracle, report, broken) = &mut *state.borrow_mut();
             // Once the oracle itself has failed, end the run without more queries.
             if std::mem::replace(broken, true) {
@@ -1240,7 +1240,7 @@ const RUST_PROPTEST: &str = r#"    let guide = Guide::load();
         let broken = state.borrow().2;
         match result {
             Ok(()) => {}
-            Err(TestError::Fail(_, input)) if !broken => fail(&mut oracle, &input, fresh),
+            Err(TestError::Fail(_, input)) if !broken => fail_parity(&mut oracle, &input, fresh),
             Err(error) => panic!("{error}"),
         }
     }"#;
@@ -1252,25 +1252,25 @@ const TS_ARBITRARY: &str = concat!(
     include_str!("templates/parity-guide.ts.txt"),
     include_str!("templates/parity-arbitrary.ts.txt")
 );
-const TS_PRNG: &str = r"    const guide = loadGuide();
-    const seed = freshSeed();
+const TS_PRNG: &str = r"    const guide = loadInputGuide();
+    const seed = freshParitySeed();
     for (const input of guide.inputs) {
-      if (await mismatch(input, true)) await fail(input, seed);
+      if (await mismatch(input, true)) await failParity(input, seed);
     }
     for (const start of [0, seed]) {
       for (let offset = 0; offset < 500; offset++) {
-        const input = sample(SCHEMA, random(start, offset), guide);
-        if (await mismatch(input, true)) await fail(input, seed);
+        const input = sampleInput(SCHEMA, randomBelow(start, offset), guide);
+        if (await mismatch(input, true)) await failParity(input, seed);
       }
     }";
-const TS_FAST_CHECK: &str = r"    const guide = loadGuide();
-    const seed = freshSeed();
+const TS_FAST_CHECK: &str = r"    const guide = loadInputGuide();
+    const seed = freshParitySeed();
     for (const input of guide.inputs) {
-      if (await mismatch(input, true)) await fail(input, seed);
+      if (await mismatch(input, true)) await failParity(input, seed);
     }
     for (const start of [0, seed]) {
       let broken: unknown;
-      const agrees = fc.asyncProperty(related(guide), async (input) => {
+      const agrees = fc.asyncProperty(relatedInputs(guide), async (input) => {
         // Once the oracle itself has failed, end the run without more queries.
         if (broken) return true;
         try {
@@ -1282,22 +1282,22 @@ const TS_FAST_CHECK: &str = r"    const guide = loadGuide();
       });
       const result = await fc.check(agrees, { numRuns: 500, seed: start });
       if (broken) throw broken;
-      if (result.counterexample) await fail(result.counterexample[0], seed);
+      if (result.counterexample) await failParity(result.counterexample[0], seed);
       assert(!result.failed, 'fast-check did not finish its runs');
     }";
-const PY_PRNG: &str = r#"        guide = load_guide()
-        fresh = fresh_seed()
+const PY_PRNG: &str = r#"        guide = load_input_guide()
+        fresh = fresh_parity_seed()
         for value in guide["inputs"]:
             if self.mismatch(value, record=True):
                 self.fail_with(value, fresh)
         for start in (0, fresh):
             for offset in range(500):
                 below = random.Random(start << 32 | offset).randrange
-                value = sample(SCHEMA, below, guide, [], [])
+                value = sample_input(SCHEMA, below, guide, [], [])
                 if self.mismatch(value, record=True):
                     self.fail_with(value, fresh)"#;
-const PY_HYPOTHESIS: &str = r#"        guide = load_guide()
-        fresh = fresh_seed()
+const PY_HYPOTHESIS: &str = r#"        guide = load_input_guide()
+        fresh = fresh_parity_seed()
         for value in guide["inputs"]:
             if self.mismatch(value, record=True):
                 self.fail_with(value, fresh)
@@ -1306,7 +1306,7 @@ const PY_HYPOTHESIS: &str = r#"        guide = load_guide()
         @settings(max_examples=500, deadline=None, database=None, verbosity=Verbosity.quiet,
                   phases=(Phase.generate, Phase.shrink), report_multiple_bugs=False,
                   suppress_health_check=list(HealthCheck))
-        @given(inputs(guide))
+        @given(parity_inputs(guide))
         def check(value):
             # Once the oracle itself has failed, end the run without more queries.
             if "broken" in state:
@@ -1323,7 +1323,7 @@ const PY_HYPOTHESIS: &str = r#"        guide = load_guide()
 
         for start in (0, fresh):
             try:
-                seed(start)(check)()
+                hypothesis_seed(start)(check)()
             except Exception:
                 if not state.keys() & {"broken", "failing"}:
                     raise
@@ -1333,7 +1333,7 @@ const PY_HYPOTHESIS: &str = r#"        guide = load_guide()
                 self.fail_with(state["failing"], fresh)
         # Hypothesis stops early when a small domain runs out of new inputs.
         for offset in range(state["compared"], 1000):
-            value = sample(SCHEMA, random.Random(offset).randrange, guide, [], [])
+            value = sample_input(SCHEMA, random.Random(offset).randrange, guide, [], [])
             if self.mismatch(value, record=True):
                 self.fail_with(value, fresh)"#;
 const RUST_EXHAUSTIVE: &str = r#"    let _ = SCHEMA;
@@ -1686,6 +1686,22 @@ mod tests {
         assert!(python.contains("max_examples=500"));
         assert!(python.contains("import random\n"));
         assert!(python.contains("def sample"));
+
+        // An adapter imports the production function next to these definitions, so none of them
+        // may take a name that function is likely to have.
+        let names = [
+            "clamp", "fail", "inputs", "limit", "random", "related", "sample", "seed", "shorter",
+        ];
+        for source in [&rust, &typescript, &python] {
+            for name in names {
+                for keyword in ["fn", "def", "function", "async function", "const"] {
+                    for end in ["(", "<", " ", ":"] {
+                        let definition = format!("\n{keyword} {name}{end}");
+                        assert!(!source.contains(&definition), "{definition}");
+                    }
+                }
+            }
+        }
     }
 
     fn generated_rust(source: &str) -> String {

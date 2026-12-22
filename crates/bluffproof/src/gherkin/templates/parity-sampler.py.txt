@@ -1,4 +1,4 @@
-def load_guide():
+def load_input_guide():
     """Values the sampler favours, and inputs every run compares.
 
     `bluffproof verify` names a file with the constants of the Lean model. Without one, the
@@ -10,7 +10,7 @@ def load_guide():
     return json.loads(Path(path).read_text(encoding="utf-8"))[SLUG]
 
 
-def sample(shape, below, guide, nats, strings):
+def sample_input(shape, below, guide, nats, strings):
     """Draw one input, where `below(n)` picks a number from 0 to n - 1.
 
     `nats` and `strings` hold the values already placed in it, so fields can equal each other,
@@ -61,13 +61,13 @@ def sample(shape, below, guide, nats, strings):
         strings.append(string())
         return strings[-1]
     if isinstance(shape, list):
-        return [sample(shape[0], below, guide, nats, strings) for _ in range(below(16))]
+        return [sample_input(shape[0], below, guide, nats, strings) for _ in range(below(16))]
     if isinstance(shape.get("$enum"), list):
         return pick(shape["$enum"], None)
-    return {key: sample(field, below, guide, nats, strings) for key, field in shape.items()}
+    return {key: sample_input(field, below, guide, nats, strings) for key, field in shape.items()}
 
 
-def shorter(items):
+def shorter_values(items):
     """Yield `items` without one run of neighbours, longest runs first."""
     size = len(items)
     while size > 0:
@@ -76,7 +76,7 @@ def shorter(items):
         size //= 2
 
 
-def simpler(shape, value):
+def simpler_values(shape, value):
     """Yield the values one step simpler than `value`, the largest steps first."""
     if shape == "Nat":
         step = value
@@ -87,24 +87,24 @@ def simpler(shape, value):
         if value:
             yield False
     elif shape == "String":
-        yield from shorter(value)
+        yield from shorter_values(value)
         for index, char in enumerate(value):
             if char != "a":
                 yield value[:index] + "a" + value[index + 1:]
     elif isinstance(shape, list):
-        yield from shorter(value)
+        yield from shorter_values(value)
         for index, old in enumerate(value):
-            for new in simpler(shape[0], old):
+            for new in simpler_values(shape[0], old):
                 yield value[:index] + [new] + value[index + 1:]
     elif isinstance(shape.get("$enum"), list):
         yield from shape["$enum"][:shape["$enum"].index(value)]
     else:
         for key, field in shape.items():
-            for new in simpler(field, value[key]):
+            for new in simpler_values(field, value[key]):
                 yield {**value, key: new}
 
 
-def fresh_seed():
+def fresh_parity_seed():
     """Return a new 32-bit seed for each run, or the one in BLUFFPROOF_PARITY_SEED."""
     chosen = os.environ.get("BLUFFPROOF_PARITY_SEED")
     seed = random.SystemRandom().getrandbits(32) if chosen is None else int(chosen)
@@ -113,7 +113,7 @@ def fresh_seed():
     return seed
 
 
-def repeat_hint(seed):
+def repeat_parity_hint(seed):
     return f"\nseed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)"
 
 

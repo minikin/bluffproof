@@ -1,6 +1,6 @@
 
 /** A fast-check arbitrary over the schema, so fast-check shrinks the input itself. */
-function arbitrary(shape: Shape, guide: Guide): fc.Arbitrary<Json> {
+function arbitrary(shape: Shape, guide: InputGuide): fc.Arbitrary<Json> {
   if (shape === 'Nat') {
     return fc.oneof(
       fc.integer({ min: 0, max: MAX_SAFE_INT }),
@@ -22,10 +22,10 @@ function arbitrary(shape: Shape, guide: Guide): fc.Arbitrary<Json> {
   ), { noNullPrototype: true });
 }
 
-type Leaf = { kind: 'number' | 'string'; get: () => Json; set: (value: Json) => void };
+type InputLeaf = { kind: 'number' | 'string'; get: () => Json; set: (value: Json) => void };
 
 /** Every number and string that is an object field, outside arrays. Enum fields are left out. */
-function leaves(shape: Shape, value: Json): Leaf[] {
+function inputLeaves(shape: Shape, value: Json): InputLeaf[] {
   return Object.entries(shape).flatMap(([key, field]) => {
     const fields = value as { [key: string]: Json };
     if (field === 'Nat' || field === 'String') {
@@ -33,7 +33,7 @@ function leaves(shape: Shape, value: Json): Leaf[] {
       return [{ kind, get: () => fields[key]!, set: (next) => { fields[key] = next; } }];
     }
     const nested = typeof field === 'object' && !Array.isArray(field) && !('$enum' in field);
-    return nested ? leaves(field as Shape, fields[key]!) : [];
+    return nested ? inputLeaves(field as Shape, fields[key]!) : [];
   });
 }
 
@@ -41,7 +41,7 @@ function leaves(shape: Shape, value: Json): Leaf[] {
  * Half the inputs get one field that equals another, differs from it by one, or is one away
  * from the sum or the difference of two others.
  */
-function related(guide: Guide): fc.Arbitrary<Json> {
+function relatedInputs(guide: InputGuide): fc.Arbitrary<Json> {
   const relation = fc.option(fc.record({
     picks: fc.tuple(fc.nat(), fc.nat(), fc.nat()),
     sign: fc.constantFrom(0, 1, -1),
@@ -49,14 +49,14 @@ function related(guide: Guide): fc.Arbitrary<Json> {
   }), { freq: 1 });
   return fc.tuple(arbitrary(SCHEMA, guide), relation).map(([source, relate]) => {
     const input = structuredClone(source);
-    const all = leaves(SCHEMA, input);
+    const all = inputLeaves(SCHEMA, input);
     const target = relate && all[relate.picks[0] % all.length];
     if (!target) return input;
     const same = all.filter((leaf) => leaf.kind === target.kind);
     const [left, right] = [1, 2].map((pick) => same[relate.picks[pick]! % same.length]!.get());
     if (target.kind === 'string') target.set(left!);
     else {
-      target.set(clamp(Math.abs(Number(left) + relate.sign * Number(right)) + relate.nudge));
+      target.set(clampNat(Math.abs(Number(left) + relate.sign * Number(right)) + relate.nudge));
     }
     return input;
   });

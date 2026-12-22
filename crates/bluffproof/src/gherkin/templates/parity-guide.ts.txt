@@ -2,15 +2,15 @@
  * Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
  * with the constants of the Lean model; without one, the constants of the feature are used.
  */
-function loadGuide(): Guide {
+function loadInputGuide(): InputGuide {
   const path = process.env.BLUFFPROOF_PARITY_INPUTS;
   if (!path) return GUIDE;
-  const guide = (JSON.parse(readFileSync(path, 'utf8')) as Record<string, Guide>)[SLUG];
+  const guide = (JSON.parse(readFileSync(path, 'utf8')) as Record<string, InputGuide>)[SLUG];
   assert(guide, `BLUFFPROOF_PARITY_INPUTS has no entry for ${SLUG}`);
   return guide;
 }
 
-const clamp = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(0, value));
+const clampNat = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(0, value));
 
 /** `items` without one run of neighbours, longest runs first. */
 function* shorter<T>(items: T[]): Generator<T[]> {
@@ -54,7 +54,7 @@ function* simpler(shape: Shape, value: Json): Generator<Json> {
 }
 
 /** A new 32-bit seed for each run, or the one in `BLUFFPROOF_PARITY_SEED`. */
-function freshSeed(): number {
+function freshParitySeed(): number {
   const chosen = process.env.BLUFFPROOF_PARITY_SEED;
   const seed = chosen === undefined ? randomInt(2 ** 32) : Number(chosen);
   assert(Number.isInteger(seed) && seed >= 0 && seed < 2 ** 32,

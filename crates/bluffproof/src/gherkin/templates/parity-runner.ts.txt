@@ -1,5 +1,5 @@
   /** Shrinks a failing input, hands it to `bluffproof verify` to save, and fails the test. */
-  async function fail(input: Json, seed: number): Promise<never> {
+  async function failParity(input: Json, seed: number): Promise<never> {
     let best = input;
     let message = await mismatch(best);
     assert(message, `evaluate gave two different results for input ${JSON.stringify(best)}`);

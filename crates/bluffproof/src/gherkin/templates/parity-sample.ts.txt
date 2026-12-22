@@ -1,6 +1,6 @@
 
 /** Returns `below(n)`, which picks a number from 0 to n - 1. */
-function random(seed: number, stream: number): (limit: number) => number {
+function randomBelow(seed: number, stream: number): (limit: number) => number {
   let state = Math.imul(seed ^ (seed >>> 16), 0x45d9f3b) ^ stream;
   const next = () => {
     state = (state + 0x6D2B79F5) | 0;
@@ -15,10 +15,10 @@ function random(seed: number, stream: number): (limit: number) => number {
  * Draws one input. `nats` and `strings` hold the values already placed in it, so fields can
  * equal each other, differ by one, or add up to one another.
  */
-function sample(
+function sampleInput(
   shape: Shape,
   below: (limit: number) => number,
-  guide: Guide,
+  guide: InputGuide,
   nats: number[] = [],
   strings: string[] = [],
 ): Json {
@@ -31,10 +31,10 @@ function sample(
     const kind = below(8);
     if (kind === 0) return below(2) * MAX_SAFE_INT;
     if (kind === 1) return below(16);
-    if (kind <= 3) return clamp(knownNat() + below(3) - 1);
+    if (kind <= 3) return clampNat(knownNat() + below(3) - 1);
     if (kind === 4) {
       const [left, right] = [knownNat(), knownNat()];
-      return clamp((below(2) === 0 ? left + right : Math.abs(left - right)) + below(3) - 1);
+      return clampNat((below(2) === 0 ? left + right : Math.abs(left - right)) + below(3) - 1);
     }
     return below(2 ** below(54));
   };
@@ -59,10 +59,10 @@ function sample(
     return value;
   }
   if (Array.isArray(shape)) {
-    return Array.from({ length: below(16) }, () => sample(shape[0], below, guide, nats, strings));
+    return Array.from({ length: below(16) }, () => sampleInput(shape[0], below, guide, nats, strings));
   }
   if (Array.isArray(shape.$enum)) return String(shape.$enum[below(shape.$enum.length)]);
   return Object.fromEntries(Object.entries(shape).map(
-    ([key, field]) => [key, sample(field as Shape, below, guide, nats, strings)],
+    ([key, field]) => [key, sampleInput(field as Shape, below, guide, nats, strings)],
   ));
 }

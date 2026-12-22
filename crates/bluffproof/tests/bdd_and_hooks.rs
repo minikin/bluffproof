@@ -1556,7 +1556,7 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
-        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 5},
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 6},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
     let stop = || {
@@ -2078,7 +2078,7 @@ fn typescript_fast_check_uses_nested_arbitraries_that_type_check() {
     succeeded(&run(root, &["compile", "--no-agents", "--lang", "ts"]));
     let path = "tests/01_example.oracle.test.ts";
     let generated = text(root, path);
-    assert!(generated.contains("fc.asyncProperty(related(guide)"));
+    assert!(generated.contains("fc.asyncProperty(relatedInputs(guide)"));
     assert!(generated.contains("fc.array(arbitrary(shape[0], guide)"));
     assert!(generated.contains("fc.record("));
     assert!(generated.contains("fc.constantFrom(...shape.$enum)"));
@@ -2311,7 +2311,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
-            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 5},
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 6},
         })
         .to_string(),
     )
