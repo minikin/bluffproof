@@ -88,14 +88,13 @@ tested and trusted, and what an author who wants to cheat could do. The
 ## When not to use it
 
 - The behavior depends on time, network, files or threads that you cannot pass in as input.
-- The inputs need negative numbers, `null`, decimals or integers above 2^53 - 1.
-  <!-- pending: Int and Option types will lift the limits on negative numbers and null -->
+- The inputs or outputs are decimals, or integers above 2^53 - 1. Amounts work as whole minor units,
+  such as cents. Negative numbers and `null` work, [with a tag](docs/reference/gherkin.md#signed-integers).
 - You cannot state the rules more simply than the code. Then the model only repeats the code.
 - You need a proof about the production code itself. Use a verifier for your language.
 - Nobody will review the spec and the theorems.
 - The code is not Rust, TypeScript or Python, and you do not want to write a small
   [JSON lines client](docs/reference/wire-protocol.md) for your test framework.
-  <!-- pending: Go adapter -->
 - You work on native Windows. Use WSL2.
 
 ## Install

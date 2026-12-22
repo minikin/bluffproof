@@ -1711,6 +1711,16 @@ pub(crate) fn verify_bdd_audit(
     let expected_count = expected.len();
     let expected_specs = (0..specs.len()).filter(|&spec| is_bdd(spec)).count();
     let mut lines = parse_records::<BddRecord>(output)?;
+    let rejected: Vec<&str> = lines
+        .iter()
+        .filter_map(|record| match record {
+            BddRecord::Rejected { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !rejected.is_empty() {
+        return Err(rejected.join("\n"));
+    }
     let complete = lines.pop();
     for record in &lines {
         match record {
@@ -2221,6 +2231,10 @@ mod tests {
                     "{{\"kind\":\"rejected\",\"message\":\"VACUOUS_THM:x\"}}\n{theorem}{complete}"
                 ),
                 "VACUOUS_THM:x",
+            ),
+            (
+                "{\"kind\":\"rejected\",\"message\":\"VACUOUS_THM:x\"}\n{\"kind\":\"rejected\",\"message\":\"VACUOUS_THM:y\"}\n".to_owned(),
+                "VACUOUS_THM:x\nVACUOUS_THM:y",
             ),
         ] {
             let err = check(&output).expect_err(&output);

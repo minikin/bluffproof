@@ -56,4 +56,14 @@ bluffproof diff --base origin/main --fail-on-weakening
 
 [Command line](../reference/cli.md#diff) lists what is compared and how each change is classed.
 
-<!-- pending: strict check against an approved commit (approved check, plan and --fresh) -->
+## Hold a branch to an approved commit
+
+`diff` lists changes for a person to judge. When a coding agent must not touch the specs, proofs
+or parity tests at all, compare them with the commit you approved:
+
+```bash
+bluffproof check-approved --commit <full-hash>
+```
+
+It exits 15 when a protected file differs by a single byte, test files included.
+[Coding agents in a pipeline](agent-pipelines.md) shows the whole sequence.

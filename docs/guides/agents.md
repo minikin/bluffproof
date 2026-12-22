@@ -72,7 +72,8 @@ A new feature file needs no approval.
 as you can get around them. Review the pull request and run `verify` in CI.
 [Agent hooks](../reference/hooks.md) has the exact behavior.
 
-<!-- pending: strict check against an approved commit (approved check, plan and --fresh) -->
+To check in a pipeline that an agent changed nothing it is checked with, see
+[Coding agents in a pipeline](agent-pipelines.md).
 
 ### Approve feature edits for a session
 

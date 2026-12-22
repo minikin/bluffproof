@@ -1,3 +1,4 @@
+mod fresh;
 mod lean_tools;
 mod suite_process;
 
@@ -86,6 +87,8 @@ pub(crate) struct VerifyOptions {
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
     pub(crate) proof_only: bool,
+    /// Build from a copy of the sources instead of trusting `formal/.lake`.
+    pub(crate) fresh: bool,
     pub(crate) suites: SuiteOptions,
 }
 
@@ -408,13 +411,21 @@ fn resolve_elan_dirs(
 }
 
 fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String> {
+    augmented_env_from(repo_root, repo_root)
+}
+
+/// `augmented_env`, looking for a project `.elan` at or above `elan_root`.
+fn augmented_env_from(
+    repo_root: &Path,
+    elan_root: &Path,
+) -> Result<(OsString, Option<PathBuf>), String> {
     let mut entries: Vec<PathBuf> = Vec::new();
     let explicit_elan = env::var_os("ELAN_HOME");
     let home = env::var_os("HOME");
     let (elan_bin, elan_home) = if let Some(shared) = shared_elan_home()? {
         (Some(shared.join("bin")), Some(shared))
     } else {
-        resolve_elan_dirs(repo_root, explicit_elan.as_deref(), home.as_deref())
+        resolve_elan_dirs(elan_root, explicit_elan.as_deref(), home.as_deref())
     };
     if let Some(bin) = elan_bin {
         entries.push(bin);
@@ -2142,6 +2153,45 @@ fn empty_lake_manifest(name: &str) -> Result<String, String> {
         .map_err(|err| format!("serializing the empty Lake manifest: {err}"))
 }
 
+/// The search path for suites, the elan home and the search path for Lean, or the exit code of a
+/// run without a usable toolchain.
+fn lean_environment(
+    repo_root: &Path,
+    fresh: bool,
+    report: &mut VerifyReport,
+) -> Result<(OsString, Option<PathBuf>, OsString), i32> {
+    // A toolchain in the project is as easy to replace as the build output next to it.
+    let elan_root = if fresh { Path::new("/") } else { repo_root };
+    let (path_env, elan_home) = match augmented_env_from(repo_root, elan_root) {
+        Ok(env_pair) => env_pair,
+        Err(err) => {
+            report.preflight_failure = Some("Toolchain");
+            report.failure_excerpt = Some(err);
+            return Err(1);
+        }
+    };
+    if let Err(err) = lake_policy::check_toolchain(&report.toolchain) {
+        report.preflight_failure = Some("Toolchain");
+        report.failure_excerpt = Some(err);
+        return Err(1);
+    }
+    let lean_path = lean_path_env(&path_env, repo_root);
+    if !command_in_path(Path::new("lake"), &lean_path, repo_root) {
+        report.preflight_failure = Some("Toolchain");
+        report.failure_excerpt = Some(format!(
+            "'lake' not found. Install Lean 4 ({}) with `bluffproof toolchain{}",
+            report.toolchain,
+            if fresh {
+                "`. --fresh does not use the project's .elan."
+            } else {
+                " --local`."
+            }
+        ));
+        return Err(2);
+    }
+    Ok((path_env, elan_home, lean_path))
+}
+
 fn verify_project(
     repo_root: &Path,
     opts: &VerifyOptions,
@@ -2149,32 +2199,15 @@ fn verify_project(
     lakefile: &Result<toml::Table, String>,
     report: &mut VerifyReport,
 ) -> i32 {
-    let (path_env, elan_home) = match augmented_env(repo_root) {
-        Ok(env_pair) => env_pair,
-        Err(err) => {
-            report.preflight_failure = Some("Toolchain");
-            report.failure_excerpt = Some(err);
-            return 1;
-        }
+    let tools = match lean_environment(repo_root, opts.fresh, report) {
+        Ok(tools) => tools,
+        Err(code) => return code,
     };
-    if let Err(err) = lake_policy::check_toolchain(&report.toolchain) {
-        report.preflight_failure = Some("Toolchain");
-        report.failure_excerpt = Some(err);
-        return 1;
-    }
-    let lean_path = lean_path_env(&path_env, repo_root);
-    if !command_in_path(Path::new("lake"), &lean_path, repo_root) {
-        report.preflight_failure = Some("Toolchain");
-        report.failure_excerpt = Some(format!(
-            "'lake' not found. Install Lean 4 ({}) with `bluffproof toolchain --local`.",
-            report.toolchain
-        ));
-        return 2;
-    }
-    let Some(gates) = run_lean_gates(
+    let (path_env, elan_home, lean_path) = tools;
+    // The copy of a fresh run holds the oracle, so it lives until the suites are done.
+    let Some((_fresh, gates)) = lean_gates_in_place(
         repo_root,
-        opts.spec_filter.as_deref(),
-        opts.suites.config_path.as_deref(),
+        opts,
         lakefile,
         &lean_path,
         elan_home.as_deref(),
@@ -2249,6 +2282,62 @@ fn verify_project(
         mark_oracle_override(report, oracle);
     }
     code
+}
+
+/// Runs the Lean stages in the project or, with `--fresh`, in the returned copy of it.
+fn lean_gates_in_place(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    lakefile: &Result<toml::Table, String>,
+    lean_path: &OsStr,
+    elan_home: Option<&Path>,
+    report: &mut VerifyReport,
+) -> Option<(Option<fresh::FreshProject>, LeanGateResult)> {
+    let fresh = match fresh_project(repo_root, opts, lakefile, lean_path) {
+        Ok(fresh) => fresh,
+        Err(err) => {
+            report.lake_build = GateStatus::Failed;
+            report.failure_excerpt = Some(err);
+            return None;
+        }
+    };
+    let gates = run_lean_gates(
+        fresh.as_ref().map_or(repo_root, fresh::FreshProject::root),
+        opts.spec_filter.as_deref(),
+        opts.suites.config_path.as_deref(),
+        lakefile,
+        lean_path,
+        elan_home,
+        report,
+    );
+    if let (None, Some(fresh), Some(excerpt)) = (&gates, &fresh, &mut report.failure_excerpt) {
+        *excerpt = fresh.in_project(excerpt);
+    }
+    gates.map(|gates| (fresh, gates))
+}
+
+/// The copy `--fresh` builds in. An invalid Lake configuration is left to the Lean stages, which
+/// name it and stop before they build.
+fn fresh_project(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    lakefile: &Result<toml::Table, String>,
+    lean_path: &OsStr,
+) -> Result<Option<fresh::FreshProject>, String> {
+    let Some(lakefile) = lakefile.as_ref().ok().filter(|_| opts.fresh) else {
+        return Ok(None);
+    };
+    let inside = |path: PathBuf| {
+        path.canonicalize().is_ok_and(|path| {
+            repo_root
+                .canonicalize()
+                .is_ok_and(|root| path.starts_with(root))
+        })
+    };
+    if resolve_command_in_path(Path::new("lake"), lean_path, repo_root).is_some_and(inside) {
+        return Err("`lake` comes from inside the project, which --fresh does not trust. Install the toolchain with `bluffproof toolchain`, or set BLUFFPROOF_ELAN_HOME to one outside the project.".into());
+    }
+    fresh::FreshProject::copy(repo_root, opts.suites.config_path.as_deref(), lakefile).map(Some)
 }
 
 /// Whether `oracle` holds the same bytes as the artifact this run built. A missing target or a
@@ -4378,6 +4467,7 @@ mod tests {
                 comment_marker: String::new(),
                 spec_filter: None,
                 proof_only: false,
+                fresh: false,
                 suites: SuiteOptions::default(),
             };
             let github = root.join("github.txt");

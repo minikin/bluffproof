@@ -59,6 +59,7 @@ pub(crate) fn dialect_and_stem(path: &Path) -> (Option<&str>, Dialect) {
 enum WireType {
     Unknown,
     Nat,
+    Int,
     Bool,
     String,
     Enum {
@@ -70,16 +71,38 @@ enum WireType {
         fields: InferredFields,
     },
     Array(Box<Self>),
+    Option(Box<Self>),
 }
 
 #[derive(Debug, Clone)]
 enum KnownWireType {
     Nat,
+    Int,
     Bool,
     String,
-    Enum { name: String, variants: Vec<String> },
-    Object { type_name: String, fields: Fields },
+    Enum {
+        name: String,
+        variants: Vec<String>,
+    },
+    Object {
+        type_name: String,
+        fields: Fields,
+    },
     Array(Box<Self>),
+    /// `null` or a value. Its element is never another `Option`.
+    Option(Box<Self>),
+}
+
+impl KnownWireType {
+    /// Whether `matches` holds for this type or for one inside it.
+    fn contains(&self, matches: fn(&Self) -> bool) -> bool {
+        matches(self)
+            || match self {
+                Self::Object { fields, .. } => fields.values().any(|ty| ty.contains(matches)),
+                Self::Array(element) | Self::Option(element) => element.contains(matches),
+                Self::Nat | Self::Int | Self::Bool | Self::String | Self::Enum { .. } => false,
+            }
+    }
 }
 
 #[derive(Debug)]
@@ -98,6 +121,22 @@ pub(crate) struct FeatureSpec {
     pub(crate) scenarios: Vec<Scenario>,
     input: Fields,
     output: Fields,
+    /// Each field with an `@int` or `@optional` tag, and those tags.
+    pub(crate) declared: BTreeMap<String, String>,
+}
+
+impl FeatureSpec {
+    fn uses(&self, matches: fn(&KnownWireType) -> bool) -> bool {
+        (self.input.values().chain(self.output.values())).any(|ty| ty.contains(matches))
+    }
+
+    fn uses_int(&self) -> bool {
+        self.uses(|ty| matches!(ty, KnownWireType::Int))
+    }
+
+    fn uses_option(&self) -> bool {
+        self.uses(|ty| matches!(ty, KnownWireType::Option(_)))
+    }
 }
 
 type Line<'a> = (usize, &'a str);
@@ -152,6 +191,9 @@ struct Case<'a> {
 struct Feature<'a> {
     slug: Option<&'a str>,
     enums: BTreeMap<&'a str, Vec<String>>,
+    ints: BTreeSet<&'a str>,
+    /// Field names, with one `[]` for each array level the tag looks into.
+    optionals: BTreeSet<&'a str>,
     title: Option<Line<'a>>,
     rules: Vec<String>,
     background: Vec<Step<'a>>,
@@ -265,9 +307,12 @@ fn title(line: usize, text: &str) -> Result<&str, String> {
 
 fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), String> {
     while !text.is_empty() {
-        let (kind, body) = text
-            .split_once('(')
-            .ok_or_else(|| error(line, "expected @slug(...) or @enum(...)"))?;
+        let (kind, body) = text.split_once('(').ok_or_else(|| {
+            error(
+                line,
+                "expected @slug(...), @enum(...), @int(...) or @optional(...)",
+            )
+        })?;
         let (body, remaining) = body
             .split_once(')')
             .ok_or_else(|| error(line, "unterminated tag"))?;
@@ -296,10 +341,43 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
                     .enums
                     .insert(field, variants.into_iter().map(str::to_owned).collect());
             }
+            "@int" => {
+                for field in body.split(',').map(str::trim) {
+                    if !key_valid(field) || !feature.ints.insert(field) {
+                        return Err(error(
+                            line,
+                            format!(
+                                "invalid or duplicate @int field {field:?}, expected @int(field) or @int(first, second)"
+                            ),
+                        ));
+                    }
+                }
+            }
+            "@optional" => {
+                for field in body.split(',').map(str::trim) {
+                    if !key_valid(field_name(field)) || !feature.optionals.insert(field) {
+                        return Err(error(
+                            line,
+                            format!(
+                                "invalid or duplicate @optional field {field:?}, expected @optional(field), or @optional(field[]) for the elements of an array"
+                            ),
+                        ));
+                    }
+                }
+            }
             _ => return Err(error(line, format!("unexpected or duplicate tag {kind}"))),
         }
     }
     Ok(())
+}
+
+/// The name in `field`, `field[]` or `field[][]`.
+fn field_name(path: &str) -> &str {
+    let mut name = path;
+    while let Some(rest) = name.strip_suffix("[]") {
+        name = rest;
+    }
+    name
 }
 
 pub(crate) fn draft_slug(
@@ -335,7 +413,7 @@ pub(crate) fn draft_slug(
 
 fn draft_markdown_slug(slug_hint: Option<&str>, source: &str) -> Option<String> {
     let mut slug: Option<String> = None;
-    let mut seen_enums: BTreeSet<String> = BTreeSet::new();
+    let mut seen_fields: BTreeSet<(&str, String)> = BTreeSet::new();
     for item in markdown::Scanner::new(source) {
         match item {
             Ok(MdItem::Blank) => {}
@@ -356,8 +434,12 @@ fn draft_markdown_slug(slug_hint: Option<&str>, source: &str) -> Option<String> 
                 {
                     return slug_hint.map(str::to_owned);
                 }
-                for field in line_feature.enums.keys() {
-                    if !seen_enums.insert((*field).to_owned()) {
+                let enums = line_feature.enums.keys().map(|field| ("enum", field));
+                let ints = line_feature.ints.iter().map(|field| ("int", field));
+                let optionals = line_feature.optionals.iter();
+                let optionals = optionals.map(|field| ("optional", field));
+                for (kind, field) in enums.chain(ints).chain(optionals) {
+                    if !seen_fields.insert((kind, (*field).to_owned())) {
                         return slug_hint.map(str::to_owned);
                     }
                 }
@@ -419,6 +501,16 @@ fn finish_feature(
             ));
         }
     }
+    let mut declared: BTreeMap<String, String> = BTreeMap::new();
+    let ints = feature.ints.iter().map(|field| (field, "@int"));
+    let optionals = feature.optionals.iter().map(|field| (field, "@optional"));
+    for (field, tag) in ints.chain(optionals) {
+        let tags = declared.entry((*field).to_owned()).or_default();
+        if !tags.is_empty() {
+            tags.push(' ');
+        }
+        tags.push_str(tag);
+    }
     Ok(FeatureSpec {
         slug,
         module,
@@ -426,6 +518,7 @@ fn finish_feature(
         scenarios: feature.scenarios,
         input,
         output,
+        declared,
     })
 }
 
@@ -765,14 +858,18 @@ pub(super) fn is_thematic_break(text: &str) -> bool {
         && chars.count() >= 2
 }
 
+fn is_tag_name(name: &str) -> bool {
+    matches!(name, "@slug" | "@enum" | "@int" | "@optional")
+}
+
 fn starts_with_tag_call(text: &str) -> bool {
     let name = text.split_once('(').map(|(name, _)| name.trim_end());
-    matches!(name, Some("@slug" | "@enum")) || matches!(text.trim(), "@slug" | "@enum")
+    name.is_some_and(is_tag_name) || is_tag_name(text.trim())
 }
 
 fn is_named_tag_prefix(text: &str) -> bool {
     let name = text.split(['(', '`']).next().unwrap_or(text).trim_end();
-    matches!(name, "@slug" | "@enum")
+    is_tag_name(name)
 }
 
 fn markdown_tag_line(text: &str) -> bool {
@@ -1089,7 +1186,7 @@ fn markdown_list_clause<'a>(
     }
 }
 
-fn module_name(slug: &str) -> Result<String, String> {
+pub(crate) fn module_name(slug: &str) -> Result<String, String> {
     let module = to_pascal_case(strip_numeric_prefix(slug));
     if !is_valid_slug(slug)
         || !module.starts_with(|c: char| c.is_ascii_uppercase())
@@ -1721,13 +1818,27 @@ fn insert(dest: &mut Bindings, key: &str, value: Value, line: usize) -> Result<(
     Ok(())
 }
 
+/// The tags that some value has used.
+#[derive(Default)]
+struct SeenTags {
+    enums: BTreeSet<String>,
+    ints: BTreeSet<String>,
+    optionals: BTreeSet<String>,
+}
+
 fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
+    if let Some(key) = (feature.ints.iter()).find(|key| feature.enums.contains_key(**key)) {
+        return Err(error(
+            feature.title.map_or(1, |(line, _)| line),
+            format!("{key:?} is declared both @int and @enum; keep one of them"),
+        ));
+    }
     let mut input = WireType::Unknown;
     let mut output = WireType::Unknown;
-    let mut seen_enums = BTreeSet::new();
+    let mut seen = SeenTags::default();
     for scenario in &feature.scenarios {
         let mut infer = |bindings: &Bindings, name: &str| {
-            infer_object(bindings, name, feature, &mut seen_enums)
+            infer_object(bindings, name, feature, &mut seen)
                 .map_err(|message| error(scenario.line, message))
         };
         merge(&mut input, infer(&scenario.input, "SpecInput")?, "input")
@@ -1749,10 +1860,13 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
     };
     let line = feature.scenarios[0].line;
     if output.len() == 1
-        && matches!(
-            output.get("error"),
-            Some(WireType::String | WireType::Enum { .. })
-        )
+        && output.get("error").is_some_and(|ty| {
+            let value = match ty {
+                WireType::Option(inner) => inner,
+                other => other,
+            };
+            matches!(value, WireType::String | WireType::Enum { .. })
+        })
     {
         return Err(error(
             line,
@@ -1761,8 +1875,15 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
     }
     let input = known_fields(input, "").map_err(|message| error(line, message))?;
     let output = known_fields(output, "").map_err(|message| error(line, message))?;
-    if let Some(key) = feature.enums.keys().find(|key| !seen_enums.contains(**key)) {
-        return Err(error(line, format!("@enum field {key:?} has no binding")));
+    let unused = |tag: &str, key: &str| error(line, format!("{tag} field {key:?} has no binding"));
+    if let Some(key) = (feature.enums.keys()).find(|key| !seen.enums.contains(**key)) {
+        return Err(unused("@enum", key));
+    }
+    if let Some(key) = (feature.ints.iter()).find(|key| !seen.ints.contains(**key)) {
+        return Err(unused("@int", key));
+    }
+    if let Some(key) = (feature.optionals.iter()).find(|key| !seen.optionals.contains(**key)) {
+        return Err(unused("@optional", key));
     }
     Ok((input, output))
 }
@@ -1771,7 +1892,7 @@ fn infer_object(
     object: &Bindings,
     name: &str,
     feature: &Feature<'_>,
-    seen_enums: &mut BTreeSet<String>,
+    seen: &mut SeenTags,
 ) -> Result<WireType, String> {
     let mut fields = InferredFields::new();
     for (key, value) in object {
@@ -1779,7 +1900,7 @@ fn infer_object(
             return Err(format!("invalid or reserved Lean field name {key:?}"));
         }
         let child = format!("{name}_{}", to_pascal_case(key));
-        let ty = infer_value(value, key, &child, feature, seen_enums)?;
+        let ty = infer_value(value, key, &child, feature, seen)?;
         fields.insert(key.clone(), ty);
     }
     Ok(WireType::Object {
@@ -1788,47 +1909,112 @@ fn infer_object(
     })
 }
 
+/// `path` is the field name, with one `[]` for each array level around `value`.
 fn infer_value(
     value: &Value,
-    key: &str,
+    path: &str,
     name: &str,
     feature: &Feature<'_>,
-    seen_enums: &mut BTreeSet<String>,
+    seen: &mut SeenTags,
 ) -> Result<WireType, String> {
-    if let Some(variants) = feature.enums.get(key)
-        && !value.is_array()
-    {
+    if !feature.optionals.contains(path) {
+        return infer_present(value, path, name, feature, seen);
+    }
+    seen.optionals.insert(path.to_owned());
+    let inner = if value.is_null() {
+        WireType::Unknown
+    } else {
+        infer_present(value, path, name, feature, seen)?
+    };
+    Ok(WireType::Option(Box::new(inner)))
+}
+
+/// The type of a value that is not an optional one, or that is present.
+fn infer_present(
+    value: &Value,
+    path: &str,
+    name: &str,
+    feature: &Feature<'_>,
+    seen: &mut SeenTags,
+) -> Result<WireType, String> {
+    let key = field_name(path);
+    let tagged = !value.is_array() && !value.is_null();
+    if tagged && let Some(variants) = feature.enums.get(key) {
         if !value
             .as_str()
             .is_some_and(|s| variants.iter().any(|v| v == s))
         {
             return Err(format!("{key:?} must be one of {variants:?}"));
         }
-        seen_enums.insert(key.to_owned());
+        seen.enums.insert(key.to_owned());
         return Ok(WireType::Enum {
             name: format!("{name}_Enum"),
             variants: variants.clone(),
         });
+    }
+    if tagged && feature.ints.contains(key) {
+        let Value::Number(number) = value else {
+            return Err(format!(
+                "{key:?} is declared @int, so {value} must be an integer"
+            ));
+        };
+        seen.ints.insert(key.to_owned());
+        return if is_safe_int(number) {
+            Ok(WireType::Int)
+        } else {
+            Err(number_error(key, number))
+        };
     }
 
     match value {
         Value::Bool(_) => Ok(WireType::Bool),
         Value::String(_) => Ok(WireType::String),
         Value::Number(n) if n.as_u64().is_some_and(|n| n <= MAX_SAFE_INT) => Ok(WireType::Nat),
-        Value::Number(_) | Value::Null => Err(format!(
-            "{key:?}: expected a supported value, numbers must be safe unsigned integers (0 through {MAX_SAFE_INT})"
+        Value::Number(number) => Err(number_error(key, number)),
+        Value::Null => Err(format!(
+            "{key:?} is null, which only an optional value can be; declare it with `@optional({path})`, or give it a value"
         )),
-        Value::Object(object) => infer_object(object, name, feature, seen_enums),
+        Value::Object(object) => infer_object(object, name, feature, seen),
         Value::Array(values) => {
             let mut element = WireType::Unknown;
             for value in values {
-                let inferred =
-                    infer_value(value, key, &format!("{name}_Item"), feature, seen_enums)?;
+                let inferred = infer_value(
+                    value,
+                    &format!("{path}[]"),
+                    &format!("{name}_Item"),
+                    feature,
+                    seen,
+                )?;
                 merge(&mut element, inferred, key)?;
             }
             Ok(WireType::Array(Box::new(element)))
         }
     }
+}
+
+/// Whether JavaScript represents `number` exactly. Excludes `-0`, which no integer type has.
+fn is_safe_int(number: &serde_json::Number) -> bool {
+    (number.as_i64()).is_some_and(|number| number.unsigned_abs() <= MAX_SAFE_INT)
+}
+
+/// Why `number` is not a value of the feature, and what to write instead.
+fn number_error(key: &str, number: &serde_json::Number) -> String {
+    if number.is_i64() && is_safe_int(number) {
+        return format!(
+            "{key:?}: {number} is negative; declare the field with `@int({key})` to make it a signed integer"
+        );
+    }
+    let float = number.as_f64().unwrap_or(f64::INFINITY);
+    let advice = if number.is_f64() && float == 0.0 && float.is_sign_negative() {
+        "write 0, because an integer has no negative zero".to_owned()
+    } else if float.fract() != 0.0 {
+        "decimals are not supported because they are not exact; use whole minor units, such as cents instead of dollars".to_owned()
+    } else if number.is_f64() && float.abs() < 9_007_199_254_740_992.0 {
+        "write a whole number without a decimal point or an exponent".to_owned()
+    } else {
+        format!("the largest supported magnitude is {MAX_SAFE_INT}")
+    };
+    format!("{key:?}: {number} is not a supported number; {advice}")
 }
 
 fn merge(current: &mut WireType, next: WireType, context: &str) -> Result<(), String> {
@@ -1838,7 +2024,8 @@ fn merge(current: &mut WireType, next: WireType, context: &str) -> Result<(), St
             *current = next;
             Ok(())
         }
-        (WireType::Array(current), WireType::Array(next)) => merge(current, *next, context),
+        (WireType::Array(current), WireType::Array(next))
+        | (WireType::Option(current), WireType::Option(next)) => merge(current, *next, context),
         (
             WireType::Object {
                 fields: current, ..
@@ -1882,10 +2069,17 @@ fn check_known(ty: WireType, context: &str) -> Result<KnownWireType, String> {
             ));
         }
         WireType::Nat => KnownWireType::Nat,
+        WireType::Int => KnownWireType::Int,
         WireType::Bool => KnownWireType::Bool,
         WireType::String => KnownWireType::String,
         WireType::Enum { name, variants } => KnownWireType::Enum { name, variants },
         WireType::Array(element) => KnownWireType::Array(Box::new(check_known(*element, context)?)),
+        WireType::Option(inner) if *inner == WireType::Unknown => {
+            return Err(format!(
+                "{context}: cannot infer the type of an optional value that is null in every scenario; add a scenario where it has a value"
+            ));
+        }
+        WireType::Option(inner) => KnownWireType::Option(Box::new(check_known(*inner, context)?)),
         WireType::Object { type_name, fields } => KnownWireType::Object {
             type_name,
             fields: known_fields(fields, &format!("{context}."))?,
@@ -2220,10 +2414,32 @@ Feature: Nested request
             ("Given match is 1\n Then ready is true", "reserved"),
             (
                 "Given value is 9007199254740992\n Then ready is true",
-                "safe unsigned",
+                "the largest supported magnitude is 9007199254740991",
             ),
-            ("Given value is -1\n Then ready is true", "safe unsigned"),
-            ("Given value is 1.5\n Then ready is true", "safe unsigned"),
+            (
+                "Given value is -1\n Then ready is true",
+                "declare the field with `@int(value)`",
+            ),
+            (
+                "Given value is 1.5\n Then ready is true",
+                "use whole minor units, such as cents",
+            ),
+            (
+                "Given value is 2.0\n Then ready is true",
+                "without a decimal point or an exponent",
+            ),
+            (
+                "Given value is -0\n Then ready is true",
+                "an integer has no negative zero",
+            ),
+            (
+                "Given value is null\n Then ready is true",
+                "declare it with `@optional(value)`",
+            ),
+            (
+                "Given data\n \"\"\"\n {\"value\":[[1],[null]]}\n \"\"\"\n Then ready is true",
+                "declare it with `@optional(value[][])`",
+            ),
             (
                 "Given value is 1 and value is 2\n Then ready is true",
                 "duplicate binding",
@@ -2247,6 +2463,164 @@ Feature: Nested request
             let err = parse_feature(None, &source).expect_err(invalid);
             assert!(err.starts_with("line "), "{err}");
             assert!(err.contains(detail), "expected {detail:?} in {err}");
+        }
+    }
+
+    fn field_types(fields: &Fields) -> Vec<String> {
+        fields
+            .iter()
+            .map(|(key, ty)| format!("{key}: {}", compiler::type_name(ty)))
+            .collect()
+    }
+
+    #[test]
+    fn tags_make_fields_signed_and_optional_wherever_they_are() {
+        let feature = parse_feature(
+            None,
+            r#"@slug(types) @int(delta, path) @enum(mood: good, bad)
+@optional(note, mood, tags[], owner, grid[][])
+Feature: Types
+  Scenario: Values
+    Given delta is 5, note is "null", mood is good
+    And the rest is
+      """
+      {"tags":["a",null],"owner":{"delta":-1,"note":"x"},"grid":[[null,1],[]],"path":[0,-2]}
+      """
+    Then note is null and delta is -9007199254740991
+  Scenario: Absent
+    Given delta is -5, note is null, mood is null
+    And the rest is
+      """
+      {"tags":[],"owner":null,"grid":[],"path":[]}
+      """
+    Then note is none and delta is 0
+"#,
+        )
+        .expect("valid feature");
+        assert_eq!(
+            field_types(&feature.input),
+            [
+                "delta: Int",
+                "grid: (List (List (Option Nat)))",
+                "mood: (Option SpecInput_Mood_Enum)",
+                "note: (Option String)",
+                "owner: (Option SpecInput_Owner)",
+                "path: (List Int)",
+                "tags: (List (Option String))",
+            ]
+        );
+        assert_eq!(
+            field_types(&feature.output),
+            ["delta: Int", "note: (Option String)"]
+        );
+        // Only `null` is the absent value. Quoted, or spelled `none`, the text is a string.
+        assert_eq!(feature.scenarios[0].input["note"], "null");
+        assert_eq!(feature.scenarios[1].output["note"], "none");
+        assert_eq!(feature.declared["delta"], "@int");
+        assert_eq!(feature.declared["tags[]"], "@optional");
+        assert!(!feature.declared.contains_key("tags"));
+    }
+
+    #[test]
+    fn type_tags_that_cannot_hold_are_refused() {
+        for (tags, given, detail) in [
+            (
+                "@int(value)",
+                "value is yes",
+                "is declared @int, so \"yes\" must be an integer",
+            ),
+            ("@int(value)", "value is 1.5", "use whole minor units"),
+            ("@int(value)", "value is -0", "no negative zero"),
+            (
+                "@int(value)",
+                "value is -9007199254740992",
+                "the largest supported magnitude",
+            ),
+            ("@int(value)", "value is null", "`@optional(value)`"),
+            (
+                "@int(other)",
+                "value is 1",
+                "@int field \"other\" has no binding",
+            ),
+            (
+                "@int(value, value)",
+                "value is 1",
+                "duplicate @int field \"value\"",
+            ),
+            (
+                "@int(value) @int(value)",
+                "value is 1",
+                "duplicate @int field",
+            ),
+            ("@int()", "value is 1", "expected @int(field)"),
+            (
+                "@int(value[])",
+                "value is 1",
+                "invalid or duplicate @int field",
+            ),
+            (
+                "@int(value) @enum(value: a, b)",
+                "value is a",
+                "declared both @int and @enum",
+            ),
+            (
+                "@optional(value)",
+                "value is null",
+                "value: cannot infer the type of an optional value that is null in every scenario",
+            ),
+            (
+                "@optional(other)",
+                "value is 1",
+                "@optional field \"other\" has no binding",
+            ),
+            (
+                "@optional(value[])",
+                "value is 1",
+                "@optional field \"value[]\" has no binding",
+            ),
+            (
+                "@optional(value) @optional(value)",
+                "value is 1",
+                "duplicate @optional field",
+            ),
+            (
+                "@optional(value) @int(value)",
+                "value is yes",
+                "must be an integer",
+            ),
+        ] {
+            let source =
+                format!("{tags}\nFeature: Types\n Scenario: One\n Given {given}\n Then ok is true");
+            let err = parse_feature(None, &source).expect_err(&source);
+            assert!(err.starts_with("line "), "{err}");
+            assert!(err.contains(detail), "{tags}: {given}: {err}");
+        }
+        // A wire rejection has this shape, so an output of this type could pass for one.
+        let source =
+            "@optional(error)\nFeature: Types\n Scenario: One\n Given a is 1\n Then error is bad";
+        let err = parse_feature(None, source).expect_err("reserved output");
+        assert!(err.contains("reserved for wire rejections"), "{err}");
+    }
+
+    #[test]
+    fn markdown_reads_type_tags_only_above_the_feature() {
+        let body =
+            "\n# Feature: Types\n\n## Scenario: One\n\n- Given delta is -1\n- Then note is x\n";
+        for tags in [
+            "`@int(delta)` `@optional(note)`",
+            "@int(delta) @optional(note)",
+        ] {
+            let feature = parse_md(&format!("{tags}\n{body}")).expect(tags);
+            assert_eq!(field_types(&feature.input), ["delta: Int"]);
+            assert_eq!(field_types(&feature.output), ["note: (Option String)"]);
+        }
+        for tag in ["`@int(delta)`", "@optional(note)"] {
+            let err = parse_md(&body.replace("## Scenario", &format!("{tag}\n\n## Scenario")))
+                .expect_err(tag);
+            assert!(
+                err.contains("tags must appear before the Feature heading"),
+                "{err}"
+            );
         }
     }
 

@@ -96,7 +96,12 @@ base branch. It compares text and does not judge meaning. It does not look at te
 the CI workflow, so read those too. [Review spec changes](../guides/review-spec-changes.md)
 shows how.
 
-<!-- pending: strict check against an approved commit (approved check, plan and --fresh) -->
+When nobody reads the change before the check runs, compare with a commit that somebody did read:
+`bluffproof check-approved --commit <full-hash>` fails when a spec, a proof or a parity test differs
+from it, and `bluffproof verify --fresh` ignores build files that were left in the project. The
+agent must be stopped first, and `bluffproof` must come from a place it cannot write to. Neither
+command reads the production code or the programs that run your tests.
+[Coding agents in a pipeline](../guides/agent-pipelines.md) lists what remains.
 
 ## Build caches
 
@@ -106,12 +111,12 @@ or module there that does not match your sources. `leanchecker` still rejects an
 in it, but it cannot see that a valid proof belongs to a different source, and it says nothing
 about the oracle binary.
 
-When you do not trust whoever could write the directory, delete `formal/.lake` before you run
-`verify`. In CI, [turn the proof cache off](../guides/github-action.md#caching).
+When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
+builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).
 
 ## Check it yourself
 
 1. Read each rule and the statement of its theorem in `formal/Specs/`. You can skip the proofs.
 2. Read the `evaluate` adapter in the parity test. It should only call the production code.
-3. Delete `formal/.lake` and run `bluffproof verify --require-suites`.
+3. Run `bluffproof verify --fresh --require-suites`.
 4. Break your code on purpose and check that `verify` fails.

@@ -238,5 +238,3 @@ Changes to an existing feature deserve a review of their own:
 - [Hand-written specs](handwritten-specs.md)
 - [OpenSpec projects](openspec.md)
 - [Lean stage failures](../troubleshooting.md#lean-stages)
-
-<!-- pending: Int and Option types -->

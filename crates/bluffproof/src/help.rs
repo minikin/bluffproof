@@ -7,13 +7,15 @@ EXIT CODES
   1  Verification, setup, or output failed
   2  Invalid arguments, invalid config, or missing Lean tools";
 
-pub(crate) const COMMANDS: [&str; 8] = [
+pub(crate) const COMMANDS: [&str; 10] = [
     "verify",
     "doctor",
     "toolchain",
     "init",
     "compile",
     "diff",
+    "check-approved",
+    "plan",
     "agents",
     "hook",
 ];
@@ -27,15 +29,17 @@ USAGE
   bluffproof <command> [options]
 
 COMMANDS
-  verify     Check Lean proofs and run oracle parity suites
-  doctor     Check this project's Lean toolchain, config, oracle, and suites
-  toolchain  Install the pinned Lean toolchain (--local uses .elan/)
-  init       Scaffold a Lean spec and a parity test
-  compile    Generate Lean models and tests from Gherkin or OpenSpec
-  diff       List spec, theorem and settings changes since a base commit
-  agents     Install or check agent rules, skills, and hooks
-  hook       Handle an agent lifecycle event
-  help       Print help for a command
+  verify          Check Lean proofs and run oracle parity suites
+  doctor          Check this project's Lean toolchain, config, oracle, and suites
+  toolchain       Install the pinned Lean toolchain (--local uses .elan/)
+  init            Scaffold a Lean spec and a parity test
+  compile         Generate Lean models and tests from Gherkin or OpenSpec
+  diff            List spec, theorem and settings changes since a base commit
+  check-approved  Compare specs, proofs and oracle tests with an approved commit
+  plan            Say which packages a change needs verification for
+  agents          Install or check agent rules, skills, and hooks
+  hook            Handle an agent lifecycle event
+  help            Print help for a command
 
 OPTIONS
   -h, --help     Print help
@@ -63,6 +67,8 @@ pub(crate) fn command(name: &str) -> Option<String> {
         "init" => INIT,
         "compile" => COMPILE,
         "diff" => DIFF,
+        "check-approved" => CHECK_APPROVED,
+        "plan" => PLAN,
         "agents" => AGENTS,
         "hook" => HOOK,
         _ => return None,
@@ -86,6 +92,7 @@ OPTIONS
   --spec <filter>          Match Lean module names by substring
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
+  --fresh                  Build in a new directory and trust no existing formal/.lake
   --format <format>        Render human, json, markdown, or pr-comment (default: human)
   --pr-comment             Alias for --format pr-comment
   --comment-marker <text>  Set the sticky PR comment marker
@@ -185,6 +192,44 @@ EXIT CODES
   0  The comparison was made
   1  A possible weakening was found, with --fail-on-weakening
   2  Invalid arguments, or the comparison could not be made";
+
+const CHECK_APPROVED: &str = "\
+Check that specs, proofs and oracle tests are byte for byte those of an approved commit.
+
+USAGE
+  bluffproof check-approved --commit <hash> [options]
+
+The commit decides which files are protected. Changed, deleted and new files, symlinks and
+changed modes all fail. Who approved the commit is for the caller to check.
+
+OPTIONS
+  --commit <hash>    The approved commit, as a full hash
+  --all              Check every package of the repository, not only the current one
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+EXIT CODES
+  0   The protected files are identical
+  2   Invalid arguments, or the comparison could not be made
+  15  A protected file differs";
+
+const PLAN: &str = "\
+Say which packages a change needs a proof or a comparison for, without starting Lean.
+
+USAGE
+  bluffproof plan --base <ref> [options]
+
+The working tree is compared with the merge base of HEAD and <ref>, for every package of
+the repository. The decision is needs_proof, needs_comparison, not_needed or error.
+
+OPTIONS
+  --base <ref>       Branch, tag or commit that was verified
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+EXIT CODES
+  0  A decision was made
+  2  Invalid arguments, or no decision could be made";
 
 const AGENTS: &str = "\
 Install or check the rules, skills, and hooks for Claude Code, Codex, and Antigravity.

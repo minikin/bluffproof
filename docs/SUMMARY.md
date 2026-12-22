@@ -18,6 +18,7 @@
 - [Work with failing inputs](guides/failing-inputs.md)
 - [Review spec changes](guides/review-spec-changes.md)
 - [Coding agents](guides/agents.md)
+- [Coding agents in a pipeline](guides/agent-pipelines.md)
 - [GitHub Action](guides/github-action.md)
 - [Troubleshooting](troubleshooting.md)
 
