@@ -208,6 +208,41 @@ fn node_runs_typescript() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+const PYTHON: &str = "def withdraw(balance, amount, frozen):\n    if frozen or amount > balance:\n        return False, balance\n    return True, balance - amount\n";
+
+/// Writes the production code and the adapters of the guide.
+fn connect_the_code(root: &Path, typescript: bool) {
+    replace_between(
+        &root.join("tests/test_01_withdrawal_oracle.py"),
+        "def evaluate(",
+        "# BEGIN GENERATED PARITY TESTS",
+        &block("python", "def evaluate("),
+    );
+    replace_between(
+        &root.join("tests/01_withdrawal_oracle.rs"),
+        "fn evaluate(",
+        "// BEGIN GENERATED PARITY TESTS",
+        &block("rust", "fn evaluate("),
+    );
+    write(&root.join("src/withdrawal.py"), PYTHON);
+    write(
+        &root.join("src/lib.rs"),
+        "pub fn withdraw(balance: u64, amount: u64, frozen: bool) -> (bool, u64) {\n    if frozen || amount > balance { (false, balance) } else { (true, balance - amount) }\n}\n",
+    );
+    if typescript {
+        replace_between(
+            &root.join("tests/01_withdrawal.oracle.test.ts"),
+            "function evaluate(",
+            "// BEGIN GENERATED PARITY TESTS",
+            &block("ts", "function evaluate("),
+        );
+        write(
+            &root.join("src/withdrawal.ts"),
+            "export function withdraw(balance: number, amount: number, frozen: boolean) {\n  return frozen || amount > balance ? { paid: false, left: balance } : { paid: true, left: balance - amount };\n}\n",
+        );
+    }
+}
+
 /// Follows the steps of the guide with the text of its code blocks.
 #[test]
 fn the_worked_example_verifies_and_its_mistake_is_found() {
@@ -268,36 +303,7 @@ fn the_worked_example_verifies_and_its_mistake_is_found() {
         "end Specs.Withdrawal",
         &block("lean", "theorem rule_1"),
     );
-    replace_between(
-        &root.join("tests/test_01_withdrawal_oracle.py"),
-        "def evaluate(",
-        "# BEGIN GENERATED PARITY TESTS",
-        &block("python", "def evaluate("),
-    );
-    replace_between(
-        &root.join("tests/01_withdrawal_oracle.rs"),
-        "fn evaluate(",
-        "// BEGIN GENERATED PARITY TESTS",
-        &block("rust", "fn evaluate("),
-    );
-    let python = "def withdraw(balance, amount, frozen):\n    if frozen or amount > balance:\n        return False, balance\n    return True, balance - amount\n";
-    write(&root.join("src/withdrawal.py"), python);
-    write(
-        &root.join("src/lib.rs"),
-        "pub fn withdraw(balance: u64, amount: u64, frozen: bool) -> (bool, u64) {\n    if frozen || amount > balance { (false, balance) } else { (true, balance - amount) }\n}\n",
-    );
-    if typescript {
-        replace_between(
-            &root.join("tests/01_withdrawal.oracle.test.ts"),
-            "function evaluate(",
-            "// BEGIN GENERATED PARITY TESTS",
-            &block("ts", "function evaluate("),
-        );
-        write(
-            &root.join("src/withdrawal.ts"),
-            "export function withdraw(balance: number, amount: number, frozen: boolean) {\n  return frozen || amount > balance ? { paid: false, left: balance } : { paid: true, left: balance - amount };\n}\n",
-        );
-    }
+    connect_the_code(root, typescript);
 
     let (ok, text) =
         run(&["verify", "--proof-only", "--spec", "Withdrawal"]).expect("Lean toolchain");
@@ -318,7 +324,7 @@ fn the_worked_example_verifies_and_its_mistake_is_found() {
     // The mistake that step 7 describes gives the report that step 7 shows.
     write(
         &root.join("src/withdrawal.py"),
-        &python.replace("amount > balance", "amount >= balance"),
+        &PYTHON.replace("amount > balance", "amount >= balance"),
     );
     let (ok, text) = run(&["verify", "--require-suites"]).expect("Lean toolchain");
     assert!(!ok, "{text}");
