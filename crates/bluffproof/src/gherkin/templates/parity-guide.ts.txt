@@ -10,6 +10,7 @@ function loadInputGuide(): InputGuide {
   return guide;
 }
 
+@int@const clampInt = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(-MAX_SAFE_INT, value));
 const clampNat = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(0, value));
 
 /** `items` without one run of neighbours, longest runs first. */
@@ -27,6 +28,12 @@ function* simpler(shape: Shape, value: Json): Generator<Json> {
     for (let step = value as number; step > 0; step = Math.floor(step / 2)) {
       yield (value as number) - step;
     }
+@int@  } else if (shape === 'Int') {
+@int@    const whole = value as number;
+@int@    for (let step = Math.abs(whole); step > 0; step = Math.floor(step / 2)) {
+@int@      yield whole - Math.sign(whole) * step;
+@int@    }
+@int@    if (whole < 0) yield 0 - whole;
   } else if (shape === 'Bool') {
     if (value) yield false;
   } else if (shape === 'String') {
@@ -43,6 +50,11 @@ function* simpler(shape: Shape, value: Json): Generator<Json> {
         yield [...items.slice(0, index), next, ...items.slice(index + 1)];
       }
     }
+@option@  } else if ('$option' in shape) {
+@option@    if (value !== null) {
+@option@      yield null;
+@option@      yield* simpler(shape.$option as Shape, value);
+@option@    }
   } else if (Array.isArray(shape.$enum)) {
     yield* shape.$enum.slice(0, (shape.$enum as string[]).indexOf(value as string));
   } else {

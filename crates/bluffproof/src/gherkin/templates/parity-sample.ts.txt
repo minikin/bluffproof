@@ -52,6 +52,11 @@ function sampleInput(
     nats.push(value);
     return value;
   }
+@int@  if (shape === 'Int') {
+@int@    const size = nat();
+@int@    nats.push(size);
+@int@    return below(2) === 0 ? size : 0 - size;
+@int@  }
   if (shape === 'Bool') return below(2) === 1;
   if (shape === 'String') {
     const value = text();
@@ -61,6 +66,9 @@ function sampleInput(
   if (Array.isArray(shape)) {
     return Array.from({ length: below(16) }, () => sampleInput(shape[0], below, guide, nats, strings));
   }
+@option@  if ('$option' in shape) {
+@option@    return below(4) === 0 ? null : sampleInput(shape.$option as Shape, below, guide, nats, strings);
+@option@  }
   if (Array.isArray(shape.$enum)) return String(shape.$enum[below(shape.$enum.length)]);
   return Object.fromEntries(Object.entries(shape).map(
     ([key, field]) => [key, sampleInput(field as Shape, below, guide, nats, strings)],

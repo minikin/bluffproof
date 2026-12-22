@@ -183,14 +183,18 @@ messages.
 
 | Message | Fix |
 |---|---|
-| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug` or `@enum` tags may come before `Feature:` or `# Feature:` |
+| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
 | `Examples require a Scenario Outline` | Change the `Scenario:` above the table to `Scenario Outline:` |
 | `When steps do not take DataTable or JSON attachments` | Move the table or JSON block onto a `Given` or `Then` step |
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
 | `scenario requires at least one Then binding` | Give the scenario an output, such as `Then result is 5` |
 | `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling |
 | `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be Lean keywords. |
-| `expected a supported value, numbers must be safe unsigned integers` | Use an integer from 0 to 9007199254740991. `null`, negatives and fractions have no wire type. |
+| `is negative; declare the field with` | Add the `@int(<field>)` tag the message names above the feature heading |
+| `declare it with` followed by an `@optional` tag | The field is `null` in a scenario. Add the tag the message names above the feature heading. |
+| `is not a supported number` | Use whole numbers up to 9007199254740991. Write decimals in minor units, such as cents. |
+| `cannot infer the type of an optional value that is null in every scenario` | Add a scenario that gives the field a value |
+| `has no binding` | A tag names a field that no scenario binds. Fix its spelling. `<field>[]` names the elements of an array. |
 | `mismatched field keys` or `inconsistent value types` | Bind the same keys with the same types in every scenario |
 | `the same input has contradictory scenario outputs` | Two scenarios give one input two outputs. Fix the one that is wrong. |
 | `must be one of` | The value of an `@enum` field is not one of its variants |
@@ -244,7 +248,7 @@ names one of four reasons.
 |---|---|
 | `missing model reference` | No hypothesis and not the conclusion applies `Specs.Clamp.evaluate` itself. A theorem about a decoy definition with the same body does not count. |
 | `missing universal input parameter` | No call to `evaluate` takes a term built from a universally bound, non-`Prop` parameter. Every call takes closed literals, as in `(evaluate { value := 5, low := 2, high := 10 }).result = 5`, so the theorem says nothing about other inputs. |
-| `contradictory hypothesis` | `contradiction`, `trivial`, `omega` or `simp_all` derives `False` from the hypotheses together, such as `input.high < 0` for a `Nat`, or `input.low < input.high` next to `input.high < input.low` |
+| `contradictory hypothesis` | `contradiction`, `trivial`, `omega` or `simp_all` derives `False` from the hypotheses together, after case splits on `Option` values, such as `input.high < 0` for a `Nat`, or `input.low < input.high` next to `input.high < input.low` |
 | `tautological conclusion` | The statement still holds when every model call is replaced by an arbitrary value, as `(evaluate input).result ≤ (evaluate input).result + input.low` does |
 
 The audit keeps `Specs.Clamp.evaluate` and `evalWireJson` opaque, so a proof that unfolds
@@ -720,7 +724,7 @@ dispatch arm for the slug. `bluffproof init` prints the arm to add when `Main.le
 already existed.
 
 **Every generated case comes back as `{"error":"<message>"}`.** The generator produces values the
-[wire protocol](reference/wire-protocol.md) rejects: floats, negative numbers, integers
+[wire protocol](reference/wire-protocol.md) rejects: floats, negative numbers in a field without `@int`, integers
 above `9007199254740991`, or keys the spec does not list. The error text names the field.
 
 **The test hangs on the first oracle call.** The harness wrote a request without a

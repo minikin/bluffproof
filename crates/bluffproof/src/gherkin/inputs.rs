@@ -28,7 +28,7 @@ const MAX_ARRAY_LENGTH: u64 = 256;
 /// Relations between number fields grow with the cube of their count.
 const MAX_RELATED_FIELDS: usize = 6;
 
-/// Nat and String literals that decide what a model does.
+/// Number and String literals that decide what a model does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Constants {
     nats: BTreeSet<u64>,
@@ -52,7 +52,10 @@ impl Constants {
 
     fn add(&mut self, value: &Value) {
         match value {
-            Value::Number(number) => self.nats.extend(number.as_u64()),
+            Value::Number(number) => {
+                let size = number.as_i64().map(i64::unsigned_abs);
+                self.nats.extend(size.or_else(|| number.as_u64()));
+            }
             Value::String(text) => {
                 self.strings.insert(text.clone());
             }
@@ -67,7 +70,7 @@ impl Constants {
         self.strings.extend(other.strings.iter().cloned());
     }
 
-    /// Each Nat constant with the numbers on both sides of it.
+    /// Every constant is kept as its magnitude, and an Int field tries both signs. Each one with the numbers on both sides of it.
     fn boundaries(&self) -> BTreeSet<u64> {
         self.nats
             .iter()
@@ -274,6 +277,20 @@ impl Guide<'_> {
             KnownWireType::Nat => (std::iter::once(&0).chain(&self.nats))
                 .map(|nat| json!(nat))
                 .collect(),
+            KnownWireType::Int => (std::iter::once(&0).chain(&self.nats))
+                .filter_map(|&nat| i64::try_from(nat).ok())
+                .flat_map(|size| [json!(size), json!(-size)])
+                .collect(),
+            KnownWireType::Option(inner) => {
+                let present = if base.is_null() {
+                    sample_value(inner)
+                } else {
+                    base.clone()
+                };
+                std::iter::once(Value::Null)
+                    .chain(self.values(inner, &present))
+                    .collect()
+            }
             KnownWireType::Bool => vec![json!(false), json!(true)],
             KnownWireType::Enum { variants, .. } => {
                 variants.iter().map(|variant| json!(variant)).collect()
@@ -319,41 +336,53 @@ impl Guide<'_> {
 fn related_inputs(fields: &Fields, base: &Map<String, Value>) -> Vec<Value> {
     let base = Value::Object(base.clone());
     let mut paths = Vec::new();
-    nat_paths(fields, "", &mut paths);
+    number_paths(fields, "", &mut paths);
     paths.truncate(MAX_RELATED_FIELDS);
-    let value = |path: &String| base.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+    let value = |path: &String| base.pointer(path).and_then(Value::as_i64).unwrap_or(0);
     let mut found = Vec::new();
-    for target in &paths {
+    for (target, signed) in &paths {
         let mut centers = BTreeSet::new();
-        for left in paths.iter().filter(|path| *path != target) {
+        for (left, _) in paths.iter().filter(|(path, _)| path != target) {
             centers.insert(value(left));
-            for right in paths.iter().filter(|path| *path != target && *path > left) {
+            for (right, _) in (paths.iter()).filter(|(path, _)| path != target && path > left) {
                 centers.insert(value(left).saturating_add(value(right)));
-                centers.insert(value(left).abs_diff(value(right)));
+                centers.insert(value(left).saturating_sub(value(right)));
             }
         }
         let near = Constants {
-            nats: centers,
+            nats: centers.iter().map(|center| center.unsigned_abs()).collect(),
             ..Constants::default()
         };
         for nat in near.boundaries() {
-            let mut copy = base.clone();
-            if let Some(slot) = copy.pointer_mut(target) {
-                *slot = json!(nat);
-                found.push(copy);
+            let negative = i64::try_from(nat).map_or(0, |nat| -nat);
+            let mut numbers = vec![json!(nat)];
+            if *signed && negative < 0 {
+                numbers.push(json!(negative));
+            }
+            for number in numbers {
+                let mut copy = base.clone();
+                if let Some(slot) = copy.pointer_mut(target) {
+                    *slot = number;
+                    found.push(copy);
+                }
             }
         }
     }
     found
 }
 
-/// The JSON pointers of the number fields outside arrays.
-fn nat_paths(fields: &Fields, prefix: &str, found: &mut Vec<String>) {
+/// The JSON pointers of the number fields outside arrays, and whether each is signed.
+fn number_paths(fields: &Fields, prefix: &str, found: &mut Vec<(String, bool)>) {
     for (key, ty) in fields {
         let path = format!("{prefix}/{}", key.replace('~', "~0").replace('/', "~1"));
-        match ty {
-            KnownWireType::Nat => found.push(path),
-            KnownWireType::Object { fields, .. } => nat_paths(fields, &path, found),
+        let present = match ty {
+            KnownWireType::Option(inner) => inner,
+            other => other,
+        };
+        match present {
+            KnownWireType::Nat => found.push((path, false)),
+            KnownWireType::Int => found.push((path, true)),
+            KnownWireType::Object { fields, .. } => number_paths(fields, &path, found),
             _ => {}
         }
     }
@@ -451,6 +480,14 @@ fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String
             value.as_u64().is_some_and(|nat| nat <= MAX_SAFE_NAT),
             "a whole number up to 9007199254740991",
         ),
+        KnownWireType::Int => (
+            value
+                .as_i64()
+                .is_some_and(|int| int.unsigned_abs() <= MAX_SAFE_NAT),
+            "a whole number from -9007199254740991 to 9007199254740991",
+        ),
+        KnownWireType::Option(_) if value.is_null() => return Ok(()),
+        KnownWireType::Option(inner) => return check_value(inner, value, at),
         KnownWireType::Bool => (value.is_boolean(), "true or false"),
         KnownWireType::String => (value.is_string(), "a string"),
         KnownWireType::Enum { variants, .. } => (
@@ -605,6 +642,61 @@ Feature: Rate limit
             !inputs.contains(&row(10, 4, 3, "free")),
             "the scenario itself"
         );
+    }
+
+    #[test]
+    fn guided_inputs_try_both_signs_and_null() {
+        let feature = feature(
+            "@int(delta, base) @optional(limit, note)
+Feature: Signed
+  Rule: At least 30
+    Scenario: Change
+      Given delta is -7, base is 100, limit is 5, note is abc
+      Then ok is true
+",
+        );
+        let constants = Constants::of_feature(&feature);
+        assert_eq!(constants.nats, BTreeSet::from([5, 7, 30, 100]));
+        let inputs = guided_inputs(&feature, &constants);
+        let row = |delta: i64, limit: Value, note: Value| json!({"delta": delta, "base": 100, "limit": limit, "note": note});
+        for size in [29, 30, 31] {
+            for delta in [size, -size] {
+                let expected = row(delta, json!(5), json!("abc"));
+                assert!(inputs.contains(&expected), "{expected}");
+            }
+        }
+        for expected in [
+            row(-7, Value::Null, json!("abc")),
+            row(-7, json!(30), json!("abc")),
+            row(-7, json!(5), Value::Null),
+            row(-7, json!(5), json!("")),
+            // delta next to limit - base.
+            row(-95, json!(5), json!("abc")),
+            row(-96, json!(5), json!("abc")),
+            row(-94, json!(5), json!("abc")),
+        ] {
+            assert!(inputs.contains(&expected), "{expected}");
+        }
+        for input in &inputs {
+            assert_eq!(check_object(&feature.input, input, "input"), Ok(()));
+            assert!(
+                input["limit"].is_null() || input["limit"].is_u64(),
+                "{input}"
+            );
+        }
+        for (delta, limit) in [
+            ("-0", "5"),
+            ("-9007199254740992", "5"),
+            ("null", "5"),
+            ("1", "-1"),
+        ] {
+            let raw = format!(r#"{{"delta":{delta},"base":0,"limit":{limit},"note":null}}"#);
+            let input = serde_json::from_str(&raw).expect("JSON");
+            assert!(
+                check_object(&feature.input, &input, "input").is_err(),
+                "{raw}"
+            );
+        }
     }
 
     #[test]
