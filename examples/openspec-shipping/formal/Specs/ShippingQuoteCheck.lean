@@ -1,0 +1,5 @@
+import Specs.ShippingQuote
+
+#print axioms Specs.ShippingQuote.rule_1_parcels_over_30_kg_are_refused
+#print axioms Specs.ShippingQuote.rule_2_each_started_kilogram_costs_the_zone_rate
+#print axioms Specs.ShippingQuote.rule_3_a_heavier_parcel_never_costs_less

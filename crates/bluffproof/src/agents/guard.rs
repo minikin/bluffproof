@@ -14,6 +14,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::gherkin::openspec::{self, Verified};
+
 use super::{Fnv, WRAPPER_PATH, is_executable, is_managed_hook, plan_install, write_record};
 
 /// Holds one record per session, named after a digest of the session's key.
@@ -21,7 +23,7 @@ pub(super) const GUARD_DIR: &str = "formal/.lake/bluffproof-guard";
 const SCHEMA: u64 = 1;
 const CONFIG: &str = ".bluffproof.toml";
 /// The directories walked for protected features. `lifecycle::is_feature` decides which of the
-/// files below them count.
+/// files below them count. `openspec::verified` adds the specs of listed `OpenSpec` capabilities.
 const FEATURE_ROOTS: [&str; 1] = ["specs"];
 const HOOK_SETTINGS: [&str; 4] = [
     ".claude/settings.json",
@@ -64,6 +66,10 @@ struct Record {
     schema_version: u64,
     /// The last approved state of each protected file.
     accepted: BTreeMap<String, String>,
+    /// What each verified `OpenSpec` capability required then. Archiving a listed change moves
+    /// text between files and leaves this as it was.
+    #[serde(default)]
+    requirements: BTreeMap<String, String>,
     /// Changes `PostToolUse` already reported, so it reports each one once.
     told: BTreeMap<String, String>,
     /// Changes `Stop` already asked about, so it asks about each one once.
@@ -74,6 +80,19 @@ struct Record {
     blocked: bool,
     /// Whether an earlier record was lost and nobody has been told.
     missing: bool,
+}
+
+impl Record {
+    /// Accepts the files as they are now.
+    fn fresh(root: &Path) -> Self {
+        let verified = openspec::verified(root);
+        Self {
+            schema_version: SCHEMA,
+            accepted: snapshot(root, &verified),
+            requirements: digests(&verified),
+            ..Self::default()
+        }
+    }
 }
 
 struct Change {
@@ -101,6 +120,25 @@ pub(super) struct Guard<'p> {
 
 fn is_feature_key(path: &str) -> bool {
     path != CONFIG && path != WRAPPER_PATH && !HOOK_SETTINGS.contains(&path)
+}
+
+/// Whether a protected feature is an `OpenSpec` spec, which has a fixed name.
+fn is_openspec(path: &str) -> bool {
+    is_feature_key(path) && path.ends_with("/spec.md")
+}
+
+fn capability(root: &Path, path: &str) -> Option<String> {
+    is_openspec(path)
+        .then(|| openspec::capability_of(root, Path::new(path)))
+        .flatten()
+}
+
+fn digests(verified: &Verified) -> BTreeMap<String, String> {
+    verified
+        .requirements
+        .iter()
+        .map(|(id, text)| (id.clone(), digest(text.as_bytes())))
+        .collect()
 }
 
 fn text(payload: &Value, keys: &[&str]) -> Option<String> {
@@ -132,10 +170,8 @@ impl<'p> Guard<'p> {
             return None;
         }
         let record = loaded.unwrap_or_else(|| Record {
-            schema_version: SCHEMA,
-            accepted: snapshot(root),
             missing: lost || path.exists(),
-            ..Record::default()
+            ..Record::fresh(root)
         });
         Some(Self {
             root,
@@ -153,11 +189,7 @@ impl<'p> Guard<'p> {
 
     /// Starts over from the current files, for an agent whose payload names no session.
     pub(super) fn restart(&mut self) {
-        self.record = Record {
-            schema_version: SCHEMA,
-            accepted: snapshot(self.root),
-            ..Record::default()
-        };
+        self.record = Record::fresh(self.root);
     }
 
     /// Settles prompts left by earlier calls of the same agent. No other call of that agent ran
@@ -192,6 +224,8 @@ impl<'p> Guard<'p> {
         }
         accept(&mut self.record, &accepted);
         self.share(&accepted);
+        // Records what the approved OpenSpec specs require now.
+        self.changes();
     }
 
     /// Records an approval for the other sessions of this project too. A record another session
@@ -231,7 +265,17 @@ impl<'p> Guard<'p> {
     /// The unapproved changes. New features and hook files that match what this release installs
     /// are accepted on the way.
     fn changes(&mut self) -> Vec<Change> {
-        let current = snapshot(self.root);
+        let verified = openspec::verified(self.root);
+        let requirements = digests(&verified);
+        let current = snapshot(self.root, &verified);
+        // A spec the approved config no longer lists is not protected any more. While a config
+        // change is open it still is, so the change cannot hide an edit.
+        if current.get(CONFIG) == self.record.accepted.get(CONFIG) {
+            let root = self.root;
+            self.record.accepted.retain(|path, _| {
+                current.contains_key(path) || !is_openspec(path) || !root.join(path).is_file()
+            });
+        }
         let added: Vec<_> = current
             .iter()
             .filter(|(path, _)| !self.record.accepted.contains_key(*path))
@@ -239,16 +283,25 @@ impl<'p> Guard<'p> {
             .collect();
         let mut changes = Vec::new();
         for (path, before) in &self.record.accepted {
-            let state = current.get(path).cloned().unwrap_or_else(|| ABSENT.into());
+            let state = current.get(path).cloned().unwrap_or_else(|| {
+                if is_openspec(path) {
+                    file_state(&self.root.join(path))
+                } else {
+                    ABSENT.into()
+                }
+            });
             if state == *before {
                 continue;
             }
             let what = if is_feature_key(path) || path == CONFIG {
                 if state == ABSENT {
                     // Features have distinct slugs, so the same text elsewhere is this file moved.
+                    // Two OpenSpec capabilities may say the same.
                     current
                         .iter()
-                        .find(|(other, state)| *state == before && is_feature_key(other))
+                        .find(|(other, state)| {
+                            *state == before && is_feature_key(other) && !is_openspec(path)
+                        })
                         .map_or_else(
                             || "was deleted".into(),
                             |(other, _)| format!("was renamed to {other}"),
@@ -276,7 +329,12 @@ impl<'p> Guard<'p> {
             Vec::new()
         };
         let (settled, open): (Vec<_>, Vec<_>) = changes.into_iter().partition(|change| {
-            installed.contains(&change.path) || (self.approved && is_feature_key(&change.path))
+            installed.contains(&change.path)
+                || (self.approved && is_feature_key(&change.path))
+                || capability(self.root, &change.path).is_some_and(|id| {
+                    let before = self.record.requirements.get(&id);
+                    before.is_some() && before == requirements.get(&id)
+                })
         });
         for (path, state) in added
             .into_iter()
@@ -286,6 +344,15 @@ impl<'p> Guard<'p> {
         }
         for seen in [&mut self.record.told, &mut self.record.asked] {
             seen.retain(|path, _| open.iter().any(|change| change.path == *path));
+        }
+        let disputed: Vec<_> = open
+            .iter()
+            .filter_map(|change| capability(self.root, &change.path))
+            .collect();
+        for (id, state) in requirements {
+            if !disputed.contains(&id) {
+                self.record.requirements.insert(id, state);
+            }
         }
         open
     }
@@ -442,7 +509,7 @@ fn file_state(path: &Path) -> String {
 
 /// The state of every protected file. Generated Lean is left out, because `verify` compares it
 /// with the features.
-fn snapshot(root: &Path) -> BTreeMap<String, String> {
+fn snapshot(root: &Path, verified: &Verified) -> BTreeMap<String, String> {
     let mut states = BTreeMap::from([(CONFIG.to_owned(), file_state(&root.join(CONFIG)))]);
     for dir in FEATURE_ROOTS {
         for entry in fs::read_dir(root.join(dir)).into_iter().flatten().flatten() {
@@ -452,6 +519,11 @@ fn snapshot(root: &Path) -> BTreeMap<String, String> {
             {
                 states.insert(name.replace('\\', "/"), file_state(&entry.path()));
             }
+        }
+    }
+    for path in &verified.files {
+        if let Some(name) = path.to_str() {
+            states.insert(name.replace('\\', "/"), file_state(&root.join(path)));
         }
     }
     let wrapper = root.join(WRAPPER_PATH);

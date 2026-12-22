@@ -133,7 +133,10 @@ fn load_sibling_identity(path: &Path) -> Result<Option<SiblingIdentity>, String>
 
 fn load_siblings(root: &Path, paths: &[PathBuf]) -> Result<Vec<SiblingIdentity>, String> {
     let selected: BTreeSet<PathBuf> = paths.iter().map(|path| canonical_or_self(path)).collect();
-    let mut siblings = Vec::new();
+    let mut siblings: Vec<_> = super::openspec::identities(root)?
+        .into_iter()
+        .map(|(slug, module)| SiblingIdentity { slug, module })
+        .collect();
     for path in discover_features(root)? {
         let key = canonical_or_self(&path);
         if !selected.contains(&key)
@@ -463,23 +466,78 @@ fn commit_or_rollback(mut tx: WriteTransaction, result: Result<(), String>) -> R
     }
 }
 
-fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
-    let paths = if opts.features.is_empty() {
-        discover_features(root)?
-    } else {
-        for path in &opts.features {
-            ensure_regular_feature(path)?;
-        }
-        opts.features.clone()
-    };
-    let features = paths
+/// Every feature in `specs/` and every `OpenSpec` capability the config lists.
+fn load_features(
+    root: &Path,
+    config_path: Option<&Path>,
+) -> Result<(Vec<FeatureSpec>, super::openspec::Project), String> {
+    let features = discover_features(root)?
         .iter()
         .map(|path| read_feature(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let siblings = if opts.features.is_empty() {
-        Vec::new()
+    let project = super::openspec::load(root, config_path)?;
+    for capability in &project.capabilities {
+        if let Some(feature) = features.iter().find(|feature| {
+            feature
+                .module
+                .eq_ignore_ascii_case(&capability.feature.module)
+        }) {
+            return Err(format!(
+                "OpenSpec capability {:?} and the feature {:?} in specs/ both compile to Lean module {}. Rename one, or keep the behavior in one place.",
+                capability.id, feature.slug, feature.module
+            ));
+        }
+    }
+    Ok((features, project))
+}
+
+/// An `OpenSpec` project has a second way to lose the source of a generated module.
+fn orphan_hint(root: &Path, err: String) -> String {
+    if root.join("openspec").is_dir() || matches!(super::openspec::configured(root), Ok(Some(_))) {
+        format!(
+            "{err} An OpenSpec capability counts only while [openspec] capabilities in .bluffproof.toml lists it."
+        )
     } else {
-        load_siblings(root, &paths)?
+        err
+    }
+}
+
+/// `OpenSpec` specs are selected in the config, so a path to one is a mistake worth naming.
+fn reject_openspec_path(path: &Path) -> Result<(), String> {
+    if path.file_name().is_some_and(|name| name == "spec.md")
+        && fs::read_to_string(path).is_ok_and(|source| source.contains("Requirement:"))
+    {
+        return Err(format!(
+            "{} is an OpenSpec spec. List its capability under [openspec] capabilities in .bluffproof.toml and run `bluffproof compile` without a path.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
+    let mut notes = Vec::new();
+    let (features, siblings) = if opts.features.is_empty() {
+        let (mut features, project) = load_features(root, None)?;
+        notes = project.coverage.notes();
+        features.extend(
+            project
+                .capabilities
+                .into_iter()
+                .map(|capability| capability.feature),
+        );
+        (features, Vec::new())
+    } else {
+        for path in &opts.features {
+            ensure_regular_feature(path)?;
+            reject_openspec_path(path)?;
+        }
+        let features = opts
+            .features
+            .iter()
+            .map(|path| read_feature(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        (features, load_siblings(root, &opts.features)?)
     };
     let languages = super::harness::compile_languages(root, opts.language)?;
     validate_feature_set(
@@ -505,7 +563,10 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
         .map(|feature| feature.slug.as_str())
         .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
         .collect();
-    check_orphan_marker_files(root, &all_modules)?;
+    check_orphan_marker_files(root, &all_modules).map_err(|err| orphan_hint(root, err))?;
+    for note in &notes {
+        eprintln!("note: {note}");
+    }
 
     if opts.check {
         check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)?;
@@ -544,6 +605,7 @@ fn resolve_init_target(
     from: Option<&Path>,
 ) -> Result<(PathBuf, FeatureSpec, Option<String>), String> {
     let (path, created) = if let Some(path) = from {
+        reject_openspec_path(path)?;
         let source = read_feature_source(path)?;
         let (stem, dialect) = super::dialect_and_stem(path);
         let feature = super::parse_feature_with_dialect(slug.or(stem), &source, dialect)
@@ -1686,7 +1748,19 @@ pub(crate) enum SpecsDirState {
     Ambiguous,
 }
 
+/// Whether the project has compiled specs, as features in `specs/` or `OpenSpec` capabilities.
 pub(crate) fn specs_dir_state(root: &Path) -> SpecsDirState {
+    match feature_dir_state(root) {
+        SpecsDirState::HasRegularFeatures => SpecsDirState::HasRegularFeatures,
+        state => match super::openspec::configured(root) {
+            Ok(Some(_)) => SpecsDirState::HasRegularFeatures,
+            Ok(None) => state,
+            Err(()) => SpecsDirState::Ambiguous,
+        },
+    }
+}
+
+fn feature_dir_state(root: &Path) -> SpecsDirState {
     let specs = root.join("specs");
     let meta = match fs::symlink_metadata(&specs) {
         Ok(meta) => meta,
@@ -1735,6 +1809,13 @@ pub(crate) fn has_matching_feature_for_lean(root: &Path, lean_path: &Path) -> bo
     let Some(stem) = rel_str.strip_suffix(".lean") else {
         return true;
     };
+    match super::openspec::identities(root) {
+        Ok(names)
+            if !names
+                .iter()
+                .any(|(_, module)| module.eq_ignore_ascii_case(stem)) => {}
+        _ => return true,
+    }
     let specs = root.join("specs");
     match fs::symlink_metadata(&specs) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
@@ -1820,6 +1901,7 @@ pub(crate) struct CheckedFeatures {
     pub(crate) all_slugs: Vec<String>,
     pub(crate) all_modules: BTreeSet<String>,
     pub(crate) type_ranges: BTreeMap<String, (usize, usize)>,
+    pub(crate) openspec: Option<crate::report::OpenSpecReport>,
 }
 
 /// Checks the compiled features. `specs_root` is the `Specs` directory Lake builds the spec
@@ -1840,8 +1922,18 @@ pub(crate) fn verify_features(
                 .contains(needle)
         })
     };
-    for path in discover_features(root)? {
-        let feature = read_feature(&path)?;
+    let (features, project) = load_features(root, config_path)?;
+    let openspec = project.coverage.report(|id| {
+        project
+            .capabilities
+            .iter()
+            .any(|capability| capability.id == id && matches_filter(&capability.feature.module))
+    });
+    let compiled = project
+        .capabilities
+        .into_iter()
+        .map(|capability| capability.feature);
+    for feature in features.into_iter().chain(compiled) {
         if !modules.insert(feature.module.to_ascii_lowercase()) {
             return Err(format!(
                 "multiple feature files share Lean module {}",
@@ -1855,7 +1947,7 @@ pub(crate) fn verify_features(
         .map(|feature| feature.slug.clone())
         .collect();
     check_oracle_routes(discovered.iter().map(FeatureSpec::identity))?;
-    check_orphan_marker_files(root, &modules)?;
+    check_orphan_marker_files(root, &modules).map_err(|err| orphan_hint(root, err))?;
     check_entrypoint_imports(root, specs_root, &modules)?;
     if !discovered.is_empty() {
         let wire = root.join("formal/Specs/OracleWire.lean");
@@ -1886,6 +1978,7 @@ pub(crate) fn verify_features(
         all_slugs,
         all_modules: modules,
         type_ranges,
+        openspec,
     })
 }
 
@@ -2959,6 +3052,12 @@ fn check_generated(
         .unwrap_or_default()
         .iter()
         .filter_map(|p| read_feature(p).ok().map(|f| f.module.to_ascii_lowercase()))
+        .chain(
+            super::openspec::identities(root)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, module)| module.to_ascii_lowercase()),
+        )
         .collect::<BTreeSet<_>>();
     active_modules.insert(feature.module.to_ascii_lowercase());
     check_entrypoints(root, feature, &active_modules)?;

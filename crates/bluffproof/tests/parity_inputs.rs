@@ -372,11 +372,7 @@ fn a_corpus_that_cannot_be_replayed_stops_verification() {
             "{\"total\":-1}\n",
             "input.total is not a whole number",
         ),
-        (
-            "02-gone.jsonl",
-            "{}\n",
-            "no feature in specs/ has that slug",
-        ),
+        ("02-gone.jsonl", "{}\n", "no feature has that slug"),
     ] {
         let path = root.join("specs/corpus").join(name);
         write(&path, source);

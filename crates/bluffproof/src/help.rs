@@ -31,7 +31,7 @@ COMMANDS
   doctor     Check this project's Lean toolchain, config, oracle, and suites
   toolchain  Install the pinned Lean toolchain (--local uses .elan/)
   init       Scaffold a Lean spec and a parity test
-  compile    Generate Lean models and tests from Gherkin features
+  compile    Generate Lean models and tests from Gherkin or OpenSpec
   diff       List spec, theorem and settings changes since a base commit
   agents     Install or check agent rules, skills, and hooks
   hook       Handle an agent lifecycle event
@@ -146,13 +146,14 @@ EXAMPLES
   bluffproof init --from docs/rate-limit.feature";
 
 const COMPILE: &str = "\
-Generate Lean types, examples, rule stubs, and parity tests from Gherkin features.
+Generate Lean types, examples, rule stubs, and parity tests from Gherkin features and the
+OpenSpec capabilities listed in .bluffproof.toml.
 
 USAGE
   bluffproof compile [<feature>...] [options]
 
 ARGUMENTS
-  <feature>...  Compile only these features (default: every feature in specs/)
+  <feature>...  Compile only these features (default: every feature in specs/ and listed capability)
 
 OPTIONS
   --check        Write nothing and exit 1 when a generated file is out of date

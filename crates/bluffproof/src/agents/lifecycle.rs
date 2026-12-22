@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::guard::{self, Guard, Scope};
 use super::{fingerprint, ignored_path, session_baseline, stamp_matches, write_session};
 use crate::gherkin::compiler::{exists_or_symlink, has_generated_markers, protected_blocks};
+use crate::gherkin::openspec;
 use crate::verify::{canonical_target, find_repo_root, parity_suites_exist};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +89,9 @@ pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
         .map_or_else(|| cwd.to_path_buf(), |path| cwd.join(path));
     let directory = fs::canonicalize(&directory).unwrap_or(directory);
     let root = find_repo_root(&directory);
-    let has_spec_project = crate::verify::has_formal_lakefile(&root) || root.join("specs").is_dir();
+    let has_spec_project = crate::verify::has_formal_lakefile(&root)
+        || root.join("specs").is_dir()
+        || !matches!(openspec::configured(&root), Ok(None));
     let wrapper_root = if !has_spec_project && event == Some(Event::PreToolUse) {
         directory
             .ancestors()
@@ -686,6 +689,7 @@ fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
         {
             Some(Kind::Feature)
         }
+        "spec.md" if openspec::is_verified_spec(root, relative) => Some(Kind::Feature),
         "oraclewire.lean" if relative.parent() == Some(Path::new("formal/specs")) => {
             Some(Kind::Wire)
         }
@@ -956,6 +960,7 @@ fn shell_decision(
         } else {
             unmodelled_program(&stmt.words)
         };
+        doubt.feature |= !approved && archives_verified_spec(root, &stmt.words);
         doubt.forced |= names_protected_unmodelled(root, stmt, approved, &analyzed.walk_budget);
         let mut bases = BaseCache::default();
         for operand in shell_operands(&stmt.words) {
@@ -4821,8 +4826,27 @@ fn inside_protected_tree(root: &Path, dir: &Path) -> bool {
             ["formal", "specs", ".agents", ".claude", ".codex"]
                 .iter()
                 .any(|name| top.eq_ignore_ascii_case(name))
-        })
+        }) || openspec::is_verified_tree(root, rel)
     })
+}
+
+/// Whether a statement runs `openspec archive` on a change that would rewrite a verified spec.
+/// The program may be behind a runner, as in `npx @fission-ai/openspec@latest archive add-x`.
+fn archives_verified_spec(root: &Path, words: &[Word]) -> bool {
+    let is_openspec = |word: &Word| {
+        let text = word.as_str();
+        let name = text.rsplit('/').next().unwrap_or(text);
+        name.split('@').next() == Some("openspec")
+    };
+    let Some(at) = words.iter().position(is_openspec) else {
+        return false;
+    };
+    let args = non_options(&words[at + 1..], &["--store"]);
+    let Some(archive) = args.iter().position(|arg| arg.as_str() == "archive") else {
+        return false;
+    };
+    let change = args.get(archive + 1).map(|word| word.as_str());
+    openspec::archive_changes_verified(root, change)
 }
 
 /// Commands whose effect on files the hook does not read: code passed as a string, files run as

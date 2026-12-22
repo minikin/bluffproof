@@ -2,6 +2,7 @@ pub(crate) mod compiler;
 pub(crate) mod harness;
 pub(crate) mod inputs;
 mod markdown;
+pub(crate) mod openspec;
 mod outcome;
 mod placeholder;
 

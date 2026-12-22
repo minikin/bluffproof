@@ -423,7 +423,7 @@ fn check_corpus_files(root: &Path, all_slugs: &[String]) -> Result<(), String> {
             && !all_slugs.iter().any(|slug| slug == stem)
         {
             return Err(format!(
-                "{CORPUS}/{name} holds failing inputs for {stem:?}, but no feature in specs/ has that slug. Rename the file after the feature's new slug, or delete it with the feature."
+                "{CORPUS}/{name} holds failing inputs for {stem:?}, but no feature has that slug. Rename the file after the feature's new slug, or delete it with the feature."
             ));
         }
     }

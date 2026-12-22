@@ -3,7 +3,8 @@
 `bluffproof verify` and `bluffproof doctor` read `.bluffproof.toml` from the
 [project root](cli.md#project-root), the nearest directory at or above the current one that
 holds `formal/lakefile.toml`, a `specs/` directory with a `.feature` or `.feature.md` file,
-or `.git`. `--config <path>` reads another file instead. The
+a `.bluffproof.toml` with an `[openspec]` table, or `.git`. `compile` reads the `[openspec]`
+table of the same file. `--config <path>` reads another file instead. The
 file is optional: without it, suites are detected from manifests.
 
 A command-line flag overrides the file, and the file overrides the built-in default.
@@ -46,6 +47,10 @@ env = { RUST_BACKTRACE = "1" }
 | `timeout_seconds` | positive integer | `600` | Time limit for the suite process and for its output streams to close. |
 | `[hook]` | table | none | Settings for the agent hook. |
 | `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](../guides/agents.md#allowing-commands-the-hook-cannot-model). |
+| `[openspec]` | table | none | The [OpenSpec](../guides/openspec.md) capabilities to compile and verify. |
+| `capabilities` | array of strings or `"all"` | required | Capability paths under `<root>/specs/`, such as `"identity/user-auth"`. |
+| `changes` | array of strings | none | Changes under `<root>/changes/` whose deltas are applied to those capabilities, in this order. |
+| `root` | string | `"openspec"` | The OpenSpec directory, relative to the project root. The verification stamp does not cover `docs/`, `target/` and `node_modules/`, so specs there are refused. |
 
 `require_suites` is spelt with an underscore. The GitHub Action input is `require-suites`.
 
@@ -112,10 +117,11 @@ All of these exit with 2 and report `Config` as the failed stage.
 
 | Message | Cause |
 |---|---|
-| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook` `` | A misspelt or unsupported key |
+| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook`, `openspec` `` | A misspelt or unsupported key |
 | ``invalid config <path>: TOML parse error at line 2, column 10`` and ``unknown variant `deny`, expected `ask` or `allow` `` | `unsure` set to anything else |
 | `invalid config <path>: suite "web" must have a non-empty command` | `command = []` or an empty first element |
 | `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |
+| ``invalid config <path>: openspec capability "../x" must be a path under specs/, such as "identity/user-auth"`` | A capability that is not a plain path |
 | `cannot read config <path>: No such file or directory (os error 2)` | `--config` names a missing file |
 | `unknown suite "rust"; configured suites: api, engine, web` | `--suite` names a table that does not exist |
 
