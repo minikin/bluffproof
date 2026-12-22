@@ -60,8 +60,9 @@ just verify-examples  # or: mise run verify-examples
 
 `verify-examples` builds the CLI and runs
 [scripts/verify-examples.sh](scripts/verify-examples.sh), which runs
-`bluffproof verify --require-suites` in all five projects under `examples/`, plus
-`bluffproof compile --check` in `examples/bdd-access` and `examples/bdd-rate-limit`,
+`bluffproof verify --require-suites` in all six projects under `examples/`, plus
+`bluffproof compile --check` in `examples/bdd-access`, `examples/bdd-rate-limit` and
+`examples/openspec-shipping`,
 `bluffproof agents --check` in `examples/bdd-rate-limit`,
 `cargo fmt --check` and `cargo clippy` in the Rust examples, and `tsc --noEmit` in the
 TypeScript example.
@@ -143,12 +144,12 @@ implementation passes.
 
 | Path | What it is |
 |---|---|
-| `crates/bluffproof/` | CLI crate where `main.rs` parses arguments, `gherkin.rs` compiles features, `agents.rs` manages agent files and hooks, `verify.rs` runs stages and `init`, `lean_audit.rs` audits Lean, `report.rs` renders reports, `spec_diff.rs` compares specs with a base commit and `config.rs` reads `.bluffproof.toml` |
+| `crates/bluffproof/` | CLI crate where `main.rs` parses arguments, `gherkin.rs` compiles features and OpenSpec capabilities, `agents.rs` manages agent files and hooks, `verify.rs` runs stages and `init`, `lean_audit.rs` audits Lean, `report.rs` renders reports, `spec_diff.rs` compares specs with a base commit and `config.rs` reads `.bluffproof.toml` |
 | `formal/` | Lean 4 workspace holding `Specs/OracleWire.lean`, 36 spec modules, 36 check modules and `Main.lean`, which Lake builds into `bluffproof-oracle` |
 | `specs/` | One Markdown spec per corpus entry, indexed in [specs/README.md](specs/README.md) |
 | `src/`, `ts/`, `py/bluffproof_specs/` | Rust, TypeScript and Python implementations of the corpus, and their wire decoders |
 | `tests/` | Corpus differential suites, generators, oracle resolvers and shared fixtures |
-| `examples/` | Four standalone projects that test open-source packages and features against their own specs |
+| `examples/` | Six standalone projects that test open-source packages and features against their own specs |
 | `action.yml`, `actions/bluffproof/`, `scripts/action/` | The GitHub Action, its comment script and its installer |
 | `docs/` | User documentation, indexed in [docs/SUMMARY.md](docs/SUMMARY.md) |
 

@@ -14,6 +14,8 @@ use std::str::FromStr;
 
 use serde::Serialize;
 
+use crate::config::{Capabilities, Config, OpenSpecConfig};
+use crate::gherkin::openspec::{self, Capability, Tree};
 use crate::gherkin::{self, FeatureSpec};
 use crate::lean_audit;
 
@@ -221,16 +223,33 @@ fn compare(cwd: &Path, root: &Path, options: &DiffOptions) -> Result<DiffReport,
     if let Some(config) = &options.config {
         scope.add_config(&git, cwd, config)?;
     }
-    let after = if options.head.is_some() {
-        git.tree(&head, &scope.paths)?
-    } else {
-        git.working_tree(&scope)?
+    let sides = |scope: &Scope| -> Result<(Snapshot, Vec<Snapshot>), String> {
+        let after = if options.head.is_some() {
+            git.tree(&head, &scope.paths)?
+        } else {
+            git.working_tree(scope)?
+        };
+        let before = merge_bases
+            .iter()
+            .map(|merge_base| git.tree(merge_base, &scope.paths))
+            .collect::<Result<_, _>>()?;
+        Ok((after, before))
     };
+    let (mut after, mut befores) = sides(&scope)?;
+    // Either side's config may keep OpenSpec in another directory.
+    let roots: Vec<PathBuf> = befores
+        .iter()
+        .chain([&after])
+        .filter_map(|snapshot| openspec_config(&scope, snapshot).ok().flatten())
+        .map(|config| config.root().to_path_buf())
+        .collect();
+    if scope.add_openspec_roots(roots) {
+        (after, befores) = sides(&scope)?;
+    }
 
     let mut notes = Vec::new();
     let mut changes = BTreeSet::new();
-    for merge_base in &merge_bases {
-        let before = git.tree(merge_base, &scope.paths)?;
+    for (merge_base, before) in merge_bases.iter().zip(&befores) {
         if before.is_empty() && after.is_empty() {
             return Err(format!(
                 "found no Bluffproof files in {} or in commit {merge_base}. Run the command inside the project",
@@ -251,7 +270,7 @@ fn compare(cwd: &Path, root: &Path, options: &DiffOptions) -> Result<DiffReport,
                 "Commit {merge_base} has no Bluffproof files at this path, so everything counts as added. If the project moved, compare its old directory by hand."
             ));
         }
-        changes.extend(diff_snapshots(&scope, &before, &after));
+        changes.extend(diff_snapshots(&scope, before, &after));
     }
     if merge_bases.len() > 1 {
         notes.push(
@@ -330,6 +349,8 @@ struct Scope {
     prefix: Vec<u8>,
     paths: Vec<Vec<u8>>,
     configs: BTreeSet<Vec<u8>>,
+    /// The `OpenSpec` directories of both sides, from the project directory.
+    openspec: BTreeSet<PathBuf>,
     /// The file `--config` names, unless it is the default one.
     extra_config: Option<Vec<u8>>,
 }
@@ -348,9 +369,23 @@ impl Scope {
                 config.clone(),
             ],
             configs: BTreeSet::from([config]),
+            openspec: BTreeSet::from([PathBuf::from("openspec")]),
             extra_config: None,
             prefix,
         })
+    }
+
+    /// Whether any of `roots` was not compared yet.
+    fn add_openspec_roots(&mut self, roots: Vec<PathBuf>) -> bool {
+        let mut added = false;
+        for root in roots {
+            let path = [&self.prefix, root.as_os_str().as_bytes()].concat();
+            if self.openspec.insert(root) {
+                self.paths.push(path);
+                added = true;
+            }
+        }
+        added
     }
 
     fn add_config(&mut self, git: &Git, cwd: &Path, config: &Path) -> Result<(), String> {
@@ -748,6 +783,15 @@ impl Kind {
         let relative = String::from_utf8_lossy(relative);
         let name = relative.rsplit('/').next().unwrap_or_default();
         let ends = |suffix: &str| name.to_ascii_lowercase().ends_with(suffix);
+        for root in &scope.openspec {
+            if let Ok(rest) = Path::new(&*relative).strip_prefix(root) {
+                return if rest.starts_with("changes") {
+                    Self::Plain("openspec")
+                } else {
+                    Self::OpenSpec
+                };
+            }
+        }
         if let Some(rest) = relative.strip_prefix("specs/") {
             return if gherkin::feature_stem(Path::new(name)).is_some() {
                 Self::Feature
@@ -768,12 +812,6 @@ impl Kind {
                 _ => Self::Plain("file"),
             };
         }
-        if relative.starts_with("openspec/changes/") {
-            return Self::Plain("openspec");
-        }
-        if relative.starts_with("openspec/") {
-            return Self::OpenSpec;
-        }
         Self::Plain("file")
     }
 
@@ -792,6 +830,7 @@ impl Kind {
 
 fn diff_snapshots(scope: &Scope, before: &Snapshot, after: &Snapshot) -> Vec<Change> {
     let mut out = Vec::new();
+    let compared = diff_openspec(scope, before, after, &mut out);
     let paths: BTreeSet<&Vec<u8>> = before.keys().chain(after.keys()).collect();
     for path in paths {
         let (old, new) = (before.get(path), after.get(path));
@@ -800,6 +839,18 @@ fn diff_snapshots(scope: &Scope, before: &Snapshot, after: &Snapshot) -> Vec<Cha
         }
         let shown = path_text(path);
         let kind = Kind::of(scope, path);
+        if old.is_some()
+            && new.is_some()
+            && let Some(text_only) = compared.get(path)
+        {
+            if *text_only {
+                out.push(
+                    Change::file(Class::Other, Action::Changed, "openspec", &shown)
+                        .because("text outside the requirements and the scenario values changed"),
+                );
+            }
+            continue;
+        }
         let (old, new) = match (old, new) {
             (Some(Entry::Pointer(_)), _) | (_, Some(Entry::Pointer(_))) => {
                 out.push(
@@ -821,6 +872,157 @@ fn diff_snapshots(scope: &Scope, before: &Snapshot, after: &Snapshot) -> Vec<Cha
         }
     }
     out
+}
+
+/// The `[openspec]` table of one side, which has none when it has no config file.
+fn openspec_config(scope: &Scope, snapshot: &Snapshot) -> Result<Option<OpenSpecConfig>, String> {
+    match snapshot.get(&[&scope.prefix[..], b".bluffproof.toml"].concat()) {
+        None => Ok(None),
+        Some(Entry::Pointer(_)) => Err(".bluffproof.toml is a symlink".into()),
+        Some(Entry::File(bytes)) => Ok(Config::parse(utf8(bytes)?)?.openspec),
+    }
+}
+
+/// The capabilities one side verifies, with its listed changes applied.
+fn openspec_side(
+    scope: &Scope,
+    snapshot: &Snapshot,
+) -> Result<BTreeMap<String, Capability>, String> {
+    let Some(config) = openspec_config(scope, snapshot)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut files = openspec::Files::new();
+    for (path, entry) in snapshot {
+        if matches!(
+            Kind::of(scope, path),
+            Kind::OpenSpec | Kind::Plain("openspec")
+        ) {
+            let content = file_bytes(Some(entry)).map(<[u8]>::to_vec);
+            let path = path.strip_prefix(&scope.prefix[..]).unwrap_or(path);
+            files.insert(utf8(path)?.to_owned(), content);
+        }
+    }
+    let project = openspec::load_from(Tree::Memory(&files), Some(&config))?;
+    Ok(project
+        .capabilities
+        .into_iter()
+        .map(|capability| (capability.id.clone(), capability))
+        .collect())
+}
+
+/// Compares the capabilities that `[openspec]` lists by requirement and scenario. Returns the
+/// spec files this covers, with whether a change to one only touched text outside of those.
+/// Every other file is compared as a whole.
+fn diff_openspec(
+    scope: &Scope,
+    before: &Snapshot,
+    after: &Snapshot,
+    out: &mut Vec<Change>,
+) -> BTreeMap<Vec<u8>, bool> {
+    let mut covered = BTreeMap::new();
+    let config = [&scope.prefix[..], b".bluffproof.toml"].concat();
+    let part = |path: &[u8]| {
+        path == config
+            || matches!(
+                Kind::of(scope, path),
+                Kind::OpenSpec | Kind::Plain("openspec")
+            )
+    };
+    let relevant = |snapshot: &Snapshot| -> Snapshot {
+        snapshot
+            .iter()
+            .filter(|(path, _)| part(path))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect()
+    };
+    let mentions = |snapshot: &Snapshot| {
+        file_bytes(snapshot.get(&config))
+            .is_some_and(|bytes| String::from_utf8_lossy(bytes).contains("openspec"))
+    };
+    if !(mentions(before) || mentions(after)) || relevant(before) == relevant(after) {
+        return covered;
+    }
+    let (name, err) = match (openspec_side(scope, before), openspec_side(scope, after)) {
+        (Ok(old), Ok(new)) => {
+            let root = |snapshot| {
+                openspec_config(scope, snapshot)
+                    .ok()
+                    .flatten()
+                    .map(|config| config.root().to_path_buf())
+            };
+            let changes: BTreeSet<String> = [before, after]
+                .into_iter()
+                .filter_map(|snapshot| openspec_config(scope, snapshot).ok().flatten())
+                .flat_map(|config| config.changes)
+                .collect();
+            let root = root(after).or_else(|| root(before)).unwrap_or_default();
+            let within = |tail: &str| {
+                let path = root.join(tail);
+                [&scope.prefix[..], path.as_os_str().as_bytes()].concat()
+            };
+            let ids: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+            for id in ids {
+                let (old, new) = (old.get(id), new.get(id));
+                let main = within(&format!("specs/{id}/spec.md"));
+                let items =
+                    |side: Option<&Capability>| side.map(openspec_items).unwrap_or_default();
+                let listed = diff_items(&path_text(&main), items(old), items(new), out);
+                let (Some(old), Some(new)) = (old, new) else {
+                    continue;
+                };
+                let text_only = !listed || old.text.context != new.text.context;
+                for change in &changes {
+                    covered.insert(
+                        within(&format!("changes/{change}/specs/{id}/spec.md")),
+                        text_only,
+                    );
+                }
+                covered.insert(main, text_only);
+            }
+            return covered;
+        }
+        (Err(err), _) => ("base", err),
+        (_, Err(err)) => ("new", err),
+    };
+    let mut change = Change::file(
+        Class::Weakening,
+        Action::Changed,
+        "openspec",
+        &path_text(&config),
+    )
+    .because(format!(
+        "OpenSpec specs compared as whole files, because the {name} version cannot be read"
+    ));
+    change.error = Some(err);
+    out.push(change);
+    covered
+}
+
+/// Requirements with their text, scenarios with their values, and `@enum` variants.
+fn openspec_items(capability: &Capability) -> Items {
+    let mut items = Items::new();
+    let mut add = |kind, name: &str, text: String| {
+        items.entry((kind, name.to_owned())).or_default().push(text);
+    };
+    for (name, text) in &capability.text.requirements {
+        add("requirement", name, text.clone());
+    }
+    for (field, variants) in &capability.text.enums {
+        add("enum", field, variants.clone());
+    }
+    for scenario in &capability.feature.scenarios {
+        add("scenario", &scenario.title, scenario_values(scenario));
+    }
+    items
+}
+
+fn scenario_values(scenario: &gherkin::Scenario) -> String {
+    let json = |values| serde_json::to_string(values).unwrap_or_default();
+    format!(
+        "given {} then {}",
+        json(&scenario.input),
+        json(&scenario.output)
+    )
 }
 
 fn file_bytes(entry: Option<&Entry>) -> Option<&[u8]> {
@@ -1015,16 +1217,7 @@ fn feature_items(source: &str, feature: &FeatureSpec) -> ParsedFeature {
         add("rule", rule, description);
     }
     for scenario in &feature.scenarios {
-        let json = |values| serde_json::to_string(values).unwrap_or_default();
-        add(
-            "scenario",
-            &scenario.title,
-            format!(
-                "given {} then {}",
-                json(&scenario.input),
-                json(&scenario.output)
-            ),
-        );
+        add("scenario", &scenario.title, scenario_values(scenario));
     }
     for (_, body) in &sections {
         for tag in body.split("@enum(").skip(1) {
@@ -1248,11 +1441,12 @@ fn diff_config(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Vec
         let mut item = Change::file(setting_class(key, old, new), change, "setting", path)
             .named(key)
             .texts(old, new);
-        if !matches!(
-            key.as_str(),
-            "require_suites" | "hook.unsure" | "max_parallel_suites"
-        ) {
-            item = item.because("whether this loosens verification is not known");
+        match key.as_str() {
+            "require_suites" | "hook.unsure" | "max_parallel_suites" | "openspec.capabilities" => {}
+            "openspec.changes" | "openspec.root" => {
+                item = item.because("the requirements and scenarios this affects are listed");
+            }
+            _ => item = item.because("whether this loosens verification is not known"),
         }
         out.push(item);
     }
@@ -1263,8 +1457,10 @@ fn setting_class(key: &str, old: Option<&str>, new: Option<&str>) -> Class {
     let (default, strict) = match key {
         "require_suites" => ("false", "true"),
         "hook.unsure" => ("\"ask\"", "\"ask\""),
-        // How many suites run at once changes the speed of a run, not what it checks.
-        "max_parallel_suites" => return Class::Other,
+        "openspec.capabilities" => return capabilities_class(old, new),
+        // How many suites run at once changes the speed of a run, not what it checks. Which
+        // requirements are verified now is compared by `diff_openspec`.
+        "max_parallel_suites" | "openspec.changes" | "openspec.root" => return Class::Other,
         _ => return Class::Weakening,
     };
     let (old, new) = (old.unwrap_or(default), new.unwrap_or(default));
@@ -1274,6 +1470,29 @@ fn setting_class(key: &str, old: Option<&str>, new: Option<&str>) -> Class {
         Class::Addition
     } else {
         Class::Weakening
+    }
+}
+
+/// A capability that is no longer listed is no longer verified.
+fn capabilities_class(old: Option<&str>, new: Option<&str>) -> Class {
+    let list = |text: Option<&str>| {
+        text.map_or_else(
+            || Some(Capabilities::Listed(Vec::new())),
+            |text| serde_json::from_str(text).ok(),
+        )
+    };
+    match (list(old), list(new)) {
+        (Some(Capabilities::Listed(_)), Some(Capabilities::All(_))) => Class::Addition,
+        (Some(Capabilities::Listed(old)), Some(Capabilities::Listed(new))) => {
+            if !old.iter().all(|id| new.contains(id)) {
+                Class::Weakening
+            } else if new.len() > old.len() {
+                Class::Addition
+            } else {
+                Class::Other
+            }
+        }
+        _ => Class::Weakening,
     }
 }
 

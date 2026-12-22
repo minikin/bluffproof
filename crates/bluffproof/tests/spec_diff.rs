@@ -799,3 +799,175 @@ fn the_action_script_compares_a_depth_1_merge_checkout() {
         assert_eq!(run_action(&script, root, &head, bad).0, "unavailable");
     }
 }
+
+const OPENSPEC: &str = "\
+# Shipping
+
+## Purpose
+
+Price parcels.
+
+`@enum(zone: home, abroad)`
+
+## Requirements
+
+### Requirement: Heavy parcels are refused
+
+The system SHALL refuse a parcel over 30000 grams.
+
+#### Scenario: Too heavy
+
+- **GIVEN** grams is 30001 and zone is home
+- **WHEN** a quote is requested
+- **THEN** accepted is false
+
+### Requirement: Light parcels ship
+
+The system SHALL accept a light parcel.
+
+#### Scenario: Light
+
+- **GIVEN** grams is 1 and zone is abroad
+- **WHEN** a quote is requested
+- **THEN** accepted is true
+";
+
+const SHIPPING: &str = "openspec/specs/shipping/spec.md";
+
+fn openspec_repo(config: &str) -> Repo {
+    let repo = Repo::empty();
+    write(repo.root(), ".bluffproof.toml", config);
+    write(repo.root(), SHIPPING, OPENSPEC);
+    repo.mark_base();
+    repo
+}
+
+#[test]
+fn listed_openspec_capabilities_are_compared_by_requirement() {
+    let repo = openspec_repo("[openspec]\ncapabilities = [\"shipping\"]\n");
+    repo.edit(SHIPPING, "over 30000 grams", "that looks heavy");
+    repo.edit(SHIPPING, "accepted is true", "accepted is false");
+    repo.edit(SHIPPING, "home, abroad", "home, abroad, moon");
+    let report = repo.json();
+    assert_eq!(
+        lines(&report),
+        [
+            "weakening changed enum zone",
+            "weakening changed requirement Heavy parcels are refused",
+            "weakening changed scenario Light",
+        ]
+    );
+    assert_eq!(report["changes"][1]["path"], SHIPPING);
+    assert!(
+        report["changes"][1]["before"]
+            .as_str()
+            .is_some_and(|text| text.contains("over 30000 grams"))
+    );
+
+    let start = OPENSPEC.find("### Requirement: Light").expect("section");
+    write(repo.root(), SHIPPING, &OPENSPEC[..start]);
+    assert_eq!(
+        repo.changes(),
+        [
+            "weakening removed requirement Light parcels ship",
+            "weakening removed scenario Light",
+        ]
+    );
+
+    write(
+        repo.root(),
+        SHIPPING,
+        OPENSPEC.replace("Price parcels.", "Price all parcels."),
+    );
+    assert_eq!(
+        repo.changes(),
+        [format!("other changed openspec {SHIPPING}")]
+    );
+}
+
+#[test]
+fn a_capability_taken_off_the_list_is_a_weakening() {
+    let repo = openspec_repo("[openspec]\ncapabilities = [\"shipping\"]\n");
+    let root = repo.root();
+    write(root, "openspec/specs/billing/spec.md", OPENSPEC);
+    repo.mark_base();
+    let config = |capabilities: &str| {
+        let text = format!("[openspec]\ncapabilities = {capabilities}\n");
+        write(root, ".bluffproof.toml", text);
+    };
+    config("[\"billing\"]");
+    let changes = repo.changes();
+    for expected in [
+        "weakening changed setting openspec.capabilities",
+        "weakening removed requirement Light parcels ship",
+        "addition added requirement Light parcels ship",
+    ] {
+        assert!(changes.iter().any(|line| line == expected), "{changes:?}");
+    }
+    config("\"all\"");
+    let changes = repo.changes();
+    assert!(
+        changes[0].starts_with("addition changed setting"),
+        "{changes:?}"
+    );
+    write(root, ".bluffproof.toml", "");
+    assert!(
+        repo.changes()
+            .contains(&"weakening removed setting openspec.capabilities".to_owned())
+    );
+    assert_eq!(
+        diff_in(root, &["--base", "base", "--fail-on-weakening"])
+            .status
+            .code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn archiving_a_listed_openspec_change_weakens_nothing() {
+    let repo = openspec_repo(
+        "[openspec]\nroot = \"product/spec\"\ncapabilities = [\"shipping\"]\nchanges = [\"edit\"]\n",
+    );
+    let root = repo.root();
+    let main = "product/spec/specs/shipping/spec.md";
+    write(root, main, OPENSPEC);
+    let added = "### Requirement: Empty parcels ship\n\nThe system SHALL accept one.\n\n#### Scenario: Empty\n\n- **GIVEN** grams is 0 and zone is home\n- **THEN** accepted is true\n";
+    let delta = "product/spec/changes/edit/specs/shipping/spec.md";
+    write(root, delta, format!("## ADDED Requirements\n\n{added}"));
+    repo.mark_base();
+
+    fs::create_dir_all(root.join("product/spec/changes/archive")).expect("archive");
+    fs::rename(
+        root.join("product/spec/changes/edit"),
+        root.join("product/spec/changes/archive/2026-01-31-edit"),
+    )
+    .expect("archive the change");
+    let changes = repo.changes();
+    assert!(
+        changes.contains(&"weakening removed requirement Empty parcels ship".to_owned()),
+        "{changes:?}"
+    );
+
+    write(root, main, format!("{OPENSPEC}\n{added}"));
+    let changes = repo.changes();
+    assert!(
+        !changes.is_empty() && !changes.iter().any(|line| line.starts_with("weakening")),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn an_openspec_side_that_cannot_be_read_is_a_weakening() {
+    let repo = openspec_repo("[openspec]\ncapabilities = [\"shipping\"]\n");
+    repo.edit(SHIPPING, "#### Scenario: Light", "**Scenario: Light**");
+    let report = repo.json();
+    assert_eq!(
+        lines(&report),
+        [
+            "weakening changed openspec .bluffproof.toml".to_owned(),
+            format!("weakening changed openspec {SHIPPING}"),
+        ]
+    );
+    let error = report["changes"][0]["error"].as_str().expect("error");
+    assert!(error.contains("spec.md: line 25: "), "{error}");
+}

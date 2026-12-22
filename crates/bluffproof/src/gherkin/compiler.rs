@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::outcome::Outcome;
+use super::placeholder;
 use super::{Dialect, FeatureSpec, Fields, KnownWireType};
 use crate::agents;
 use crate::lean_audit::{
@@ -43,11 +45,13 @@ pub(crate) struct CompileOptions {
 }
 
 pub(crate) fn run_compile(root: &Path, opts: &CompileOptions) -> i32 {
-    if let Err(message) = compile(root, opts) {
-        eprintln!("error: {message}");
-        return 1;
+    match compile(root, opts) {
+        Ok(outcome) => outcome.print(root),
+        Err(message) => {
+            eprintln!("error: {message}");
+            1
+        }
     }
-    0
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -129,7 +133,10 @@ fn load_sibling_identity(path: &Path) -> Result<Option<SiblingIdentity>, String>
 
 fn load_siblings(root: &Path, paths: &[PathBuf]) -> Result<Vec<SiblingIdentity>, String> {
     let selected: BTreeSet<PathBuf> = paths.iter().map(|path| canonical_or_self(path)).collect();
-    let mut siblings = Vec::new();
+    let mut siblings: Vec<_> = super::openspec::identities(root)?
+        .into_iter()
+        .map(|(slug, module)| SiblingIdentity { slug, module })
+        .collect();
     for path in discover_features(root)? {
         let key = canonical_or_self(&path);
         if !selected.contains(&key)
@@ -174,10 +181,10 @@ fn validate_feature_set<'a>(
     check_oracle_routes(all)
 }
 
-struct PlannedCompile {
-    files: Vec<(PathBuf, String)>,
-    removals: Vec<PathBuf>,
-    installation: Option<agents::Installation>,
+pub(super) struct PlannedCompile {
+    pub(super) files: Vec<(PathBuf, String)>,
+    pub(super) removals: Vec<PathBuf>,
+    pub(super) installation: Option<agents::Installation>,
     /// Retired harness a renumbered destination takes its mode, attributes and ACL from.
     metadata_from: BTreeMap<PathBuf, PathBuf>,
 }
@@ -459,23 +466,78 @@ fn commit_or_rollback(mut tx: WriteTransaction, result: Result<(), String>) -> R
     }
 }
 
-fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
-    let paths = if opts.features.is_empty() {
-        discover_features(root)?
-    } else {
-        for path in &opts.features {
-            ensure_regular_feature(path)?;
-        }
-        opts.features.clone()
-    };
-    let features = paths
+/// Every feature in `specs/` and every `OpenSpec` capability the config lists.
+fn load_features(
+    root: &Path,
+    config_path: Option<&Path>,
+) -> Result<(Vec<FeatureSpec>, super::openspec::Project), String> {
+    let features = discover_features(root)?
         .iter()
         .map(|path| read_feature(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let siblings = if opts.features.is_empty() {
-        Vec::new()
+    let project = super::openspec::load(root, config_path)?;
+    for capability in &project.capabilities {
+        if let Some(feature) = features.iter().find(|feature| {
+            feature
+                .module
+                .eq_ignore_ascii_case(&capability.feature.module)
+        }) {
+            return Err(format!(
+                "OpenSpec capability {:?} and the feature {:?} in specs/ both compile to Lean module {}. Rename one, or keep the behavior in one place.",
+                capability.id, feature.slug, feature.module
+            ));
+        }
+    }
+    Ok((features, project))
+}
+
+/// An `OpenSpec` project has a second way to lose the source of a generated module.
+fn orphan_hint(root: &Path, err: String) -> String {
+    if root.join("openspec").is_dir() || matches!(super::openspec::configured(root), Ok(Some(_))) {
+        format!(
+            "{err} An OpenSpec capability counts only while [openspec] capabilities in .bluffproof.toml lists it."
+        )
     } else {
-        load_siblings(root, &paths)?
+        err
+    }
+}
+
+/// `OpenSpec` specs are selected in the config, so a path to one is a mistake worth naming.
+fn reject_openspec_path(path: &Path) -> Result<(), String> {
+    if path.file_name().is_some_and(|name| name == "spec.md")
+        && fs::read_to_string(path).is_ok_and(|source| source.contains("Requirement:"))
+    {
+        return Err(format!(
+            "{} is an OpenSpec spec. List its capability under [openspec] capabilities in .bluffproof.toml and run `bluffproof compile` without a path.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
+    let mut notes = Vec::new();
+    let (features, siblings) = if opts.features.is_empty() {
+        let (mut features, project) = load_features(root, None)?;
+        notes = project.coverage.notes();
+        features.extend(
+            project
+                .capabilities
+                .into_iter()
+                .map(|capability| capability.feature),
+        );
+        (features, Vec::new())
+    } else {
+        for path in &opts.features {
+            ensure_regular_feature(path)?;
+            reject_openspec_path(path)?;
+        }
+        let features = opts
+            .features
+            .iter()
+            .map(|path| read_feature(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        (features, load_siblings(root, &opts.features)?)
     };
     let languages = super::harness::compile_languages(root, opts.language)?;
     validate_feature_set(
@@ -501,7 +563,10 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
         .map(|feature| feature.slug.as_str())
         .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
         .collect();
-    check_orphan_marker_files(root, &all_modules)?;
+    check_orphan_marker_files(root, &all_modules).map_err(|err| orphan_hint(root, err))?;
+    for note in &notes {
+        eprintln!("note: {note}");
+    }
 
     if opts.check {
         check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)?;
@@ -512,15 +577,26 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<(), String> {
                 .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))?;
         }
         super::harness::check_no_orphan_harnesses(root, &all_slugs)?;
-        return Ok(());
+        let stale = placeholder::stale_edits(root, &features)?;
+        return if stale.is_empty() {
+            Ok(Outcome::default())
+        } else {
+            Err(stale.join("\n"))
+        };
     }
 
     if features.is_empty() {
         let planned = plan_empty_compile(root, &all_slugs, opts)?;
-        return apply_planned_compile(&planned);
+        let outcome = Outcome::planned(&planned, std::iter::empty());
+        apply_planned_compile(&planned)?;
+        return Ok(outcome);
     }
     let planned = plan_compile_outputs(root, &features, &siblings, &languages, opts)?;
-    apply_planned_compile(&planned)
+    let mut outcome = Outcome::planned(&planned, std::iter::empty());
+    outcome.notes = placeholder::kept_models(root, &features)?;
+    apply_planned_compile(&planned)?;
+    outcome.finish(root, &features)?;
+    Ok(outcome)
 }
 
 fn resolve_init_target(
@@ -529,6 +605,7 @@ fn resolve_init_target(
     from: Option<&Path>,
 ) -> Result<(PathBuf, FeatureSpec, Option<String>), String> {
     let (path, created) = if let Some(path) = from {
+        reject_openspec_path(path)?;
         let source = read_feature_source(path)?;
         let (stem, dialect) = super::dialect_and_stem(path);
         let feature = super::parse_feature_with_dialect(slug.or(stem), &source, dialect)
@@ -594,7 +671,7 @@ pub(crate) fn init_bdd(
     slug: Option<&str>,
     from: Option<&Path>,
     opts: &CompileOptions,
-) -> Result<(), String> {
+) -> Result<Outcome, String> {
     let manifest_missing = !["Cargo.toml", "package.json", "pyproject.toml"]
         .iter()
         .any(|name| root.join(name).is_file());
@@ -619,18 +696,29 @@ pub(crate) fn init_bdd(
     } else {
         Vec::new()
     };
-    apply_init_write_plan(
-        &path,
-        pending_write,
-        project_files,
-        &plan_compile_outputs(
-            root,
-            std::slice::from_ref(&feature),
-            &siblings,
-            &languages,
-            opts,
-        )?,
-    )
+    let planned = plan_compile_outputs(
+        root,
+        std::slice::from_ref(&feature),
+        &siblings,
+        &languages,
+        opts,
+    )?;
+    let extra = pending_write
+        .as_deref()
+        .map(|source| (path.as_path(), source))
+        .into_iter()
+        .chain(
+            project_files
+                .iter()
+                .map(|(file, content)| (file.as_path(), content.as_str())),
+        )
+        // `init` keeps a file that is already there.
+        .filter(|(file, _)| !exists_or_symlink(file));
+    let mut outcome = Outcome::planned(&planned, extra);
+    outcome.notes = placeholder::kept_models(root, std::slice::from_ref(&feature))?;
+    apply_init_write_plan(&path, pending_write, project_files, &planned)?;
+    outcome.finish(root, std::slice::from_ref(&feature))?;
+    Ok(outcome)
 }
 
 fn apply_init_write_plan(
@@ -1660,7 +1748,19 @@ pub(crate) enum SpecsDirState {
     Ambiguous,
 }
 
+/// Whether the project has compiled specs, as features in `specs/` or `OpenSpec` capabilities.
 pub(crate) fn specs_dir_state(root: &Path) -> SpecsDirState {
+    match feature_dir_state(root) {
+        SpecsDirState::HasRegularFeatures => SpecsDirState::HasRegularFeatures,
+        state => match super::openspec::configured(root) {
+            Ok(Some(_)) => SpecsDirState::HasRegularFeatures,
+            Ok(None) => state,
+            Err(()) => SpecsDirState::Ambiguous,
+        },
+    }
+}
+
+fn feature_dir_state(root: &Path) -> SpecsDirState {
     let specs = root.join("specs");
     let meta = match fs::symlink_metadata(&specs) {
         Ok(meta) => meta,
@@ -1709,6 +1809,13 @@ pub(crate) fn has_matching_feature_for_lean(root: &Path, lean_path: &Path) -> bo
     let Some(stem) = rel_str.strip_suffix(".lean") else {
         return true;
     };
+    match super::openspec::identities(root) {
+        Ok(names)
+            if !names
+                .iter()
+                .any(|(_, module)| module.eq_ignore_ascii_case(stem)) => {}
+        _ => return true,
+    }
     let specs = root.join("specs");
     match fs::symlink_metadata(&specs) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
@@ -1794,6 +1901,7 @@ pub(crate) struct CheckedFeatures {
     pub(crate) all_slugs: Vec<String>,
     pub(crate) all_modules: BTreeSet<String>,
     pub(crate) type_ranges: BTreeMap<String, (usize, usize)>,
+    pub(crate) openspec: Option<crate::report::OpenSpecReport>,
 }
 
 /// Checks the compiled features. `specs_root` is the `Specs` directory Lake builds the spec
@@ -1814,8 +1922,18 @@ pub(crate) fn verify_features(
                 .contains(needle)
         })
     };
-    for path in discover_features(root)? {
-        let feature = read_feature(&path)?;
+    let (features, project) = load_features(root, config_path)?;
+    let openspec = project.coverage.report(|id| {
+        project
+            .capabilities
+            .iter()
+            .any(|capability| capability.id == id && matches_filter(&capability.feature.module))
+    });
+    let compiled = project
+        .capabilities
+        .into_iter()
+        .map(|capability| capability.feature);
+    for feature in features.into_iter().chain(compiled) {
         if !modules.insert(feature.module.to_ascii_lowercase()) {
             return Err(format!(
                 "multiple feature files share Lean module {}",
@@ -1829,7 +1947,7 @@ pub(crate) fn verify_features(
         .map(|feature| feature.slug.clone())
         .collect();
     check_oracle_routes(discovered.iter().map(FeatureSpec::identity))?;
-    check_orphan_marker_files(root, &modules)?;
+    check_orphan_marker_files(root, &modules).map_err(|err| orphan_hint(root, err))?;
     check_entrypoint_imports(root, specs_root, &modules)?;
     if !discovered.is_empty() {
         let wire = root.join("formal/Specs/OracleWire.lean");
@@ -1860,6 +1978,7 @@ pub(crate) fn verify_features(
         all_slugs,
         all_modules: modules,
         type_ranges,
+        openspec,
     })
 }
 
@@ -2882,7 +3001,7 @@ fn check_path_for(root: &Path, module: &str) -> PathBuf {
     root.join(format!("formal/Specs/{module}Check.lean"))
 }
 
-fn spec_path(root: &Path, feature: &FeatureSpec) -> PathBuf {
+pub(super) fn spec_path(root: &Path, feature: &FeatureSpec) -> PathBuf {
     spec_path_for(root, &feature.module)
 }
 
@@ -2933,6 +3052,12 @@ fn check_generated(
         .unwrap_or_default()
         .iter()
         .filter_map(|p| read_feature(p).ok().map(|f| f.module.to_ascii_lowercase()))
+        .chain(
+            super::openspec::identities(root)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, module)| module.to_ascii_lowercase()),
+        )
         .collect::<BTreeSet<_>>();
     active_modules.insert(feature.module.to_ascii_lowercase());
     check_entrypoints(root, feature, &active_modules)?;
@@ -5584,6 +5709,13 @@ fn regions(source: &str) -> Option<[Range<usize>; 3]> {
     Some([types, wire, examples])
 }
 
+/// The range between the types and wire blocks, where `evaluate` lives, and the text of the types
+/// and examples blocks.
+pub(super) fn model_and_blocks(source: &str) -> Option<(Range<usize>, [&str; 2])> {
+    let [types, wire, examples] = regions(source)?;
+    Some((types.end..wire.start, [&source[types], &source[examples]]))
+}
+
 pub(crate) fn generated_type_line_range(source: &str) -> Option<(usize, usize)> {
     let [types, _, _] = regions(source)?;
     let start = source[..types.start].lines().count() + 1;
@@ -5802,8 +5934,11 @@ fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2
     let path = spec_path(root, feature);
     let source = match fs::read_to_string(&path) {
         Ok(existing) => {
+            // The legacy layout has its own stub, which stays as it is.
+            let mut old_examples = "";
             let (prefix, model, between, tail) =
                 if let Some([types, wire, examples]) = regions(&existing) {
+                    old_examples = &existing[examples.clone()];
                     (
                         &existing[..types.start],
                         &existing[types.end..wire.start],
@@ -5813,7 +5948,15 @@ fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2
                 } else {
                     legacy_regions(&existing)?.ok_or_else(|| out_of_sync(&path))?
                 };
-            let tail = append_rules(feature, tail, &existing)?;
+            let stub = placeholder::is_untouched_model(old_examples, model)
+                .then(|| render_stub(feature))
+                .transpose()?;
+            let model = stub.as_deref().unwrap_or(model);
+            let live = strip_lean_comments_and_literals(&existing)?;
+            let tail_start = existing.len() - tail.len();
+            let tail = placeholder::drop_stale_stubs(feature, tail, &live[tail_start..]);
+            let covered_by = format!("{}{tail}", &existing[..tail_start]);
+            let tail = append_rules(feature, &tail, &covered_by)?;
             format!(
                 "{prefix}{}{model}{}{between}{}{tail}",
                 render_types(feature),
@@ -5867,10 +6010,7 @@ fn append_rules(feature: &FeatureSpec, tail: &str, existing: &str) -> Result<Str
         if covered.contains(&index) {
             continue;
         }
-        let _ = write!(
-            stubs,
-            "\n-- Rule {index}: {title}\ntheorem {name} (input : SpecInput) :\n    evaluate input = evaluate input := by\n  sorry\n"
-        );
+        let _ = write!(stubs, "\n{}", placeholder::rule_stub(index, title, &name));
     }
     if stubs.is_empty() {
         return Ok(tail.to_owned());
@@ -5888,7 +6028,14 @@ fn append_rules(feature: &FeatureSpec, tail: &str, existing: &str) -> Result<Str
         .last()
         .map(|(index, _)| index)
         .ok_or_else(|| format!("missing closing namespace for Specs.{}", feature.module))?;
-    Ok(format!("{}{stubs}\n{}", &tail[..pos], &tail[pos..]))
+    // The stubs bring their own blank line, so reuse the one before the closing `end`.
+    let before = &tail[..pos];
+    let before = if before.ends_with("\n\n") {
+        &before[..before.len() - 1]
+    } else {
+        before
+    };
+    Ok(format!("{before}{stubs}\n{}", &tail[pos..]))
 }
 
 fn plan_formal_scaffolding(root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
@@ -7471,7 +7618,7 @@ fn render_declarations(out: &mut String, ty: &KnownWireType) {
     out.push_str("  deriving Repr, DecidableEq, FromJson, ToJson\n\n");
 }
 
-fn render_types(feature: &FeatureSpec) -> String {
+pub(super) fn render_types(feature: &FeatureSpec) -> String {
     let mut out = format!("{TYPES_BEGIN}\n");
     for (name, fields) in [
         ("SpecInput", &feature.input),
@@ -7622,7 +7769,7 @@ fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
     Ok(out)
 }
 
-fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
+pub(super) fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
     let mut out = format!("{EXAMPLES_BEGIN}\n");
     for scenario in &feature.scenarios {
         let input = render_object(&feature.input, &scenario.input, "SpecInput")?;

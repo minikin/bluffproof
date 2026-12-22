@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- OpenSpec projects can compile and verify their capabilities in place. List them under
+  `[openspec]` in `.bluffproof.toml`: each requirement needs its own theorem and each
+  scenario is a checked example. `changes` applies the deltas of active changes with the
+  rules of `openspec archive`. `compile`, `verify` and `doctor` name every capability that is
+  not verified, the JSON report has an `openspec` object, and the agent hook asks before a
+  verified spec changes. `bluffproof diff` compares the listed capabilities by requirement
+  and scenario. See `docs/guides/openspec.md` and `examples/openspec-shipping`.
+- The agent hooks notice features, `.bluffproof.toml` and hook registrations that a script,
+  build tool or patch changed without an approval prompt. `PostToolUse` reports the change
+  and `Stop` asks about it once. Run `bluffproof agents` to register `PostToolUse` for
+  Claude Code shell commands.
+- `init`, `compile` and `agents` print what they wrote, and `init` and `compile` print the
+  next step. `--check` still prints nothing when it passes.
+- `--help` describes the options of every command, `bluffproof help <command>` works for all
+  of them, and a mistyped command or option gets a suggestion.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
   specs, suites, settings, corpus lines and Lean build files that were removed, changed or
   added since the merge base. `--fail-on-weakening` exits 1 when something was removed,
@@ -52,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The starter model from `bluffproof init` rejects an output above 9007199254740991, which
   JavaScript would round. The starter tests stop an oracle that does not answer and name the
   input.
+- `compile` refreshes the stub `evaluate` and rule stubs when the feature changes, as long as
+  nobody has edited them. Before, it left the old ones behind and exited 0.
+- An argument that is not valid UTF-8 exits 2 with a message instead of a panic.
 - Generated Rust parity adapters allow `clippy::expect_used`, `clippy::panic`, and
   `clippy::unwrap_used` on the generated items, and `rustfmt` leaves those items
   unchanged. A workspace that denies those lints, or formats with its own `rustfmt`
@@ -82,6 +100,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `comparisonMode` in the JSON report is `suite_reported` for every passing suite, and
   `suiteReportedComparisons` is always present.
 - The scenario replay starts one oracle process for each route instead of one for each scenario.
+- **Breaking:** `compile` and `compile --check` exit 1 when code outside the generated blocks
+  no longer fits the feature: a leftover scenario lookup, a model that reads a removed input
+  field, or a proved theorem for a rule that was renamed or removed. The message names the
+  line and the fix.
+- The agent rules, the skill and the help recommend
+  `bluffproof verify --proof-only --spec <Name>` between edits. A full
+  `bluffproof verify --require-suites` is still required.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
   most 1,000 combinations, compare every combination in the generated Rust, TypeScript
   and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.

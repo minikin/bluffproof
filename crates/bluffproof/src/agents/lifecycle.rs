@@ -11,8 +11,10 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 
+use super::guard::{self, Guard, Scope};
 use super::{fingerprint, ignored_path, session_baseline, stamp_matches, write_session};
 use crate::gherkin::compiler::{exists_or_symlink, has_generated_markers, protected_blocks};
+use crate::gherkin::openspec;
 use crate::verify::{canonical_target, find_repo_root, parity_suites_exist};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +89,9 @@ pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
         .map_or_else(|| cwd.to_path_buf(), |path| cwd.join(path));
     let directory = fs::canonicalize(&directory).unwrap_or(directory);
     let root = find_repo_root(&directory);
-    let has_spec_project = crate::verify::has_formal_lakefile(&root) || root.join("specs").is_dir();
+    let has_spec_project = crate::verify::has_formal_lakefile(&root)
+        || root.join("specs").is_dir()
+        || !matches!(openspec::configured(&root), Ok(None));
     let wrapper_root = if !has_spec_project && event == Some(Event::PreToolUse) {
         directory
             .ancestors()
@@ -101,30 +105,68 @@ pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
         return 0;
     }
     let root = wrapper_root.unwrap_or(root);
+    let key = session_key(&payload);
     match event {
         Some(Event::SessionStart) => {
             let source = string_at(&payload, &["source"]);
-            if let Err(error) = write_session(&root, session_key(&payload), source) {
+            let known = matches!(session_baseline(&root, key), Ok(Some(_)));
+            if let Err(error) = write_session(&root, key, source) {
                 eprintln!("warning: could not record Bluffproof session: {error}");
+            }
+            guard::prune(&root);
+            if let Some(mut guard) = Guard::open(&root, &payload, key, spec_edits_approved(), known)
+            {
+                if key == NO_SESSION && source == Some("startup") {
+                    guard.restart();
+                }
+                guard.save();
             }
             println!("{{}}");
         }
-        Some(Event::PreToolUse) => match pre_tool(&root, &directory, agent, &payload) {
-            HookAction::Json(response) => println!("{response}"),
-            HookAction::DenyCodex(reason) => {
-                eprintln!("{reason}");
-                return 2;
+        Some(Event::PreToolUse) => {
+            let known = matches!(session_baseline(&root, key), Ok(Some(_)));
+            // A directory with only the wrapper has no project to keep a record in.
+            let mut guard = has_spec_project
+                .then(|| Guard::open(&root, &payload, key, spec_edits_approved(), known))
+                .flatten();
+            if let Some(guard) = &mut guard {
+                guard.settle();
             }
-        },
-        Some(Event::PostToolUse) => println!("{}", post_tool(&root, &directory, agent, &payload)),
+            let action = pre_tool(&root, &directory, agent, &payload);
+            if let Some(mut guard) = guard {
+                if let HookAction::Ask(_, scope) = &action {
+                    guard.expect(scope.clone());
+                }
+                guard.save();
+            }
+            match action {
+                HookAction::Json(response) | HookAction::Ask(response, _) => println!("{response}"),
+                HookAction::DenyCodex(reason) => {
+                    eprintln!("{reason}");
+                    return 2;
+                }
+            }
+        }
+        Some(Event::PostToolUse) => {
+            // PreToolUse starts a record, so a call without one lost it on the way.
+            let guard = Guard::open(&root, &payload, key, spec_edits_approved(), true);
+            println!("{}", post_tool(&root, &directory, agent, &payload, guard));
+        }
         Some(Event::Stop) => return stop(&root, agent, &payload),
         None => println!("{{}}"),
     }
     0
 }
 
+/// Set by the user in the environment the agent starts from.
+fn spec_edits_approved() -> bool {
+    env::var("BLUFFPROOF_ALLOW_SPEC_EDIT").as_deref() == Ok("1")
+}
+
 enum HookAction {
     Json(Value),
+    /// A prompt whose approval covers the protected files in the scope.
+    Ask(Value, Scope),
     DenyCodex(String),
 }
 
@@ -141,6 +183,9 @@ fn string_at<'a>(object: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .find_map(|key| object.get(key).and_then(Value::as_str))
 }
 
+/// The session key of a payload that names no session.
+const NO_SESSION: &str = "default";
+
 fn session_key(payload: &Value) -> &str {
     string_at(
         payload,
@@ -153,7 +198,7 @@ fn session_key(payload: &Value) -> &str {
             "threadId",
         ],
     )
-    .unwrap_or("default")
+    .unwrap_or(NO_SESSION)
 }
 
 fn tool_input(payload: &Value) -> &Value {
@@ -607,9 +652,10 @@ fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
         super::SESSION,
         super::SESSION_LOCK,
     ];
-    if HOOK_ENDS_WITH
-        .iter()
-        .any(|name| relative == Path::new(name) || relative.ends_with(name))
+    if relative.starts_with(guard::GUARD_DIR)
+        || HOOK_ENDS_WITH
+            .iter()
+            .any(|name| relative == Path::new(name) || relative.ends_with(name))
         || EXTRA_HOOK_EXACT
             .iter()
             .any(|name| relative == Path::new(name))
@@ -637,6 +683,7 @@ fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
         {
             Some(Kind::Feature)
         }
+        "spec.md" if openspec::is_verified_spec(root, relative) => Some(Kind::Feature),
         "oraclewire.lean" if relative.parent() == Some(Path::new("formal/specs")) => {
             Some(Kind::Wire)
         }
@@ -728,8 +775,31 @@ fn ask_decision(agent: Agent, reason: &str) -> HookAction {
     decision(agent, action, reason)
 }
 
+/// Attaches what an approval covers. A denial, as for Codex, has nothing to approve.
+fn approvable(action: HookAction, scope: Scope) -> HookAction {
+    match action {
+        HookAction::Json(response) => HookAction::Ask(response, scope),
+        other => other,
+    }
+}
+
 fn feature_edit_decision(agent: Agent) -> HookAction {
-    ask_decision(agent, RUN_COMPILE)
+    approvable(ask_decision(agent, RUN_COMPILE), Scope::Features)
+}
+
+/// A file tool changes one file, so its approval covers no other feature.
+fn feature_file_decision(root: &Path, agent: Agent, target: &ClassifiedTarget) -> HookAction {
+    let scope = [&target.path, &target.lexical]
+        .into_iter()
+        .find_map(|path| path.strip_prefix(root).ok()?.to_str())
+        .map_or(Scope::Features, |path| {
+            Scope::Feature(path.replace('\\', "/"))
+        });
+    approvable(ask_decision(agent, RUN_COMPILE), scope)
+}
+
+pub(super) fn is_feature(root: &Path, relative: &Path) -> bool {
+    classify_path(root, relative) == Some(Kind::Feature)
 }
 
 // `.bluffproof.toml` can switch the hook's unsure answer to allow, so a change to it always asks,
@@ -737,7 +807,7 @@ fn feature_edit_decision(agent: Agent) -> HookAction {
 const CONFIG_EDIT: &str = "Changing .bluffproof.toml changes how Bluffproof verifies this project and how this hook answers. Confirm the change.";
 
 fn config_edit_decision(agent: Agent) -> HookAction {
-    ask_decision(agent, CONFIG_EDIT)
+    approvable(ask_decision(agent, CONFIG_EDIT), Scope::Config)
 }
 
 fn unsure_decision(root: &Path, agent: Agent) -> HookAction {
@@ -768,7 +838,7 @@ fn extend_patch_kinds(kinds: &mut Vec<Kind>, root: &Path, cwd: &Path, patch: &st
 
 fn pre_tool(root: &Path, cwd: &Path, agent: Agent, payload: &Value) -> HookAction {
     let input = tool_input(payload);
-    let approved = env::var("BLUFFPROOF_ALLOW_SPEC_EDIT").as_deref() == Ok("1");
+    let approved = spec_edits_approved();
     let is_apply_patch = is_apply_patch_payload(payload);
     let patches = native_patches(payload);
     if !patches.is_empty() {
@@ -809,7 +879,7 @@ fn pre_tool(root: &Path, cwd: &Path, agent: Agent, payload: &Value) -> HookActio
             Kind::Lean if !direct_edit_preserves_generated(&target.path, input) => {
                 decision(agent, "deny", GENERATED_EDIT)
             }
-            Kind::Feature if !approved => feature_edit_decision(agent),
+            Kind::Feature if !approved => feature_file_decision(root, agent, &target),
             Kind::Lean | Kind::Feature => {
                 HookAction::Json(allow_output(agent, Some(Event::PreToolUse)))
             }
@@ -884,6 +954,7 @@ fn shell_decision(
         } else {
             unmodelled_program(&stmt.words)
         };
+        doubt.feature |= !approved && archives_verified_spec(root, &stmt.words);
         doubt.forced |= names_protected_unmodelled(root, stmt, approved, &analyzed.walk_budget);
         let mut bases = BaseCache::default();
         for operand in shell_operands(&stmt.words) {
@@ -4749,8 +4820,27 @@ fn inside_protected_tree(root: &Path, dir: &Path) -> bool {
             ["formal", "specs", ".agents", ".claude", ".codex"]
                 .iter()
                 .any(|name| top.eq_ignore_ascii_case(name))
-        })
+        }) || openspec::is_verified_tree(root, rel)
     })
+}
+
+/// Whether a statement runs `openspec archive` on a change that would rewrite a verified spec.
+/// The program may be behind a runner, as in `npx @fission-ai/openspec@latest archive add-x`.
+fn archives_verified_spec(root: &Path, words: &[Word]) -> bool {
+    let is_openspec = |word: &Word| {
+        let text = word.as_str();
+        let name = text.rsplit('/').next().unwrap_or(text);
+        name.split('@').next() == Some("openspec")
+    };
+    let Some(at) = words.iter().position(is_openspec) else {
+        return false;
+    };
+    let args = non_options(&words[at + 1..], &["--store"]);
+    let Some(archive) = args.iter().position(|arg| arg.as_str() == "archive") else {
+        return false;
+    };
+    let change = args.get(archive + 1).map(|word| word.as_str());
+    openspec::archive_changes_verified(root, change)
 }
 
 /// Commands whose effect on files the hook does not read: code passed as a string, files run as
@@ -7025,7 +7115,22 @@ fn collect_dir_descendants(
     Some(out)
 }
 
-fn post_tool(root: &Path, cwd: &Path, agent: Agent, payload: &Value) -> Value {
+fn post_tool(
+    root: &Path,
+    cwd: &Path,
+    agent: Agent,
+    payload: &Value,
+    guard: Option<Guard<'_>>,
+) -> Value {
+    let report = guard.and_then(|mut guard| {
+        guard.settle_call();
+        // Antigravity takes no context here, so its Stop hook reports the change.
+        let report = (agent != Agent::Antigravity)
+            .then(|| guard.after_tool())
+            .flatten();
+        guard.save();
+        report
+    });
     if agent == Agent::Antigravity {
         return json!({});
     }
@@ -7070,16 +7175,35 @@ fn post_tool(root: &Path, cwd: &Path, agent: Agent, payload: &Value) -> Value {
             }
         }
     }
-    let context = if kinds.contains(&Kind::Entrypoint) {
-        ENTRYPOINT_EDIT
+    let next_step = if kinds.contains(&Kind::Entrypoint) {
+        Some(ENTRYPOINT_EDIT)
     } else if kinds.contains(&Kind::Feature) {
-        "Updated feature spec. Run 'bluffproof compile' to sync formal/Specs/ before proving or verifying."
+        Some(
+            "Updated feature spec. Run 'bluffproof compile' to sync formal/Specs/ before proving or verifying.",
+        )
     } else if kinds.contains(&Kind::Lean) || kinds.contains(&Kind::Wire) {
-        "Updated Lean spec. Run 'bluffproof verify --proof-only' to verify the proofs."
+        Some(
+            "Updated Lean spec. Run 'bluffproof verify --proof-only' to verify the proofs. While you work on one spec, add '--spec <Name>' to check it alone.",
+        )
     } else {
-        return json!({});
+        None
     };
-    json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}})
+    let context: Vec<_> = report
+        .iter()
+        .map(|report| report.agent.as_str())
+        .chain(next_step)
+        .collect();
+    if context.is_empty() {
+        return json!({});
+    }
+    let mut response = json!({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "additionalContext": context.join("\n\n")
+    }});
+    if let Some(report) = report {
+        response["systemMessage"] = json!(report.user);
+    }
+    response
 }
 
 fn stop(root: &Path, agent: Agent, payload: &Value) -> i32 {
@@ -7089,10 +7213,72 @@ fn stop(root: &Path, agent: Agent, payload: &Value) -> i32 {
                 || payload["terminationReason"]
                     .as_str()
                     .is_some_and(|reason| reason != "NO_TOOL_CALL")));
-    let require_suites = parity_suites_exist(root);
-    if continuing || stamp_matches(root, require_suites) {
-        println!("{}", allow_output(agent, Some(Event::Stop)));
+    let changed = protected_changes(root, agent, payload, continuing);
+    let unverified = (!continuing)
+        .then(|| verify_reason(root, payload))
+        .flatten();
+    let user = changed.as_ref().map(|(report, _)| report.user.clone());
+    let reasons: Vec<_> = changed
+        .filter(|(_, block)| *block)
+        .map(|(report, _)| report.agent)
+        .into_iter()
+        .chain(unverified)
+        .collect();
+    if reasons.is_empty() {
+        let mut response = allow_output(agent, Some(Event::Stop));
+        if agent != Agent::Antigravity
+            && let Some(user) = user
+        {
+            response["systemMessage"] = json!(user);
+        }
+        println!("{response}");
         return 0;
+    }
+    let reason = reasons.join("\n\n");
+    match agent {
+        Agent::Claude => {
+            let mut response = json!({"decision": "block", "reason": reason});
+            if let Some(user) = user {
+                response["systemMessage"] = json!(user);
+            }
+            println!("{response}");
+        }
+        Agent::Antigravity => println!("{}", json!({"decision": "continue", "reason": reason})),
+        Agent::Codex => {
+            eprintln!("{reason}");
+            return 2;
+        }
+    }
+    0
+}
+
+/// What the guard has to raise before the agent stops, and whether that sends the agent back.
+fn protected_changes(
+    root: &Path,
+    agent: Agent,
+    payload: &Value,
+    continuing: bool,
+) -> Option<(guard::Report, bool)> {
+    // Antigravity also reports a canceled run this way. Its next stop raises the change.
+    if continuing && agent == Agent::Antigravity {
+        return None;
+    }
+    let key = session_key(payload);
+    let known = matches!(session_baseline(root, key), Ok(Some(_)));
+    let mut guard = Guard::open(root, payload, key, spec_edits_approved(), true)?;
+    guard.settle();
+    let found = guard.before_stop(continuing, known);
+    // Without a saved record the same change would send a continuing agent back forever.
+    let saved = guard.save();
+    found.map(|(report, block)| (report, block && (saved || !continuing)))
+}
+
+/// Why the agent has to verify before it stops, or `None` when the current files are verified or
+/// unchanged.
+fn verify_reason(root: &Path, payload: &Value) -> Option<String> {
+    let require_suites = parity_suites_exist(root);
+    if stamp_matches(root, require_suites) {
+        return None;
     }
     let hooks_installed = root.join(super::WRAPPER_PATH).exists();
     let baseline_matches = match session_baseline(root, session_key(payload)) {
@@ -7101,24 +7287,14 @@ fn stop(root: &Path, agent: Agent, payload: &Value) -> i32 {
         Err(_) => false,
     };
     if clean_workspace(root) && baseline_matches {
-        println!("{}", allow_output(agent, Some(Event::Stop)));
-        return 0;
+        return None;
     }
     let flag = if require_suites {
         "--require-suites"
     } else {
         "--proof-only"
     };
-    let reason = format!("Run `bluffproof verify {flag}` before stopping.");
-    match agent {
-        Agent::Claude => println!("{}", json!({"decision": "block", "reason": reason})),
-        Agent::Antigravity => println!("{}", json!({"decision": "continue", "reason": reason})),
-        Agent::Codex => {
-            eprintln!("{reason}");
-            return 2;
-        }
-    }
-    0
+    Some(format!("Run `bluffproof verify {flag}` before stopping."))
 }
 
 fn clean_workspace(root: &Path) -> bool {

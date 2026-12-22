@@ -222,6 +222,12 @@ to rewrite. Restore the markers from version control, or move your model and pro
 delete the module and compile again. A module from an earlier release, with one
 `TYPES AND WIRE` block and a `mutual` block, is converted without this error.
 
+**`the generated files are written, but code outside them no longer fits the feature`.** The
+feature changed, and a model or theorem you wrote still refers to the old version. Each line
+below the message names a file, a line and the change to make. The generated files are already
+up to date, so fix the code and run `bluffproof compile` again. See
+[Placeholders and edited code](reference/cli.md#placeholders-and-edited-code).
+
 **`formal/Main.lean already uses a route for "01-clamp"`.** An arm for the same spec module
 serves a route the new arm needs, plus a route `compile` cannot account for, such as a
 hand-added `"99-clamp"`. `compile` drops an old generated arm only when its extra routes belong
@@ -359,6 +365,17 @@ session, `export BLUFFPROOF_ALLOW_SPEC_EDIT=1` in the shell before you start the
 hook ignores the variable when the agent sets it inside its own command. Editing the
 feature yourself never involves the hook.
 
+**`Protected files changed without an approval that Bluffproof saw`.** A feature,
+`.bluffproof.toml` or a hook registration differs from the last state you approved in this
+session, usually because a script or build tool wrote it. If you made the change, or Git did
+when you switched branches or pulled, tell the agent to carry on. Otherwise look at
+`git diff` and have the agent restore the file. Each change is raised once.
+
+**`Bluffproof has no record of the protected files for this session`.** Something deleted or
+damaged `formal/.lake/bluffproof-guard/`, or the hooks were installed during the session.
+Review `git diff` for `specs/`, `.bluffproof.toml` and the hook settings. The hook has started
+a new record.
+
 **``Edit the feature and run `bluffproof compile` to update generated Lean. Edit the model and proofs outside the generated regions.``**
 The edit would change a `-- BEGIN GENERATED` block, rewrite the module without its markers,
 or write to the module from a shell command. For a Codex `apply_patch` call it also means a
@@ -384,6 +401,7 @@ subdirectory copies of the five hook files):
 - `target/debug/bluffproof` or `target/release/bluffproof`
 - `formal/.lake/bluffproof-verified.json`, `formal/.lake/bluffproof-sessions.json`,
   `formal/.lake/bluffproof-sessions.lock` or `formal/.lake/bluffproof-session.json`
+- anything in `formal/.lake/bluffproof-guard/`
 
 The third message means a git hook bypass: `git commit --no-verify` or `-n`,
 `git -c core.hooksPath=<path>`, or `git config core.hooksPath`. Those stay off limits to
@@ -743,7 +761,7 @@ make `formal/.lake/` writable, and run `verify` again.
 table keys in `.bluffproof.toml` and are case-sensitive.
 
 **`invalid config <path>: TOML parse error at line 1, column 1`**, followed by
-``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook` ``. Unknown keys
+``unknown field `requires_suites`, expected one of `require_suites`, `max_parallel_suites`, `suites`, `hook`, `openspec` ``. Unknown keys
 are rejected so that a typo does not silently disable a setting. [Configuration](reference/config.md) lists every key.
 The top-level key is `require_suites`, with an underscore. The Action input is
 `require-suites`, with a hyphen.

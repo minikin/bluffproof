@@ -269,6 +269,44 @@ fn deserialize_comparison_mode<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+/// The `OpenSpec` capabilities a run checked, and what it did not check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OpenSpecReport {
+    pub(crate) capabilities: Vec<String>,
+    pub(crate) unverified_capabilities: Vec<String>,
+    pub(crate) changes: Vec<String>,
+    pub(crate) pending_changes: Vec<String>,
+}
+
+impl OpenSpecReport {
+    /// One line that never lets an unchecked capability pass for a verified one. `done` says what
+    /// happened to the capabilities the config lists.
+    pub(crate) fn summary(&self, done: &str) -> String {
+        const MAX_LISTED: usize = 10;
+        let total = self.capabilities.len() + self.unverified_capabilities.len();
+        let mut out = format!(
+            "{} of {} capabilities {done}",
+            group_digits(self.capabilities.len()),
+            group_digits(total)
+        );
+        for (label, names) in [
+            ("not verified", &self.unverified_capabilities),
+            ("changes applied", &self.changes),
+            ("changes not applied", &self.pending_changes),
+        ] {
+            if !names.is_empty() {
+                let listed: Vec<_> = names.iter().take(MAX_LISTED).map(String::as_str).collect();
+                let _ = write!(out, "; {label}: {}", listed.join(", "));
+                if names.len() > MAX_LISTED {
+                    let _ = write!(out, " and {} more", group_digits(names.len() - MAX_LISTED));
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct VerifyReport {
@@ -295,6 +333,9 @@ pub(crate) struct VerifyReport {
     /// cannot stand for the checked source and its stamp is not complete.
     #[serde(skip)]
     pub(crate) oracle_override_unmatched: bool,
+    /// Set when the project keeps `OpenSpec` specs, so the ones left out are named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) openspec: Option<OpenSpecReport>,
     pub(crate) failure_excerpt: Option<String>,
     pub(crate) specs: Vec<SpecReportEntry>,
     pub(crate) suites: Vec<SuiteReportEntry>,
@@ -404,6 +445,9 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     );
     if let Some(note) = &report.oracle_override {
         let _ = writeln!(out, "  Parity oracle override: {note}");
+    }
+    if let Some(openspec) = &report.openspec {
+        let _ = writeln!(out, "  OpenSpec: {}", openspec.summary("in this run"));
     }
     for suite in &report.suites {
         let icon = if suite.passed { "ok" } else { "FAIL" };
@@ -719,6 +763,12 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
         body.push(
             "> [!WARNING]\n> No differential suite ran. The formal specification proofs hold, but no implementation was tested against the compiled reference.\n",
         );
+    }
+    if let Some(openspec) = &report.openspec {
+        body.push(&format!(
+            "> [!NOTE]\n> OpenSpec: {}.\n",
+            escape_text(&openspec.summary("in this run"))
+        ));
     }
     body.push(&render_scorecard(report));
     let matrix = render_matrix(report, body.remaining.saturating_sub(1));
