@@ -79,7 +79,8 @@ and the implementation reject them.
 ## Number encoding
 
 Every numeric field is an unsigned integer in `0 .. 9007199254740991` (2^53 - 1), the range
-JavaScript represents exactly. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
+JavaScript represents exactly. An [`@int`](../guides/writing-a-spec.md#signed-integers) field
+of a compiled feature is an integer in `-9007199254740991 .. 9007199254740991`. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
 scans the raw request text before parsing, so these forms never reach the model:
 
 | Request fragment | Reply |
@@ -88,6 +89,10 @@ scans the raw request text before parsing, so these forms never reach the model:
 | `"start":1e2` | `{"error":"non-canonical integer number token containing 'e'"}` |
 | `"start":-0` | `{"error":"negative or '-0' integer token is not allowed"}` |
 | `"start":9007199254740992` | `{"error":"field 'intervals[0].start' exceeds MAX_SAFE_INT (9007199254740991)"}` |
+
+Once a compiled feature has an `@int` field, `compile` lets the scanner in `formal/Main.lean`
+accept a minus sign. `-0` is still rejected, and a negative number in an unsigned field is
+rejected by that field's decoder.
 
 The same scanner rejects unpaired UTF-16 surrogate escapes in strings, for example
 `{"error":"unpaired high UTF-16 surrogate escape in JSON string"}`. A valid surrogate pair
@@ -102,6 +107,9 @@ such as `\uD83D\uDE00` is accepted.
 | Each key once | `{"start":1,"start":2,"stop":3}` | `{"error":"offset 65: duplicate object key \"start\""}` |
 | Structures are objects, not positional arrays | `"intervals":[[1,3]]` | `{"error":"object expected"}` |
 | Unit enum variants are strings, not objects | `"events":[{"kind":{"ack":null}}]` (`aimd-backoff`) | `{"error":"events[0].kind: expected JSON string"}` |
+
+An [`@optional`](../guides/writing-a-spec.md#optional-values) field holds `null` or a value.
+Its key must be present either way.
 
 Keys are `camelCase`. A field listed in a spec's wire contract must be present, and
 `checkExactKeys` in each `evalWireJson` rejects any field that is not listed.

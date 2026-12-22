@@ -563,7 +563,7 @@ change means. A renamed rule, scenario, theorem or file is listed as removed and
 
 | Kind | What is compared |
 |---|---|
-| `rule`, `scenario`, `enum` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, and `@enum` variants, matched by name |
+| `rule`, `scenario`, `enum`, `type` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, `@enum` variants, and the `@int` and `@optional` tags of each field, matched by name |
 | `feature` | The whole feature file when it is added or removed, or when one version does not parse. Also other text in it, such as the feature description |
 | `theorem` | The text of every public theorem statement in `formal/`, without comments and proof |
 | `lean` | Whole Lean files: definitions, proofs and private theorems |
@@ -571,7 +571,7 @@ change means. A renamed rule, scenario, theorem or file is listed as removed and
 | `corpus` | Lines of `specs/corpus/*.jsonl` |
 | `suite`, `setting` | The `[suites.<name>]` tables and every other key of `.bluffproof.toml` and of the `--config` file |
 | `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, `formal/lakefile.toml`, `formal/lakefile.lean` and `formal/lake-manifest.json` |
-| `requirement`, `scenario`, `enum` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values and `@enum` variants |
+| `requirement`, `scenario`, `enum`, `type` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values, `@enum` variants, and `@int` and `@optional` tags |
 | `openspec` | Every other file in the OpenSpec directory, by file. Also a listed spec whose text changed outside the requirements and scenario values |
 | `file` | Any other file under `specs/` or `formal/` |
 
