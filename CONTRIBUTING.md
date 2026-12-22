@@ -126,6 +126,23 @@ Assert with the oracle on the expected side (`assert_eq!(oracle, implementation)
 counterexample. [How it works](docs/explanation/how-it-works.md#failure-evidence) has the
 rules the report follows.
 
+`pytest` runs the Python tests on every core (`addopts = "-n auto"` in `pyproject.toml`),
+with one oracle per worker. Pass `-n 0` to run them in one process, for example under a
+debugger. If `pytest` rejects `-n`, the `.venv` predates this setting: install `.[dev]`
+again.
+
+## Timing
+
+`scripts/bench.sh` prints the wall and CPU time of `lake build` and `bluffproof verify`
+for a clean run and a run with no change, on the repository root and `examples/rust-semver`.
+It works on temporary copies, so the checkout's build directories are left alone. By default
+it times the proof stages only, which takes a few minutes, most of it the clean build of the
+36 specs. `--suites` adds the parity suites and the time of each one, `--example <name>`
+picks another example and `--example-only` skips the root.
+
+It prints the load average, because other work on the machine changes the numbers a lot.
+Compare two runs made under similar load. CI has no time limits.
+
 ## Lean code
 
 Everything under `formal/` passes the five stages or the change does not merge:
