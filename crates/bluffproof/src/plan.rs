@@ -14,6 +14,7 @@ use std::thread;
 use serde::Serialize;
 
 use crate::approved::{Format, package_text, print_report};
+use crate::build_config::{config_dir, is_build_config};
 use crate::config::PathPattern;
 use crate::diagnostics::{Outcome, SCHEMA_VERSION, Stage};
 use crate::digest::object_id;
@@ -23,9 +24,9 @@ use crate::proof_cache::{CacheOptions, Store};
 use crate::proof_key::package_key;
 use crate::repository::{
     Layout, NodeKind, RepoPath, Repository, TreeEntry, TreeFiles, TreeKind, Visit, algorithm,
-    file_name, join, packages, parent, shown, within,
+    file_name, is_saved_inputs, join, packages, parent, shown, within,
 };
-use crate::spec_diff::{Git, git_failure, json_text, records, sanitize};
+use crate::spec_diff::{git_failure, json_text, records, sanitize};
 use references::References;
 
 const MAX_LISTED: usize = 50;
@@ -35,6 +36,8 @@ const NOTES: [&str; 3] = [
     "Only files are compared. A new version of bluffproof, Lean, a compiler or another tool needs a full check.",
     "Files that .gitignore leaves out are not considered, except in formal/, specs/ and the OpenSpec directory.",
 ];
+
+const BASE_MOVED: &str = "HEAD does not contain the base commit, so the base's own later changes count as changes too. To see only the changes of a branch, give the commit it started from, if that one was verified.";
 
 /// Files that people read and no build or test does, by exact name. Each is prose that a project
 /// has by convention. The verification stamp leaves most of them out for the same reason. Other
@@ -51,30 +54,6 @@ const PROSE: [&str; 9] = [
     "AGENTS.md",
     "CLAUDE.md",
     "GEMINI.md",
-];
-
-/// Files that configure the build or the tests of every directory below their own.
-const BUILD_FILES: [&str; 20] = [
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-    "package.json",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-    "yarn.lock",
-    "bun.lock",
-    ".npmrc",
-    "tsconfig.json",
-    "pyproject.toml",
-    "uv.lock",
-    "poetry.lock",
-    "setup.cfg",
-    "pytest.ini",
-    "tox.ini",
-    "conftest.py",
 ];
 
 #[derive(Debug, Default)]
@@ -152,13 +131,12 @@ struct PlanReport {
     comparison_needed: bool,
     base: String,
     base_commit: String,
-    merge_bases: Vec<String>,
     affected_packages: Vec<String>,
     packages: Vec<PackagePlan>,
     /// Changed files that no package needs a check for.
     irrelevant_changes: Vec<String>,
     irrelevant_change_count: usize,
-    notes: [&'static str; 3],
+    notes: Vec<&'static str>,
 }
 
 pub(crate) fn run_plan(cwd: &Path, options: &PlanOptions) -> i32 {
@@ -194,22 +172,14 @@ pub(crate) fn plan_error(message: &str, format: Format) -> i32 {
 
 fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
     let (repository, _) = Repository::find(cwd)?;
-    let git = Git {
-        top: repository.top.clone(),
-    };
-    let base = git.commit("--base", &options.base)?;
-    let head = git.commit("HEAD", "HEAD")?;
-    let merge_bases = git.merge_bases(&options.base, &base, &head)?;
-
+    let base = repository.commit("--base", &options.base)?;
     let mut changes = Changes::default();
-    let mut trees = Vec::new();
-    for merge_base in &merge_bases {
-        trees.push(changes.since(&repository, merge_base, b"", 0)?);
-    }
-    let found = find_packages(&trees, &changes);
+    let tree = changes.since(&repository, &base, b"", 0)?;
+    let mut found = packages(changes.present.iter());
+    found.extend(packages(tree.keys()));
     let mut subjects = Vec::new();
     for package in &found {
-        if let Some(subject) = Subject::load(&repository, &trees, &mut changes, package)? {
+        if let Some(subject) = Subject::load(&repository, &tree, &mut changes, package)? {
             subjects.push(subject);
         }
     }
@@ -218,9 +188,9 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
             "found no Bluffproof package, neither at the base nor in the working tree".into(),
         );
     }
-    changes.drop_build_output(&trees, &subjects);
+    changes.drop_build_output(&tree, &subjects);
 
-    let mut references = References::new(&repository, &changes.present);
+    let mut references = References::new(&repository, &changes.present, &changes.links);
     let mut used = BTreeSet::new();
     let mut packages = Vec::new();
     for subject in &subjects {
@@ -258,6 +228,10 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
             .map(|package| format!("package {}: {}", package.path, package.reason))
             .unwrap_or_default(),
     };
+    let mut notes = NOTES.to_vec();
+    if !changes.changed.is_empty() && lacks_base(&repository, &options.base, &base) {
+        notes.push(BASE_MOVED);
+    }
     Ok(PlanReport {
         schema_version: SCHEMA_VERSION,
         command: "plan",
@@ -268,21 +242,20 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
         comparison_needed: decision != Decision::NotNeeded,
         base: sanitize(&options.base),
         base_commit: base,
-        merge_bases,
         affected_packages: affected,
         packages,
         irrelevant_change_count: irrelevant.len(),
         irrelevant_changes: irrelevant.into_iter().take(MAX_LISTED).collect(),
-        notes: NOTES,
+        notes,
     })
 }
 
-fn find_packages(trees: &[TreeFiles], changes: &Changes) -> BTreeSet<RepoPath> {
-    let mut found = packages(changes.present.iter());
-    for tree in trees {
-        found.extend(packages(tree.keys()));
-    }
-    found
+/// Whether `HEAD` is known not to contain the base commit. This only explains the result.
+fn lacks_base(repository: &Repository, name: &str, base: &str) -> bool {
+    repository
+        .commit("HEAD", "HEAD")
+        .and_then(|head| repository.merge_bases(name, base, &head))
+        .is_ok_and(|found| found != [base])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -403,9 +376,9 @@ impl Changes {
     }
 
     /// Lake writes its output under `formal/`, where Git may not be told to ignore it.
-    fn drop_build_output(&mut self, trees: &[TreeFiles], subjects: &[Subject]) {
+    fn drop_build_output(&mut self, tree: &TreeFiles, subjects: &[Subject]) {
         self.changed.retain(|path, _| {
-            trees.iter().any(|tree| tree.contains_key(path))
+            tree.contains_key(path)
                 || !subjects.iter().any(|subject| {
                     subject
                         .now
@@ -469,8 +442,8 @@ fn listed(repository: &Repository) -> Result<Vec<RepoPath>, String> {
 
 struct Subject {
     package: RepoPath,
-    /// The layout at each merge base that had the package.
-    before: Vec<Layout>,
+    /// The layout at the base, unless the package is new.
+    before: Option<Layout>,
     /// The layout on disk, unless the package was removed.
     now: Option<Layout>,
     /// Why the proof inputs are not known, which makes the proof necessary whatever changed.
@@ -483,29 +456,26 @@ impl Subject {
     /// `None` when the directory only configures the agent hook and has nothing to verify.
     fn load(
         repository: &Repository,
-        trees: &[TreeFiles],
+        tree: &TreeFiles,
         changes: &mut Changes,
         package: &RepoPath,
     ) -> Result<Option<Self>, String> {
         let mut unsure = None;
-        let mut before = Vec::new();
-        for tree in trees {
-            if !packages(tree.keys().filter(|path| within(path, package))).contains(package) {
-                continue;
-            }
+        let mut before = None;
+        if packages(tree.keys().filter(|path| within(path, package))).contains(package) {
             let read = |path: &[u8]| match tree.get(path) {
                 Some(entry) if matches!(entry.kind, TreeKind::File { .. }) => {
                     repository.blob(&entry.oid).map(Some)
                 }
                 _ => Ok(None),
             };
-            match Layout::load(package, &read) {
-                Ok(layout) => before.push(layout),
+            before = match Layout::load(package, &read) {
+                Ok(layout) => Some(layout),
                 Err(err) => {
                     unsure = Some(format!("the base version cannot be read: {err}"));
-                    before.push(Layout::basic(package, &|_| Ok(None))?);
+                    Some(Layout::basic(package, &|_| Ok(None))?)
                 }
-            }
+            };
         }
         let read = |path: &[u8]| repository.read_file(path);
         let present = packages(changes.present.iter().filter(|path| within(path, package)));
@@ -528,7 +498,7 @@ impl Subject {
         };
         if !before.iter().chain(&now).any(configured)
             && !changes.present.iter().any(has_formal)
-            && !trees.iter().any(|tree| tree.keys().any(has_formal))
+            && !tree.keys().any(has_formal)
         {
             return Ok(None);
         }
@@ -545,9 +515,7 @@ impl Subject {
         if let Some(now) = &now {
             for pattern in now.config.input_patterns()? {
                 let known = |path: &RepoPath| pattern.matches(path);
-                if !changes.present.iter().any(known)
-                    && !trees.iter().any(|tree| tree.keys().any(known))
-                {
+                if !changes.present.iter().any(known) && !tree.keys().any(known) {
                     return Err(format!(
                         "`inputs` pattern \"{pattern}\" of package {} matches no file. Patterns start at the top of the repository",
                         package_text(package)
@@ -562,7 +530,7 @@ impl Subject {
             unsure,
             inputs,
         };
-        subject.add_ignored_inputs(repository, trees, changes)?;
+        subject.add_ignored_inputs(repository, tree, changes)?;
         Ok(Some(subject))
     }
 
@@ -587,7 +555,7 @@ impl Subject {
     fn add_ignored_inputs(
         &mut self,
         repository: &Repository,
-        trees: &[TreeFiles],
+        tree: &TreeFiles,
         changes: &mut Changes,
     ) -> Result<(), String> {
         let Some(now) = &self.now else {
@@ -606,7 +574,7 @@ impl Subject {
                 if matches!(node.kind, NodeKind::Link { .. }) {
                     link = Some(path.to_vec());
                 }
-                if !trees.iter().all(|tree| tree.contains_key(path)) {
+                if !tree.contains_key(path) {
                     changes.changed.insert(path.to_vec(), Action::Added);
                 }
                 changes.present.insert(path.to_vec());
@@ -635,7 +603,7 @@ impl Subject {
         if self.proof_roots().iter().any(|root| within(path, root)) {
             let corpus = self
                 .layouts()
-                .any(|layout| within(path, &join(&layout.specs, b"corpus")));
+                .any(|layout| is_saved_inputs(&layout.specs, path));
             return if corpus {
                 (NeedsComparison, "a saved input for the parity tests")
             } else {
@@ -647,7 +615,7 @@ impl Subject {
                 serde_json::to_string(&layout.config.openspec).unwrap_or_default()
             };
             let versions: BTreeSet<String> = self.layouts().map(openspec).collect();
-            return if versions.len() == 1 && !self.before.is_empty() {
+            return if versions.len() == 1 && self.before.is_some() {
                 (NeedsComparison, "the suites or other settings")
             } else {
                 (NeedsProof, "the [openspec] settings")
@@ -706,15 +674,7 @@ impl Subject {
     }
 
     fn is_build_file_above(&self, path: &[u8]) -> bool {
-        let dir = parent(path);
-        let name = file_name(path);
-        if file_name(dir) == b".cargo" {
-            return within(&self.package, parent(dir));
-        }
-        within(&self.package, dir)
-            && (BUILD_FILES.iter().any(|file| name == file.as_bytes())
-                || name.starts_with(b"tsconfig.")
-                || name.starts_with(b"vitest."))
+        is_build_config(path) && within(&self.package, config_dir(path))
     }
 
     fn plan(
@@ -724,7 +684,7 @@ impl Subject {
         references: &mut References<'_>,
         used: &mut BTreeSet<RepoPath>,
     ) -> Result<PackagePlan, String> {
-        let referred = references.of(&self.package)?;
+        let (referred, unjudged) = references.of(&self.package)?;
         let mut decision = Decision::NotNeeded;
         let mut causes = Vec::new();
         let mut paths = Vec::new();
@@ -745,7 +705,8 @@ impl Subject {
         }
         // The most important ones first, because the list is cut off.
         causes.sort_by_key(|cause| std::cmp::Reverse(cause.needs));
-        let mut warnings = self.uncovered(changes, &referred);
+        let warnings = self.uncovered(changes, &referred);
+        let mut unsure = self.unsure.clone().or(unjudged);
         let mut reason = causes.first().map_or_else(
             || "nothing it depends on changed".to_owned(),
             |cause| {
@@ -756,23 +717,21 @@ impl Subject {
                 format!("{} ({}){more}", cause.path, cause.reason)
             },
         );
-        if let Some(unsure) = &self.unsure {
-            decision = Decision::NeedsProof;
-            reason.clone_from(unsure);
-        }
-        let specs = if self.unsure.is_some() {
-            self.modules(changes).into_iter().collect()
-        } else {
-            self.specs(repository, changes, &paths)?
-        };
         let proof_key = match package_key(repository, &self.package) {
             Ok(key) => Some(key),
             Err(err) => {
                 if self.now.is_some() {
-                    warnings.push(format!("no proof key: {err}"));
+                    unsure.get_or_insert(format!("its proofs have no key: {err}"));
                 }
                 None
             }
+        };
+        let specs = if let Some(unsure) = &unsure {
+            decision = Decision::NeedsProof;
+            reason.clone_from(unsure);
+            self.modules(changes).into_iter().collect()
+        } else {
+            self.specs(repository, changes, &paths)?
         };
         let change_count = causes.len();
         causes.truncate(MAX_LISTED);
@@ -947,7 +906,7 @@ fn render(report: &PlanReport) -> String {
         report.decision.label(),
         report.reason,
         report.base,
-        report.merge_bases.join(", ")
+        report.base_commit
     );
     for package in &report.packages {
         let _ = writeln!(
@@ -970,7 +929,7 @@ fn render(report: &PlanReport) -> String {
         }
     }
     out.push('\n');
-    for note in report.notes {
+    for note in &report.notes {
         let _ = writeln!(out, "{note}");
     }
     out

@@ -8,7 +8,7 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_support::{commit, git, init, json, write};
+use git_support::{commit, forge, git, init, json, write};
 use serde_json::Value;
 
 const A_CONFIG: &str = "\
@@ -616,10 +616,6 @@ fn whatever_cannot_be_decided_is_an_error_and_never_not_needed() {
     write(project.root(), "a/.bluffproof.toml", "bogus = 1\n");
     error(&project.command().output().expect("run bluffproof"));
 
-    git(project.root(), &["checkout", "-q", "--orphan", "unrelated"]);
-    commit(project.root());
-    error(&project.command().output().expect("run bluffproof"));
-
     let human = run(project.root(), &["--base", "missing"]);
     assert_eq!(human.status.code(), Some(2));
     assert!(human.stdout.is_empty(), "{human:?}");
@@ -645,4 +641,244 @@ fn no_lean_tool_or_suite_runs() {
         .expect("run bluffproof");
     assert_eq!(json(&output)["decision"], PROVE);
     assert!(!marker.exists());
+}
+
+#[test]
+fn an_older_checkout_is_compared_with_the_base_itself() {
+    // `old` was never verified. The base is a later commit that fixed the implementation.
+    let project = Project::new();
+    let root = project.root();
+    write(root, "a/src/lib.rs", "pub fn buggy() {}\n");
+    let old = commit(root);
+    write(root, "a/src/lib.rs", "pub fn fixed() {}\n");
+    project.rebase();
+    git(root, &["checkout", "-q", &old]);
+    let report = project.plan();
+    assert_eq!(package(&report, "a")["decision"], COMPARE);
+    assert_eq!(package(&report, "a")["changes"][0]["path"], "a/src/lib.rs");
+    assert!(
+        report["notes"].to_string().contains("later changes"),
+        "{report:#}"
+    );
+}
+
+#[test]
+fn a_branch_needs_only_what_it_changed_since_the_commit_it_started_from() {
+    let project = Project::new();
+    let root = project.root();
+    let start = git(root, &["rev-parse", "base"]);
+    git(root, &["checkout", "-q", "-b", "topic"]);
+    write(root, "a/src/lib.rs", "pub fn better() {}\n");
+    commit(root);
+    // The base branch moves on.
+    git(root, &["checkout", "-q", "base"]);
+    write(root, "b/formal/Specs/B.lean", "def b := 2\n");
+    commit(root);
+    git(root, &["checkout", "-q", "topic"]);
+    git(root, &["branch", "-f", "base", &start]);
+    assert_eq!(project.decisions(), pair(COMPARE, COMPARE));
+}
+
+#[test]
+fn a_tampered_ancestor_moves_nothing() {
+    let project = Project::new();
+    let root = project.root();
+    // As in a repository with real history: old, base, head.
+    write(root, "a/src/lib.rs", "pub fn buggy() {}\n");
+    let old = commit(root);
+    write(root, "a/src/lib.rs", "pub fn fixed() {}\n");
+    project.rebase();
+    let base = git(root, &["rev-parse", "base"]);
+    git(root, &["checkout", "-q", &old]);
+    let evil = {
+        let tree = git(root, &["rev-parse", &format!("{old}^{{tree}}")]);
+        git(root, &["commit-tree", "-p", &old, "-m", "evil", &tree])
+    };
+    forge(root, &base, &evil);
+    let output = project.command().output().expect("run bluffproof");
+    let message = error(&output);
+    assert!(message.contains("does not match its name"), "{message}");
+}
+
+#[test]
+fn tampered_trees_and_files_of_the_base_are_never_believed() {
+    for (what, code) in [("^{tree}", 2), (":a/src", 2), (":a/.bluffproof.toml", 0)] {
+        let project = Project::new();
+        let root = project.root();
+        write(root, "a/src/lib.rs", "changed\n");
+        write(root, "a/.bluffproof.toml", &format!("{A_CONFIG}\n"));
+        let head = commit(root);
+        let oid = |commit: &str| git(root, &["rev-parse", &format!("{commit}{what}")]);
+        forge(root, &oid("base"), &oid(&head));
+        let output = project.command().output().expect("run bluffproof");
+        assert_eq!(output.status.code(), Some(code), "{what}: {output:?}");
+        let report = json(&output);
+        assert_eq!(report["proofNeeded"], true, "{what}: {report:#}");
+        let reason = report["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("does not match its name"),
+            "{what}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn replaced_and_shallow_commits_do_not_change_the_base() {
+    let project = Project::new();
+    let root = project.root();
+    write(root, "a/src/lib.rs", "changed\n");
+    let head = commit(root);
+    git(root, &["replace", "base", &head]);
+    assert_eq!(project.decisions(), pair(COMPARE, COMPARE));
+
+    let project = Project::new();
+    let clone = tempfile::tempdir().expect("temp dir");
+    let url = format!("file://{}", project.root().display());
+    git(clone.path(), &["clone", "-q", "--depth=1", &url, "."]);
+    write(clone.path(), "a/src/lib.rs", "changed\n");
+    commit(clone.path());
+    let base = git(project.root(), &["rev-parse", "base"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+        .current_dir(clone.path())
+        .args(["plan", "--format", "json", "--base", &base])
+        .output()
+        .expect("run bluffproof");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json(&output)["decision"], COMPARE);
+}
+
+#[test]
+fn an_unrelated_base_is_compared_like_any_other() {
+    let project = Project::new();
+    git(project.root(), &["checkout", "-q", "--orphan", "island"]);
+    // Prose, so that this is another commit and nothing needs a check.
+    write(project.root(), "README.md", "# Island\n");
+    commit(project.root());
+    assert_eq!(project.decisions(), pair(NONE, NONE));
+    write(project.root(), "a/src/lib.rs", "changed\n");
+    assert_eq!(project.decisions().0, COMPARE);
+}
+
+#[test]
+fn proofs_without_a_key_need_a_proof() {
+    let project = Project::new();
+    write(project.root(), "lib/One.lean", "def one := 1\n");
+    symlink("../../lib", project.root().join("a/formal/Linked")).expect("link");
+    project.rebase();
+    let report = project.plan();
+    assert_eq!(package(&report, "a")["proofKey"], Value::Null);
+    assert_eq!(package(&report, "a")["decision"], PROVE);
+
+    // A source that reads a file is refused a key, and the base has the same source.
+    let project = Project::new();
+    write(
+        project.root(),
+        "a/formal/Specs/One.lean",
+        "def one := include_str \"../../../other/main.rs\"\n",
+    );
+    project.rebase();
+    let report = project.plan();
+    assert_eq!(package(&report, "a")["proofKey"], Value::Null);
+    assert_eq!(package(&report, "a")["decision"], PROVE);
+}
+
+#[test]
+fn a_lake_package_next_to_the_saved_inputs_is_a_proof_input() {
+    let project = Project::new();
+    write(
+        project.root(),
+        "a/specs/corpus/helper/Helper.lean",
+        "def h := 1\n",
+    );
+    write(project.root(), "a/specs/corpus/notes.txt", "");
+    project.rebase();
+    for (path, expected) in [
+        ("a/specs/corpus/helper/Helper.lean", PROVE),
+        ("a/specs/corpus/helper/x.jsonl", PROVE),
+        ("a/specs/corpus/Helper.lean", PROVE),
+        ("a/specs/corpus/01-one.jsonl", COMPARE),
+    ] {
+        assert_eq!(project.with(path, "changed\n").0, expected, "{path}");
+    }
+    write(
+        project.root(),
+        "a/formal/lakefile.toml",
+        "name = \"formal\"\n[[require]]\nname = \"h\"\npath = \"../specs/corpus/helper\"\n",
+    );
+    project.rebase();
+    let report = project.plan();
+    let package = package(&report, "a");
+    assert_eq!(package["decision"], PROVE);
+    assert!(
+        package["reason"].as_str().unwrap().contains("specs/"),
+        "{package:#}"
+    );
+}
+
+#[test]
+fn links_in_the_implementation_are_followed_or_need_a_proof() {
+    let project = Project::new();
+    let root = project.root();
+    symlink("../../other/main.rs", root.join("a/src/linked.rs")).expect("link");
+    project.rebase();
+    assert_eq!(project.decisions(), pair(NONE, NONE));
+    assert_eq!(project.with("other/main.rs", "changed\n").0, COMPARE);
+
+    symlink("nowhere", root.join("a/src/dangling.rs")).expect("link");
+    project.rebase();
+    assert_eq!(project.decisions(), pair(NONE, NONE));
+
+    let outside = tempfile::tempdir().expect("temp dir");
+    symlink(outside.path(), root.join("a/src/outside")).expect("link");
+    project.rebase();
+    assert_eq!(project.decisions(), pair(PROVE, NONE));
+}
+
+#[test]
+fn a_moved_package_and_a_new_or_removed_config_are_seen() {
+    let project = Project::new();
+    fs::rename(project.root().join("a"), project.root().join("moved")).expect("move");
+    let report = project.plan();
+    assert_eq!(package(&report, "moved")["decision"], PROVE);
+    assert_eq!(package(&report, "a")["decision"], PROVE);
+
+    let project = Project::new();
+    fs::remove_file(project.root().join("a/.bluffproof.toml")).expect("remove");
+    assert_ne!(project.decisions().0, NONE);
+    let project = Project::new();
+    write(
+        project.root(),
+        "b/.bluffproof.toml",
+        "inputs = [\"lib/**\"]\n",
+    );
+    assert_ne!(project.decisions().1, NONE);
+}
+
+#[test]
+fn a_repository_planted_in_a_tracked_directory_hides_nothing() {
+    let project = Project::new();
+    let source = project.root().join("a/src");
+    git(&source, &["init", "-q"]);
+    write(&source, "new.rs", "");
+    assert_eq!(project.decisions().0, COMPARE);
+    write(&source, ".git/info/exclude", "*\n");
+    assert_eq!(project.decisions().0, COMPARE);
+}
+
+#[test]
+fn a_linked_worktree_is_compared_with_the_base() {
+    let project = Project::new();
+    let other = tempfile::tempdir().expect("temp dir");
+    let tree = other.path().join("tree");
+    git(
+        project.root(),
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    write(&tree, "a/src/lib.rs", "changed\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+        .current_dir(&tree)
+        .args(["plan", "--format", "json", "--base", "base"])
+        .output()
+        .expect("run bluffproof");
+    assert_eq!(json(&output)["decision"], COMPARE, "{output:?}");
 }

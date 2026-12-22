@@ -1,10 +1,12 @@
 mod agents;
 mod approved;
+mod build_config;
 mod config;
 mod diagnostics;
 mod digest;
 mod gherkin;
 mod help;
+mod history;
 mod lake_policy;
 mod lean_audit;
 mod plan;

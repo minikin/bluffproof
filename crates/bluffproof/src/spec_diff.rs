@@ -1,15 +1,17 @@
 //! `bluffproof diff`: which specs, theorem statements and verification settings changed since the
-//! merge base. It compares text for a human reviewer and does not judge meaning. A comparison
-//! that cannot be made is an error, never an empty report.
+//! merge base, and which of the base's later changes this version lacks. It compares text for a
+//! human reviewer and does not judge meaning. A comparison that cannot be made is an error, never
+//! an empty report.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, ErrorKind, Write as _};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::rc::Rc;
 use std::str::FromStr;
 
 use serde::Serialize;
@@ -19,6 +21,10 @@ use crate::diagnostics::Code;
 use crate::gherkin::openspec::{self, Capability, Tree};
 use crate::gherkin::{self, FeatureSpec};
 use crate::lean_audit;
+use crate::repository::{
+    Layout, NodeKind, ReadFile, RepoPath, Repository, Start, TreeEntry, TreeKind, Visit, file_name,
+    join, parent, within,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 const DISCLAIMER: &str = "This compares text and flags changes for a human to review. It does not judge what a change means.";
@@ -26,6 +32,9 @@ const DISCLAIMER: &str = "This compares text and flags changes for a human to re
 const MAX_GITHUB_BYTES: usize = 20_000;
 const MAX_NAME_CHARS: usize = 160;
 const MAX_TEXT_CHARS: usize = 300;
+const MAX_SUBMODULE_DEPTH: usize = 5;
+const OUTDATED: &str = "This version does not contain the latest commits of the base. They change nothing that is compared here, but it can lack other files, such as fixes to the implementation.";
+const BEHIND: &str = "The base has changes that this version lacks. A merge brings them in. Using this version as it is, for example an older checkout, drops them.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DiffFormat {
@@ -153,6 +162,7 @@ struct Summary {
     weakening: usize,
     other: usize,
     addition: usize,
+    behind: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -165,6 +175,9 @@ struct DiffReport {
     merge_bases: Vec<String>,
     summary: Summary,
     changes: Vec<Change>,
+    /// Changes the base has since the merge base and the compared version lacks. They are not
+    /// changes of this version, but it would drop them if it replaced the base.
+    behind: Vec<Change>,
     notes: Vec<String>,
     disclaimer: &'static str,
 }
@@ -219,56 +232,45 @@ pub(crate) fn json_text(value: &impl Serialize) -> String {
 }
 
 fn compare(cwd: &Path, root: &Path, options: &DiffOptions) -> Result<DiffReport, String> {
-    let git = Git::open(root)?;
-    let base = git.commit("--base", &options.base)?;
+    let (repository, package) = Repository::find(root)
+        .map_err(|err| format!("bluffproof diff needs a Git working tree. {err}"))?;
+    let base = repository.commit("--base", &options.base)?;
     let head_name = options.head.as_deref();
-    let head = git.commit("--head", head_name.unwrap_or("HEAD"))?;
-    let merge_bases = git.merge_bases(&options.base, &base, &head)?;
+    let head = repository.commit("--head", head_name.unwrap_or("HEAD"))?;
+    let merge_bases = repository.merge_bases(&options.base, &base, &head)?;
 
-    let mut scope = Scope::new(root)?;
-    if let Some(config) = &options.config {
-        scope.add_config(&git, cwd, config)?;
-    }
-    let sides = |scope: &Scope| -> Result<(Snapshot, Vec<Snapshot>), String> {
-        let after = if options.head.is_some() {
-            git.tree(&head, &scope.paths)?
-        } else {
-            git.working_tree(scope)?
-        };
-        let before = merge_bases
+    let Sides {
+        scope,
+        snapshots,
+        after,
+        mut notes,
+    } = Sides::read(
+        (&repository, &package),
+        cwd,
+        options,
+        (&merge_bases, &base, &head),
+    )?;
+    let latest = &snapshots[&base];
+
+    if let Some(config) = &scope.extra_config
+        && !after.contains_key(config)
+        && !merge_bases
             .iter()
-            .map(|merge_base| git.tree(merge_base, &scope.paths))
-            .collect::<Result<_, _>>()?;
-        Ok((after, before))
-    };
-    let (mut after, mut befores) = sides(&scope)?;
-    // Either side's config may keep OpenSpec in another directory.
-    let roots: Vec<PathBuf> = befores
-        .iter()
-        .chain([&after])
-        .filter_map(|snapshot| openspec_config(&scope, snapshot).ok().flatten())
-        .map(|config| config.root().to_path_buf())
-        .collect();
-    if scope.add_openspec_roots(roots) {
-        (after, befores) = sides(&scope)?;
+            .any(|merge_base| snapshots[merge_base].contains_key(config))
+    {
+        return Err(format!(
+            "--config {} is in neither side of the comparison",
+            sanitize(&path_text(config))
+        ));
     }
-
-    let mut notes = Vec::new();
     let mut changes = BTreeSet::new();
-    for (merge_base, before) in merge_bases.iter().zip(&befores) {
-        if before.is_empty() && after.is_empty() {
+    let mut behind = BTreeSet::new();
+    for merge_base in &merge_bases {
+        let before = &snapshots[merge_base];
+        if before.is_empty() && after.is_empty() && latest.is_empty() {
             return Err(format!(
                 "found no Bluffproof files in {} or in commit {merge_base}. Run the command inside the project",
                 sanitize(&root.display().to_string())
-            ));
-        }
-        if let Some(config) = &scope.extra_config
-            && !before.contains_key(config)
-            && !after.contains_key(config)
-        {
-            return Err(format!(
-                "--config {} is in neither side of the comparison",
-                sanitize(&path_text(config))
             ));
         }
         if before.is_empty() {
@@ -276,12 +278,23 @@ fn compare(cwd: &Path, root: &Path, options: &DiffOptions) -> Result<DiffReport,
                 "Commit {merge_base} has no Bluffproof files at this path, so everything counts as added. If the project moved, compare its old directory by hand."
             ));
         }
-        changes.extend(diff_snapshots(&scope, before, &after));
+        let own: BTreeSet<Change> = diff_snapshots(&scope, before, &after).into_iter().collect();
+        behind.extend(
+            diff_snapshots(&scope, before, latest)
+                .into_iter()
+                .filter(|change| lacks(change, &own, latest, &after)),
+        );
+        changes.extend(own);
     }
     if merge_bases.len() > 1 {
         notes.push(
             "The history has several merge bases. Changes against each of them are listed.".into(),
         );
+    }
+    if !behind.is_empty() {
+        notes.push(BEHIND.into());
+    } else if merge_bases != [base.clone()] {
+        notes.push(OUTDATED.into());
     }
 
     let changes: Vec<Change> = changes.into_iter().collect();
@@ -293,31 +306,107 @@ fn compare(cwd: &Path, root: &Path, options: &DiffOptions) -> Result<DiffReport,
     };
     Ok(DiffReport {
         schema_version: SCHEMA_VERSION,
-        status: if changes.is_empty() {
-            "unchanged"
-        } else {
-            "changed"
+        status: match (changes.is_empty(), behind.is_empty()) {
+            (false, _) => "changed",
+            (true, false) => "behind",
+            (true, true) => "unchanged",
         },
         summary: Summary {
             weakening: count(Class::Weakening),
             other: count(Class::Other),
             addition: count(Class::Addition),
+            behind: behind.len(),
         },
         base: Revision {
             name: Some(options.base.clone()),
-            commit: base,
+            commit: base.clone(),
             working_tree: false,
         },
         head: Revision {
             name: options.head.clone(),
-            commit: head,
+            commit: head.clone(),
             working_tree: options.head.is_none(),
         },
-        merge_bases,
+        merge_bases: merge_bases.clone(),
         changes,
+        behind: behind.into_iter().collect(),
         notes,
         disclaimer: DISCLAIMER,
     })
+}
+
+/// What is compared: the files of every commit involved and those of the version under review.
+struct Sides {
+    scope: Scope,
+    snapshots: BTreeMap<String, Snapshot>,
+    after: Snapshot,
+    notes: Vec<String>,
+}
+
+impl Sides {
+    fn read(
+        (repository, package): (&Repository, &[u8]),
+        cwd: &Path,
+        options: &DiffOptions,
+        (merge_bases, base, head): (&[String], &String, &String),
+    ) -> Result<Self, String> {
+        let mut scope = Scope::new(package);
+        if let Some(config) = &options.config {
+            scope.add_config(repository, cwd, config)?;
+        }
+        let commits = merge_bases
+            .iter()
+            .chain([base, head])
+            .map(|commit| Ok((commit, tree_files(repository, commit, 0)?)))
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let mut notes = Vec::new();
+        for (commit, files) in &commits {
+            if *commit == head && options.head.is_none() {
+                continue;
+            }
+            let read = |path: &[u8]| match files.get(path) {
+                Some((entry, holder)) if matches!(entry.kind, TreeKind::File { .. }) => {
+                    holder.blob(&entry.oid).map(Some)
+                }
+                _ => Ok(None),
+            };
+            scope.add_layout(package, &format!("commit {commit}"), &read, &mut notes);
+        }
+        let mut builds = Vec::new();
+        if options.head.is_none() {
+            let read = |path: &[u8]| repository.read_file(path);
+            builds = scope.add_layout(package, "the working tree", &read, &mut notes);
+        }
+
+        let mut snapshots = BTreeMap::new();
+        for (commit, files) in &commits {
+            snapshots.insert((*commit).clone(), scope.snapshot(files)?);
+        }
+        let after = if options.head.is_some() {
+            snapshots[head].clone()
+        } else {
+            scope.working_tree(repository, &builds, &snapshots, &commits[head])?
+        };
+        Ok(Self {
+            scope,
+            snapshots,
+            after,
+            notes,
+        })
+    }
+}
+
+/// Whether the compared version lacks `change`, which the base made since the merge base. The
+/// same edit on both sides is not listed. An entry for a whole file does not say what the edit
+/// was, so there only equal files count as the same edit.
+fn lacks(change: &Change, own: &BTreeSet<Change>, latest: &Snapshot, after: &Snapshot) -> bool {
+    let entry = |side: &Snapshot| {
+        side.iter()
+            .find(|(path, _)| path_text(path) == change.path)
+            .map(|(_, entry)| entry.clone())
+    };
+    let whole_file = change.name.is_none() && change.before.is_none() && change.after.is_none();
+    !own.contains(change) || (whole_file && entry(latest) != entry(after))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -346,55 +435,111 @@ impl Entry {
 /// Files by their path from the top of the Git repository.
 type Snapshot = BTreeMap<Vec<u8>, Entry>;
 
-pub(crate) struct Git {
-    pub(crate) top: PathBuf,
+/// Files of a commit with the repository that holds their content, which is another one for a file
+/// in a submodule.
+type CommitFiles = BTreeMap<RepoPath, (TreeEntry, Rc<Repository>)>;
+
+/// The files of `commit`, those of checked-out submodules included. A submodule whose commit is
+/// not there stays a pointer.
+fn tree_files(repository: &Repository, commit: &str, depth: usize) -> Result<CommitFiles, String> {
+    let holder = Rc::new(Repository {
+        top: repository.top.clone(),
+    });
+    let mut files = CommitFiles::new();
+    for (path, entry) in repository.tree_files(commit)? {
+        if entry.kind == TreeKind::Submodule && depth < MAX_SUBMODULE_DEPTH {
+            let inner = Repository {
+                top: repository.top.join(OsStr::from_bytes(&path)),
+            };
+            if repository.node(&join(&path, b".git"))?.is_some()
+                && let Ok(found) = tree_files(&inner, &entry.oid, depth + 1)
+            {
+                files.extend(
+                    found
+                        .into_iter()
+                        .map(|(below, entry)| (join(&path, &below), entry)),
+                );
+                continue;
+            }
+        }
+        files.insert(path, (entry, Rc::clone(&holder)));
+    }
+    Ok(files)
 }
 
 struct Scope {
     /// The project directory from the top of the repository, empty or ending in `/`.
     prefix: Vec<u8>,
-    paths: Vec<Vec<u8>>,
-    configs: BTreeSet<Vec<u8>>,
+    paths: BTreeSet<RepoPath>,
+    configs: BTreeSet<RepoPath>,
     /// The `OpenSpec` directories of both sides, from the project directory.
     openspec: BTreeSet<PathBuf>,
+    /// The directories of the Lake packages of every side, `formal/` among them.
+    lake: BTreeSet<RepoPath>,
     /// The file `--config` names, unless it is the default one.
-    extra_config: Option<Vec<u8>>,
+    extra_config: Option<RepoPath>,
 }
 
 impl Scope {
-    fn new(root: &Path) -> Result<Self, String> {
-        let prefix = git_in(root, &["rev-parse", "--show-prefix"])?;
-        let prefix = one_line(&prefix.stdout).to_vec();
-        let within = |name: &str| [&prefix, name.as_bytes()].concat();
-        let config = within(".bluffproof.toml");
-        Ok(Self {
-            paths: vec![
-                within("specs"),
-                within("formal"),
-                within("openspec"),
+    fn new(package: &[u8]) -> Self {
+        let within = |name: &[u8]| join(package, name);
+        let config = within(b".bluffproof.toml");
+        Self {
+            paths: BTreeSet::from([
+                within(b"specs"),
+                within(b"formal"),
+                within(b"openspec"),
                 config.clone(),
-            ],
+            ]),
             configs: BTreeSet::from([config]),
             openspec: BTreeSet::from([PathBuf::from("openspec")]),
+            lake: BTreeSet::from([within(b"formal")]),
             extra_config: None,
-            prefix,
-        })
-    }
-
-    /// Whether any of `roots` was not compared yet.
-    fn add_openspec_roots(&mut self, roots: Vec<PathBuf>) -> bool {
-        let mut added = false;
-        for root in roots {
-            let path = [&self.prefix, root.as_os_str().as_bytes()].concat();
-            if self.openspec.insert(root) {
-                self.paths.push(path);
-                added = true;
-            }
+            prefix: within(b""),
         }
-        added
     }
 
-    fn add_config(&mut self, git: &Git, cwd: &Path, config: &Path) -> Result<(), String> {
+    /// Adds the directories that the configuration of one side names, and returns where its build
+    /// output is. A configuration that cannot be read is compared as a file.
+    fn add_layout(
+        &mut self,
+        package: &[u8],
+        side: &str,
+        read: &ReadFile<'_>,
+        notes: &mut Vec<String>,
+    ) -> Vec<RepoPath> {
+        let config = join(package, b".bluffproof.toml");
+        let without = |path: &[u8]| if path == config { Ok(None) } else { read(path) };
+        let explored =
+            Layout::explore(package, read).or_else(|_| Layout::explore(package, &without));
+        let (layout, problem) = match explored {
+            Ok((layout, problem)) => (Some(layout), problem),
+            Err(err) => (None, Some(err)),
+        };
+        if let Some(problem) = problem {
+            notes.push(format!(
+                "Lean packages that {side} uses may be missing here: {}",
+                sanitize(&problem)
+            ));
+        }
+        let Some(layout) = layout else {
+            return Vec::new();
+        };
+        if let Some(openspec) = &layout.config.openspec {
+            self.openspec.insert(openspec.root().to_path_buf());
+        }
+        self.paths.extend(layout.openspec);
+        self.paths.extend(layout.lake.iter().cloned());
+        self.lake.extend(layout.lake);
+        layout.builds
+    }
+
+    fn add_config(
+        &mut self,
+        repository: &Repository,
+        cwd: &Path,
+        config: &Path,
+    ) -> Result<(), String> {
         let shown = sanitize(&config.display().to_string());
         let joined = cwd.join(config);
         let name = joined
@@ -404,15 +549,116 @@ impl Scope {
         let dir = fs::canonicalize(dir)
             .map_err(|err| format!("cannot resolve the directory of --config {shown}: {err}"))?;
         let path = dir.join(name);
-        let path = path.strip_prefix(&git.top).map_err(|_| {
+        let path = path.strip_prefix(&repository.top).map_err(|_| {
             format!("--config {shown} is outside the Git repository, so it has no base version")
         })?;
         let path = path.as_os_str().as_bytes().to_vec();
         if self.configs.insert(path.clone()) {
-            self.paths.push(path.clone());
+            self.paths.insert(path.clone());
             self.extra_config = Some(path);
         }
         Ok(())
+    }
+
+    /// The compared files of a commit. A link or submodule above a compared path stands for it.
+    fn snapshot(&self, files: &CommitFiles) -> Result<Snapshot, String> {
+        let mut wanted: BTreeMap<&Path, Vec<(&RepoPath, &TreeEntry)>> = BTreeMap::new();
+        let mut snapshot = Snapshot::new();
+        for (path, (entry, holder)) in files {
+            if !self
+                .paths
+                .iter()
+                .any(|root| within(path, root) || within(root, path))
+            {
+                continue;
+            }
+            if entry.kind == TreeKind::Submodule {
+                let oid = entry.oid.clone().into_bytes();
+                snapshot.insert(path.clone(), Entry::Pointer(oid));
+            } else {
+                wanted.entry(&holder.top).or_default().push((path, entry));
+            }
+        }
+        for (top, files) in wanted {
+            let repository = Repository {
+                top: top.to_path_buf(),
+            };
+            let oids: Vec<&str> = files.iter().map(|(_, entry)| entry.oid.as_str()).collect();
+            let contents = repository.objects("blob", &oids)?;
+            for ((path, entry), bytes) in files.into_iter().zip(contents) {
+                let entry = if entry.kind == TreeKind::Link {
+                    Entry::Pointer(bytes)
+                } else {
+                    Entry::file(&bytes)
+                };
+                snapshot.insert(path.clone(), entry);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// The compared files as they are on disk. `verify` reads them whether Git ignores them or
+    /// not, so only build output is left out, and that only where no commit holds it.
+    fn working_tree(
+        &self,
+        repository: &Repository,
+        builds: &[RepoPath],
+        commits: &BTreeMap<String, Snapshot>,
+        head: &CommitFiles,
+    ) -> Result<Snapshot, String> {
+        let committed = |path: &[u8]| {
+            commits
+                .values()
+                .flat_map(BTreeMap::keys)
+                .any(|known| within(known, path))
+        };
+        let mut nodes = BTreeMap::new();
+        for root in &self.paths {
+            let start = repository.walk(root, &mut |path, node| {
+                if file_name(path) == b".git"
+                    || (builds.iter().any(|build| within(path, build)) && !committed(path))
+                {
+                    return Visit::Skip;
+                }
+                nodes.insert(path.to_vec(), *node);
+                Visit::Enter
+            })?;
+            if let Start::Blocked(path) = start
+                && let Some(node) = repository.node(&path)?
+            {
+                nodes.insert(path, node);
+            }
+        }
+        let mut snapshot = Snapshot::new();
+        for (path, node) in &nodes {
+            let entry = match node.kind {
+                NodeKind::File { .. } => Entry::file(&repository.read(path, node)?),
+                NodeKind::Link { .. } => Entry::Pointer(repository.read_link(path)?),
+                NodeKind::Special => Entry::Pointer(b"not a regular file".to_vec()),
+                // An empty directory of a submodule that is not checked out.
+                NodeKind::Dir => match head.get(path) {
+                    Some((entry, _)) if entry.kind == TreeKind::Submodule => {
+                        Entry::Pointer(entry.oid.clone().into_bytes())
+                    }
+                    _ => continue,
+                },
+            };
+            snapshot.insert(path.clone(), entry);
+        }
+        // The same for a submodule above a compared path.
+        for (path, (entry, _)) in head {
+            if entry.kind == TreeKind::Submodule
+                && self.paths.iter().any(|root| within(root, path))
+                && !snapshot.keys().any(|known| within(known, path))
+                && repository
+                    .node(path)?
+                    .is_some_and(|node| node.kind == NodeKind::Dir)
+            {
+                let oid = entry.oid.clone().into_bytes();
+                snapshot.insert(path.clone(), Entry::Pointer(oid));
+            }
+        }
+        Ok(snapshot)
     }
 }
 
@@ -457,31 +703,12 @@ pub(crate) fn git_command(dir: &Path) -> Command {
     command
 }
 
-fn git_output(dir: &Path, args: &[&str]) -> Result<Output, String> {
-    git_command(dir)
-        .args(args)
-        .output()
-        .map_err(|err| format!("cannot run git: {err}"))
-}
-
-fn git_in(dir: &Path, args: &[&str]) -> Result<Output, String> {
-    let output = git_output(dir, args)?;
-    if output.status.success() {
-        return Ok(output);
-    }
-    Err(git_failure(args[0], &output))
-}
-
 pub(crate) fn git_failure(name: &str, output: &Output) -> String {
     format!(
         "git {name} failed ({}): {}",
         output.status,
         sanitize(String::from_utf8_lossy(&output.stderr).trim())
     )
-}
-
-fn one_line(bytes: &[u8]) -> &[u8] {
-    bytes.strip_suffix(b"\n").unwrap_or(bytes)
 }
 
 pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -492,243 +719,6 @@ pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 pub(crate) fn is_oid(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-impl Git {
-    fn open(root: &Path) -> Result<Self, String> {
-        let output = git_in(root, &["rev-parse", "--show-toplevel"])
-            .map_err(|err| format!("bluffproof diff needs a Git working tree. {err}"))?;
-        let top = one_line(&output.stdout);
-        if top.is_empty() {
-            return Err("bluffproof diff needs a Git working tree".into());
-        }
-        Ok(Self {
-            top: PathBuf::from(OsString::from_vec(top.to_vec())),
-        })
-    }
-
-    fn is_shallow(&self) -> Result<bool, String> {
-        let output = git_in(&self.top, &["rev-parse", "--is-shallow-repository"])?;
-        Ok(one_line(&output.stdout) != b"false")
-    }
-
-    pub(crate) fn commit(&self, flag: &str, name: &str) -> Result<String, String> {
-        if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
-            return Err(format!(
-                "{flag} must name a branch, tag or commit, not {:?}",
-                sanitize(name)
-            ));
-        }
-        let spec = format!("{name}^{{commit}}");
-        let output = git_output(&self.top, &["rev-parse", "--verify", "--quiet", &spec])?;
-        let commit = String::from_utf8_lossy(one_line(&output.stdout)).into_owned();
-        if output.status.success() && is_oid(&commit) {
-            return Ok(commit);
-        }
-        Err(format!(
-            "cannot find the commit of {flag} {:?}. Fetch it with:\n  {}",
-            sanitize(name),
-            fetch_command(name, self.is_shallow()?)
-        ))
-    }
-
-    /// The best common ancestors. A shallow clone hides history, so there only an answer that
-    /// more history cannot change is accepted: one commit being an ancestor of the other.
-    pub(crate) fn merge_bases(
-        &self,
-        name: &str,
-        base: &str,
-        head: &str,
-    ) -> Result<Vec<String>, String> {
-        // The commit object keeps its parents even where a shallow clone cuts them off. The merge
-        // commit GitHub checks out for a pull request is such a commit.
-        if base == head || self.parents(head)?.iter().any(|parent| parent == base) {
-            return Ok(vec![base.to_owned()]);
-        }
-        let shallow = self.is_shallow()?;
-        let args = ["merge-base", "--all", base, head];
-        let output = git_output(&self.top, &args)?;
-        if !output.status.success() && output.status.code() != Some(1) {
-            return Err(git_failure(args[0], &output));
-        }
-        let mut found: Vec<String> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        found.sort();
-        let certain = matches!(&found[..], [only] if only == base || only == head);
-        if shallow && !certain {
-            return Err(format!(
-                "this shallow clone does not hold the history between {:?} and the compared commit. Fetch it with:\n  {}\nWith actions/checkout, set `fetch-depth: 0`.",
-                sanitize(name),
-                fetch_command(name, true)
-            ));
-        }
-        if found.is_empty() || !found.iter().all(|commit| is_oid(commit)) {
-            return Err(format!(
-                "{:?} and the compared commit have no merge base. If history is missing, fetch it with:\n  {}",
-                sanitize(name),
-                fetch_command(name, false)
-            ));
-        }
-        Ok(found)
-    }
-
-    pub(crate) fn parents(&self, commit: &str) -> Result<Vec<String>, String> {
-        let output = git_in(&self.top, &["cat-file", "commit", commit])?;
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .take_while(|line| !line.is_empty())
-            .filter_map(|line| line.strip_prefix("parent "))
-            .map(str::to_owned)
-            .collect())
-    }
-
-    fn list(&self, args: &[&str], paths: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-        let output = git_command(&self.top)
-            .args(args)
-            .arg("--")
-            .args(paths.iter().map(|path| OsStr::from_bytes(path)))
-            .output()
-            .map_err(|err| format!("cannot run git: {err}"))?;
-        if output.status.success() {
-            return Ok(output.stdout);
-        }
-        Err(git_failure(args[0], &output))
-    }
-
-    fn tree(&self, commit: &str, paths: &[Vec<u8>]) -> Result<Snapshot, String> {
-        let listing = self.list(&["ls-tree", "-r", "-z", "--full-tree", commit], paths)?;
-        let mut snapshot = Snapshot::new();
-        let mut blobs = Vec::new();
-        for record in records(&listing) {
-            let (mode, oid, path) = parse_record(record, 2)?;
-            if mode == "160000" {
-                snapshot.insert(path, Entry::Pointer(oid.into_bytes()));
-            } else {
-                blobs.push((path, mode == "120000", oid));
-            }
-        }
-        let contents = self.blobs(
-            &blobs
-                .iter()
-                .map(|(_, _, oid)| oid.as_str())
-                .collect::<Vec<_>>(),
-        )?;
-        for ((path, link, _), bytes) in blobs.into_iter().zip(contents) {
-            let entry = if link {
-                Entry::Pointer(bytes)
-            } else {
-                Entry::file(&bytes)
-            };
-            snapshot.insert(path, entry);
-        }
-        Ok(snapshot)
-    }
-
-    fn blobs(&self, oids: &[&str]) -> Result<Vec<Vec<u8>>, String> {
-        let objects = read_objects(git_command(&self.top), oids)?;
-        oids.iter()
-            .zip(objects)
-            .map(|(oid, (kind, bytes))| {
-                if kind == "blob" {
-                    Ok(bytes)
-                } else {
-                    Err(format!("object {oid} is a {kind}, not a file"))
-                }
-            })
-            .collect()
-    }
-
-    /// Tracked files as they are on disk, and untracked files Git does not ignore.
-    fn working_tree(&self, scope: &Scope) -> Result<Snapshot, String> {
-        let mut snapshot = Snapshot::new();
-        let tracked = self.list(&["ls-files", "-s", "-z"], &scope.paths)?;
-        let mut paths = BTreeSet::new();
-        for record in records(&tracked) {
-            let (mode, oid, path) = parse_record(record, 1)?;
-            if mode == "160000" {
-                snapshot.insert(path, Entry::Pointer(oid.into_bytes()));
-            } else {
-                paths.insert(path);
-            }
-        }
-        let untracked = self.list(
-            &["ls-files", "-o", "--exclude-standard", "-z"],
-            &scope.paths,
-        )?;
-        let build = [&scope.prefix[..], b"formal/.lake/"].concat();
-        paths.extend(
-            records(&untracked)
-                .filter(|path| !path.starts_with(&build))
-                .map(<[u8]>::to_vec),
-        );
-        for path in paths {
-            if let Some(entry) = self.read(&path)? {
-                snapshot.insert(path, entry);
-            }
-        }
-        Ok(snapshot)
-    }
-
-    fn read(&self, path: &[u8]) -> Result<Option<Entry>, String> {
-        let relative = Path::new(OsStr::from_bytes(path));
-        let full = self.top.join(relative);
-        let failed = |err: io::Error| {
-            format!(
-                "cannot read {}: {err}",
-                sanitize(&full.display().to_string())
-            )
-        };
-        // Git sees a file below a symlinked directory as deleted.
-        for dir in relative.ancestors().skip(1) {
-            match fs::symlink_metadata(self.top.join(dir)) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Ok(None),
-                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(failed(err)),
-            }
-        }
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(failed(err)),
-        };
-        if meta.is_symlink() {
-            let target = fs::read_link(&full).map_err(failed)?;
-            return Ok(Some(Entry::Pointer(target.into_os_string().into_vec())));
-        }
-        if !meta.is_file() {
-            return Ok(None);
-        }
-        fs::read(&full)
-            .map(|bytes| Some(Entry::file(&bytes)))
-            .map_err(failed)
-    }
-}
-
-/// `<mode> <type or oid> <oid or stage>\t<path>`, as `ls-tree` and `ls-files -s` print it.
-fn parse_record(record: &[u8], oid_field: usize) -> Result<(String, String, Vec<u8>), String> {
-    let malformed = || {
-        format!(
-            "unexpected git output: {}",
-            sanitize(&String::from_utf8_lossy(record))
-        )
-    };
-    let tab = record
-        .iter()
-        .position(|&byte| byte == b'\t')
-        .ok_or_else(malformed)?;
-    let head = std::str::from_utf8(&record[..tab]).map_err(|_| malformed())?;
-    let fields: Vec<&str> = head.split(' ').collect();
-    match (fields.first(), fields.get(oid_field)) {
-        (Some(mode), Some(oid)) if is_oid(oid) => Ok((
-            (*mode).to_owned(),
-            (*oid).to_owned(),
-            record[tab + 1..].to_vec(),
-        )),
-        _ => Err(malformed()),
-    }
 }
 
 /// The type and content of each object, read with one `git cat-file --batch`.
@@ -780,21 +770,6 @@ fn take_object(rest: &mut &[u8], oid: &str) -> Option<(String, Vec<u8>)> {
     Some((kind.to_owned(), bytes))
 }
 
-fn fetch_command(name: &str, shallow: bool) -> String {
-    let unshallow = if shallow { " --unshallow" } else { "" };
-    let name = name.strip_prefix("origin/").unwrap_or(name);
-    // Only a plain name is safe to paste into a shell.
-    let plain = name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
-        && !name.starts_with("HEAD");
-    if plain {
-        format!("git fetch{unshallow} origin {name}")
-    } else {
-        format!("git fetch{unshallow} origin")
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Comparison
 
@@ -817,6 +792,7 @@ impl Kind {
         if scope.configs.contains(path) {
             return Self::Config;
         }
+        let full = path;
         let relative = path.strip_prefix(&scope.prefix[..]).unwrap_or(path);
         let relative = String::from_utf8_lossy(relative);
         let name = relative.rsplit('/').next().unwrap_or_default();
@@ -830,6 +806,17 @@ impl Kind {
                 };
             }
         }
+        let lake = scope.lake.iter().filter(|dir| within(full, dir));
+        if let Some(dir) = lake.max_by_key(|dir| dir.len()) {
+            let formal = *dir == [&scope.prefix[..], b"formal"].concat();
+            return match full.strip_prefix(&join(dir, b"")[..]).unwrap_or_default() {
+                b"lean-toolchain" if formal => Self::Build("toolchain"),
+                b"lakefile.toml" | b"lakefile.lean" => Self::Build("lakefile"),
+                b"lake-manifest.json" => Self::Build("manifest"),
+                _ if ends(".lean") => Self::Lean,
+                _ => Self::Plain("file"),
+            };
+        }
         if let Some(rest) = relative.strip_prefix("specs/") {
             return if gherkin::feature_stem(Path::new(name)).is_some() {
                 Self::Feature
@@ -839,15 +826,6 @@ impl Kind {
                 Self::Spec
             } else {
                 Self::Plain("file")
-            };
-        }
-        if let Some(rest) = relative.strip_prefix("formal/") {
-            return match rest {
-                "lean-toolchain" => Self::Build("toolchain"),
-                "lakefile.toml" | "lakefile.lean" => Self::Build("lakefile"),
-                "lake-manifest.json" => Self::Build("manifest"),
-                _ if ends(".lean") => Self::Lean,
-                _ => Self::Plain("file"),
             };
         }
         Self::Plain("file")
@@ -905,7 +883,7 @@ fn diff_snapshots(scope: &Scope, before: &Snapshot, after: &Snapshot) -> Vec<Cha
             Kind::Config => diff_config(&shown, old, new, &mut out),
             Kind::Corpus => diff_corpus(&shown, old, new, &mut out),
             Kind::Spec | Kind::OpenSpec | Kind::Build(_) | Kind::Plain(_) => {
-                out.push(diff_file(scope, kind, before, &shown, old, new));
+                out.push(diff_file(kind, before, path, old, new));
             }
         }
     }
@@ -1099,10 +1077,9 @@ fn file_change(kind: Kind, class: Class, old: bool, new: bool, path: &str) -> Ch
 }
 
 fn diff_file(
-    scope: &Scope,
     kind: Kind,
     before: &Snapshot,
-    path: &str,
+    path: &[u8],
     old: Option<&[u8]>,
     new: Option<&[u8]>,
 ) -> Change {
@@ -1110,13 +1087,13 @@ fn diff_file(
     if matches!(kind, Kind::Plain(_)) && class == Class::Weakening {
         class = Class::Other;
     }
-    let change = file_change(kind, class, old.is_some(), new.is_some(), path);
+    let change = file_change(kind, class, old.is_some(), new.is_some(), &path_text(path));
     match kind {
         Kind::Build("lakefile") if old.is_none() => {
             // Lake reads lakefile.lean before lakefile.toml, so a second file replaces the first.
-            let replaces = ["formal/lakefile.toml", "formal/lakefile.lean"]
+            let replaces = [&b"lakefile.toml"[..], b"lakefile.lean"]
                 .iter()
-                .any(|name| before.contains_key(&[&scope.prefix, name.as_bytes()].concat()));
+                .any(|name| before.contains_key(&join(parent(path), name)));
             if replaces {
                 let mut change =
                     change.because("the base already has a lakefile, which this one can override");
@@ -1636,16 +1613,26 @@ fn clip_pair(before: Option<&str>, after: Option<&str>) -> (Option<String>, Opti
 
 fn headline(summary: &Summary) -> String {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let behind = match summary.behind {
+        0 => String::new(),
+        n => format!("lacks {n} change{} of the base", plural(n)),
+    };
     let Summary {
         weakening,
         other,
         addition,
+        ..
     } = *summary;
     if weakening + other + addition == 0 {
-        return "no changes".into();
+        return if behind.is_empty() {
+            "no changes".into()
+        } else {
+            behind
+        };
     }
+    let separator = if behind.is_empty() { "" } else { ", " };
     format!(
-        "{weakening} possible weakening{}, {other} other change{}, {addition} addition{}",
+        "{weakening} possible weakening{}, {other} other change{}, {addition} addition{}{separator}{behind}",
         plural(weakening),
         plural(other),
         plural(addition)
@@ -1670,11 +1657,25 @@ fn compared(report: &DiffReport, quote: impl Fn(&str) -> String) -> String {
     )
 }
 
-const CLASSES: [(Class, &str); 3] = [
-    (Class::Weakening, "Possible weakenings"),
-    (Class::Other, "Other changes"),
-    (Class::Addition, "Additions"),
-];
+/// The changes by section, in order of importance.
+fn sections_of(report: &DiffReport) -> [(&'static str, Vec<&Change>); 4] {
+    let of = |class| {
+        report
+            .changes
+            .iter()
+            .filter(|change| change.class == class)
+            .collect()
+    };
+    [
+        ("Possible weakenings", of(Class::Weakening)),
+        (
+            "Changes of the base that this version lacks",
+            report.behind.iter().collect(),
+        ),
+        ("Other changes", of(Class::Other)),
+        ("Additions", of(Class::Addition)),
+    ]
+}
 
 /// One change as a list item. `quote` wraps each piece of text that comes from the repository.
 fn render_change(change: &Change, quote: impl Fn(&str) -> String) -> String {
@@ -1713,13 +1714,8 @@ fn render_human(report: &DiffReport) -> String {
     for note in &report.notes {
         let _ = writeln!(out, "Note: {note}");
     }
-    for (class, title) in CLASSES {
-        let mut changes = report
-            .changes
-            .iter()
-            .filter(|change| change.class == class)
-            .peekable();
-        if changes.peek().is_some() {
+    for (title, changes) in sections_of(report) {
+        if !changes.is_empty() {
             let _ = writeln!(out, "\n{title}");
         }
         for change in changes {
@@ -1760,14 +1756,9 @@ fn render_github(report: &DiffReport) -> String {
     for note in &report.notes {
         let _ = write!(out, "\n**Note:** {note}\n");
     }
-    // Classes are in order of importance, so the cap drops additions first.
+    // Sections are in order of importance, so the cap drops additions first.
     let mut hidden = 0;
-    for (class, title) in CLASSES {
-        let changes: Vec<&Change> = report
-            .changes
-            .iter()
-            .filter(|change| change.class == class)
-            .collect();
+    for (index, (title, changes)) in sections_of(report).into_iter().enumerate() {
         if changes.is_empty() {
             continue;
         }
@@ -1783,7 +1774,7 @@ fn render_github(report: &DiffReport) -> String {
         if body.is_empty() {
             continue;
         }
-        if class == Class::Weakening {
+        if index == 0 {
             let _ = write!(out, "\n**{title}**\n\n{body}");
         } else {
             let _ = write!(

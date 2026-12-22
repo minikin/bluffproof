@@ -585,7 +585,21 @@ fn only_changes_since_the_merge_base_count() {
     write(root, "specs/03-new.md", "# New\n");
     commit(root);
     git(root, &["checkout", "-q", "main"]);
-    assert_eq!(repo.changes(), Vec::<String>::new());
+    let report = repo.json();
+    assert_eq!(lines(&report), Vec::<String>::new());
+    // It is not a change of this branch, and it is not kept quiet either.
+    assert_eq!(report["status"], "behind");
+    assert_eq!(report["summary"]["behind"], 1);
+    assert_eq!(report["behind"][0]["path"], "specs/03-new.md");
+    let strict = ["--base", "base", "--fail-on-weakening"];
+    let human = diff_in(root, &strict);
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let text = String::from_utf8_lossy(&human.stdout).into_owned();
+    assert!(
+        text.starts_with("Spec diff: lacks 1 change of the base\n"),
+        "{text}"
+    );
+    assert!(text.contains("- Added spec specs/03-new.md"), "{text}");
 
     // Merging it and dropping the new spec is a removal.
     git(root, &["merge", "-q", "--no-ff", "-m", "merge", "base"]);
@@ -1013,4 +1027,257 @@ fn an_openspec_side_that_cannot_be_read_is_a_weakening() {
     );
     let error = report["changes"][0]["error"].as_str().expect("error");
     assert!(error.contains("spec.md: line 25: "), "{error}");
+}
+
+/// Rewrites the loose object `name` with the content of the object `other`.
+fn forge(root: &Path, name: &str, other: &str) {
+    let object = |oid: &str| root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    let _ = fs::remove_file(object(name));
+    fs::copy(object(other), object(name)).expect("forge an object");
+}
+
+#[test]
+fn an_older_checkout_says_what_it_lacks() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let old = git(root, &["rev-parse", "HEAD"]);
+    repo.edit("specs/02-clamp.md", "ten", "nine");
+    repo.mark_base();
+    git(root, &["checkout", "-q", &old]);
+    let report = repo.json();
+    assert_eq!(report["status"], "behind", "{report:#}");
+    assert_eq!(report["behind"][0]["path"], "specs/02-clamp.md");
+    let github = diff_in(root, &["--base", "base", "--format", "github"]);
+    let text = String::from_utf8_lossy(&github.stdout).into_owned();
+    assert!(
+        text.contains("### Spec diff: lacks 1 change of the base"),
+        "{text}"
+    );
+    assert!(text.contains("specs/02-clamp.md"), "{text}");
+}
+
+#[test]
+fn the_same_edit_on_both_sides_is_not_lacking() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let start = git(root, &["rev-parse", "HEAD"]);
+    repo.edit("specs/02-clamp.md", "ten", "nine");
+    commit(root);
+    git(root, &["checkout", "-q", "-B", "base", &start]);
+    repo.edit("specs/02-clamp.md", "ten", "nine");
+    write(root, "unrelated.txt", "x");
+    commit(root);
+    git(root, &["checkout", "-q", "main"]);
+    let report = repo.json();
+    assert_eq!(lines(&report), ["weakening changed spec specs/02-clamp.md"]);
+    assert_eq!(report["behind"], serde_json::json!([]));
+    // Another edit of the same file is not the same edit.
+    repo.edit("specs/02-clamp.md", "nine", "eight");
+    assert_eq!(repo.json()["summary"]["behind"], 1);
+}
+
+#[test]
+fn new_files_count_also_when_git_ignores_them() {
+    let repo = Repo::new();
+    let root = repo.root();
+    write(root, ".git/info/exclude", "*.lean\n03-*\n");
+    write(root, "formal/Specs/Sneaky.lean", "axiom x : False\n");
+    write(root, "specs/03-new.md", "# New\n");
+    git(
+        root,
+        &["update-index", "--assume-unchanged", "specs/02-clamp.md"],
+    );
+    repo.edit("specs/02-clamp.md", "ten", "nine");
+    let changes = repo.changes();
+    for expected in [
+        "addition added lean formal/Specs/Sneaky.lean",
+        "addition added spec specs/03-new.md",
+        "weakening changed spec specs/02-clamp.md",
+    ] {
+        assert!(changes.iter().any(|c| c == expected), "{changes:#?}");
+    }
+}
+
+#[test]
+fn lean_packages_outside_formal_are_compared() {
+    let repo = Repo::new();
+    let root = repo.root();
+    write(
+        root,
+        "formal/lakefile.toml",
+        "name = \"formal\"\n[[require]]\nname = \"helper\"\npath = \"../lib-helper\"\n",
+    );
+    write(root, "lib-helper/lakefile.toml", "name = \"helper\"\n");
+    write(
+        root,
+        "lib-helper/Helper.lean",
+        "def limit := 10\ntheorem low : limit < 11 := by decide\n",
+    );
+    repo.mark_base();
+    assert_eq!(repo.changes(), Vec::<String>::new());
+    write(root, "lib-helper/.lake/build/Helper.olean", "");
+    assert_eq!(repo.changes(), Vec::<String>::new());
+    write(
+        root,
+        "lib-helper/Helper.lean",
+        "def limit := 99\ntheorem low : limit < 100 := by decide\n",
+    );
+    write(root, "lib-helper/lakefile.lean", "");
+    assert_eq!(
+        repo.changes(),
+        [
+            "weakening changed theorem low",
+            "weakening added lakefile lib-helper/lakefile.lean",
+            "other changed lean lib-helper/Helper.lean",
+        ]
+    );
+}
+
+#[test]
+fn tampered_objects_are_an_error() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let base = git(root, &["rev-parse", "base"]);
+    repo.edit("specs/02-clamp.md", "ten", "nine");
+    let head = commit(root);
+    for what in ["", "^{tree}", ":specs", ":specs/02-clamp.md"] {
+        let copy = tempfile::tempdir().expect("temp dir");
+        let status = Command::new("cp")
+            .arg("-r")
+            .arg(root.join("."))
+            .arg(copy.path())
+            .status()
+            .expect("copy");
+        assert!(status.success());
+        let oid = |commit: &str| git(root, &["rev-parse", &format!("{commit}{what}")]);
+        forge(copy.path(), &oid(&base), &oid(&head));
+        let stderr = unavailable(&diff_in(copy.path(), &["--base", "base"]));
+        assert!(
+            stderr.contains("does not match its name"),
+            "{what}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_tampered_commit_between_the_two_is_an_error() {
+    let repo = Repo::new();
+    let root = repo.root();
+    write(root, "x", "1");
+    let middle = commit(root);
+    write(root, "x", "2");
+    commit(root);
+    write(root, "x", "3");
+    let other = commit(root);
+    forge(root, &middle, &other);
+    let stderr = unavailable(&diff_in(root, &["--base", "base"]));
+    assert!(stderr.contains("does not match its name"), "{stderr}");
+}
+
+#[test]
+fn grafts_replacements_and_a_planted_shallow_file_do_not_move_the_merge_base() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let base = git(root, &["rev-parse", "base"]);
+    repo.edit("specs/02-clamp.md", "ten", "nine");
+    let head = commit(root);
+    let expected = ["weakening changed spec specs/02-clamp.md"];
+    write(root, ".git/info/grafts", format!("{base} {head}\n"));
+    assert_eq!(repo.changes(), expected);
+    fs::remove_file(root.join(".git/info/grafts")).expect("remove");
+    write(root, ".git/shallow", format!("{head}\n"));
+    assert_eq!(repo.changes(), expected);
+    fs::remove_file(root.join(".git/shallow")).expect("remove");
+    git(root, &["replace", &base, &head]);
+    assert_eq!(repo.changes(), expected);
+}
+
+#[test]
+fn several_merge_bases_are_all_compared() {
+    let repo = Repo::new();
+    let root = repo.root();
+    git(root, &["checkout", "-q", "-B", "base", "main"]);
+    write(root, "specs/04-b.md", "# B\n");
+    let left = commit(root);
+    git(root, &["checkout", "-q", "main"]);
+    write(root, "specs/05-m.md", "# M\n");
+    let right = commit(root);
+    git(root, &["merge", "-q", "-m", "one", &left]);
+    git(root, &["checkout", "-q", "base"]);
+    git(root, &["merge", "-q", "-m", "two", &right]);
+    git(root, &["checkout", "-q", "main"]);
+    let report = repo.json();
+    let mut expected = [left, right];
+    expected.sort();
+    assert_eq!(report["mergeBases"], serde_json::json!(expected));
+}
+
+#[test]
+fn names_with_steps_and_annotated_tags_are_commits() {
+    let repo = Repo::new();
+    let root = repo.root();
+    git(root, &["tag", "-a", "-m", "tag", "v1"]);
+    repo.edit("specs/02-clamp.md", "ten", "nine");
+    let head = commit(root);
+    for name in [
+        "v1",
+        "HEAD~1",
+        "HEAD^",
+        "HEAD^1",
+        "main~",
+        &format!("{head}~1"),
+    ] {
+        let output = diff_in(root, &["--base", name, "--format", "json"]);
+        assert_eq!(
+            lines(&json(&output)),
+            ["weakening changed spec specs/02-clamp.md"],
+            "{name}"
+        );
+    }
+    unavailable(&diff_in(root, &["--base", "HEAD^{tree}"]));
+    unavailable(&diff_in(root, &["--base", "HEAD~9"]));
+}
+
+#[test]
+fn files_in_a_submodule_are_compared_when_it_is_checked_out() {
+    let library = Repo::empty();
+    write(library.root(), "X.lean", "def x := 1\n");
+    commit(library.root());
+    let repo = Repo::new();
+    let root = repo.root();
+    git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            library.root().to_str().unwrap(),
+            "formal/sub",
+        ],
+    );
+    repo.mark_base();
+    assert_eq!(repo.changes(), Vec::<String>::new());
+    write(root, "formal/sub/X.lean", "def x := 2\n");
+    assert_eq!(repo.changes(), ["other changed lean formal/sub/X.lean"]);
+    git(&root.join("formal/sub"), &["checkout", "-q", "."]);
+    // Not checked out on either side.
+    git(root, &["submodule", "-q", "deinit", "-f", "formal/sub"]);
+    assert_eq!(repo.changes(), Vec::<String>::new());
+}
+
+#[test]
+fn a_symlinked_parent_is_shown_and_not_followed() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::rename(root.join("formal/Specs"), root.join("elsewhere")).expect("move");
+    std::os::unix::fs::symlink("../elsewhere", root.join("formal/Specs")).expect("link");
+    let changes = repo.changes();
+    for expected in [
+        "weakening added file formal/Specs",
+        "weakening removed lean formal/Specs/Access.lean",
+    ] {
+        assert!(changes.iter().any(|c| c == expected), "{changes:#?}");
+    }
 }

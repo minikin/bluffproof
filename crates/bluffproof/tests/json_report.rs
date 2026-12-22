@@ -6,7 +6,7 @@ mod lean_support;
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use lean_support::{bluffproof, report, toolchain, workspace_root, write};
@@ -635,6 +635,108 @@ fn a_fresh_run_names_the_files_of_the_project() {
     std::os::unix::fs::symlink("/etc/hosts", planted).expect("link");
     let refused = fresh(1, "BP001").expect("Lean toolchain");
     assert_eq!(refused["decision"], "error", "{refused}");
+}
+
+/// The elan directory the other tests use, or `None` when it is not known.
+fn elan_home() -> Option<PathBuf> {
+    let local = workspace_root().join(".elan");
+    let set = ["BLUFFPROOF_ELAN_HOME", "ELAN_HOME"].map(std::env::var_os);
+    let home = std::env::var_os("HOME").map(|home| Path::new(&home).join(".elan"));
+    std::iter::once(local)
+        .chain(set.into_iter().flatten().map(PathBuf::from))
+        .chain(home)
+        .find(|home| home.join("bin/lake").is_file())
+        .and_then(|home| home.canonicalize().ok())
+}
+
+#[test]
+fn a_toolchain_in_the_project_is_named_as_untrusted() {
+    let Some(home) = elan_home() else {
+        lean_support::lean_unavailable("a toolchain in the project");
+        return;
+    };
+    let project = project(FEATURE, MODEL, RULE);
+    let root = project.path();
+    git_support::git(root, &["init", "-q"]);
+    let verify = |elan: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+            .current_dir(root)
+            .env("CI", "true")
+            .env("BLUFFPROOF_ELAN_HOME", elan)
+            .args(["verify", "--proof-only"])
+            .args(args)
+            .output()
+            .expect("run verify")
+    };
+    let output = verify(&home, &["--format", "json"]);
+    let trusted = report(&output);
+    assert!(output.status.success(), "{trusted}");
+    assert_matches_schema(&trusted);
+    let path = trusted["toolchainPath"].as_str().expect("path");
+    assert!(Path::new(path).join("bin/lean").is_file(), "{path}");
+    assert_eq!(trusted["toolchainInProject"], Value::Null, "{trusted}");
+
+    // `toolchain --local` is supported, so the run passes and says so. A link counts too.
+    let planted = root.join(".elan");
+    std::os::unix::fs::symlink(&home, &planted).expect("link");
+    let output = verify(&planted, &["--format", "json"]);
+    let local = report(&output);
+    assert!(output.status.success(), "{local}");
+    assert_matches_schema(&local);
+    assert_eq!(local["toolchainInProject"], true, "{local}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("toolchain is inside the project"),
+        "{stderr}"
+    );
+    for (format, expected) in [("human", "Warning: "), ("markdown", "untrusted")] {
+        let output = verify(&planted, &["--format", format]);
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = text.lines().find(|line| line.contains(expected));
+        let line = line.unwrap_or_else(|| panic!("{format}: {text}"));
+        assert!(line.contains("toolchain is inside the project"), "{line}");
+    }
+
+    let output = verify(&planted, &["--fresh", "--format", "json"]);
+    let refused = report(&output);
+    assert!(!output.status.success(), "{refused}");
+    assert_eq!(refused["diagnostics"][0]["code"], "BP012", "{refused}");
+
+    // The top of the repository counts, not only the package.
+    let inner = root.join("inner");
+    fs::create_dir(&inner).expect("create");
+    for path in ["formal", "specs", ".bluffproof.toml", "tests"] {
+        fs::rename(root.join(path), inner.join(path)).expect("move");
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+        .current_dir(&inner)
+        .env("CI", "true")
+        .env("BLUFFPROOF_ELAN_HOME", &planted)
+        .args(["verify", "--proof-only", "--fresh", "--format", "json"])
+        .output()
+        .expect("run verify");
+    assert_eq!(report(&output)["diagnostics"][0]["code"], "BP012");
+}
+
+#[test]
+fn a_parity_test_that_cargo_does_not_run_fails_verification() {
+    let project = python_project(">=");
+    let root = project.path();
+    let compiled = run(root, &["compile", "--no-agents", "--lang", "rust"]);
+    assert!(compiled.status.success(), "{compiled:?}");
+    write(
+        &root.join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nautotests = false\n\n[[test]]\nname = \"01_shipping_oracle\"\npath = \"tests/fake.rs\"\n",
+    );
+    let Some(report) = failing(root, &[], 13) else {
+        return;
+    };
+    assert_eq!(report["diagnostics"][0]["code"], "BP304", "{report}");
+    let message = report["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Cargo does not run the parity test tests/01_shipping_oracle.rs"),
+        "{message}"
+    );
 }
 
 #[test]

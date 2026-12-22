@@ -6,7 +6,7 @@
 | `bluffproof init` | Scaffold a spec from a prose Markdown document or, with `--bdd` or `--from`, a Gherkin feature, with its Lean modules and a parity test |
 | `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md`, `specs/*.feature` and the listed [OpenSpec capabilities](../guides/openspec.md) |
 | `bluffproof diff` | List what changed in specs, theorem statements and verification settings since a base commit |
-| `bluffproof check-approved` | Check that specs, proofs and oracle tests are byte for byte those of an approved commit |
+| `bluffproof check-approved` | Check that specs, proofs, oracle tests and build settings are those of an approved commit |
 | `bluffproof plan` | Say which packages a change needs a proof or a comparison for, without starting Lean |
 | `bluffproof agents` | Install or check the rules, skills and hooks for Claude Code, Codex and Antigravity |
 | `bluffproof hook` | Answer one lifecycle event from a coding agent |
@@ -309,6 +309,8 @@ stays under 16 KB. The complete log is in `formal/.lake/bluffproof/last-failure.
 | Field | Type | Meaning |
 |---|---|---|
 | `toolchain` | string | Contents of `formal/lean-toolchain` |
+| `toolchainPath` | string | The directory of the Lean installation that checked the proofs, or the path of `lake` when the run ended before that. Omitted when there was none. |
+| `toolchainInProject` | bool | `true` when that installation is in the Git repository, and omitted otherwise. Whoever can change the project can then make it accept any proof. `--fresh` refuses it. |
 | `specsTotal`, `specsPassed` | number | Spec modules discovered and passed |
 | `theoremsVerified`, `examplesVerified` | number | Audited public theorems and `example` declarations |
 | `comparisons` | number | How often a passing suite compared the implementation with the oracle, over all suites. |
@@ -614,12 +616,13 @@ and a rule without a theorem makes it print
 
 <!-- output: bluffproof diff --help -->
 ```text
-Compare specs, theorems and settings with the merge base of a branch.
+List how specs, theorems and settings changed since the merge base of a branch.
 
 USAGE
   bluffproof diff --base <ref> [options]
 
-Changed text is flagged for a human to review. Its meaning is not judged.
+Changed text is flagged for a human to review. Its meaning is not judged. Changes that only
+<ref> has are listed apart, because this version lacks them.
 
 OPTIONS
   --base <ref>         Branch, tag or commit the change will merge into
@@ -637,8 +640,16 @@ EXIT CODES
 
 `verify` checks a project against its current specs, so it passes after a rule is deleted
 and the model compiled again. `diff` shows that deletion. It compares the working tree,
-including untracked files that Git does not ignore, with the merge base of `HEAD` and
-`--base`, so commits that only the base branch has are not listed.
+including files that Git ignores, with the merge base of `HEAD` and `--base`. Only build output
+is left out.
+
+What only the base branch has since the merge base is not a change of yours, so it never counts
+as a weakening. It is listed on its own as something this version lacks. A merge brings it in.
+An older checkout that is used as it is drops it, and `--fail-on-weakening` does not exit 14 for
+that: read `behind`, or use [`check-approved`](#check-approved) to require the exact files.
+
+The hash of every commit, tree and file that the comparison depends on is computed again. A graft,
+a replacement object or a changed object database cannot move the merge base.
 
 `diff` compares text and flags changes for a human to review. It does not judge what a
 change means. A renamed rule, scenario, theorem or file is listed as removed and added.
@@ -647,15 +658,15 @@ change means. A renamed rule, scenario, theorem or file is listed as removed and
 |---|---|
 | `rule`, `scenario`, `enum`, `type` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, `@enum` variants, and the `@int` and `@optional` tags of each field, matched by name |
 | `feature` | The whole feature file when it is added or removed, or when one version does not parse. Also other text in it, such as the feature description |
-| `theorem` | The text of every public theorem statement in `formal/`, without comments and proof |
+| `theorem` | The text of every public theorem statement in `formal/` and in each Lake package it requires by `path`, without comments and proof |
 | `lean` | Whole Lean files: definitions, proofs and private theorems |
 | `spec` | Hand-written Markdown specs under `specs/`, by file |
 | `corpus` | Lines of `specs/corpus/*.jsonl` |
 | `suite`, `setting` | The `[suites.<name>]` tables and every other key of `.bluffproof.toml` and of the `--config` file |
-| `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, `formal/lakefile.toml`, `formal/lakefile.lean` and `formal/lake-manifest.json` |
+| `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, and `lakefile.toml`, `lakefile.lean` and `lake-manifest.json` in `formal/` and in each required package |
 | `requirement`, `scenario`, `enum`, `type` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values, `@enum` variants, and `@int` and `@optional` tags |
 | `openspec` | Every other file in the OpenSpec directory, by file. Also a listed spec whose text changed outside the requirements and scenario values |
-| `file` | Any other file under `specs/` or `formal/` |
+| `file` | Any other file under `specs/`, `formal/` or a required Lake package |
 
 Each change has one class:
 
@@ -669,9 +680,10 @@ Read the `other` changes too. A theorem keeps its text when a definition it uses
 yet it can then state something weaker. `diff` does not look at test files, so it does not
 notice a parity test that was edited.
 
-The `json` format has `schemaVersion` `1`, `status` (`unchanged`, `changed` or
-`unavailable`), `base`, `head`, `mergeBases`, `summary` with a count per class, `changes`
-and `notes`. A change has `class`, `action` (`removed`, `changed` or `added`), `kind` and
+The `json` format has `schemaVersion` `1`, `status` (`unchanged`, `changed`, `behind` or
+`unavailable`), `base`, `head`, `mergeBases`, `summary` with a count per class and for `behind`,
+`changes`, `behind` and `notes`. `behind` has the same form as `changes` and lists what the base
+has and this version lacks. The status is `behind` when that is all there is. A change has `class`, `action` (`removed`, `changed` or `added`), `kind` and
 `path`, and `name`, `before`, `after`, `detail` and `error` where they apply. Paths start
 at the top of the Git repository. The `github` format is Markdown of at most about 20 KB
 that shows text from the repository as code.
@@ -684,13 +696,15 @@ to run.
 
 <!-- output: bluffproof check-approved --help -->
 ```text
-Check that specs, proofs and oracle tests are byte for byte those of an approved commit.
+Check that specs, proofs, oracle tests and build settings are those of an approved commit.
 
 USAGE
   bluffproof check-approved --commit <hash> [options]
 
-The commit decides which files are protected. Changed, deleted and new files, symlinks and
-changed modes all fail. Who approved the commit is for the caller to check.
+The commit decides which files are protected. They are compared byte for byte. Changed,
+deleted and new files, symlinks and changed modes all fail. The report tells specs, proofs,
+settings and tests (rules) from build and test configuration (buildConfig). Who approved the
+commit is for the caller to check.
 
 OPTIONS
   --commit <hash>    The approved commit, as a full hash
@@ -716,6 +730,7 @@ agent changed the rules it is checked against. The approved commit decides what 
 | Oracle tests | Files named `*_oracle.rs`, `*.oracle.test.ts` or `test_*_oracle.py` anywhere in the package |
 | Tests a suite names | Files in the `command` and `env` of a `[suites]` table, the test targets a Cargo command selects, and directories named there that are called `test`, `tests` or `__tests__` or lie in one |
 | Your own list | Files that [`[protect] paths`](config.md#keys) matches |
+| Build and test configuration | `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/config.toml`, `rust-toolchain.toml`, `package.json`, `tsconfig*.json`, `vitest.*`, `vite.config.*`, `jest.config.*`, `pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `conftest.py`, `requirements*.txt`, lockfiles, `Makefile`, `justfile` and similar files of these tools: anywhere in the package, and in every directory above it, above a suite's `cwd` and above a protected test |
 
 A changed, deleted or new file fails, also one that Git ignores. So do a changed executable
 bit, a symlink in place of a file or of a directory above it, a submodule, and a new package.
@@ -724,11 +739,21 @@ replacement objects or `GIT_*` variables. The hash of the commit and of every tr
 from it is computed again. Names that differ from a protected one only in letter case count as
 new files.
 
+Each change has a `class`. `rules` is everything a person approves as the specification: specs,
+proofs, settings and parity tests. `buildConfig` is the last row of the table. It is protected
+because `autotests = false` in `Cargo.toml` or an `exclude` for Vitest keeps an unchanged parity
+test from running. An honest change such as a new dependency has this class too, and it needs an
+approval like any other: the command exits 15 for both. `changedClasses` lists the classes found, so
+a caller can send a change that is only `["buildConfig"]` to a shorter review. New
+configuration in `node_modules`, `target`, `.venv`, `venv`, `.tox`, `.nox` and `__pycache__` is
+not compared when the commit holds no such directory.
+
 The commit must be named by its full hash, because a branch, tag or short hash can be moved.
 
 `json` output has `schemaVersion` `1`, `command`, `decision` (`identical`, `different` or
-`error`), `passed`, `commit`, `repository`, `packages` and `notes`. A package has `path`,
-`decision`, `protectedFiles`, `changes`, `exclusions` and `notes`. A change has `path`, `action`
+`error`), `passed`, `changedClasses`, `commit`, `repository`, `packages` and `notes`. A package has
+`path`, `decision`, `protectedFiles`, `changedClasses`, `changes`, `exclusions` and `notes`. A change
+has `class`, `path`, `action`
 (`added`, `deleted`, `changed`, `mode`, `symlink`, `notRegular` or `submodule`) and sometimes
 `detail`. An error has `error` and no packages. `failedStage`, `diagnostics`, `nextAction` and
 `logPath` are those of [every report](json-report.md#fields-of-every-report).
@@ -738,13 +763,15 @@ Nothing is left out silently. `exclusions` lists:
 | `kind` | What it is |
 |---|---|
 | `buildOutput` | An existing `.lake` or Lake `buildDir`. Its files are not to be trusted: verify with `--fresh` |
-| `toolchain` | A Lean toolchain in `.elan/` at or above the package. `--fresh` does not use it |
+| `toolchain` | A Lean toolchain in `.elan/` at or above the package. A changed one can report any proof as checked. `--fresh` does not use it |
 | `package` | A package inside this one. `--all` checks it too |
 | `link` | A symlink to a directory outside the protected places, which was not searched for oracle tests |
+| `submodule` | A submodule in the package. Build and test configuration in it is not compared |
 | `git` | The `.git` directory at the top |
 
 The command does not check who made, signed or approved the commit, and the implementation may
-differ. It is as reliable as the `bluffproof` and `git` programs that run it, so take both from
+differ. So may a file that a build or test configuration imports or a script that it runs: add
+such files to `[protect] paths`. It is as reliable as the `bluffproof` and `git` programs that run it, so take both from
 a place the agent cannot write to. In a repository with SHA-1 object names it is also as strong
 as SHA-1. Stop the agent first: a file that changes during the check is an error, and one that
 changes after it is not seen.
@@ -758,8 +785,8 @@ Say which packages a change needs a proof or a comparison for, without starting 
 USAGE
   bluffproof plan --base <ref> [options]
 
-The working tree is compared with the merge base of HEAD and <ref>, for every package of
-the repository. The decision is needs_proof, needs_comparison, not_needed or error.
+The working tree is compared with the commit <ref> itself, for every package of the
+repository. The decision is needs_proof, needs_comparison, not_needed or error.
 
 OPTIONS
   --base <ref>         Branch, tag or commit that was verified
@@ -773,13 +800,16 @@ EXIT CODES
 ```
 
 `plan` reads files only. It starts no Lean, Lake or test suite and needs no network. The bytes on
-disk, with untracked files, are compared with the merge base of `HEAD` and `--base`. Give
-`--base` a commit that passed `verify`: `not_needed` means that nothing changed since then, and
-says nothing about the base itself.
+disk, with untracked files, are compared with the commit `--base` names. Give it a commit that
+passed `verify`: `not_needed` means that the files are still those, and says nothing about the
+base itself. No history is needed, only that commit. If `--base` is a branch that moved on, its
+later changes count as differences and a note says so. Name the verified commit by its full
+hash to see only what changed since. Whoever can write to the repository can also move a branch or
+a tag.
 
 | `decision` | `proofNeeded` | `comparisonNeeded` | Cause |
 |---|---|---|---|
-| `needs_proof` | `true` | `true` | A spec, a Lean or Lake file, the toolchain or the `[openspec]` settings changed, or the proof inputs cannot be known |
+| `needs_proof` | `true` | `true` | A spec, a Lean or Lake file, the toolchain or the `[openspec]` settings changed, the proofs have no key, or something the package depends on cannot be compared |
 | `needs_comparison` | `false` | `true` | Only the implementation, tests, saved inputs or other settings changed |
 | `not_needed` | `false` | `false` | Nothing the package depends on changed |
 | `error` | `true` | `true` | No decision could be made. The exit code is 2 |
@@ -800,10 +830,12 @@ outside the package needs a comparison. With `inputs`, only these outside change
 code includes them. Any other Markdown counts, because programs embed it.
 
 Files that a `.gitignore` leaves out are not compared, except in the proof directories. A symlink
-among the proof inputs always needs a proof.
+among the proof inputs always needs a proof. Elsewhere in the package, a symlink counts as a
+reference to its target. When it, or a Cargo path dependency, leads out of the repository or to
+ignored files, a change there would go unseen, so the package needs a proof.
 
 `json` output has `schemaVersion` `1`, `command`, `decision`, `reason`, `proofNeeded`,
-`comparisonNeeded`, `base`, `baseCommit`, `mergeBases`, `affectedPackages`, `packages`,
+`comparisonNeeded`, `base`, `baseCommit`, `affectedPackages`, `packages`,
 `irrelevantChanges`, `irrelevantChangeCount` and `notes`. Each package has `path`, `decision`,
 `reason`, both flags, `specs`, `proofKey`, `proofCached`, `changeCount`, `changes` and `warnings`. `specs` names
 the Lean modules the change concerns. It is there to read, not to narrow a run: `verify` the
@@ -814,7 +846,9 @@ not a verdict.
 
 `proofKey` is a hash of everything the proofs depend on: specs, Lean files, lakefiles, the
 manifest, the pinned toolchain, the `[openspec]` settings and the version of Bluffproof. It is
-`null` when a symlink or a Lean file with `include_str` is among them. `proofCached` says whether
+`null` when a symlink or a Lean file with `include_str` is among them, and the package then
+`needs_proof`. The files `specs/corpus/<slug>.jsonl` do not count, because no proof reads them.
+`proofCached` says whether
 the [proof cache](#proof-cache) that `verify` would read here holds that key. It does not change
 `proofNeeded`, and it is no promise: `plan` does not start Lean, so only `verify` notices that
 another Lean version made the entry.
