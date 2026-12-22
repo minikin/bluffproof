@@ -131,7 +131,7 @@ fn compiler_checks_drift_and_preserves_models_proofs_and_tests() {
     assert_eq!(drift.status.code(), Some(10));
     assert!(error(&drift).contains("out of sync"));
     let missing_markers = run(root, &["compile", "--no-agents"]);
-    assert_eq!(missing_markers.status.code(), Some(1));
+    assert_eq!(missing_markers.status.code(), Some(10));
     assert!(error(&missing_markers).contains("compile --force-tests"));
     assert_eq!(
         text(root, "tests/01_example_oracle.rs"),
@@ -3424,7 +3424,7 @@ fn explicit_compile_symlinks_verify_orphans_and_dangling_hooks_fail_closed() {
         .args(["verify", "--proof-only", "--format", "json"])
         .output()
         .expect("run verify");
-    assert_eq!(verified.status.code(), Some(1));
+    assert_eq!(verified.status.code(), Some(10));
     let report: Value = serde_json::from_slice(&verified.stdout).expect("parse verify json");
     assert!(
         report["failureExcerpt"]
@@ -4262,7 +4262,8 @@ fn last_bdd_cleanup_preserves_host_modules() {
     for (file, contents) in [
         (
             "formal/Specs/Host.lean",
-            "namespace Specs.Host\ntheorem ok : True := trivial\nend Specs.Host\n".to_owned(),
+            "namespace Specs.Host\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.Host\n"
+                .to_owned(),
         ),
         (
             "formal/Specs/HostCheck.lean",
@@ -4348,7 +4349,7 @@ def callEscaped (j : Json) : String := Specs.«Escaped».evalWireJson j
         format!("{local_main}def bad (j : Json) : String := _root_.Specs.Míssing.evalWireJson j\n"),
     )
     .expect("write missing unicode evalWireJson");
-    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(10));
 
     fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("restore");
     let utf16le: Vec<u8> = "# Feature: Other\n"
@@ -4360,7 +4361,7 @@ def callEscaped (j : Json) : String := Specs.«Escaped».evalWireJson j
         root,
         &["compile", "specs/01-example.feature.md", "--no-agents"],
     );
-    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(failed.status.code(), Some(2));
     assert!(error(&failed).contains("NUL byte"), "{}", error(&failed));
 }
 
@@ -4519,7 +4520,7 @@ fn suite_scoping_skips_excluded_and_fails_when_empty_hold() {
 
     fs::write(
         root.join("formal/Specs/Classic.lean"),
-        "namespace Specs.Classic\ntheorem ok : True := trivial\nend Specs.Classic\n",
+        "namespace Specs.Classic\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.Classic\n",
     )
     .expect("write Classic.lean");
     fs::write(
@@ -4669,7 +4670,7 @@ fn wave8_multiline_and_quoted_imports_and_commented_arms_hold() {
     succeeded(&run(root, &["compile", "--no-agents"]));
 
     fs::create_dir_all(root.join("formal/Specs/Sub")).expect("mkdir Sub");
-    fs::write(root.join("formal/Specs/Host.lean"), "import Lean.Data.Json\nimport Specs.OracleWire\nnamespace Specs.Host\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\ntheorem ok : True := trivial\nend Specs.Host\n").expect("Host");
+    fs::write(root.join("formal/Specs/Host.lean"), "import Lean.Data.Json\nimport Specs.OracleWire\nnamespace Specs.Host\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.Host\n").expect("Host");
     fs::write(
         root.join("formal/Specs/Host.Helper.lean"),
         "namespace Specs.«Host.Helper»\ndef helper : Nat := 1\nend Specs.«Host.Helper»\n",
@@ -4797,7 +4798,7 @@ fn wave8_eval_wire_decl_and_kernel_escaped_idents_hold() {
         ],
     ));
     fs::create_dir_all(kroot.join("formal/Specs/Sub")).expect("mkdir Sub");
-    fs::write(kroot.join("formal/Specs/Sub/with-dash.lean"), "namespace Specs.Sub.«with-dash»\ntheorem ok : True := trivial\nend Specs.Sub.«with-dash»\n").expect("with-dash");
+    fs::write(kroot.join("formal/Specs/Sub/with-dash.lean"), "namespace Specs.Sub.«with-dash»\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.Sub.«with-dash»\n").expect("with-dash");
     fs::write(
         kroot.join("formal/Specs/Sub/with-dashCheck.lean"),
         "import Specs.Sub.«with-dash»\n#print axioms Specs.Sub.«with-dash».ok\n",
@@ -4853,7 +4854,7 @@ fn wave8_suite_typo_and_cross_route_isolation_hold() {
     set_parity_adapter(root, "tests/01_alpha_oracle.rs", "//", adapter);
     fs::write(
         root.join("formal/Specs/Classic.lean"),
-        "namespace Specs.Classic\ntheorem ok : True := trivial\nend Specs.Classic\n",
+        "namespace Specs.Classic\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.Classic\n",
     )
     .expect("Classic");
     fs::write(
@@ -5328,7 +5329,7 @@ fn wave9_classic_route_stem_isolation_holds() {
     fs::remove_file(r.join("tests/test_01_alpha_oracle.py")).expect("rm py");
     for (name, ns) in [("Alpha", "Specs.Alpha"), ("Beta", "Specs.Beta")] {
         let mod_src = format!(
-            "import Lean.Data.Json\nnamespace {ns}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\ntheorem ok : True := trivial\nend {ns}\n"
+            "import Lean.Data.Json\nnamespace {ns}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok Lean.Json.null\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend {ns}\n"
         );
         fs::write(r.join(format!("formal/Specs/{name}.lean")), mod_src).expect(name);
         fs::write(
@@ -5399,7 +5400,7 @@ fn wave9_module_headers_raw_rhs_and_escaped_theorems_hold() {
     ));
     fs::write(
         root.join("formal/Specs/Host.  Helper.lean"),
-        "import Lean.Data.Json\nnamespace Specs.«Host.  Helper»\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json :=\n  Except.ok (Lean.Json.str r#\"keep \"two  spaces\"#)\ntheorem «with space» : True := trivial\ntheorem «with:punct» : True := trivial\ntheorem «valid» : True := trivial\nend Specs.«Host.  Helper»\n",
+        "import Lean.Data.Json\nnamespace Specs.«Host.  Helper»\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json :=\n  Except.ok (Lean.Json.str r#\"keep \"two  spaces\"#)\ntheorem «with space» (n : Nat) : n + 0 = n := rfl\ntheorem «with:punct» (n : Nat) : n + 0 = n := rfl\ntheorem «valid» (n : Nat) : n + 0 = n := rfl\nend Specs.«Host.  Helper»\n",
     )
     .expect("Host.  Helper");
     fs::write(
@@ -5813,7 +5814,7 @@ fn dispatch_custom_routes_raw_binder_and_module_migration_errors_hold() {
     let w = |rel: &str, body: &str| fs::write(root.join(rel), body).expect("write");
     w(
         "formal/Specs/Host.lean",
-        "module\npublic import Lean.Data.Json\nnamespace Specs.Host\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\npublic theorem ok : True := trivial\nend Specs.Host\n",
+        "module\npublic import Lean.Data.Json\nnamespace Specs.Host\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\npublic theorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.Host\n",
     );
     w(
         "formal/Specs/HostCheck.lean",
@@ -5844,7 +5845,7 @@ fn dispatch_custom_routes_raw_binder_and_module_migration_errors_hold() {
 
     w(
         "formal/Specs/Host.lean",
-        "import Lean.Data.Json\nnamespace Specs.Host\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\ntheorem ok : True := trivial\nend Specs.Host\n",
+        "import Lean.Data.Json\nnamespace Specs.Host\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.Host\n",
     );
     w(
         "formal/Specs/HostCheck.lean",
@@ -7616,7 +7617,7 @@ fn setup_classic_alpha_beta_project(root: &Path) -> String {
     }
     for (name, val) in [("Alpha", 11u32), ("Beta", 22u32)] {
         let spec_body = format!(
-            "import Lean.Data.Json\nnamespace Specs.{name}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok (Lean.toJson ({val} : Nat))\ntheorem ok : True := trivial\nend Specs.{name}\n"
+            "import Lean.Data.Json\nnamespace Specs.{name}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok (Lean.toJson ({val} : Nat))\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.{name}\n"
         );
         fs::write(root.join(format!("formal/Specs/{name}.lean")), spec_body).expect("spec");
         fs::write(
@@ -7700,7 +7701,7 @@ fn classic_route_scoping_rejects_catchall_renamed_and_helpers() {
         );
     fs::write(root.join("formal/Main.lean"), indirect).expect("indirect Main");
     fs::write(root.join("choice"), "01-alpha 22").expect("choice indirect");
-    assert_eq!(run_lean(root, &args).status.code(), Some(1));
+    assert_eq!(run_lean(root, &args).status.code(), Some(13));
 }
 
 #[test]
@@ -7717,7 +7718,7 @@ fn lean_visibility_migration_and_target_configs_hold() {
         1,
     );
     fs::write(root.join("formal/Specs/OracleWire.lean"), wire).expect("wire module");
-    let custom_pub = "module\npublic import Lean.Data.Json\nnamespace Specs.Custom\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\npublic theorem sound : True := trivial\nend Specs.Custom\n";
+    let custom_pub = "module\npublic import Lean.Data.Json\nnamespace Specs.Custom\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\npublic theorem sound (n : Nat) : n + 0 = n := rfl\nend Specs.Custom\n";
     fs::write(root.join("formal/Specs/Custom.lean"), custom_pub).expect("write Custom");
     fs::write(
         root.join("formal/Specs/Bridge.lean"),
@@ -7784,7 +7785,7 @@ fn lake_toml_srcdir_targets_are_built_on_verify() {
     fs::remove_file(root.join("formal/Specs.lean")).expect("rm Specs.lean");
     fs::remove_file(root.join("formal/Specs/Alpha.lean")).expect("rm Alpha.lean");
     fs::remove_file(root.join("formal/Specs/AlphaCheck.lean")).expect("rm AlphaCheck.lean");
-    fs::write(root.join("formal/Specs/Custom.lean"), "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\ntheorem sound : True := trivial\nend Specs.Custom\n").expect("write Custom");
+    fs::write(root.join("formal/Specs/Custom.lean"), "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := Except.ok j\ntheorem sound (n : Nat) : n + 0 = n := rfl\nend Specs.Custom\n").expect("write Custom");
     fs::write(
         root.join("formal/Specs/CustomCheck.lean"),
         "import Specs.Custom\n#print axioms Specs.Custom.sound\n",
@@ -7801,7 +7802,7 @@ fn lake_toml_srcdir_targets_are_built_on_verify() {
         "def broken : Nat := missingEntry\n",
     )
     .expect("broken extra");
-    fs::write(root.join("formal/lakefile.toml"), "name = \"formal\"\ndefaultTargets = [\"Model\"]\n[[lean_lib]]\nname = \"Model\"\nroots = [\"Specs.Custom\"]\n[[lean_lib]]\nname = \"ProofEntrypoint\"\nroots = [\"Specs\"]\nsrcDir = \"extra\"\n").expect("write toml srcDir");
+    fs::write(root.join("formal/lakefile.toml"), "name = \"formal\"\ndefaultTargets = [\"Model\"]\n[[lean_lib]]\nname = \"Model\"\nroots = [\"Specs.Custom\", \"Specs.CustomCheck\"]\n[[lean_lib]]\nname = \"ProofEntrypoint\"\nroots = [\"Specs\"]\nsrcDir = \"extra\"\n").expect("write toml srcDir");
     assert_eq!(
         run_lean(root, &["verify", "--proof-only"]).status.code(),
         Some(11)
@@ -7865,7 +7866,7 @@ fn lean_operators_lambdas_layout_and_meta_edges_hold() {
     assert!(after.contains(spaced_arm), "{after}");
 }
 
-const CUSTOM_MODULE: &str = "module\npublic import Lean.Data.Json\nnamespace Specs.Custom\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\npublic theorem sound : True := trivial\nend Specs.Custom\n";
+const CUSTOM_MODULE: &str = "module\npublic import Lean.Data.Json\nnamespace Specs.Custom\npublic def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\npublic theorem sound (n : Nat) : n + 0 = n := rfl\nend Specs.Custom\n";
 const EXAMPLE_ARM: &str = "| \"example\" | \"01-example\" => Specs.Example.evalWireJson inputJson";
 
 #[test]
@@ -7958,7 +7959,7 @@ fn classic_two_spec_project(r: &Path) {
     for (name, value) in [("Alpha", 11), ("Beta", 22)] {
         fs::write(
             r.join(format!("formal/Specs/{name}.lean")),
-            format!("import Lean.Data.Json\nnamespace Specs.{name}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok (Lean.toJson ({value} : Nat))\ntheorem ok : True := trivial\nend Specs.{name}\n"),
+            format!("import Lean.Data.Json\nnamespace Specs.{name}\ndef evalWireJson (_ : Lean.Json) : Except String Lean.Json := Except.ok (Lean.toJson ({value} : Nat))\ntheorem ok (n : Nat) : n + 0 = n := rfl\nend Specs.{name}\n"),
         )
         .expect("spec module");
         fs::write(
@@ -8079,7 +8080,7 @@ fn compile_keeps_a_custom_route_reached_through_a_non_spec_module() {
     let w = |rel: &str, body: &str| fs::write(root.join(rel), body).expect("write");
     w(
         "formal/Specs/Custom.lean",
-        "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\ntheorem sound : True := trivial\nend Specs.Custom\n",
+        "import Lean.Data.Json\nnamespace Specs.Custom\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\ntheorem sound (n : Nat) : n + 0 = n := rfl\nend Specs.Custom\n",
     );
     w(
         "formal/Specs/CustomCheck.lean",
@@ -8253,7 +8254,7 @@ fn axiom_audit_accepts_private_root_qualified_and_sorry_named_theorems() {
     classic_two_spec_project(r);
     fs::write(
         r.join("formal/Specs/Basic.lean"),
-        "module\nnamespace Specs.Basic\ntheorem sound : True := trivial\ntheorem _root_.basicRootSound : True := trivial\ntheorem «foo sorryAx bar» : True := trivial\nend Specs.Basic\n",
+        "module\nnamespace Specs.Basic\ntheorem sound (n : Nat) : n + 0 = n := rfl\ntheorem _root_.basicRootSound (n : Nat) : n + 0 = n := rfl\ntheorem «foo sorryAx bar» (n : Nat) : n + 0 = n := rfl\nend Specs.Basic\n",
     )
     .expect("module spec");
     fs::write(

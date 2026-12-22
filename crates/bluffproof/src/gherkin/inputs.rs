@@ -2,22 +2,18 @@
 //! inputs at the constants of the Lean model, the theorem statements and the feature.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
 use super::harness::{exhaustive_inputs, sample_value};
 use super::{FeatureSpec, Fields, KnownWireType};
-use crate::verify::{TempDirGuard, canonical_json, suite_process};
+use crate::verify::canonical_json;
 
-const EXTRACTOR: &str = include_str!("model_constants.lean");
-const EXTRACTOR_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const EXTRACTOR: &str = include_str!("model_constants.lean");
 
 const MAX_SAFE_NAT: u64 = 9_007_199_254_740_991;
 
@@ -172,13 +168,12 @@ impl ParityInputs {
     }
 }
 
-/// Runs the constant extractor on the compiled modules of `features`. Any failure is an error,
-/// because parity without the model's constants would miss the bugs next to them.
+/// Reads the constants of the compiled modules of `features`. `extract` runs `EXTRACTOR` on the
+/// module names. Any failure is an error, because parity without the model's constants would miss
+/// the bugs next to them.
 pub(crate) fn model_constants(
-    formal_dir: &Path,
     features: &[&FeatureSpec],
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
+    extract: impl FnOnce(&[String]) -> Result<String, String>,
 ) -> Result<BTreeMap<String, Constants>, String> {
     #[derive(serde::Deserialize)]
     struct Row {
@@ -191,30 +186,11 @@ pub(crate) fn model_constants(
             "Could not read the constants of the Lean model, which parity needs to choose its inputs:\n{detail}"
         )
     };
-    let dir = TempDirGuard::new("bluffproof-constants").map_err(|err| failed(&err))?;
-    let script = dir.path().join("model_constants.lean");
-    fs::write(&script, EXTRACTOR).map_err(|err| failed(&err.to_string()))?;
-    let mut command = Command::new("lake");
-    command
-        .args(["env", "lean", "--run"])
-        .arg(&script)
-        .arg(packages_dir(formal_dir))
-        .args(
-            features
-                .iter()
-                .map(|feature| format!("Specs.{}", feature.module)),
-        )
-        .current_dir(formal_dir)
-        .env("PATH", path_env);
-    if let Some(home) = elan_home {
-        command.env("ELAN_HOME", home);
-    }
-    let output = suite_process::output(command, EXTRACTOR_TIMEOUT).map_err(|err| failed(&err))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(failed(format!("{stdout}{stderr}").trim()));
-    }
+    let modules: Vec<String> = features
+        .iter()
+        .map(|feature| format!("Specs.{}", feature.module))
+        .collect();
+    let stdout = extract(&modules).map_err(|err| failed(&err))?;
     let mut found = BTreeMap::new();
     for line in stdout.lines() {
         let row: Row = serde_json::from_str(line)
@@ -234,15 +210,6 @@ pub(crate) fn model_constants(
         }
     }
     Ok(found)
-}
-
-/// Where Lake keeps downloaded packages, whose constants are not the project's.
-fn packages_dir(formal_dir: &Path) -> PathBuf {
-    let configured = fs::read(formal_dir.join("lake-manifest.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|manifest| manifest["packagesDir"].as_str().map(PathBuf::from));
-    formal_dir.join(configured.unwrap_or_else(|| PathBuf::from(".lake/packages")))
 }
 
 /// Inputs that differ from a scenario in one field, which takes each value next to a constant,
@@ -696,27 +663,19 @@ Feature: Rate limit
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn extractor_failures_and_partial_output_are_errors() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("fake toolchain");
         let feature = feature(RATE_LIMIT);
-        let lake = dir.path().join("lake");
-        let path = std::env::join_paths(std::iter::once(dir.path().to_path_buf()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .expect("PATH");
-        for (script, expected) in [
-            ("echo broken >&2; exit 1", "broken"),
-            ("exit 0", "no output for Specs.Example"),
-            ("echo noise", "unexpected output \"noise\""),
+        for (output, expected) in [
+            (Err("broken".to_owned()), "broken"),
+            (Ok(String::new()), "no output for Specs.Example"),
+            (Ok("noise\n".to_owned()), "unexpected output \"noise\""),
         ] {
-            fs::write(&lake, format!("#!/bin/sh\n{script}\n")).expect("write lake");
-            fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).expect("chmod");
-            // `Command` resolves the program on the PATH given to the child.
-            let err = model_constants(dir.path(), &[&feature], &path, None)
-                .expect_err("extraction must fail");
+            let err = model_constants(&[&feature], |modules| {
+                assert_eq!(modules, ["Specs.Example"]);
+                output
+            })
+            .expect_err("extraction must fail");
             assert!(err.contains(expected), "{expected}: {err}");
         }
     }

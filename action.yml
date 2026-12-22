@@ -70,6 +70,12 @@ outputs:
   failed-stage:
     description: "Stage that failed verification"
     value: ${{ steps.run-verify.outputs.failed-stage }}
+  decision:
+    description: "What the run says ('passed', 'failed', 'not_checked' when no suite compared the implementation with the model, or 'error')"
+    value: ${{ steps.run-verify.outputs.decision }}
+  comparisons:
+    description: "Number of times a passing suite compared the implementation with the oracle"
+    value: ${{ steps.run-verify.outputs.comparisons }}
   specs:
     description: "Number of verified specs"
     value: ${{ steps.run-verify.outputs.specs }}

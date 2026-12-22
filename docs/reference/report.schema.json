@@ -125,6 +125,7 @@
       "additionalProperties": false,
       "required": [
         "schemaVersion",
+        "decision",
         "passed",
         "failedStage",
         "diagnostics",
@@ -135,6 +136,7 @@
         "specsPassed",
         "theoremsVerified",
         "examplesVerified",
+        "comparisons",
         "forbiddenScan",
         "lakeBuild",
         "kernelCheck",
@@ -148,6 +150,14 @@
         "schemaVersion": {
           "enum": [
             1
+          ]
+        },
+        "decision": {
+          "enum": [
+            "passed",
+            "failed",
+            "not_checked",
+            "error"
           ]
         },
         "passed": {
@@ -202,6 +212,9 @@
           "type": "integer"
         },
         "examplesVerified": {
+          "type": "integer"
+        },
+        "comparisons": {
           "type": "integer"
         },
         "forbiddenScan": {
@@ -282,7 +295,8 @@
               "theoremCount",
               "exampleCount",
               "axioms",
-              "passed"
+              "passed",
+              "comparisons"
             ],
             "properties": {
               "moduleName": {
@@ -305,6 +319,9 @@
               },
               "passed": {
                 "type": "boolean"
+              },
+              "comparisons": {
+                "type": "integer"
               }
             }
           }

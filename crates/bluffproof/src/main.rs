@@ -3,6 +3,7 @@ mod config;
 mod diagnostics;
 mod gherkin;
 mod help;
+mod lake_policy;
 mod lean_audit;
 mod report;
 mod spec_diff;

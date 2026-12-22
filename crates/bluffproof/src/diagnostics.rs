@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::gherkin::{self, FeatureSpec, Scenario};
 use crate::lean_audit::bdd_rules;
 use crate::report::{self, SuiteReportEntry, VerifyReport, clip_line, is_shell_safe, strip_ansi};
-use crate::verify::strip_numeric_prefix;
+use crate::verify::{STOPPED, strip_numeric_prefix};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
@@ -98,8 +98,8 @@ codes! {
         "Agent files are missing or out of date",
         "Run `bluffproof agents`";
     Forbidden "BP201" exit 11:
-        "A Lean file uses a construct that would weaken the proofs",
-        "Remove the construct";
+        "A Lean file or a Lake setting could weaken the proofs",
+        "Remove what the message names";
     Build "BP202" exit 11:
         "Lean reports an error or a warning outside a scenario or rule",
         "Fix the Lean code at the named line";
@@ -669,7 +669,13 @@ impl<'a> Index<'a> {
 
     /// An axiom or kernel error, with the rule whose theorem it names.
     fn proof(&self, stage: Stage, text: &str) -> Diagnostic {
-        let code = if text.contains("tautological") {
+        let code = if text.contains(STOPPED) {
+            Code::Internal
+        } else if text.contains("tautological")
+            || ["proves nothing", "states nothing about the model"]
+                .iter()
+                .any(|said| text.contains(said))
+        {
             Code::RuleMissing
         } else {
             stage.code()
@@ -887,6 +893,7 @@ pub(crate) fn conclude(
     code: i32,
 ) -> i32 {
     if code == 0 {
+        report.decision = report.decide(0);
         return 0;
     }
     let stage = report::failed_stage_name(report)
@@ -943,6 +950,7 @@ pub(crate) fn conclude(
         .map(|first| next_action(root, config_path, first));
     let code = found.first().map_or(1, |first| first.code.exit_code());
     report.diagnostics = found;
+    report.decision = report.decide(code);
     code
 }
 
@@ -955,6 +963,7 @@ pub(crate) fn conclude_late(
 ) -> i32 {
     let first = Diagnostic::new(stage, code, message);
     let code = first.code.exit_code();
+    report.decision = report.decide(code);
     report.failed_stage = Some(stage);
     report.next_action = Some(format!(
         "{} Then run `bluffproof verify` again.",
@@ -1189,6 +1198,7 @@ fn annotate(prefix: &Path, diagnostics: &[Diagnostic]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::{Decision, GateStatus};
 
     #[test]
     fn the_reference_page_lists_every_code() {
@@ -1271,6 +1281,32 @@ end Specs.Shipping
         assert!(
             annotate(Path::new(""), &[nowhere]).starts_with("::error title=Bluffproof BP011::bad")
         );
+    }
+
+    #[test]
+    fn a_killed_lean_process_is_an_error_and_not_a_bad_proof() {
+        for (text, code, decision) in [
+            (STOPPED, Code::Internal, Decision::Error),
+            (
+                "Specs.Shipping proves nothing: it needs at least one theorem about its model",
+                Code::RuleMissing,
+                Decision::Failed,
+            ),
+        ] {
+            let mut report = VerifyReport {
+                forbidden_scan: GateStatus::Passed,
+                lake_build: GateStatus::Passed,
+                kernel_check: GateStatus::Passed,
+                axiom_audit: GateStatus::Failed,
+                failure_excerpt: Some(format!("Axiom audit failed:\n{text}")),
+                ..VerifyReport::default()
+            };
+            let root = tempfile::tempdir().expect("root");
+            let exit = conclude(root.path(), None, &mut report, 1);
+            assert_eq!(exit, code.exit_code());
+            assert_eq!(report.diagnostics[0].code, code);
+            assert_eq!(report.decision, decision);
+        }
     }
 
     #[test]

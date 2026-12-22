@@ -95,6 +95,8 @@ fn failing(root: &Path, args: &[&str], code: i32) -> Option<Value> {
     assert!(output.stdout.len() < LIMIT, "{}", output.stdout.len());
     assert_matches_schema(&report);
     assert_eq!(report["passed"], false);
+    let decision = if code < 10 { "error" } else { "failed" };
+    assert_eq!(report["decision"], decision, "{report}");
     assert!(report["failedStage"].is_string(), "{report}");
     let log = report["logPath"].as_str().expect("log path");
     assert!(root.join(log).is_file(), "{report}");
@@ -127,7 +129,7 @@ fn assert_matches_schema(report: &Value) {
 fn check_schema(root: &Value, schema: &Value, value: &Value) -> Result<(), String> {
     for (keyword, wanted) in schema.as_object().expect("schema object") {
         match keyword.as_str() {
-            "$schema" | "$defs" | "title" | "description" => {}
+            "$schema" | "$defs" | "title" | "description" | "additionalProperties" => {}
             "$ref" => {
                 let pointer = wanted.as_str().expect("reference").trim_start_matches('#');
                 check_schema(root, root.pointer(pointer).expect("definition"), value)?;
@@ -184,7 +186,6 @@ fn check_schema(root: &Value, schema: &Value, value: &Value) -> Result<(), Strin
                     }
                 }
             }
-            "additionalProperties" => {}
             other => panic!("unsupported keyword {other}"),
         }
     }
@@ -328,6 +329,11 @@ The system SHALL ship large orders for free.
 
 /// A project whose Python suite charges 7 for an order of exactly 100.
 fn off_by_one() -> tempfile::TempDir {
+    python_project(">")
+}
+
+/// A project whose Python suite ships free when `total <compare> 100`.
+fn python_project(compare: &str) -> tempfile::TempDir {
     let project = project(FEATURE, MODEL, RULE);
     let test = project.path().join("tests/test_01_shipping_oracle.py");
     let source = fs::read_to_string(&test).expect("generated test");
@@ -337,8 +343,9 @@ fn off_by_one() -> tempfile::TempDir {
     let at = rest
         .find("# BEGIN GENERATED PARITY TESTS\n")
         .expect("tests block");
-    let adapter =
-        "def evaluate(value):\n    return {\"fee\": 0 if value[\"total\"] > 100 else 7}\n";
+    let adapter = format!(
+        "def evaluate(value):\n    return {{\"fee\": 0 if value[\"total\"] {compare} 100 else 7}}\n"
+    );
     write(
         &test,
         &format!(
@@ -347,6 +354,77 @@ fn off_by_one() -> tempfile::TempDir {
         ),
     );
     project
+}
+
+#[test]
+fn an_omega_failure_is_a_proof_error_and_not_a_counterexample() {
+    let rule = "theorem rule_1_large_orders_ship_free (input : SpecInput) :
+    (evaluate input).fee = 0 ↔ input.total ≥ 100 := by
+  omega";
+    let project = project(FEATURE, MODEL, rule);
+    let root = project.path();
+    let Some(report) = failing(root, &["--proof-only"], 11) else {
+        return;
+    };
+    let first = &report["diagnostics"][0];
+    assert_eq!(first["code"], "BP203", "{report}");
+    assert_eq!(first["counterexample"], Value::Null, "{report}");
+    let line = line_of(root, "formal/Specs/Shipping.lean", "  omega");
+    assert_eq!(
+        first["lean"],
+        json!({"file": "formal/Specs/Shipping.lean", "line": line})
+    );
+    let output = bluffproof(root)
+        .expect("Lean toolchain")
+        .args(["verify", "--proof-only"])
+        .output()
+        .expect("run verify");
+    let human = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(human.contains("possible counterexample"), "{human}");
+    assert!(!human.contains("Counterexample ("), "{human}");
+    assert!(!human.contains("  Input: "), "{human}");
+}
+
+#[test]
+fn a_run_without_comparisons_is_not_a_pass() {
+    let project = python_project(">=");
+    let root = project.path();
+    let verify = |args: &[&str]| {
+        let mut verify = bluffproof(root)?;
+        let output = verify
+            .args(["verify", "--format", "json"])
+            .args(args)
+            .output()
+            .expect("run verify");
+        let report = report(&output);
+        assert_eq!(output.status.code(), Some(0), "{report}");
+        assert_eq!(report["passed"], true, "{report}");
+        assert_matches_schema(&report);
+        Some(report)
+    };
+    let Some(checked) = verify(&["--require-suites"]) else {
+        return;
+    };
+    assert_eq!(checked["decision"], "passed", "{checked}");
+    let count = checked["comparisons"].as_u64().expect("comparisons");
+    assert!(count > 100, "{checked}");
+    assert_eq!(checked["specs"][0]["comparisons"], count, "{checked}");
+    assert_eq!(
+        checked["suites"][0]["suiteReportedComparisons"], count,
+        "{checked}"
+    );
+
+    let proofs = verify(&["--proof-only"]).expect("Lean toolchain");
+    fs::remove_file(root.join(".bluffproof.toml")).expect("remove the config");
+    fs::remove_dir_all(root.join("tests")).expect("remove the suite");
+    let no_suite = verify(&[]).expect("Lean toolchain");
+    for report in [proofs, no_suite] {
+        assert_eq!(report["decision"], "not_checked", "{report}");
+        assert_eq!(report["comparisons"], 0, "{report}");
+        assert_eq!(report["specs"][0]["comparisons"], 0, "{report}");
+    }
+    let required = failing(root, &["--require-suites"], 13).expect("Lean toolchain");
+    assert_eq!(required["comparisons"], 0, "{required}");
 }
 
 #[test]
@@ -457,6 +535,7 @@ fn a_refused_report_path_is_reported_as_json_too() {
     let report = report(&output);
     assert_matches_schema(&report);
     assert_eq!(report["diagnostics"][0]["code"], "BP013", "{report}");
+    assert_eq!(report["decision"], "error", "{report}");
     assert!(!root.join("formal/report.json").exists());
 }
 

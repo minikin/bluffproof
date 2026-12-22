@@ -31,6 +31,7 @@ def evaluate (input : SpecInput) : SpecOutput :=
 ```json
 {
   "schemaVersion": 1,
+  "decision": "failed",
   "passed": false,
   "failedStage": "lakeBuild",
   "diagnostics": [
@@ -57,7 +58,7 @@ The `message` also carries what Lean said, left out here.
 |---|---|---|
 | `schemaVersion` | number | `1`. It changes when a field is removed or changes meaning. New fields and new codes do not change it. |
 | `command` | string | `compile`, `doctor` or `agents`. `verify` leaves it out. |
-| `passed` | bool | Overall result |
+| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. |
 | `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor` or `agents` |
 | `diagnostics` | array | What failed, the likely cause first. Empty when the run passed. |
 | `nextAction` | string or null | The fix for the first diagnostic and the command that checks it |
@@ -69,6 +70,35 @@ The `message` also carries what Lean said, left out here.
 `agentFiles`.
 
 Arguments that cannot be parsed print a message on stderr and no JSON, with exit code 2.
+
+## Decision
+
+`verify` sums up the run in `decision`, so that a script does not have to combine other fields.
+
+| `decision` | Exit code | Meaning |
+|---|---|---|
+| `passed` | 0 | The proofs hold, and the suites compared the implementation with the model and found no difference |
+| `failed` | 10 to 13 | The project is wrong or incomplete |
+| `not_checked` | 0 | The proofs hold, but the implementation was not compared, or not for every feature |
+| `error` | 1 or 2 | `verify` could not judge the project: configuration, features that do not parse, toolchain, or an unexpected error |
+
+`decision` is never `passed` when `comparisons` is 0. A run is `not_checked` when it:
+
+- used `--proof-only`
+- found no suite to run
+- used `--suite` and left a compiled feature without a comparison
+- compared against an oracle from `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` that differs
+  from the one this run built
+
+`not_checked` exits 0, because the run did all it was asked to do, and checking proofs alone is a
+normal step while you write a spec. The exit code alone therefore does not show that the
+implementation was tested. To make a run without a suite fail, pass `--require-suites` or set
+`require_suites = true`: the exit code is then 13 and `decision` is `failed`. A gate that must
+not accept anything less should check that `decision` is `passed`.
+
+`comparisons` counts what the passing suites compared, and each entry of `specs` has its own
+count. A hand-written spec with 0 there was not compared, even when `decision` is `passed`
+because of other specs.
 
 ## Fields of a diagnostic
 
@@ -105,7 +135,7 @@ one counts.
 | `BP102` | 10 | Generated files do not match the features |
 | `BP103` | 10 | A model or theorem you wrote no longer fits the feature |
 | `BP104` | 10 | Agent files are missing or out of date |
-| `BP201` | 11 | A Lean file uses a construct that would weaken the proofs |
+| `BP201` | 11 | A Lean file or a Lake setting could weaken the proofs |
 | `BP202` | 11 | Lean reports an error or a warning outside a scenario or rule |
 | `BP203` | 11 | The theorem of a rule is not proved |
 | `BP204` | 11 | A rule has no theorem of its own, or a theorem says nothing |

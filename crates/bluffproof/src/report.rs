@@ -235,6 +235,35 @@ pub(crate) struct SpecReportEntry {
     pub(crate) example_count: usize,
     pub(crate) axioms: Vec<String>,
     pub(crate) passed: bool,
+    /// How many of the report's comparisons are about this spec.
+    #[serde(default)]
+    pub(crate) comparisons: usize,
+}
+
+/// What a consumer may conclude from a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Decision {
+    /// The proofs hold and the implementation agreed with the model wherever they were compared.
+    Passed,
+    /// The project is wrong or incomplete.
+    Failed,
+    /// The proofs hold, and nothing says the implementation follows them.
+    NotChecked,
+    /// The run could not judge the project.
+    #[default]
+    Error,
+}
+
+impl Decision {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NotChecked => "not_checked",
+            Self::Error => "error",
+        }
+    }
 }
 
 // These labels are interned by the deserializer rather than borrowed from the report.
@@ -318,6 +347,8 @@ impl OpenSpecReport {
 pub(crate) struct VerifyReport {
     #[serde(default)]
     pub(crate) schema_version: SchemaVersion,
+    #[serde(default)]
+    pub(crate) decision: Decision,
     pub(crate) passed: bool,
     #[serde(default)]
     pub(crate) failed_stage: Option<diagnostics::Stage>,
@@ -334,6 +365,9 @@ pub(crate) struct VerifyReport {
     pub(crate) specs_passed: usize,
     pub(crate) theorems_verified: usize,
     pub(crate) examples_verified: usize,
+    /// How often a passing suite compared the implementation with the oracle.
+    #[serde(default)]
+    pub(crate) comparisons: usize,
     pub(crate) forbidden_scan: GateStatus,
     pub(crate) lake_build: GateStatus,
     #[serde(default)]
@@ -368,6 +402,9 @@ pub(crate) struct VerifyReport {
     pub(crate) run_url: Option<String>,
     #[serde(skip)]
     pub(crate) proof_only: bool,
+    /// Slugs of the compiled features that no suite compared.
+    #[serde(skip)]
+    pub(crate) uncompared: Vec<String>,
     #[serde(skip)]
     pub(crate) preflight_failure: Option<&'static str>,
     /// The error, where the stage says more than its text.
@@ -390,6 +427,35 @@ impl Default for SchemaVersion {
 }
 
 impl VerifyReport {
+    /// Zero comparisons, and comparisons with an oracle this run did not build, are never a pass.
+    pub(crate) fn decide(&self, code: i32) -> Decision {
+        match code {
+            0 if self.not_checked().is_some() => Decision::NotChecked,
+            0 => Decision::Passed,
+            1 | 2 => Decision::Error,
+            _ => Decision::Failed,
+        }
+    }
+
+    /// Why a run that exits 0 says too little about the implementation.
+    pub(crate) fn not_checked(&self) -> Option<String> {
+        if self.comparisons == 0 || self.oracle_parity != GateStatus::Passed {
+            Some("no suite compared the implementation with the model".into())
+        } else if self.oracle_override_unmatched {
+            Some(
+                "the suites compared the implementation with an oracle this run did not build"
+                    .into(),
+            )
+        } else if self.uncompared.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "no suite compared the implementation with {}",
+                clip_line(&self.uncompared.join(", "), 200)
+            ))
+        }
+    }
+
     pub(crate) fn to_json(&self) -> String {
         if self.passed {
             diagnostics::to_json(self)
@@ -609,6 +675,8 @@ pub(crate) fn render_github_output(
         ("axiom-free", axiom_free_count(&report.specs).to_string()),
         ("oracle-suites", report.suites.len().to_string()),
         ("failed-suites", failed_suites(report).len().to_string()),
+        ("decision", report.decision.as_str().to_owned()),
+        ("comparisons", report.comparisons.to_string()),
         ("report-path", path),
     ] {
         if value.contains(['\r', '\n']) {
@@ -682,7 +750,8 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         let _ = writeln!(
             out,
             "  [{icon}] {} ({duration}): {}",
-            suite.language, suite.command
+            clip_line(&suite.language, 80),
+            clip_line(&suite.command, 200)
         );
     }
     if let Some(ms) = report.total_duration_ms {
@@ -690,11 +759,15 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     }
     if report.passed && report.proof_only {
         let _ = writeln!(out, "{PROOF_ONLY_SUCCESS}");
+    } else if report.decision == Decision::NotChecked
+        && let Some(reason) = report.not_checked()
+    {
+        let _ = writeln!(out, "Not checked: {reason}.");
     }
     if !report.passed {
         render_human_failure(&mut out, report, stages);
         if out.len() >= MAX_OUTPUT {
-            out = truncate_bytes_utf8(&out, MAX_OUTPUT - 1).to_owned();
+            out = truncate_bytes_utf8(&out, MAX_OUTPUT - 2).to_owned();
             out.push('\n');
         }
     }
@@ -756,7 +829,7 @@ fn render_human_failure(out: &mut String, report: &VerifyReport, stages: [Stage;
     let sources = diagnostic_sources(report, stages);
     let budget = DETAILS / sources.len().clamp(1, 3);
     for source in sources.iter().take(3) {
-        let evidence = extract_evidence(source.text);
+        let evidence = source.evidence();
         if found.is_none() && evidence.counterexample {
             let _ = writeln!(out, "\nCounterexample ({})", source.title);
             for (mark, content) in select_human_counterexample(&evidence.lines) {
@@ -1042,6 +1115,12 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
     body.push(&render_strip(report, stages));
     if report.proof_only {
         body.push(&format!("{PROOF_ONLY_SUCCESS}\n"));
+    } else if !report.suites.is_empty() && report.decision == Decision::NotChecked {
+        let reason = report.not_checked().unwrap_or_default();
+        body.push(&format!(
+            "> [!WARNING]\n> Not checked: {}.\n",
+            escape_text(&reason)
+        ));
     } else if report.suites.is_empty() {
         body.push(
             "> [!WARNING]\n> No differential suite ran. The formal specification proofs hold, but no implementation was tested against the compiled reference.\n",
@@ -1215,7 +1294,7 @@ const fn gate_detail(index: usize, stage: Stage) -> &'static str {
         }
         (1, Stage::Failed) => "`lake build --wfail` reported an error or a warning",
         (1, Stage::Halted) => "spec discovery stopped the run before the build",
-        (2, Stage::Failed) => "`lake env leanchecker` reported a kernel verification error",
+        (2, Stage::Failed) => "`leanchecker` reported a kernel verification error",
         (3, Stage::Failed) => "`#print axioms` reported a disallowed axiom or a missing theorem",
         (4, Stage::Failed) => "no differential test suite ran (`--require-suites`)",
         (4, _) => "no suite ran because the compiled Lean oracle was not available",
@@ -1300,6 +1379,23 @@ fn more_notice(omitted: usize, noun: &str) -> String {
 struct DiagnosticSource<'a> {
     title: String,
     text: &'a str,
+    /// Whether the log compares outputs for an input. Only a suite and the scenario replay do.
+    /// In a proof failure the same words come from a tactic, such as the constraints that
+    /// `omega` calls a possible counterexample.
+    compares: bool,
+}
+
+impl DiagnosticSource<'_> {
+    fn evidence(&self) -> Evidence {
+        let mut evidence = extract_evidence(self.text);
+        if !self.compares {
+            evidence.counterexample = false;
+            for (mark, _) in &mut evidence.lines {
+                *mark = Mark::Note;
+            }
+        }
+        evidence
+    }
 }
 
 pub(crate) fn suite_failure_header(suite: &SuiteReportEntry) -> String {
@@ -1332,6 +1428,8 @@ fn diagnostic_sources(report: &VerifyReport, stages: [Stage; 5]) -> Vec<Diagnost
             sources.push(DiagnosticSource {
                 title,
                 text: excerpt,
+                compares: report.bdd_scenarios == Some(GateStatus::Failed)
+                    || report.oracle_parity == GateStatus::Failed,
             });
         }
     }
@@ -1339,6 +1437,7 @@ fn diagnostic_sources(report: &VerifyReport, stages: [Stage; 5]) -> Vec<Diagnost
         sources.push(DiagnosticSource {
             title: format!("{} suite", clip_inline(&suite.language, 40)),
             text: suite.detail.trim(),
+            compares: true,
         });
     }
     sources
@@ -1360,7 +1459,7 @@ fn render_diagnostics(report: &VerifyReport, stages: [Stage; 5], budget: usize) 
 }
 
 fn render_diagnostic(source: &DiagnosticSource<'_>, budget: usize) -> String {
-    let evidence = extract_evidence(source.text);
+    let evidence = source.evidence();
     let label = if evidence.lines.is_empty() {
         "Failure log"
     } else if evidence.counterexample {
@@ -2410,6 +2509,7 @@ mod tests {
                 Vec::new()
             },
             passed: true,
+            comparisons: 0,
         }
     }
 
@@ -2791,6 +2891,7 @@ mod tests {
                 theorem_count: 5,
                 example_count: 2,
                 axioms: vec![String::from("propext"), String::from("Classical.choice")],
+                comparisons: 0,
                 passed: i % 97 != 0,
             })
             .collect();
@@ -3064,6 +3165,93 @@ mod tests {
 
         let wide = clip_log(&"x".repeat(5_000), 1_000, 40);
         assert!(wide.body.len() <= 1_000);
+    }
+
+    #[test]
+    fn omega_constraints_are_not_a_counterexample() {
+        let log = "lake build --wfail failed:\nerror: Specs/Shipping.lean:52:2: omega could not prove the goal:\na possible counterexample may satisfy the constraints\n  a ≥ 0\nwhere\n a := ↑input.total\nexpected: a\nactual: b";
+        let mut report = VerifyReport {
+            forbidden_scan: GateStatus::Passed,
+            lake_build: GateStatus::Failed,
+            failure_excerpt: Some(log.into()),
+            ..VerifyReport::default()
+        };
+        let human = render_human(&report);
+        let comment = render_diagnostics(&report, pipeline(&report), 10_000);
+        for text in [&human, &comment] {
+            assert!(
+                !text.contains("Counterexample") && !text.contains("Input:"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Specs/Shipping.lean:52:2: omega could not"),
+                "{text}"
+            );
+            assert!(text.contains("a ≥ 0"), "{text}");
+        }
+        report.lake_build = GateStatus::Passed;
+        report.bdd_scenarios = Some(GateStatus::Failed);
+        assert!(render_human(&report).contains("Counterexample (Corpus)"));
+    }
+
+    #[test]
+    fn a_pass_needs_comparisons_of_every_feature_with_the_built_oracle() {
+        let checked = VerifyReport {
+            comparisons: 100,
+            ..passing_report()
+        };
+        assert_eq!(checked.decide(0), Decision::Passed);
+        for code in [1, 2] {
+            assert_eq!(checked.decide(code), Decision::Error);
+        }
+        for code in [10, 11, 12, 13] {
+            assert_eq!(checked.decide(code), Decision::Failed);
+        }
+        for (gap, reason) in [
+            (
+                VerifyReport {
+                    comparisons: 0,
+                    ..checked.clone()
+                },
+                "no suite compared the implementation with the model",
+            ),
+            (
+                VerifyReport {
+                    oracle_parity: GateStatus::Pending,
+                    ..checked.clone()
+                },
+                "no suite compared the implementation with the model",
+            ),
+            (
+                VerifyReport {
+                    oracle_override_unmatched: true,
+                    ..checked.clone()
+                },
+                "an oracle this run did not build",
+            ),
+            (
+                VerifyReport {
+                    uncompared: vec!["02-refunds".into()],
+                    ..checked.clone()
+                },
+                "with 02-refunds",
+            ),
+        ] {
+            let mut gap = gap;
+            gap.decision = gap.decide(0);
+            assert_eq!(gap.decision, Decision::NotChecked);
+            let human = render_human(&gap);
+            assert!(
+                human.contains("Not checked: ") && human.contains(reason),
+                "{human}"
+            );
+            let comment = render_pass_body(&gap, pipeline(&gap), 10_000);
+            assert!(comment.contains(reason), "{comment}");
+            let outputs = render_github_output(&gap, 0, None);
+            assert!(outputs.contains("\ndecision=not_checked\n"), "{outputs}");
+        }
+        // A report from before the field existed never reads as a pass.
+        assert_eq!(VerifyReport::default().decision, Decision::Error);
     }
 
     #[test]
