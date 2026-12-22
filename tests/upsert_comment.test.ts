@@ -622,6 +622,37 @@ describe("upsertBluffproofComment", () => {
     expect(invalid.stdout).toContain("::error::comment must be on-failure, always, never, true, or false");
   });
 
+  it("puts the spec diff under the marker and comments on a passing weakening", async () => {
+    const specDiffPath = path.join(os.tmpdir(), `bluffproof-spec-diff-${process.pid}.md`);
+    fs.writeFileSync(specDiffPath, "### Spec diff: 1 possible weakening\n");
+    const run = async (weakening: boolean, body: string) => {
+      const github = makeGithub([{ data: [] }]);
+      const res = await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        marker: "<!-- bluffproof-report -->",
+        mode: "on-failure",
+        status: "passed",
+        body,
+        specDiffPath,
+        weakening,
+      });
+      return { action: res.action, body: github.rest.issues.createComment.mock.calls[0]?.[0].body };
+    };
+    try {
+      expect(await run(true, "<!-- bluffproof-report -->\n### ✅ Passed")).toStrictEqual({
+        action: "created",
+        body: "<!-- bluffproof-report -->\n### Spec diff: 1 possible weakening\n\n### ✅ Passed",
+      });
+      expect((await run(false, "### ✅ Passed")).action).toBe("skipped");
+      const long = await run(true, "x".repeat(70_000));
+      expect(long.body).toContain("Spec diff: 1 possible weakening\n\nxxx");
+      expect(long.body).toContain("truncated to fit");
+    } finally {
+      fs.rmSync(specDiffPath, { force: true });
+    }
+  });
+
   it("preserves upsertLeanSpecComment as a compatibility alias", () => {
     expect(upsertLeanSpecComment).toBe(upsertBluffproofComment);
   });

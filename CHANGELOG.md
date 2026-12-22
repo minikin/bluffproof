@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
+  specs, suites, settings, corpus lines and Lean build files that were removed, changed or
+  added since the merge base. `--fail-on-weakening` exits 1 when something was removed,
+  changed or loosened. It compares text for a human reviewer and does not judge meaning.
+- On pull requests the GitHub Action shows that comparison at the top of the job summary
+  and the comment. The new input `fail-on-weakening` (default `false`) makes it block, and
+  the new output `spec-diff` holds the result. With `comment: on-failure`, a possible
+  weakening now also posts a comment on a passing run.
 - `examples/bdd-access` decides which API token a signed-in user may create.
   The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
   six requests in all. A passing run reports 10 suite-reported comparisons:
