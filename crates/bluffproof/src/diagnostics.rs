@@ -669,9 +669,7 @@ impl<'a> Index<'a> {
 
     /// An axiom or kernel error, with the rule whose theorem it names.
     fn proof(&self, stage: Stage, text: &str) -> Diagnostic {
-        let code = if text.contains(STOPPED) {
-            Code::Internal
-        } else if text.contains("tautological")
+        let code = if text.contains("tautological")
             || ["proves nothing", "states nothing about the model"]
                 .iter()
                 .any(|said| text.contains(said))
@@ -906,6 +904,16 @@ pub(crate) fn conclude(
         _ => &text,
     };
     let index = || Index::load(root, config_path);
+    // Lean had no chance to judge the project.
+    let stopped = body
+        .lines()
+        .find(|line| line.starts_with(STOPPED))
+        .filter(|_| {
+            matches!(
+                stage,
+                Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
+            )
+        });
     let mut found = match (stage, &report.failure) {
         (_, Some(failure)) => {
             let mut found = failure.diagnostics(root);
@@ -913,6 +921,9 @@ pub(crate) fn conclude(
                 name_missing_rule(&index(), &mut found);
             }
             found
+        }
+        _ if stopped.is_some() => {
+            Failure::at(stage, Code::Internal)(stopped.unwrap_or_default()).diagnostics(root)
         }
         (Stage::ForbiddenScan, _) => index().forbidden(body),
         (Stage::LakeBuild, _) => index().build(body),
@@ -1286,7 +1297,11 @@ end Specs.Shipping
     #[test]
     fn a_killed_lean_process_is_an_error_and_not_a_bad_proof() {
         for (text, code, decision) in [
-            (STOPPED, Code::Internal, Decision::Error),
+            (
+                "partial\nThe process ended with signal: 9 (SIGKILL). Memory ran out.",
+                Code::Internal,
+                Decision::Error,
+            ),
             (
                 "Specs.Shipping proves nothing: it needs at least one theorem about its model",
                 Code::RuleMissing,

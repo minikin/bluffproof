@@ -54,25 +54,29 @@ fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, St
     })
 }
 
-/// Starts the message about a process that did not get to report anything itself.
-pub(crate) const STOPPED: &str = "the process was stopped before it finished";
+/// Starts the line about a Lean process that the system stopped.
+pub(crate) const STOPPED: &str = "The process ended with signal";
 
-fn combined(output: &Output) -> String {
+/// What a failed command printed, and why it ended when it was killed or printed nothing.
+fn failure_text(output: &Output) -> String {
+    use std::fmt::Write as _;
+
     let mut text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if output.status.code().is_none() {
-        text.insert_str(
-            0,
-            &format!(
-                "{STOPPED} ({}). The system does this when memory runs out.\n",
-                output.status
-            ),
-        );
-    } else if !output.status.success() && text.trim().is_empty() {
-        text = format!("no output ({})", output.status);
+    if output.status.code().is_none() || text.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let _ = write!(text, "The process ended with {}.", output.status);
+        #[cfg(unix)]
+        if std::os::unix::process::ExitStatusExt::signal(&output.status) == Some(9) {
+            text.push_str(
+                " The system may have stopped it because memory ran out. Close other programs or use a machine with more memory, then run the command again.",
+            );
+        }
     }
     text
 }
@@ -103,7 +107,7 @@ pub(super) fn run_lake_build(
     if output.status.success() {
         Ok(())
     } else {
-        Err(combined(&output))
+        Err(failure_text(&output))
     }
 }
 
@@ -126,7 +130,7 @@ impl LeanTools {
         if !output.status.success() {
             return Err(format!(
                 "`lean --print-prefix` failed:\n{}",
-                combined(&output)
+                failure_text(&output)
             ));
         }
         let prefix = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -268,7 +272,7 @@ impl LeanTools {
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
-            Err(combined(&output))
+            Err(failure_text(&output))
         }
     }
 
@@ -341,7 +345,7 @@ impl LeanTools {
         if output.status.success() {
             Ok(())
         } else {
-            Err(format!("{}{}", combined(&output), output.status))
+            Err(failure_text(&output))
         }
     }
 
@@ -403,16 +407,26 @@ pub(crate) fn audit_fixture(
 mod tests {
     use super::*;
 
+    fn failure_of(script: &str) -> String {
+        let output = Command::new("sh")
+            .args(["-c", script])
+            .output()
+            .expect("run sh");
+        failure_text(&output)
+    }
+
     #[test]
-    fn a_silent_failure_says_how_the_process_ended() {
-        for (script, expected) in [
-            ("kill -9 $$", STOPPED),
-            ("exit 7", "no output (exit status: 7)"),
-            ("echo text; exit 7", "text"),
-        ] {
-            let output = Command::new("sh").args(["-c", script]).output();
-            let text = combined(&output.expect("run sh"));
-            assert!(text.starts_with(expected), "{text}");
-        }
+    fn a_killed_or_silent_process_says_how_it_ended() {
+        let killed = failure_of("printf partial; kill -9 $$");
+        assert!(killed.starts_with("partial\n"), "{killed}");
+        assert!(killed.contains("signal: 9"), "{killed}");
+        assert!(killed.lines().any(|line| line.starts_with(STOPPED)));
+        assert!(killed.contains("memory ran out"), "{killed}");
+
+        let silent = failure_of("exit 3");
+        assert!(silent.contains("exit status: 3"), "{silent}");
+        assert!(!silent.contains("memory"), "{silent}");
+
+        assert_eq!(failure_of("echo reason >&2; exit 1"), "reason\n");
     }
 }
