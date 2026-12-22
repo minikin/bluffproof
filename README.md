@@ -70,6 +70,25 @@ code and its tests: a wrong assumption ends up in both. In
 [examples/rust-semver](examples/rust-semver/README.md#a-caught-bluff), the code has 10 passing
 unit tests of its own and still matches versions that it must reject.
 
+## Give this to your coding agent
+
+You do not need to know Lean, and you do not need to read the rest of this page. Replace the part in
+angle brackets and paste this into Claude Code, Codex, Cursor or any other coding agent:
+
+```text
+Set up Bluffproof for <the function or module>.
+
+First read its guide for agents: run `bluffproof guide` if it is installed, otherwise read
+https://raw.githubusercontent.com/minikin/bluffproof/main/crates/bluffproof/src/agent_guide.md
+
+Show me the rules in plain language and wait for my approval before you prove anything.
+If my code breaks an approved rule, show me the input and fix the code, not the rule.
+At the end, tell me what was proved, what was tested and what I have to trust.
+```
+
+Your part is to read the rules and say yes, or correct them. Everything else rests on them, and no
+tool can check that they are what you meant.
+
 ## What a pass means
 
 | Claim | How it is checked | Limit |
@@ -144,35 +163,20 @@ Counterexample (Rust suite)
 
 ## Use it on your code
 
-1. Write the feature in `specs/<slug>.feature.md`.
-2. Generate the model, the test and the agent files, and install Lean for this project:
+Give the [prompt](#give-this-to-your-coding-agent) to an agent, or follow the
+[tutorial](docs/getting-started.md), which shows every step with every line to copy. In short: write
+the rules in `specs/<slug>.feature.md`, let `bluffproof init` generate the rest, write the model and
+its proofs, connect the test to your code, and run `bluffproof verify --require-suites`. A project
+that uses OpenSpec can [compile its requirements in place](docs/guides/openspec.md).
 
-   ```bash
-   bluffproof init 01-shipping --bdd --lang ts   # or python, or rust
-   bluffproof toolchain --local
-   ```
+## Day to day
 
-3. In `formal/Specs/Shipping.lean`, write `evaluate` and prove each rule. In the test, make the
-   `evaluate` adapter call your code.
-4. Run `bluffproof verify --require-suites`.
-
-The [tutorial](docs/getting-started.md) shows every step, the Lean included. A coding agent can
-do step 3. A project that uses OpenSpec can
-[compile its requirements in place](docs/guides/openspec.md).
-
-## With a coding agent
-
-`init` and `compile` install rules, a skill and hooks for Claude Code, Codex and Antigravity.
-`--no-agents` skips them. Then a prompt like this is enough:
-
-```text
-Implement specs/01-shipping.feature.md. Run bluffproof compile, write evaluate and prove every
-rule without sorry, connect the test to the production code, and finish with
-bluffproof verify --require-suites. Do not change the feature.
-```
+`init` and `compile` install rules, a skill and hooks for Claude Code, Codex and Antigravity, so an
+agent that opens the project later knows the workflow. `--no-agents` skips them.
 
 | Need | Command |
 |---|---|
+| Explain the workflow to an agent | `bluffproof guide` |
 | Check the setup | `bluffproof doctor` |
 | Update generated files after a feature edit | `bluffproof compile` |
 | Fail when generated files are out of date | `bluffproof compile --check` |
@@ -212,6 +216,7 @@ and 139 examples, each spec with Rust, TypeScript and Python implementations.
 
 ## Documentation
 
+- **For agents:** [guide](crates/bluffproof/src/agent_guide.md), [llms.txt](llms.txt)
 - **Learn:** [tutorial](docs/getting-started.md)
 - **Do:** [write a spec](docs/guides/writing-a-spec.md),
   [use OpenSpec](docs/guides/openspec.md),

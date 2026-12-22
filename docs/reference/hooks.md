@@ -371,7 +371,7 @@ The reasons tell the agent what to do instead:
 
 | Target | Reason |
 |---|---|
-| A feature | ``Update the feature with human approval, then run `bluffproof compile`.`` |
+| A feature | ``Update the feature with human approval, then run `bluffproof compile`. If this session cannot show the human a prompt, ask them to make the edit.`` |
 | A generated block | ``Edit the feature and run `bluffproof compile` to update generated Lean. Edit the model and proofs outside the generated regions.`` |
 | `OracleWire.lean` | `Keep the shared OracleWire module intact.` |
 | A formal entrypoint | `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` |

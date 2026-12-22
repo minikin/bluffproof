@@ -962,10 +962,15 @@ pub(crate) fn discover_specs(
             .map_err(|err| format!("{}: {err}", check_path.display()))?;
         let check_code = restore_escaped_idents(&check_src, &check_stripped);
         let printed = extract_print_axioms_targets(&check_code);
+        let fix = if content.contains("-- BEGIN GENERATED TYPES") {
+            "Run `bluffproof compile`, or mark a helper lemma `private`."
+        } else {
+            "Add that line, or mark a helper lemma `private`."
+        };
         for thm in &theorems {
             if !printed.contains(thm) {
                 check_gaps.push(format!(
-                    "{}: missing `#print axioms {thm}`",
+                    "{}: missing `#print axioms {thm}`. {fix}",
                     check_path.display()
                 ));
             }

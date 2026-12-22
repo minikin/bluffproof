@@ -415,7 +415,8 @@ These messages come from `bluffproof hook`, which the installed hooks run.
 The agent tried to change an existing `specs/*.feature.md` or `specs/*.feature` file.
 Claude Code asks you,
 Antigravity forces a prompt even for an action you allowed before, and Codex is denied.
-Approve it only when you agree with the change. To let an agent edit features for a whole
+Approve it only when you agree with the change. An agent that runs without a terminal, such as
+`claude -p`, cannot show the question, so the edit is refused: make it yourself. To let an agent edit features for a whole
 session, `export BLUFFPROOF_ALLOW_SPEC_EDIT=1` in the shell before you start the agent. The
 hook ignores the variable when the agent sets it inside its own command. Editing the
 feature yourself never involves the hook.

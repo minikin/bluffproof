@@ -7,7 +7,8 @@ EXIT CODES
   1  Verification, setup, or output failed
   2  Invalid arguments, invalid config, or missing Lean tools";
 
-pub(crate) const COMMANDS: [&str; 10] = [
+pub(crate) const COMMANDS: [&str; 11] = [
+    "guide",
     "verify",
     "doctor",
     "toolchain",
@@ -29,6 +30,7 @@ USAGE
   bluffproof <command> [options]
 
 COMMANDS
+  guide           Explain to a coding agent how to set up and use Bluffproof
   verify          Check Lean proofs and run oracle parity suites
   doctor          Check this project's Lean toolchain, config, oracle, and suites
   toolchain       Install the pinned Lean toolchain (--local uses .elan/)
@@ -52,6 +54,7 @@ EXAMPLES
   bluffproof verify --require-suites                # full check before you finish
 
 Run `bluffproof help <command>` for the options of a command.
+Coding agents: run `bluffproof guide` first.
 
 {EXIT_CODES}",
         env!("CARGO_PKG_VERSION")
@@ -70,6 +73,7 @@ pub(crate) fn command(name: &str) -> Option<String> {
         "check-approved" => CHECK_APPROVED,
         "plan" => PLAN,
         "agents" => AGENTS,
+        "guide" => GUIDE,
         "hook" => HOOK,
         _ => return None,
     };
@@ -240,6 +244,18 @@ USAGE
 OPTIONS
   --check     Write nothing and exit 1 when a file is missing or out of date
   -h, --help  Print help";
+
+const GUIDE: &str = "\
+Print the guide for coding agents: when to use Bluffproof, each step with a worked example,
+proofs that work, common failures, and what a human has to approve.
+
+USAGE
+  bluffproof guide
+
+OPTIONS
+  -h, --help  Print help
+
+The guide is part of this binary, so it fits this version and needs no network.";
 
 const HOOK: &str = "\
 Answer one agent lifecycle event. The installed hooks run this command.

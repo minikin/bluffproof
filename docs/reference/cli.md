@@ -2,6 +2,7 @@
 
 | Command | Purpose |
 |---|---|
+| `bluffproof guide` | Print the guide for coding agents, for this version |
 | `bluffproof verify` | Run the Lean stages and the oracle parity suites |
 | `bluffproof init` | Create a spec with its Lean modules and a parity test: a Gherkin feature with `--bdd` or `--from`, otherwise a hand-written spec |
 | `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md`, `specs/*.feature` and the listed [OpenSpec capabilities](../guides/openspec.md) |
@@ -24,6 +25,24 @@ On this page, what applies to a Gherkin feature applies to a listed OpenSpec cap
 
 Settings resolve in one order everywhere: a command-line flag overrides
 [`.bluffproof.toml`](config.md), which overrides the built-in default.
+
+## guide
+
+<!-- output: bluffproof guide --help -->
+```text
+Print the guide for coding agents: when to use Bluffproof, each step with a worked example,
+proofs that work, common failures, and what a human has to approve.
+
+USAGE
+  bluffproof guide
+
+OPTIONS
+  -h, --help  Print help
+
+The guide is part of this binary, so it fits this version and needs no network.
+```
+
+It prints [agent_guide.md](../../crates/bluffproof/src/agent_guide.md) as Markdown.
 
 ## Project root
 

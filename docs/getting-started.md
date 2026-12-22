@@ -72,7 +72,7 @@ Created:
   formal/Specs/ShippingCheck.lean
   tests/01_shipping.oracle.test.ts
 Installed or updated 10 agent files.
-Next: write evaluate and prove the rules in formal/Specs/Shipping.lean. Check it with `bluffproof verify --proof-only --spec Shipping`, then run `bluffproof verify --require-suites`.
+Next: write evaluate and prove the rules in formal/Specs/Shipping.lean. Check it with `bluffproof verify --proof-only --spec Shipping`, connect your code in the parity test, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step.
 ```
 
 You will edit two of these files: `formal/Specs/Shipping.lean` and the test. The agent files

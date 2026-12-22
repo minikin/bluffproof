@@ -1,0 +1,31 @@
+# Bluffproof
+
+> Bluffproof compares code with a second, small implementation of the same rules, written in Lean 4 and proven to follow them. It finds the inputs on which the two disagree. It works with Rust, TypeScript and Python functions whose result depends only on their inputs.
+
+To set up or use Bluffproof in a project, read the agent guide. It is complete: installation, every step with a worked example, common failures, and what a human has to approve. `bluffproof guide` prints the copy that fits an installed binary, without network.
+
+## Start here
+
+- [Guide for coding agents](https://raw.githubusercontent.com/minikin/bluffproof/main/crates/bluffproof/src/agent_guide.md): everything needed to set up and use Bluffproof
+- [README](https://raw.githubusercontent.com/minikin/bluffproof/main/README.md): what it does, in one minute, for people
+
+## Reference
+
+- [Command line](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/cli.md): commands, options, exit codes and the JSON report
+- [Gherkin](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/gherkin.md): the syntax of a feature, value types, and where Lean arithmetic differs
+- [Troubleshooting](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/troubleshooting.md): error messages and their fixes
+- [Configuration](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/config.md): `.bluffproof.toml`, test suites and automatic detection
+- [Trust boundary](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/explanation/trust-boundary.md): what is proven, tested and trusted
+
+## Tasks
+
+- [OpenSpec projects](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/openspec.md): compile existing requirements in place
+- [GitHub Action](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/github-action.md): run the check on pull requests
+- [Agents in a pipeline](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/agent-pipelines.md): check that an agent did not change what it is checked with
+- [Install](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/install.md): every way to install the CLI and Lean
+
+## Optional
+
+- [Tutorial](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/getting-started.md): the same steps for a person, from an empty directory
+- [How it works](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/explanation/how-it-works.md): the design
+- [Contributing](https://raw.githubusercontent.com/minikin/bluffproof/main/CONTRIBUTING.md): work on Bluffproof itself

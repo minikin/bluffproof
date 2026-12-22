@@ -64,6 +64,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
         .collect::<BTreeSet<_>>();
     for command in [
+        "guide",
         "verify",
         "doctor",
         "toolchain",
@@ -83,6 +84,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
     }
     let full_help = [
         primary_help,
+        help(&["guide"]),
         help(&["verify"]),
         help(&["doctor"]),
         help(&["init"]),
