@@ -284,6 +284,9 @@ output. The `human` format prints it under `Counterexample (<name> suite)` as `I
 | `+` (actual, the implementation) | Starts with `actual`, `received`, `right:`, `got:` or `implementation:`. After the same legend, any line starting with `+ `. |
 | `!` (witness) | Contains `counterexample`, `minimal failing input`, `falsifying example`, `failed after`, `shrunk`, `seed:` or `reproduce_failure`, plus up to six indented lines after it. |
 
+A run with several counterexamples shows the one with the shortest input, or the input a
+generated parity test shrank to.
+
 The report treats the left or expected side as the oracle. Write assertions so that the
 oracle value lands there:
 

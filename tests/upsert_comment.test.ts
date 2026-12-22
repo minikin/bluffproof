@@ -653,6 +653,31 @@ describe("upsertBluffproofComment", () => {
     }
   });
 
+  it("keeps a human or JSON report inside a code block, however long it is", async () => {
+    const post = async (format: string, body: string) => {
+      const github = makeGithub([{ data: [] }]);
+      await upsertBluffproofComment({
+        github,
+        context: baseContext,
+        marker: "<!-- bluffproof-report -->",
+        status: "failed",
+        format,
+        body,
+      });
+      return github.rest.issues.createComment.mock.calls[0]?.[0].body ?? "";
+    };
+    const hostile = "a\n````\n<img src=x>\n@someone\n````";
+    expect(await post("json", hostile)).toBe(
+      `<!-- bluffproof-report -->\n\`\`\`\`\`json\n${hostile}\n\`\`\`\`\`\n`,
+    );
+    expect(await post("pr-comment", "### Report")).toBe(
+      "<!-- bluffproof-report -->\n### Report",
+    );
+    const long = await post("human", "x".repeat(100_000));
+    expect(long.length).toBeLessThan(65_000);
+    expect(long.endsWith("\n[cut]\n```\n")).toBe(true);
+  });
+
   it("preserves upsertLeanSpecComment as a compatibility alias", () => {
     expect(upsertLeanSpecComment).toBe(upsertBluffproofComment);
   });

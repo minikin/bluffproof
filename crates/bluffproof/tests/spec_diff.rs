@@ -262,7 +262,7 @@ fn a_deleted_rule_with_a_recompiled_model_is_a_weakening() {
         "{changes:#?}"
     );
     let blocked = diff_in(root, &["--base", "base", "--fail-on-weakening"]);
-    assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
+    assert_eq!(blocked.status.code(), Some(14), "{blocked:?}");
 }
 
 #[test]
@@ -901,7 +901,7 @@ fn a_capability_taken_off_the_list_is_a_weakening() {
         diff_in(root, &["--base", "base", "--fail-on-weakening"])
             .status
             .code(),
-        Some(1)
+        Some(14)
     );
 }
 

@@ -11,6 +11,8 @@ use super::outcome::Outcome;
 use super::placeholder;
 use super::{Dialect, FeatureSpec, Fields, KnownWireType};
 use crate::agents;
+use crate::config::Config;
+use crate::diagnostics::{Code, CommandReport, Failure, Stage};
 use crate::lean_audit::{
     bdd_rules, bdd_theorem_rules, canonical_lean_ident_segment, canonical_lean_name,
     check_bdd_theorems, extract_theorems_and_examples, format_spec_module_name, is_lean_id_first,
@@ -44,12 +46,19 @@ pub(crate) struct CompileOptions {
     pub(crate) force_tests: bool,
 }
 
-pub(crate) fn run_compile(root: &Path, opts: &CompileOptions) -> i32 {
+pub(crate) fn run_compile(root: &Path, opts: &CompileOptions, json: bool) -> i32 {
     match compile(root, opts) {
+        Ok(outcome) if json => outcome.print_json(root),
         Ok(outcome) => outcome.print(root),
-        Err(message) => {
-            eprintln!("error: {message}");
-            1
+        Err(failure) => {
+            if json {
+                CommandReport::new("compile", serde_json::Map::new())
+                    .failed(root, std::slice::from_ref(&failure))
+                    .print();
+            } else {
+                eprintln!("error: {failure}");
+            }
+            failure.code.exit_code()
         }
     }
 }
@@ -515,10 +524,48 @@ fn reject_openspec_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
+/// The error of a stage of `compile`.
+fn failed(code: Code) -> impl Fn(String) -> Failure {
+    Failure::at(Stage::Compile, code)
+}
+
+/// The error of loading features, which also reads the configuration.
+fn load_failure(
+    root: &Path,
+    config_path: Option<&Path>,
+    stage: Stage,
+) -> impl Fn(String) -> Failure {
+    let code = if Config::load(root, config_path).is_err() {
+        Code::Config
+    } else {
+        Code::Feature
+    };
+    Failure::at(stage, code)
+}
+
+/// The features that parse, to name them in the report of a failed run.
+pub(crate) fn feature_index(root: &Path, config_path: Option<&Path>) -> Vec<FeatureSpec> {
+    if let Ok((mut features, project)) = load_features(root, config_path) {
+        features.extend(
+            project
+                .capabilities
+                .into_iter()
+                .map(|capability| capability.feature),
+        );
+        return features;
+    }
+    discover_features(root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|path| read_feature(path).ok())
+        .collect()
+}
+
+fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
     let mut notes = Vec::new();
     let (features, siblings) = if opts.features.is_empty() {
-        let (mut features, project) = load_features(root, None)?;
+        let (mut features, project) = load_features(root, None)
+            .map_err(|err| load_failure(root, None, Stage::Compile)(err))?;
         notes = project.coverage.notes();
         features.extend(
             project
@@ -529,17 +576,21 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
         (features, Vec::new())
     } else {
         for path in &opts.features {
-            ensure_regular_feature(path)?;
-            reject_openspec_path(path)?;
+            ensure_regular_feature(path)
+                .and_then(|()| reject_openspec_path(path))
+                .map_err(failed(Code::Feature))?;
         }
         let features = opts
             .features
             .iter()
             .map(|path| read_feature(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        (features, load_siblings(root, &opts.features)?)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed(Code::Feature))?;
+        let siblings = load_siblings(root, &opts.features).map_err(failed(Code::Feature))?;
+        (features, siblings)
     };
-    let languages = super::harness::compile_languages(root, opts.language)?;
+    let languages =
+        super::harness::compile_languages(root, opts.language).map_err(failed(Code::Config))?;
     validate_feature_set(
         root,
         features
@@ -547,7 +598,8 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
             .map(FeatureSpec::identity)
             .chain(siblings.iter().map(SiblingIdentity::identity)),
         &languages,
-    )?;
+    )
+    .map_err(failed(Code::Feature))?;
 
     let all_modules: BTreeSet<String> = features
         .iter()
@@ -563,39 +615,48 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, String> {
         .map(|feature| feature.slug.as_str())
         .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
         .collect();
-    check_orphan_marker_files(root, &all_modules).map_err(|err| orphan_hint(root, err))?;
+    check_orphan_marker_files(root, &all_modules)
+        .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
     for note in &notes {
         eprintln!("note: {note}");
     }
 
     if opts.check {
-        check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)?;
+        check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)
+            .map_err(failed(Code::OutOfSync))?;
         for feature in &features {
-            let source = check_generated(root, feature, None, opts.language)?;
-            let matched = bdd_theorem_rules(&source, &feature.module, &feature.rules)?;
-            require_bdd_rule_coverage(&feature.rules, &matched)
-                .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))?;
+            let source = check_generated(root, feature, None, opts.language)
+                .map_err(failed(Code::OutOfSync))?;
+            bdd_theorem_rules(&source, &feature.module, &feature.rules)
+                .and_then(|matched| require_bdd_rule_coverage(&feature.rules, &matched))
+                .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))
+                .map_err(failed(Code::RuleMissing))?;
         }
-        super::harness::check_no_orphan_harnesses(root, &all_slugs)?;
-        let stale = placeholder::stale_edits(root, &features)?;
+        super::harness::check_no_orphan_harnesses(root, &all_slugs)
+            .map_err(failed(Code::OutOfSync))?;
+        let stale = placeholder::stale_edits(root, &features).map_err(failed(Code::Internal))?;
         return if stale.is_empty() {
             Ok(Outcome::default())
         } else {
-            Err(stale.join("\n"))
+            Err(failed(Code::StaleEdit)(stale.join("\n")))
         };
     }
 
     if features.is_empty() {
-        let planned = plan_empty_compile(root, &all_slugs, opts)?;
+        let planned =
+            plan_empty_compile(root, &all_slugs, opts).map_err(failed(Code::OutOfSync))?;
         let outcome = Outcome::planned(&planned, std::iter::empty());
-        apply_planned_compile(&planned)?;
+        apply_planned_compile(&planned).map_err(failed(Code::Internal))?;
         return Ok(outcome);
     }
-    let planned = plan_compile_outputs(root, &features, &siblings, &languages, opts)?;
+    let planned = plan_compile_outputs(root, &features, &siblings, &languages, opts)
+        .map_err(failed(Code::OutOfSync))?;
     let mut outcome = Outcome::planned(&planned, std::iter::empty());
-    outcome.notes = placeholder::kept_models(root, &features)?;
-    apply_planned_compile(&planned)?;
-    outcome.finish(root, &features)?;
+    outcome.notes = placeholder::kept_models(root, &features).map_err(failed(Code::Internal))?;
+    apply_planned_compile(&planned).map_err(failed(Code::Internal))?;
+    outcome
+        .finish(root, &features)
+        .map_err(failed(Code::Internal))?;
     Ok(outcome)
 }
 
@@ -671,28 +732,33 @@ pub(crate) fn init_bdd(
     slug: Option<&str>,
     from: Option<&Path>,
     opts: &CompileOptions,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, Failure> {
     let manifest_missing = !["Cargo.toml", "package.json", "pyproject.toml"]
         .iter()
         .any(|name| root.join(name).is_file());
-    let (path, feature, pending_write) = resolve_init_target(root, slug, from)?;
-    let siblings = load_siblings(root, std::slice::from_ref(&path))?;
-    let languages = super::harness::compile_languages(root, opts.language)?;
+    let (path, feature, pending_write) =
+        resolve_init_target(root, slug, from).map_err(failed(Code::Feature))?;
+    let siblings =
+        load_siblings(root, std::slice::from_ref(&path)).map_err(failed(Code::Feature))?;
+    let languages =
+        super::harness::compile_languages(root, opts.language).map_err(failed(Code::Config))?;
     validate_feature_set(
         root,
         std::iter::once(feature.identity()).chain(siblings.iter().map(SiblingIdentity::identity)),
         &languages,
-    )?;
+    )
+    .map_err(failed(Code::Feature))?;
     let all_modules: BTreeSet<String> = std::iter::once(feature.module.to_ascii_lowercase())
         .chain(siblings.iter().map(|s| s.module.to_ascii_lowercase()))
         .collect();
-    check_orphan_marker_files(root, &all_modules)?;
+    check_orphan_marker_files(root, &all_modules).map_err(failed(Code::OutOfSync))?;
     let project_files = if manifest_missing {
         plan_init_test_project(
             root,
             &feature.slug,
             opts.language.unwrap_or(InitLanguage::Rust),
-        )?
+        )
+        .map_err(failed(Code::Internal))?
     } else {
         Vec::new()
     };
@@ -702,7 +768,8 @@ pub(crate) fn init_bdd(
         &siblings,
         &languages,
         opts,
-    )?;
+    )
+    .map_err(failed(Code::OutOfSync))?;
     let extra = pending_write
         .as_deref()
         .map(|source| (path.as_path(), source))
@@ -715,9 +782,13 @@ pub(crate) fn init_bdd(
         // `init` keeps a file that is already there.
         .filter(|(file, _)| !exists_or_symlink(file));
     let mut outcome = Outcome::planned(&planned, extra);
-    outcome.notes = placeholder::kept_models(root, std::slice::from_ref(&feature))?;
-    apply_init_write_plan(&path, pending_write, project_files, &planned)?;
-    outcome.finish(root, std::slice::from_ref(&feature))?;
+    outcome.notes = placeholder::kept_models(root, std::slice::from_ref(&feature))
+        .map_err(failed(Code::Internal))?;
+    apply_init_write_plan(&path, pending_write, project_files, &planned)
+        .map_err(failed(Code::Internal))?;
+    outcome
+        .finish(root, std::slice::from_ref(&feature))
+        .map_err(failed(Code::Internal))?;
     Ok(outcome)
 }
 
@@ -1892,8 +1963,10 @@ fn discover_features(root: &Path) -> Result<Vec<PathBuf>, String> {
 fn read_feature(path: &Path) -> Result<FeatureSpec, String> {
     let (slug_hint, dialect) = super::dialect_and_stem(path);
     let source = read_feature_source(path)?;
-    super::parse_feature_with_dialect(slug_hint, &source, dialect)
-        .map_err(|err| format!("{}: {err}", path.display()))
+    let mut feature = super::parse_feature_with_dialect(slug_hint, &source, dialect)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    feature.lines.files = vec![path.to_path_buf()];
+    Ok(feature)
 }
 
 pub(crate) struct CheckedFeatures {
@@ -1911,7 +1984,8 @@ pub(crate) fn verify_features(
     specs_root: &Path,
     filter: Option<&str>,
     config_path: Option<&Path>,
-) -> Result<CheckedFeatures, String> {
+) -> Result<CheckedFeatures, Failure> {
+    let failed = |code| Failure::at(Stage::SpecDiscovery, code);
     let mut discovered = Vec::new();
     let mut modules = BTreeSet::new();
     let filter = filter.map(str::to_ascii_lowercase);
@@ -1922,7 +1996,8 @@ pub(crate) fn verify_features(
                 .contains(needle)
         })
     };
-    let (features, project) = load_features(root, config_path)?;
+    let (features, project) = load_features(root, config_path)
+        .map_err(|err| load_failure(root, config_path, Stage::SpecDiscovery)(err))?;
     let openspec = project.coverage.report(|id| {
         project
             .capabilities
@@ -1935,10 +2010,10 @@ pub(crate) fn verify_features(
         .map(|capability| capability.feature);
     for feature in features.into_iter().chain(compiled) {
         if !modules.insert(feature.module.to_ascii_lowercase()) {
-            return Err(format!(
+            return Err(failed(Code::Feature)(format!(
                 "multiple feature files share Lean module {}",
                 feature.module
-            ));
+            )));
         }
         discovered.push(feature);
     }
@@ -1946,16 +2021,19 @@ pub(crate) fn verify_features(
         .iter()
         .map(|feature| feature.slug.clone())
         .collect();
-    check_oracle_routes(discovered.iter().map(FeatureSpec::identity))?;
-    check_orphan_marker_files(root, &modules).map_err(|err| orphan_hint(root, err))?;
-    check_entrypoint_imports(root, specs_root, &modules)?;
+    check_oracle_routes(discovered.iter().map(FeatureSpec::identity))
+        .map_err(failed(Code::Feature))?;
+    check_orphan_marker_files(root, &modules)
+        .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
+    check_entrypoint_imports(root, specs_root, &modules).map_err(failed(Code::OutOfSync))?;
     if !discovered.is_empty() {
         let wire = root.join("formal/Specs/OracleWire.lean");
-        if read_optional(&wire)?.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
-            return Err(out_of_sync(&wire));
+        let current = read_optional(&wire).map_err(failed(Code::Internal))?;
+        if current.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
+            return Err(failed(Code::OutOfSync)(out_of_sync(&wire)));
         }
         for feature in &discovered {
-            check_entrypoints(root, feature, &modules)?;
+            check_entrypoints(root, feature, &modules).map_err(failed(Code::OutOfSync))?;
         }
     }
 
@@ -1965,11 +2043,14 @@ pub(crate) fn verify_features(
         .into_iter()
         .filter(|feature| matches_filter(&feature.module))
     {
-        let source = check_generated(root, &feature, config_path, None)?;
+        let source =
+            check_generated(root, &feature, config_path, None).map_err(failed(Code::OutOfSync))?;
         check_bdd_theorems(&source, &feature.module, &feature.rules)
-            .map_err(|err| format!("formal/Specs/{}.lean: {err}", feature.module))?;
+            .map_err(|err| format!("formal/Specs/{}.lean: {err}", feature.module))
+            .map_err(failed(Code::RuleMissing))?;
         let types = generated_type_line_range(&source)
-            .ok_or_else(|| out_of_sync(&spec_path(root, &feature)))?;
+            .ok_or_else(|| out_of_sync(&spec_path(root, &feature)))
+            .map_err(failed(Code::OutOfSync))?;
         type_ranges.insert(format!("Specs.{}", feature.module), types);
         features.push(feature);
     }

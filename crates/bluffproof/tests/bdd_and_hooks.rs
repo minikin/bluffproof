@@ -94,7 +94,7 @@ fn compiler_checks_drift_and_preserves_models_proofs_and_tests() {
     let root = project.path();
     let lean = "formal/Specs/Example.lean";
     let check = run(root, &["compile", "--check"]);
-    assert_eq!(check.status.code(), Some(1));
+    assert_eq!(check.status.code(), Some(10));
     assert!(error(&check).contains("bluffproof compile"));
     assert!(!root.join("formal").exists());
 
@@ -128,7 +128,7 @@ fn compiler_checks_drift_and_preserves_models_proofs_and_tests() {
     fs::write(root.join("specs/01-example.feature"), feature).expect("change scenario and rule");
 
     let drift = run(root, &["compile", "--check"]);
-    assert_eq!(drift.status.code(), Some(1));
+    assert_eq!(drift.status.code(), Some(10));
     assert!(error(&drift).contains("out of sync"));
     let missing_markers = run(root, &["compile", "--no-agents"]);
     assert_eq!(missing_markers.status.code(), Some(1));
@@ -200,7 +200,7 @@ fn init_bdd_keeps_an_existing_classic_feature() {
     fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
         .expect("write second dialect");
     let result = run(root, &["init", "01-example", "--bdd", "--no-agents"]);
-    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.status.code(), Some(2));
     assert!(error(&result).contains("two feature paths for the same slug"));
     assert_eq!(text(root, "specs/01-example.feature"), SIMPLE);
     assert_eq!(text(root, "specs/01-example.feature.md"), SIMPLE_MARKDOWN);
@@ -242,7 +242,7 @@ fn init_from_keeps_the_import_dialect_and_rejects_the_opposite_extension() {
         fs::write(root.join(format!("specs/01-example.{opposite}")), "keep me")
             .expect("write conflicting feature");
         let result = run(root, &args);
-        assert_eq!(result.status.code(), Some(1), "{extension}");
+        assert_eq!(result.status.code(), Some(2), "{extension}");
         assert!(error(&result).contains("two feature paths for the same slug"));
         assert_eq!(
             text(root, &format!("specs/01-example.{opposite}")),
@@ -355,7 +355,7 @@ fn compile_rejects_duplicate_dialects_before_writing() {
     fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN)
         .expect("write second dialect");
     let result = run(root, &["compile"]);
-    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.status.code(), Some(2));
     assert!(error(&result).contains("share output path"));
     assert!(!root.join("formal").exists());
 }
@@ -400,7 +400,7 @@ fn verify_rejects_duplicate_modules_even_outside_the_filter() {
                 .args(&args)
                 .output()
                 .expect("run verify");
-            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert_eq!(result.status.code(), Some(2), "{result:?}");
             let report: Value = serde_json::from_slice(&result.stdout).expect("verify report");
             let expected = format!("multiple feature files share Lean module {module}");
             assert!(
@@ -470,7 +470,7 @@ fn verify_rejects_vacuous_theorems_before_the_lake_build() {
             .args(["verify", "--proof-only", "--format", "json"])
             .output()
             .expect("verify");
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(11), "{output:?}");
         let report = String::from_utf8(output.stdout).expect("UTF-8 report");
         assert!(report.contains("Spec discovery failed"), "{report}");
         assert!(report.contains("tautological conclusion"), "{report}");
@@ -497,7 +497,7 @@ fn agents_merge_markdown_and_custom_hooks_idempotently() {
         .to_string(),
     )
     .expect("write existing hooks");
-    assert_eq!(run(root, &["agents", "--check"]).status.code(), Some(1));
+    assert_eq!(run(root, &["agents", "--check"]).status.code(), Some(10));
     succeeded(&run(root, &["agents"]));
     let rules = text(root, "AGENTS.md");
     let rules = format!("{rules}\nKeep this ending.\n");
@@ -1037,7 +1037,7 @@ fn proof_report_without_build(cwd: &Path) -> Value {
         .args(["verify", "--proof-only", "--format", "json"])
         .output()
         .expect("verify");
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(matches!(output.status.code(), Some(10 | 11)), "{output:?}");
     serde_json::from_slice(&output.stdout).expect("proof report")
 }
 
@@ -1722,7 +1722,7 @@ fn elaborated_bdd_audit_rejects_vacuous_proofs() {
             .expect("write proof");
         let output = lean.output().expect("verify elaborated proof");
         let report: Value = serde_json::from_slice(&output.stdout).expect("Lean audit report");
-        assert_eq!(output.status.code(), Some(1), "{theorem}: {report}");
+        assert_eq!(output.status.code(), Some(11), "{theorem}: {report}");
         let failure = report["failureExcerpt"].as_str().expect("vacuity report");
         assert!(
             failure.contains(&format!(
@@ -2007,7 +2007,7 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
     ] {
         lean.env("FIXTURE_ORACLE_MODE", mode);
         let failed = lean.output().expect("verify unsuccessful shutdown");
-        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert_eq!(failed.status.code(), Some(13), "{failed:?}");
         let report: Value = serde_json::from_slice(&failed.stdout).expect("parity report");
         let suites = report["suites"].as_array().expect("all suites reported");
         assert_eq!(suites.len(), 3);
@@ -2040,7 +2040,7 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
     .expect("plant Python bug");
     lean.env_remove("FIXTURE_ORACLE_MODE");
     let failed = lean.output().expect("verify planted differences");
-    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(failed.status.code(), Some(13), "{failed:?}");
     let report: Value = serde_json::from_slice(&failed.stdout).expect("parity report");
     let suites = report["suites"].as_array().expect("all suites reported");
     assert_eq!(suites.len(), 3);
@@ -2122,7 +2122,7 @@ fn generated_lean_blocks_require_the_feature_namespace_at_each_marker() {
                 .replace(&format!("{end}\n"), &format!("{end}\n{close}\n"));
             fs::write(root.join(EXAMPLE_LEAN), wrapped).expect("wrap generated block");
             let check = run(root, &["compile", "--check"]);
-            assert_eq!(check.status.code(), Some(1), "{begin}, {outer}");
+            assert_eq!(check.status.code(), Some(10), "{begin}, {outer}");
             assert!(error(&check).contains("out of sync"), "{check:?}");
         }
     }
@@ -2447,14 +2447,14 @@ fn generated_formal_entrypoints_reject_interception_and_build_target_changes() {
         );
         fs::write(root.join(path), changed).expect("change generated entrypoint");
         let check = run(root, &["compile", "--check"]);
-        assert_eq!(check.status.code(), Some(1), "{check:?}");
+        assert_eq!(check.status.code(), Some(10), "{check:?}");
         assert!(error(&check).contains(path), "{check:?}");
         if let Some(mut lean) = lean_environment(root) {
             let output = lean
                 .args(["verify", "--proof-only", "--format", "json"])
                 .output()
                 .expect("verify entrypoint");
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(output.status.code(), Some(10), "{output:?}");
             let report: Value = serde_json::from_slice(&output.stdout).expect("read report");
             assert_eq!(report["lakeBuild"], "pending", "{report}");
             let failure = report["failureExcerpt"].as_str().expect("entrypoint error");
@@ -2491,7 +2491,7 @@ fn generated_model_reference_cannot_be_shadowed_by_local_notation() {
         fs::write(root.join(EXAMPLE_LEAN), changed)
             .expect("shadow the unqualified evaluate reference");
         let output = run(root, &["compile", "--check"]);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(10), "{output:?}");
         assert!(error(&output).contains("shadows the generated evaluate reference"));
         if let Some(mut lean) = lean_environment(root) {
             let output = lean
@@ -2500,7 +2500,7 @@ fn generated_model_reference_cannot_be_shadowed_by_local_notation() {
                 .expect("verify shadowed model");
             let report: Value =
                 serde_json::from_slice(&output.stdout).expect("read discovery report");
-            assert_eq!(output.status.code(), Some(1), "{report}");
+            assert_eq!(output.status.code(), Some(10), "{report}");
             assert_eq!(report["lakeBuild"], "pending", "{report}");
             assert!(
                 report["failureExcerpt"]
@@ -2543,7 +2543,7 @@ fn wire_audit_rejects_handwritten_json_instances() {
             .output()
             .expect("verify codec graph");
         let report: Value = serde_json::from_slice(&output.stdout).expect("read axiom report");
-        assert_eq!(output.status.code(), Some(1), "{report}");
+        assert_eq!(output.status.code(), Some(11), "{report}");
         assert_eq!(report["axiomAudit"], "failed", "{report}");
         let failure = report["failureExcerpt"].as_str().expect("audit failure");
         assert!(failure.contains(&format!("INVALID_WIRE:Specs.Example:evalWireJson uses handwritten declaration Specs.Example.{name}")), "{failure}");
@@ -2593,7 +2593,7 @@ fn elaborated_bdd_audit_splits_generalized_boolean_projections() {
         .output()
         .expect("audit Boolean proof");
     let report: Value = serde_json::from_slice(&output.stdout).expect("read audit report");
-    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(output.status.code(), Some(11), "{report}");
     assert!(
         report["failureExcerpt"]
             .as_str()
@@ -2716,7 +2716,7 @@ fn elaborated_bdd_audit_rejects_decoy_models_and_unfolds_tautological_helpers() 
             .expect("install theorem");
         let output = lean.output().expect("audit helper");
         let report: Value = serde_json::from_slice(&output.stdout).expect("read audit report");
-        assert_eq!(output.status.code(), Some(1), "{report}");
+        assert_eq!(output.status.code(), Some(11), "{report}");
         assert!(
             report["failureExcerpt"]
                 .as_str()
@@ -2783,7 +2783,7 @@ fn scaffolded_scenario_adapter_is_rejected_only_by_the_parity_gate() {
         .output()
         .expect("verify parity with scaffold");
     let report: Value = serde_json::from_slice(&output.stdout).expect("read parity report");
-    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(output.status.code(), Some(13), "{report}");
     assert_eq!(report["bddScenarios"], "passed", "{report}");
     assert_eq!(report["oracleParity"], "failed", "{report}");
     assert!(
@@ -3235,11 +3235,11 @@ fn discovery_rejects_symlinked_features_while_hooks_keep_entrypoint_guard() {
     symlink(&external, root.join("specs/01-link.feature.md")).expect("link feature");
 
     let compiled = run(root, &["compile", "--no-agents"]);
-    assert_eq!(compiled.status.code(), Some(1));
+    assert_eq!(compiled.status.code(), Some(2));
     assert!(error(&compiled).contains("refusing symlinked feature"));
 
     let checked = run(root, &["compile", "--check"]);
-    assert_eq!(checked.status.code(), Some(1));
+    assert_eq!(checked.status.code(), Some(2));
     assert!(error(&checked).contains("refusing symlinked feature"));
 
     let payload = json!({"cwd": root, "tool_input": {"file_path": "formal/Main.lean", "content": "-- altered\n"}});
@@ -3260,7 +3260,7 @@ fn explicit_compile_and_init_from_reject_route_collisions_with_siblings() {
     )
     .expect("write conflicting feature");
     let explicit = run(root, &["compile", "specs/02-dup.feature.md", "--no-agents"]);
-    assert_eq!(explicit.status.code(), Some(1));
+    assert_eq!(explicit.status.code(), Some(2));
     assert!(error(&explicit).contains("multiple feature files share output path"));
     assert!(!root.join("formal/Main.lean").exists());
     fs::remove_file(&dup).expect("remove conflicting sibling");
@@ -3281,7 +3281,7 @@ fn explicit_compile_and_init_from_reject_route_collisions_with_siblings() {
             "--no-agents",
         ],
     );
-    assert_eq!(imported.status.code(), Some(1));
+    assert_eq!(imported.status.code(), Some(2));
     assert!(error(&imported).contains("multiple feature files share output path"));
     assert!(!root.join("specs/example.feature.md").exists());
 }
@@ -3326,7 +3326,7 @@ fn init_bdd_and_explicit_compile_handle_custom_slug_and_draft_siblings() {
             "ts",
         ],
     );
-    assert_eq!(failed_lang.status.code(), Some(1));
+    assert_eq!(failed_lang.status.code(), Some(10));
     assert!(error(&failed_lang).contains("01_custom.oracle.test.ts"));
 
     fs::remove_file(root.join("specs/03-draft.feature.md")).expect("remove incomplete draft");
@@ -3366,13 +3366,13 @@ fn explicit_compile_symlinks_verify_orphans_and_dangling_hooks_fail_closed() {
             "--no-agents",
         ],
     );
-    assert_eq!(link_compile.status.code(), Some(1));
+    assert_eq!(link_compile.status.code(), Some(2));
     assert!(error(&link_compile).contains("refusing symlinked feature"));
     fs::remove_file(&linked).expect("remove explicit symlink");
 
     fs::create_dir(root.join("specs/02-dir.feature.md")).expect("create feature-named dir");
     let dir_compile = run(root, &["compile", "--no-agents"]);
-    assert_eq!(dir_compile.status.code(), Some(1));
+    assert_eq!(dir_compile.status.code(), Some(2));
     assert!(error(&dir_compile).contains("is not a regular file"));
     fs::remove_dir(root.join("specs/02-dir.feature.md")).expect("remove feature-named dir");
 
@@ -3478,7 +3478,7 @@ fn verify_rejects_broken_sibling_outside_filter_and_hooks_handle_symlinked_specs
         "deny"
     );
     let syms = run(root, &["compile", "--no-agents"]);
-    assert_eq!(syms.status.code(), Some(1));
+    assert_eq!(syms.status.code(), Some(2));
     assert!(error(&syms).contains("refusing symlinked specs directory"));
 
     fs::remove_file(root.join("specs")).expect("remove specs symlink");
@@ -3518,7 +3518,7 @@ fn verify_rejects_broken_sibling_outside_filter_and_hooks_handle_symlinked_specs
         ])
         .output()
         .expect("run filtered verify");
-    assert_eq!(verified.status.code(), Some(1));
+    assert_eq!(verified.status.code(), Some(2));
     let report: Value = serde_json::from_slice(&verified.stdout).expect("parse verify json");
     assert!(
         report["failureExcerpt"]
@@ -3564,7 +3564,7 @@ fn hooks_init_preflight_and_custom_suites_lang_check_hold() {
     )
     .expect("write custom suites config");
     let ts_check = run(root, &["compile", "--check", "--lang", "ts"]);
-    assert_eq!(ts_check.status.code(), Some(1));
+    assert_eq!(ts_check.status.code(), Some(10));
     assert!(error(&ts_check).contains("01_example.oracle.test.ts"));
 
     // init <slug> --bdd with existing invalid feature does not leave Cargo.toml behind.
@@ -3577,7 +3577,7 @@ fn hooks_init_preflight_and_custom_suites_lang_check_hold() {
     )
     .expect("write invalid existing feature");
     let init_err = run(empty_root, &["init", "01-broken", "--bdd", "--no-agents"]);
-    assert_eq!(init_err.status.code(), Some(1));
+    assert_eq!(init_err.status.code(), Some(2));
     assert!(!empty_root.join("Cargo.toml").exists());
     assert!(!empty_root.join("Cargo.lock").exists());
     assert!(!empty_root.join("src").exists());
@@ -3632,7 +3632,7 @@ fn verify_rejects_stale_entrypoints_with_zero_features_and_under_spec_filter() {
             .args(args)
             .output()
             .expect("run verify");
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.status.code(), Some(10), "{out:?}");
         serde_json::from_slice(&out.stdout).expect("parse verify json")
     };
     let filtered_report = run_json(&[
@@ -3692,7 +3692,7 @@ fn orphan_module_lifecycle_allows_safe_cleanup_and_prunes_entrypoints() {
     fs::remove_file(root.join("specs/02-quota.feature.md")).expect("delete quota feature");
     for args in [&["compile", "--no-agents"][..], &["compile", "--check"]] {
         let out = run(root, args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert_eq!(out.status.code(), Some(10), "{args:?}: {out:?}");
         let msg = error(&out);
         assert!(
             msg.contains("has generated Bluffproof markers without a matching feature in specs/")
@@ -3742,7 +3742,7 @@ fn orphan_module_lifecycle_allows_safe_cleanup_and_prunes_entrypoints() {
     fs::remove_file(root.join("formal/Specs/Quota.lean")).expect("remove Quota.lean");
     for args in [&["compile", "--no-agents"][..], &["compile", "--check"]] {
         let out = run(root, args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert_eq!(out.status.code(), Some(10), "{args:?}: {out:?}");
         assert!(
             error(&out).contains("is an orphaned check module"),
             "{args:?}"
@@ -3804,7 +3804,7 @@ fn zero_feature_entrypoint_checks_handle_whitespace_nested_root_and_custom_names
     ] {
         fs::write(root.join("formal/Main.lean"), bad_main).expect("write bad Main.lean");
         let check = run(root, &["compile", "--check"]);
-        assert_eq!(check.status.code(), Some(1), "{bad_main}");
+        assert_eq!(check.status.code(), Some(10), "{bad_main}");
         assert!(error(&check).contains("formal/Main.lean"), "{bad_main}");
     }
 
@@ -3941,7 +3941,7 @@ fn compile_keeps_entrypoints_whose_module_lives_in_another_source_dir() {
     assert_eq!(text(root, "formal/Main.lean"), main);
     assert_eq!(text(root, "formal/Specs.lean"), specs);
     let check = run(root, &["compile", "--check"]);
-    assert_eq!(check.status.code(), Some(1));
+    assert_eq!(check.status.code(), Some(10));
     assert!(
         error(&check).contains("imports Specs.Beta, whose source is outside formal/Specs"),
         "{}",
@@ -3957,7 +3957,7 @@ fn compile_keeps_a_renumbered_alias_no_retired_harness_explains() {
     let main = text(root, "formal/Main.lean").replace("\"01-beta\" =>", "\"99-beta\" =>");
     fs::write(root.join("formal/Main.lean"), &main).expect("write custom alias");
     let out = run(root, &["compile", "--no-agents"]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.status.code(), Some(10), "{out:?}");
     assert!(
         error(&out).contains("already uses a route"),
         "{}",
@@ -4029,7 +4029,7 @@ fn entrypoint_renumber_classic_preservation_and_imports_hold() {
         fs::write(croot.join("formal/Specs.lean"), bad_specs).expect("write bad Specs.lean");
         assert_eq!(
             run(croot, &["compile", "--check"]).status.code(),
-            Some(1),
+            Some(10),
             "{bad_specs}"
         );
     }
@@ -4039,7 +4039,7 @@ fn entrypoint_renumber_classic_preservation_and_imports_hold() {
         "def x := Specs.«Missing».evalWireJson\n",
     )
     .expect("bad ref");
-    assert_eq!(run(croot, &["compile", "--check"]).status.code(), Some(1));
+    assert_eq!(run(croot, &["compile", "--check"]).status.code(), Some(10));
 }
 
 #[test]
@@ -4057,7 +4057,7 @@ fn utf16_sibling_and_hunk_context_and_heredoc_hooks_hold() {
         root,
         &["compile", "--no-agents", "specs/01-example.feature.md"],
     );
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     assert!(!root.join(EXAMPLE_LEAN).exists());
     fs::remove_file(root.join("specs/02-bad.feature")).expect("remove invalid utf16");
 
@@ -4311,7 +4311,7 @@ fn local_wire_decls_unicode_oracle_wire_and_utf16_hold() {
     )
     .expect("write Host.lean");
     fs::remove_file(root.join("formal/Specs/OracleWire.lean")).expect("delete OracleWire");
-    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(10));
     succeeded(&run(root, &["compile", "--no-agents"]));
     assert!(root.join("formal/Specs/OracleWire.lean").is_file());
 
@@ -4342,7 +4342,7 @@ def callEscaped (j : Json) : String := Specs.«Escaped».evalWireJson j
         format!("{local_main}import Specs.Míssing\n"),
     )
     .expect("write missing unicode import");
-    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(10));
     fs::write(
         root.join("formal/Main.lean"),
         format!("{local_main}def bad (j : Json) : String := _root_.Specs.Míssing.evalWireJson j\n"),
@@ -4377,7 +4377,7 @@ fn atomic_init_and_harness_migration_hold() {
         orphan_init.path(),
         &["init", "example", "--bdd", "--lang", "rust", "--no-agents"],
     );
-    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(failed.status.code(), Some(10));
     assert!(error(&failed).contains("OldCheck.lean"));
     for unexpected in ["specs", "Cargo.toml", "Cargo.lock", "src/lib.rs"] {
         assert!(
@@ -4412,7 +4412,7 @@ fn atomic_init_and_harness_migration_hold() {
             "--no-agents",
         ],
     );
-    assert_eq!(failed_from.status.code(), Some(1));
+    assert_eq!(failed_from.status.code(), Some(10));
     assert!(!from_root.join("tests").exists());
     assert!(!from_root.join("formal/Main.lean").exists());
 
@@ -4509,7 +4509,7 @@ fn suite_scoping_skips_excluded_and_fails_when_empty_hold() {
             "{report}"
         );
     }
-    let mismatch = verify_json(&["verify", "--spec", "Example", "--suite", "qu"], 1);
+    let mismatch = verify_json(&["verify", "--spec", "Example", "--suite", "qu"], 13);
     assert!(
         mismatch["failureExcerpt"]
             .as_str()
@@ -4532,7 +4532,7 @@ fn suite_scoping_skips_excluded_and_fails_when_empty_hold() {
         text(root, "formal/Specs.lean")
     );
     fs::write(root.join("formal/Specs.lean"), specs_with_classic).expect("import Classic");
-    let empty_report = verify_json(&["verify", "--spec", "Classic"], 1);
+    let empty_report = verify_json(&["verify", "--spec", "Classic"], 13);
     assert_eq!(empty_report["oracleParity"], "failed", "{empty_report}");
     assert!(
         empty_report["failureExcerpt"]
@@ -4711,7 +4711,7 @@ fn wave8_multiline_and_quoted_imports_and_commented_arms_hold() {
         main_valid.replacen("import Specs.Quota\n", "public\nimport Specs.Quota\n", 1),
     )
     .expect("write invalid public Main");
-    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(10));
 
     for stale in [
         "specs/02-quota.feature.md",
@@ -4776,7 +4776,7 @@ fn wave8_eval_wire_decl_and_kernel_escaped_idents_hold() {
         "import Specs.Host\ndef f := _root_.Specs.Host.evalWireJson\n",
     )
     .expect("bad ref");
-    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(1));
+    assert_eq!(run(root, &["compile", "--check"]).status.code(), Some(10));
     fs::write(root.join("formal/Main.lean"), "import Lean.Data.Json\nopen Lean (Json)\n@[inline]\npublic\ndef Specs.Attr.evalWireJson (_ : Json) : String := \"{}\"\ndef g := Specs.Attr.evalWireJson\n").expect("attr decl");
     succeeded(&run(root, &["compile", "--check"]));
 
@@ -4892,7 +4892,7 @@ fn wave8_suite_typo_and_cross_route_isolation_hold() {
         "[suites.typo]\nspec = \"01-alhpa\"\ncommand = [\"cargo\", \"test\", \"--locked\", \"--test\", \"01_alpha_oracle\"]\n",
         "typo",
     );
-    assert_eq!(c1, 1, "{r1}");
+    assert_eq!(c1, 13, "{r1}");
     assert!(
         r1["failureExcerpt"]
             .as_str()
@@ -4903,7 +4903,7 @@ fn wave8_suite_typo_and_cross_route_isolation_hold() {
         "[suites.classic]\nspec = \"classic\"\ncommand = [\"cargo\", \"test\", \"--locked\", \"--test\", \"01_alpha_oracle\"]\n",
         "classic",
     );
-    assert_eq!(c2, 1, "{r2}");
+    assert_eq!(c2, 13, "{r2}");
     assert!(
         r2["failureExcerpt"]
             .as_str()
@@ -5368,7 +5368,7 @@ fn wave9_classic_route_stem_isolation_holds() {
         ])
         .output()
         .expect("verify");
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.status.code(), Some(13), "{out:?}");
     let report: Value = serde_json::from_slice(&out.stdout).expect("json");
     assert!(
         report["failureExcerpt"]
@@ -5574,7 +5574,7 @@ fn wave9_module_visibility_and_transitive_missing_hold() {
         w("formal/Main.lean", bad);
         assert_eq!(
             run(root, &["compile", "--check"]).status.code(),
-            Some(1),
+            Some(10),
             "{bad}"
         );
     }
@@ -5834,7 +5834,7 @@ fn dispatch_custom_routes_raw_binder_and_module_migration_errors_hold() {
         .replacen("def main : IO Unit", "public def main : IO Unit", 1);
     w("formal/Main.lean", &mod_err_main);
     let err_out = run(root, &["compile", "--no-agents"]);
-    assert_eq!(err_out.status.code(), Some(1));
+    assert_eq!(err_out.status.code(), Some(10));
     assert!(
         error(&err_out).contains("cannot convert")
             && error(&err_out).contains("Specs.Host.evalWireJson"),
@@ -7545,7 +7545,7 @@ fn retired_latin1_python_harness_and_post_commit_cleanup_hold() {
     let comment_file = b"# coding: latin-1\na = \"\xe9\"\n# BEGIN GENERATED PARITY HARNESS\n";
     fs::write(root.join("tests/test_latin1_live_oracle.py"), comment_file).expect("write live py");
     let retired = run(root, &["compile", "--no-agents"]);
-    assert_eq!(retired.status.code(), Some(1));
+    assert_eq!(retired.status.code(), Some(10));
     assert!(
         error(&retired).contains("test_latin1_live_oracle.py"),
         "{}",
@@ -7677,13 +7677,13 @@ fn classic_route_scoping_rejects_catchall_renamed_and_helpers() {
     succeeded(&run_lean(root, &args));
 
     fs::write(root.join("choice"), "alpha 22").expect("choice wrong");
-    assert_eq!(run_lean(root, &args).status.code(), Some(1));
+    assert_eq!(run_lean(root, &args).status.code(), Some(13));
 
     let renamed = base
         .replace("(slug : String)", "(route : String)")
         .replace("match slug with", "match route with");
     fs::write(root.join("formal/Main.lean"), &renamed).expect("renamed Main");
-    assert_eq!(run_lean(root, &args).status.code(), Some(1));
+    assert_eq!(run_lean(root, &args).status.code(), Some(13));
 
     let indirect = base
         .replace(
@@ -7764,7 +7764,7 @@ fn lean_visibility_migration_and_target_configs_hold() {
     fs::write(root.join("formal/Main.lean"), mig_main).expect("mig Main");
     fs::write(root.join("specs/01-example.feature.md"), SIMPLE_MARKDOWN).expect("restore feature");
     let mig_err = run(root, &["compile", "--no-agents"]);
-    assert_eq!(mig_err.status.code(), Some(1));
+    assert_eq!(mig_err.status.code(), Some(10));
     assert!(
         error(&mig_err).contains("Specs.Custom.adjust"),
         "{}",
@@ -7804,7 +7804,7 @@ fn lake_toml_srcdir_targets_are_built_on_verify() {
     fs::write(root.join("formal/lakefile.toml"), "name = \"formal\"\ndefaultTargets = [\"Model\"]\n[[lean_lib]]\nname = \"Model\"\nroots = [\"Specs.Custom\"]\n[[lean_lib]]\nname = \"ProofEntrypoint\"\nroots = [\"Specs\"]\nsrcDir = \"extra\"\n").expect("write toml srcDir");
     assert_eq!(
         run_lean(root, &["verify", "--proof-only"]).status.code(),
-        Some(1)
+        Some(11)
     );
     fs::write(
         root.join("formal/extra/Specs.lean"),
@@ -7833,7 +7833,7 @@ fn lean_operators_lambdas_layout_and_meta_edges_hold() {
     fs::write(root.join("formal/Main.lean"), bad_meta).expect("bad meta");
     assert_eq!(
         run(root, &["compile", "--no-agents"]).status.code(),
-        Some(1)
+        Some(10)
     );
 
     let spaced_arm = concat!(
@@ -7930,7 +7930,7 @@ fn module_migration_rejects_private_helpers_in_a_foreign_namespace() {
     fs::write(root.join("formal/Main.lean"), &main).expect("write Main");
 
     let refused = run(root, &["compile", "--no-agents"]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(refused.status.code(), Some(10), "{refused:?}");
     let message = error(&refused);
     assert!(
         message.contains("Specs.External.hidden") && message.contains("`public` first"),
@@ -8054,7 +8054,7 @@ fn classic_parity_runs_a_freshly_built_oracle_and_credits_only_proven_routes() {
     );
 
     let unscoped_beta = classic_verify(r, "second 22", unscoped, "Alpha");
-    assert_eq!(unscoped_beta.status.code(), Some(1));
+    assert_eq!(unscoped_beta.status.code(), Some(13));
     assert!(
         failure_excerpt(&unscoped_beta).contains("spec \"Alpha\""),
         "{}",
@@ -8063,7 +8063,7 @@ fn classic_parity_runs_a_freshly_built_oracle_and_credits_only_proven_routes() {
 
     set_classic_routes(r, &alpha_to("Alpha"), "dispatchSpec slug.toLower inputJson");
     let lowered = classic_verify(r, "first 11", scoped, "Alpha");
-    assert_eq!(lowered.status.code(), Some(1));
+    assert_eq!(lowered.status.code(), Some(13));
     assert!(
         failure_excerpt(&lowered).contains("passes the request's `spec` string"),
         "{}",
@@ -8346,7 +8346,7 @@ fn module_migration_refuses_an_unqualified_private_helper() {
     );
     fs::write(root.join("formal/Main.lean"), &main).expect("module Main");
     let refused = run(root, &["compile", "--no-agents"]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(refused.status.code(), Some(10), "{refused:?}");
     assert!(
         error(&refused).contains("mark hiddenRoot `public` first"),
         "{}",

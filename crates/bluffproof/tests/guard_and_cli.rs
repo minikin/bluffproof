@@ -573,7 +573,7 @@ fn compile_keeps_edited_code_and_names_what_is_stale() {
 
     write(root, FEATURE, CHANGED);
     let out = run(root, &["compile", "--no-agents"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(10));
     let message = stderr(&out);
     for expected in [
         "error: the generated files are written, but code outside them no longer fits",
@@ -592,7 +592,7 @@ fn compile_keeps_edited_code_and_names_what_is_stale() {
     assert!(after.contains("theorem rule_1_keep_the_amount"));
 
     let check = run(root, &["compile", "--check"]);
-    assert_eq!(check.status.code(), Some(1));
+    assert_eq!(check.status.code(), Some(10));
     assert!(stderr(&check).contains("the model reads input.value"));
 
     // Following the advice settles it.
@@ -630,7 +630,7 @@ fn a_one_byte_edit_makes_a_placeholder_somebodys_code() {
     write(root, LEAN, &edited);
     write(root, FEATURE, CHANGED);
     let out = run(root, &["compile", "--no-agents"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(10));
     let after = read(root, LEAN);
     assert!(after.contains("{ result := 0 : SpecOutput } -- mine\n"));
     assert!(after.contains("theorem rule_1_preserve_the_input"));
@@ -648,7 +648,7 @@ fn a_placeholder_left_by_an_earlier_release_is_named_and_can_be_reset() {
         &read(root, LEAN).replace(model, "    { result := 5 : SpecOutput }\n\n\n"),
     );
     let out = run(root, &["compile", "--no-agents"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(10));
     assert!(
         stderr(&out).contains("evaluate is a placeholder for an earlier version of the feature and contradicts the scenario \"Return zero\""),
         "{out:?}"

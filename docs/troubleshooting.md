@@ -692,6 +692,10 @@ the suite output. Put the oracle value on the expected side of the assertion, or
 one-line JSON object with `expected` and `actual` keys. See
 [Failure evidence](explanation/how-it-works.md#failure-evidence).
 
+**The report shows only part of the log.** A failed `verify` prints less than 16 KB. The line
+`Full log:`, or `logPath` in the JSON report, names the file with everything the failed stage
+printed, `formal/.lake/bluffproof/last-failure.log`.
+
 ## Configuration and flags
 
 **`refusing to write report output to verification input <path>`.** `--output`,

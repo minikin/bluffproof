@@ -68,7 +68,7 @@ fn a_utf16_typescript_harness_is_refused_before_renumbering() {
     renumber(root);
 
     let refused = run(root, &["compile", "--no-agents"]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(refused.status.code(), Some(10), "{refused:?}");
     assert!(error(&refused).contains("UTF-16LE"), "{}", error(&refused));
     assert_eq!(fs::read(&old).expect("old harness"), wide);
     assert!(!root.join("tests/02_example.oracle.test.ts").exists());

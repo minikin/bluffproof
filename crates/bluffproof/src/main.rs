@@ -1,5 +1,6 @@
 mod agents;
 mod config;
+mod diagnostics;
 mod gherkin;
 mod help;
 mod lean_audit;
@@ -11,6 +12,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use agents::AgentsOptions;
 use gherkin::compiler::{CompileOptions, init_bdd, run_compile};
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use spec_diff::{DiffOptions, run_diff};
@@ -56,6 +58,7 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
         comment_marker: DEFAULT_MARKER.into(),
         spec_filter: None,
         proof_only: false,
+        github_annotations: false,
         suites: SuiteOptions::default(),
     };
 
@@ -74,6 +77,7 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
             }
             "--spec" => opts.spec_filter = Some(next_value(&mut args, flag)?.into()),
             "--proof-only" => opts.proof_only = true,
+            "--github-annotations" => opts.github_annotations = true,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             _ => parse_suite_flag("verify", &mut opts.suites, flag, &mut args)?,
         }
@@ -85,16 +89,32 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
     Ok(ParseOutcome::Ready(opts))
 }
 
-fn parse_doctor_args(args: &[&str]) -> Result<ParseOutcome<SuiteOptions>, String> {
+/// `--format` of the commands that print either text or JSON.
+fn wants_json(command: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "human" => Ok(false),
+        "json" => Ok(true),
+        other => Err(format!(
+            "unsupported --format '{other}' for {command}. Use human or json."
+        )),
+    }
+}
+
+fn parse_doctor_args(args: &[&str]) -> Result<ParseOutcome<(SuiteOptions, bool)>, String> {
     let mut options = SuiteOptions::default();
+    let mut json = false;
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
         if matches!(flag, "-h" | "--help") {
             return Ok(ParseOutcome::Help);
         }
+        if flag == "--format" {
+            json = wants_json("doctor", next_value(&mut args, flag)?)?;
+            continue;
+        }
         parse_suite_flag("doctor", &mut options, flag, &mut args)?;
     }
-    Ok(ParseOutcome::Ready(options))
+    Ok(ParseOutcome::Ready((options, json)))
 }
 
 fn parse_toolchain_args(args: &[&str]) -> Result<ParseOutcome<InstallScope>, String> {
@@ -156,8 +176,9 @@ fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<InitOptions<'a>>
     Ok(ParseOutcome::Ready(options))
 }
 
-fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, String> {
+fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<(CompileOptions, bool)>, String> {
     let mut options = CompileOptions::default();
+    let mut json = false;
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
         match arg {
@@ -165,12 +186,13 @@ fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, Str
             "--check" => options.check = true,
             "--no-agents" => options.no_agents = true,
             "--force-tests" => options.force_tests = true,
+            "--format" => json = wants_json("compile", next_value(&mut args, arg)?)?,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             feature if !feature.starts_with('-') => options.features.push(feature.into()),
             other => return Err(help::unknown_argument("compile", other)),
         }
     }
-    Ok(ParseOutcome::Ready(options))
+    Ok(ParseOutcome::Ready((options, json)))
 }
 
 fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
@@ -193,13 +215,18 @@ fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
     Ok(ParseOutcome::Ready(options))
 }
 
-fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<bool>, String> {
-    match args {
-        [] => Ok(ParseOutcome::Ready(false)),
-        ["--check"] => Ok(ParseOutcome::Ready(true)),
-        ["-h" | "--help"] => Ok(ParseOutcome::Help),
-        ["--check", other, ..] | [other, ..] => Err(help::unknown_argument("agents", other)),
+fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<AgentsOptions>, String> {
+    let mut options = AgentsOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--check" => options.check = true,
+            "--format" => options.json = wants_json("agents", next_value(&mut args, arg)?)?,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("agents", other)),
+        }
     }
+    Ok(ParseOutcome::Ready(options))
 }
 
 fn parse_hook_args(
@@ -240,9 +267,9 @@ fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
             &options.compile,
         ) {
             Ok(outcome) => outcome.print(root),
-            Err(message) => {
-                eprintln!("error: {message}");
-                1
+            Err(failure) => {
+                eprintln!("error: {failure}");
+                failure.code.exit_code()
             }
         };
     }
@@ -256,7 +283,7 @@ fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
         options.compile.language.unwrap_or(InitLanguage::Rust),
     );
     if code == 0 && !options.compile.no_agents {
-        return agents::run_agents(root, false);
+        return agents::run_agents(root, AgentsOptions::default());
     }
     code
 }
@@ -332,8 +359,8 @@ fn run(args: &[&str]) -> i32 {
             println!("bluffproof {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        ["doctor", args @ ..] => dispatch("doctor", parse_doctor_args(args), |opts| {
-            run_doctor(&repo_root, &opts)
+        ["doctor", args @ ..] => dispatch("doctor", parse_doctor_args(args), |(opts, json)| {
+            run_doctor(&repo_root, &opts, json)
         }),
         ["toolchain", args @ ..] => dispatch("toolchain", parse_toolchain_args(args), |scope| {
             run_toolchain(&repo_root, scope)
@@ -341,14 +368,14 @@ fn run(args: &[&str]) -> i32 {
         ["init", args @ ..] => dispatch("init", parse_init_args(args), |opts| {
             init(&find_init_root(&cwd), &opts)
         }),
-        ["compile", args @ ..] => dispatch("compile", parse_compile_args(args), |opts| {
-            run_compile(&find_init_root(&cwd), &opts)
+        ["compile", args @ ..] => dispatch("compile", parse_compile_args(args), |(opts, json)| {
+            run_compile(&find_init_root(&cwd), &opts, json)
         }),
         ["diff", args @ ..] => dispatch("diff", parse_diff_args(args), |opts| {
             run_diff(&cwd, &repo_root, &opts)
         }),
-        ["agents", args @ ..] => dispatch("agents", parse_agents_args(args), |check| {
-            agents::run_agents(&find_init_root(&cwd), check)
+        ["agents", args @ ..] => dispatch("agents", parse_agents_args(args), |opts| {
+            agents::run_agents(&find_init_root(&cwd), opts)
         }),
         ["hook", args @ ..] => dispatch("hook", parse_hook_args(args), |(agent, event)| {
             agents::run_hook(&cwd, agent, event)

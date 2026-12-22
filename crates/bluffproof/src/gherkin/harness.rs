@@ -1470,6 +1470,7 @@ mod tests {
             }],
             input,
             output: Fields::new(),
+            lines: super::super::SourceLines::default(),
         }
     }
 

@@ -54,10 +54,11 @@ its report to the job summary.
 4. On `pull_request` events, runs `bluffproof diff` against the base commit. See
    [Spec diff](#spec-diff).
 5. Restores `formal/.lake` from the Actions cache, or builds the proofs and saves it.
-6. Runs `bluffproof verify` with `--format`, `--output`, `--comment-marker` and
-   `--github-output`, plus `--proof-only` or `--require-suites`, `--config`, `--spec` and
+6. Runs `bluffproof verify` with `--format`, `--output`, `--comment-marker`,
+   `--github-output` and `--github-annotations`, plus `--proof-only` or `--require-suites`, `--config`, `--spec` and
    one `--suite` per name, from the inputs below.
 7. Appends the spec diff, and the report whenever `verify` produced one, to the job summary.
+   A `human` or `json` report goes into a code block, there and in the comment.
 8. On `pull_request` events, posts or updates a sticky comment according to `comment`. By
    default (`on-failure`), a clean pass with no existing Bluffproof comment stays quiet unless
    the spec diff lists a possible weakening, a
@@ -92,6 +93,12 @@ before the Bluffproof step:
 `verify` puts `.venv/bin` from the project root on `PATH` itself. The
 [TypeScript](typescript.md#continuous-integration) and
 [Python](python.md#continuous-integration) guides show the setup steps for npm, uv and pip.
+
+## Annotations
+
+A failed run marks the feature line and the Lean line of what failed, up to 10 lines, so they
+show in the diff of the pull request. Each names a [code](../reference/json-report.md#codes)
+and how to fix it. A CLI from before this option, chosen with `version`, adds none.
 
 ## Spec diff
 
@@ -180,7 +187,7 @@ does. The toolchain cache has no switch, and the same applies to it.
 | Output | Value |
 |---|---|
 | `status` | `passed` or `failed` |
-| `exit-code` | Exit code of `bluffproof verify` |
+| `exit-code` | [Exit code](../reference/cli.md#exit-codes) of `bluffproof verify` |
 | `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit`, `Corpus`, `Oracle Parity`, `Output` or `Stamp`. Empty on success. |
 | `specs` | Spec modules that passed |
 | `theorems` | Public theorems audited |

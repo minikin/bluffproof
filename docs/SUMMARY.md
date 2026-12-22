@@ -18,6 +18,7 @@
 # Reference
 
 - [Command line](reference/cli.md)
+- [JSON reports](reference/json-report.md)
 - [Configuration file](reference/config.md)
 - [Wire protocol](reference/wire-protocol.md)
 - [Spec corpus](../specs/README.md)

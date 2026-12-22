@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them, and a mistyped command or option gets a suggestion.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
   specs, suites, settings, corpus lines and Lean build files that were removed, changed or
-  added since the merge base. `--fail-on-weakening` exits 1 when something was removed,
+  added since the merge base. `--fail-on-weakening` exits 14 when something was removed,
   changed or loosened. It compares text for a human reviewer and does not judge meaning.
 - On pull requests the GitHub Action shows that comparison at the top of the job summary
   and the comment. The new input `fail-on-weakening` (default `false`) makes it block, and
@@ -50,9 +50,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compare the saved inputs first, and the agent hook asks before one is changed.
 - Half of the sampled inputs use a new seed in each run. A failure prints it, and
   `BLUFFPROOF_PARITY_SEED` repeats the run.
+- The JSON report of `verify` starts with `schemaVersion`, `failedStage`, `diagnostics`,
+  `nextAction` and `logPath`. A diagnostic has a stable code and names the scenario or rule,
+  its line in the feature or OpenSpec file, the Lean line and the counterexample. An error of
+  `lake build` is traced back to the scenario or rule it belongs to. `compile`, `doctor` and
+  `agents` take `--format json` too. See `docs/reference/json-report.md` and
+  `docs/reference/report.schema.json`.
+- A failed `verify` writes its complete log to `formal/.lake/bluffproof/last-failure.log` and
+  names that file.
+- `verify --github-annotations` marks the failing feature and Lean lines in a pull request. The
+  Action uses it.
 
 ### Security
 
+- The GitHub Action puts `human` and `json` reports into a code block in the job summary and the
+  comment, so text printed by a test cannot render as Markdown or HTML there.
 - `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
   `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
 - The Action and the workflows pin third-party actions to commit SHAs.
@@ -84,11 +96,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** exit codes say what failed. 1 is now an unexpected error only. 2 also covers a
+  feature that does not parse and every `doctor` problem. 10 means generated files or
+  agent files are out of date, 11 a proof failed, 12 a scenario failed, 13 parity failed and 14
+  `diff --fail-on-weakening` found something.
+- **Breaking:** a failed `verify` prints less than 16 KB in the default and JSON formats.
+  `failureExcerpt` and the `detail` of a suite hold the start and end of the log, and `specs`
+  lists only some of the passing modules, with the rest counted in `specsOmitted`.
 - **Breaking:** run `bluffproof compile` once to update the generated parity tests. A
   sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
   for a compiled feature must also compare every input in the file that
   `BLUFFPROOF_PARITY_INPUTS` names.
-- **Breaking:** `compile` and `compile --check` exit 1 when code outside the generated blocks
+- **Breaking:** `compile` and `compile --check` exit 10 when code outside the generated blocks
   no longer fits the feature: a leftover scenario lookup, a model that reads a removed input
   field, or a proved theorem for a rule that was renamed or removed. The message names the
   line and the fix.

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::diagnostics::{Code, CommandReport, Failure, Stage};
 use crate::gherkin::compiler::{read_optional, write_if_changed};
 use crate::verify::create_dir_all_for;
 
@@ -87,8 +88,31 @@ const STAMP_RULES: u64 = 6;
 const SESSION: &str = "formal/.lake/bluffproof-sessions.json";
 const SESSION_LOCK: &str = "formal/.lake/bluffproof-sessions.lock";
 
-pub(crate) fn run_agents(root: &Path, check: bool) -> i32 {
-    match install(root, check) {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AgentsOptions {
+    pub(crate) check: bool,
+    pub(crate) json: bool,
+}
+
+pub(crate) fn run_agents(root: &Path, options: AgentsOptions) -> i32 {
+    let result = install(root, options.check);
+    if options.json {
+        let updated = result.as_ref().ok().copied().flatten().unwrap_or(0);
+        let details = std::iter::once(("agentFiles".into(), json!(updated)));
+        let report = CommandReport::new("agents", details.collect());
+        return match result {
+            Ok(_) => {
+                report.print();
+                0
+            }
+            Err(failure) => {
+                let code = failure.code.exit_code();
+                report.failed(root, &[failure]).print();
+                code
+            }
+        };
+    }
+    match result {
         Ok(None) => 0,
         Ok(Some(0)) => {
             println!("Every agent file is up to date.");
@@ -99,21 +123,24 @@ pub(crate) fn run_agents(root: &Path, check: bool) -> i32 {
             println!("Installed or updated {count} agent {files}.");
             0
         }
-        Err(message) => {
-            eprintln!("error: {message}");
-            1
+        Err(failure) => {
+            eprintln!("error: {failure}");
+            failure.code.exit_code()
         }
     }
 }
 
 /// Installs the agent files and returns how many it wrote, or only checks them.
-fn install(root: &Path, check: bool) -> Result<Option<usize>, String> {
-    let installation = plan_install(root)?;
+fn install(root: &Path, check: bool) -> Result<Option<usize>, Failure> {
+    let failed = |code| Failure::at(Stage::Agents, code);
+    let installation = plan_install(root).map_err(failed(Code::Internal))?;
     if check {
-        return installation.check(root).map(|()| None);
+        let checked = installation.check(root).map(|()| None);
+        return checked.map_err(failed(Code::AgentFiles));
     }
     let count = installation.write_targets().count();
-    installation.apply().map(|()| Some(count))
+    let applied = installation.apply().map(|()| Some(count));
+    applied.map_err(failed(Code::Internal))
 }
 
 pub(crate) struct Installation {

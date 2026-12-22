@@ -10,15 +10,11 @@ use std::path::PathBuf;
 use super::Text;
 
 use super::super::{
-    Attachment, Block, Case, Clause, Dialect, Feature, FeatureSpec, Step, error, finish_block,
-    finish_feature, is_gfm_delimiter_row, is_named_tag_prefix, is_unicode_blank, key_valid,
-    parse_markdown_tags, parse_row, scalar, split_bindings, strip_list_marker, title,
+    Attachment, Block, Case, Clause, Dialect, FILE_LINES, Feature, FeatureSpec, Step, error,
+    finish_block, finish_feature, is_gfm_delimiter_row, is_named_tag_prefix, is_unicode_blank,
+    key_valid, parse_markdown_tags, parse_row, scalar, split_bindings, strip_list_marker, title,
     without_invisible,
 };
-
-/// Each source file gets its own block of line numbers, so an error raised by the shared Gherkin
-/// code, which knows only a line, can still name the file it came from.
-const FILE_LINES: usize = 10_000_000;
 
 /// The files read so far, in the order their line numbers were handed out.
 #[derive(Default)]
@@ -1463,7 +1459,9 @@ pub(super) fn to_feature(
     slug: &str,
     spec: &Spec,
 ) -> Result<FeatureSpec, String> {
-    build(id, slug, spec).map_err(|message| sources.locate(&message))
+    let mut feature = build(id, slug, spec).map_err(|message| sources.locate(&message))?;
+    feature.lines.files.clone_from(&sources.0);
+    Ok(feature)
 }
 
 fn build(id: &str, slug: &str, spec: &Spec) -> Result<FeatureSpec, String> {
@@ -1484,6 +1482,7 @@ fn build(id: &str, slug: &str, spec: &Spec) -> Result<FeatureSpec, String> {
         feature
             .rules
             .push(title(requirement.at(), &requirement.name)?.to_owned());
+        feature.rule_lines.push(requirement.at());
         for scenario in scenarios {
             let steps = scenario
                 .bullets
@@ -1528,7 +1527,7 @@ fn to_step(bullet: &Bullet) -> Result<Step<'_>, String> {
 #[cfg(test)]
 mod tests {
     use super::{Sources, overlay, parse_main, to_feature};
-    use crate::gherkin::FeatureSpec;
+    use crate::gherkin::{FeatureSpec, SourceLines};
 
     const SPEC: &str = "\
 # Shipping
@@ -1567,6 +1566,7 @@ WHEN an order is light the system SHALL say so.
         for scenario in &mut feature.scenarios {
             scenario.line = 0;
         }
+        feature.lines = SourceLines::default();
         format!("{feature:?}")
     }
 

@@ -33,7 +33,7 @@ without writing anything, which suits CI:
 
 ```bash
 bluffproof agents          # write the files that are missing or out of date, and say how many
-bluffproof agents --check  # exit 1 and name each file that is missing or out of date
+bluffproof agents --check  # exit 10 and name each file that is missing or out of date
 ```
 
 In a project with only a hand-written `CLAUDE.md`, `--check` prints:
@@ -635,7 +635,7 @@ bluffproof verify --require-suites passes. Do not touch the other theorems.
 ```
 
 `compile` appends one stub per new `Rule:` title and keeps your model and proofs. When one of
-them no longer fits the feature, it exits 1 and names the line to change. It also
+them no longer fits the feature, it exits 10 and names the line to change. It also
 refreshes the generated blocks of the parity test, which carry the new scenarios, fields
 and invalid inputs, and leaves your `evaluate` adapter as it is. When the rule adds or
 renames a field, the adapter needs the same change.

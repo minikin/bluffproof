@@ -8,7 +8,7 @@ mod placeholder;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
@@ -98,6 +98,40 @@ pub(crate) struct FeatureSpec {
     pub(crate) scenarios: Vec<Scenario>,
     input: Fields,
     output: Fields,
+    lines: SourceLines,
+}
+
+/// Each source file gets its own block of line numbers, so a line number alone can still name the
+/// file it came from.
+const FILE_LINES: usize = 10_000_000;
+
+/// Where a feature was read from, for messages.
+#[derive(Debug, Default)]
+struct SourceLines {
+    files: Vec<PathBuf>,
+    title: usize,
+    rules: Vec<usize>,
+}
+
+impl FeatureSpec {
+    /// The file and line of the feature title.
+    pub(crate) fn title_place(&self) -> Option<(&Path, usize)> {
+        self.place(self.lines.title)
+    }
+
+    /// The file and line of rule `index`, counted from zero.
+    pub(crate) fn rule_place(&self, index: usize) -> Option<(&Path, usize)> {
+        self.place(*self.lines.rules.get(index)?)
+    }
+
+    pub(crate) fn scenario_place(&self, scenario: &Scenario) -> Option<(&Path, usize)> {
+        self.place(scenario.line)
+    }
+
+    fn place(&self, line: usize) -> Option<(&Path, usize)> {
+        let file = self.lines.files.get(line / FILE_LINES)?;
+        Some((file, line % FILE_LINES))
+    }
 }
 
 type Line<'a> = (usize, &'a str);
@@ -154,6 +188,7 @@ struct Feature<'a> {
     enums: BTreeMap<&'a str, Vec<String>>,
     title: Option<Line<'a>>,
     rules: Vec<String>,
+    rule_lines: Vec<usize>,
     background: Vec<Step<'a>>,
     rule_background: Vec<Step<'a>>,
     rule_background_line: Option<usize>,
@@ -426,6 +461,11 @@ fn finish_feature(
         scenarios: feature.scenarios,
         input,
         output,
+        lines: SourceLines {
+            files: Vec::new(),
+            title: line,
+            rules: feature.rule_lines,
+        },
     })
 }
 
@@ -1122,6 +1162,7 @@ fn start_block<'a>(
         )?;
         check_unused_rule_background(feature)?;
         feature.rules.push(title(line, name)?.to_owned());
+        feature.rule_lines.push(line);
         feature.rule_background.clear();
         feature.rule_background_line = None;
         feature.rule_has_case = false;

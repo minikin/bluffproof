@@ -3,9 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Map, Value, json};
+
 use super::FeatureSpec;
 use super::compiler::{PlannedCompile, exists_or_symlink, read_optional, spec_path};
 use super::placeholder;
+use crate::diagnostics::{Code, CommandReport, Failure, Stage};
 
 /// The result of a run. The default, for `compile --check`, prints nothing.
 #[derive(Default)]
@@ -82,7 +85,7 @@ impl Outcome {
         Ok(())
     }
 
-    /// Prints the summary and returns the exit code: 1 when edited code is stale.
+    /// Prints the summary and returns the exit code, which says whether edited code is stale.
     pub(crate) fn print(&self, root: &Path) -> i32 {
         let Some(next) = &self.next else {
             return 0;
@@ -118,7 +121,31 @@ impl Outcome {
             "error: the generated files are written, but code outside them no longer fits the feature:\n{}",
             self.stale.join("\n")
         );
-        1
+        Code::StaleEdit.exit_code()
+    }
+
+    pub(super) fn print_json(&self, root: &Path) -> i32 {
+        let names = |paths: &[PathBuf]| {
+            let names: Vec<_> = paths.iter().map(|path| relative(root, path)).collect();
+            json!(names)
+        };
+        let details: Map<String, Value> = [
+            ("created".into(), names(&self.created)),
+            ("updated".into(), names(&self.updated)),
+            ("removed".into(), names(&self.removed)),
+            ("agentFiles".into(), json!(self.agent_files)),
+            ("notes".into(), json!(self.notes)),
+        ]
+        .into_iter()
+        .collect();
+        let report = CommandReport::new("compile", details);
+        if self.stale.is_empty() {
+            report.print();
+            return 0;
+        }
+        let failure = Failure::at(Stage::Compile, Code::StaleEdit)(self.stale.join("\n"));
+        report.failed(root, &[failure]).print();
+        Code::StaleEdit.exit_code()
     }
 }
 

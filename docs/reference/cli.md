@@ -54,6 +54,7 @@ OPTIONS
   --output <path>          Write the rendered report to a file
   --json-output <path>     Also write the JSON report to a file
   --github-output <path>   Append verification outputs for GitHub Actions
+  --github-annotations     Also mark the failing lines in a GitHub Actions run
   -h, --help               Print help
 
 FAST CHECKS
@@ -67,9 +68,14 @@ EXAMPLES
   bluffproof verify --format markdown --output verification.md
 
 EXIT CODES
-  0  Success
-  1  Verification, setup, or output failed
-  2  Invalid arguments, invalid config, or missing Lean tools
+  0   Success
+  1   Unexpected error, such as a file that cannot be written
+  2   Invalid arguments, config or feature, or missing Lean tools
+  10  Generated files are out of date, or edited code no longer fits the feature
+  11  A Lean file does not build, or a rule is not proved
+  12  The model disagrees with a scenario
+  13  Parity failed: the implementation differs, or a suite did not check it
+  14  diff --fail-on-weakening found something removed, changed or loosened
 ```
 
 ### Choosing what runs
@@ -77,7 +83,7 @@ EXIT CODES
 | Flag | Default | Effect |
 |---|---|---|
 | `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With compiled features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
-| `--require-suites` | off, or `require_suites` from the config | Fail with exit 1 when no suite is selected. |
+| `--require-suites` | off, or `require_suites` from the config | Fail with exit 13 when no suite is selected. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
 | `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
 | `--spec <filter>` | every spec module | Run Kernel Check and Axiom Audit, and count theorems, only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. The Forbidden Scan still covers every file and Lake still builds every module. |
@@ -138,6 +144,7 @@ a compiled feature excluded by `--spec`, `verify` fails before running any suite
 | `--output <path>` | none | Also write the rendered report to `<path>`, creating parent directories. |
 | `--json-output <path>` | none | Also write the JSON report to `<path>`, whatever `--format` is. |
 | `--github-output <path>` | none | Append `name=value` lines for GitHub Actions to `<path>`, usually `"$GITHUB_OUTPUT"`. |
+| `--github-annotations` | off | Also print GitHub workflow commands on stderr, which mark the failing feature and Lean lines in a pull request. At most 10. |
 
 The rendered report always goes to stdout as well.
 
@@ -210,7 +217,9 @@ Lean proofs passed. Oracle parity skipped.
 ```
 
 A failed run adds a `Failed stage:` line under the header, a `Counterexample` section when
-the suite output contains one, and the stage or suite log. See
+the suite output contains one, each [diagnostic](json-report.md#codes) with the feature and
+Lean lines it is about, a `Next:` line, and the start and end of the stage or suite log. It
+stays under 16 KB. The complete log is in `formal/.lake/bluffproof/last-failure.log`. See
 [Failure evidence](../explanation/how-it-works.md#failure-evidence).
 
 `--github-output` writes these keys.
@@ -229,11 +238,12 @@ the suite output contains one, and the stage or suite log. See
 
 ### JSON report
 
-`--format json` and `--json-output` write one object with `camelCase` keys.
+`--format json` and `--json-output` write one object with `camelCase` keys. It starts with
+`schemaVersion`, `passed`, `failedStage`, `diagnostics`, `nextAction` and `logPath`, which
+[JSON reports](json-report.md) describes. The other fields are:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `passed` | bool | Overall result |
 | `toolchain` | string | Contents of `formal/lean-toolchain` |
 | `specsTotal`, `specsPassed` | number | Spec modules discovered and passed |
 | `theoremsVerified`, `examplesVerified` | number | Audited public theorems and `example` declarations |
@@ -241,8 +251,9 @@ the suite output contains one, and the stage or suite log. See
 | `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without compiled features or after an earlier stage failed. |
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
-| `failureExcerpt` | string or null | The log of the first failure |
+| `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
+| `specsOmitted` | number | How many entries a failed run left out of `specs` to stay short. Omitted when none. |
 | `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, and `comparisonMode`: `suite_reported` for a compiled feature, with `suiteReportedComparisons` counting the report lines that matched the oracle, or `suite_assertions` when only the suite's own assertions compared the replies. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
@@ -346,7 +357,7 @@ generated file.
 |---|---|---|
 | Present | Omitted | The `@slug` value |
 | Present | The same value | The `@slug` value |
-| Present | A different value | None. `init` exits 1 with `the requested slug differs from @slug(<slug>)`. |
+| Present | A different value | None. `init` exits 2 with `the requested slug differs from @slug(<slug>)`. |
 | Absent | Given | The argument, which overrides the source file name |
 | Absent | Omitted | The source file name without `.feature.md`, `.feature.markdown`, `.feature`, `.md` or `.markdown` |
 
@@ -388,14 +399,15 @@ ARGUMENTS
   <feature>...  Compile only these features (default: every feature in specs/ and listed capability)
 
 OPTIONS
-  --check        Write nothing and exit 1 when a generated file is out of date
-  --lang <lang>  Also write a parity test in rust, ts, or python
-  --force-tests  Replace whole parity tests, including the evaluate you connected
-  --no-agents    Skip the agent rules, skills, and hooks
-  -h, --help     Print help
+  --check            Write nothing and exit 10 when a generated file is out of date
+  --lang <lang>      Also write a parity test in rust, ts, or python
+  --force-tests      Replace whole parity tests, including the evaluate you connected
+  --no-agents        Skip the agent rules, skills, and hooks
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
 
 Models and proofs you wrote are kept. When one no longer fits the feature, compile
-exits 1 and names the lines to change.
+exits 10 and names the lines to change.
 ```
 
 `compile` discovers every `specs/*.feature.md` and `specs/*.feature` file in the project
@@ -427,10 +439,11 @@ After the last feature it installs the agent files, as `bluffproof agents` would
 | Flag | Default | Effect |
 |---|---|---|
 | `<feature>` | every `specs/*.feature.md` and `specs/*.feature`, and the listed OpenSpec capabilities | Generate Lean, check and parity test files only for these features, while checking `specs/` siblings for slug and module collisions. Repeatable. |
-| `--check` | off | Write nothing. Exit 1 when one of the files listed under [Checks](#checks) is out of date. Agent files are not checked: run `bluffproof agents --check` for those. |
+| `--check` | off | Write nothing. Exit 10 when one of the files listed under [Checks](#checks) is out of date. Agent files are not checked: run `bluffproof agents --check` for those. |
 | `--lang <lang>` | one test per root manifest, `rust` without one | Add a parity test in this language |
 | `--force-tests` | off | Replace whole parity tests from the template, including the `evaluate` you connected |
 | `--no-agents` | off | Skip the agent files |
+| `--format <format>` | `human` | `human` or `json`. See [JSON reports](json-report.md). |
 
 ### Placeholders and edited code
 
@@ -444,7 +457,7 @@ the new and removed fields and the new or changed scenarios, and exits 0. It can
 whether the model still computes the right result. `verify` does.
 
 When code outside the generated blocks provably no longer fits the feature, `compile` writes
-the generated files, names each place on stderr and exits 1:
+the generated files, names each place on stderr and exits 10:
 
 - `evaluate` is still a scenario lookup but contradicts a scenario of the feature
 - the model reads `input.<field>`, and the feature has no such input field
@@ -544,13 +557,13 @@ OPTIONS
   --head <ref>         Compare this commit instead of the working tree
   --config <path>      Also compare this config file, next to .bluffproof.toml
   --format <format>    Render human, json, or github (default: human)
-  --fail-on-weakening  Exit 1 when something was removed, changed or loosened
+  --fail-on-weakening  Exit 14 when something was removed, changed or loosened
   -h, --help           Print help
 
 EXIT CODES
-  0  The comparison was made
-  1  A possible weakening was found, with --fail-on-weakening
-  2  Invalid arguments, or the comparison could not be made
+  0   The comparison was made
+  2   Invalid arguments, or the comparison could not be made
+  14  A possible weakening was found, with --fail-on-weakening
 ```
 
 `verify` checks a project against its current specs, so it passes after a rule is deleted
@@ -605,18 +618,19 @@ to run.
 Install or check the rules, skills, and hooks for Claude Code, Codex, and Antigravity.
 
 USAGE
-  bluffproof agents [--check]
+  bluffproof agents [options]
 
 OPTIONS
-  --check     Write nothing and exit 1 when a file is missing or out of date
-  -h, --help  Print help
+  --check            Write nothing and exit 10 when a file is missing or out of date
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
 ```
 
 `agents` writes the rules, skills, hook settings and hook wrapper for Claude Code, Codex
 and Antigravity into the project root. Existing files are merged. Only the block between
 `<!-- BEGIN BLUFFPROOF -->` and `<!-- END BLUFFPROOF -->` of a Markdown file belongs to
 Bluffproof, and JSON settings keep every hook they already had. With `--check`, it writes
-nothing and exits 1 listing each file that is missing or out of date, or a wrapper that is
+nothing and exits 10 listing each file that is missing or out of date, or a wrapper that is
 not executable, followed by ``Run `bluffproof agents`.``. Without `--check`, it prints how many
 files it wrote.
 [Coding agents](../guides/agents.md#managed-files) lists the ten files.
@@ -676,12 +690,12 @@ recorded and has not downloaded it. The command does not return until both binar
 If elan is missing, it downloads a pinned elan release with `curl`, checks its SHA-256 and
 installs it with the pinned version as its default, without editing shell profiles, then
 installs and checks the toolchain the same way. A checksum mismatch installs nothing and
-exits 1. Running it twice is safe.
+exits 2. Running it twice is safe.
 
 ## doctor
 
 ```text
-bluffproof doctor [--config <path>] [--suite <name>] [--require-suites]
+bluffproof doctor [--config <path>] [--suite <name>] [--require-suites] [--format <format>]
 ```
 
 Output for a project at `/home/dev/app` with two configured suites and no `pytest` on
@@ -701,7 +715,8 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 ```
 
 `Not ready:` is the one problem that has to be fixed first. It is printed on stderr.
-`Ready.` is printed on stdout when there is nothing to fix. This run exits with 1.
+`Ready.` is printed on stdout when there is nothing to fix. This run exits with 2.
+`--format json` lists every problem. See [JSON reports](json-report.md).
 
 | Line | Checks |
 |---|---|
@@ -717,14 +732,21 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 `lake translate-config` when that file exists, else from `formal/lakefile.toml`. See
 [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
-`doctor` exits 0 when everything is ready, 1 when the toolchain is ready but the config,
-oracle, or a suite is not, and 2 when Lean, Lake, or the pinned toolchain is missing.
-A missing `--config` file is `Not ready:`, with that same exit.
+`doctor` exits 0 when everything is ready and 2 when something is not. A missing `--config`
+file is `Not ready:` as well.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | A verification stage or suite failed, `diff --fail-on-weakening` found a possible weakening, `--require-suites` found no suite, or a report file could not be written |
-| `2` | Invalid arguments, a `diff` that could not be made, an invalid or unreadable config file, a report path that is a verification input, or `lake` not found |
+| `1` | Unexpected error: a file could not be read or written, or the project changed while `verify` ran |
+| `2` | Invalid arguments, config or feature, a `diff` that could not be made, a report path that is a verification input, `doctor` found a problem, or `lake` not found |
+| `10` | Generated files or agent files are out of date, or code you wrote no longer fits the feature |
+| `11` | A Lean file does not build or uses a forbidden construct, or a rule is not proved |
+| `12` | The Lean model or the compiled oracle disagrees with a scenario |
+| `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, or `--require-suites` found no suite |
+| `14` | `diff --fail-on-weakening` found a possible weakening |
+
+`hook` keeps the codes its agents expect: see [hook](#hook). The [codes](json-report.md#codes)
+in a JSON report say more about each failure.
