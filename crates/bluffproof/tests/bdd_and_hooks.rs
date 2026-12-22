@@ -6032,20 +6032,23 @@ fn hook_symlink_orphan_delete_and_large_heredoc_perf_hold() {
         Some(2)
     );
 
-    let huge = "cat <<'E'\nx\nE\n".repeat(16_000);
-    let started = std::time::Instant::now();
-    let res = hook(
-        root,
-        "claude",
-        "PreToolUse",
-        &json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": huge}}),
-    );
+    // Compares two sizes instead of a wall-clock limit, which a busy machine exceeds. Eight times
+    // the input takes about 8 times as long when the scan is linear and 64 times when quadratic.
+    let scan = |count: usize| {
+        let command = "cat <<'E'\nx\nE\n".repeat(count);
+        let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": command}});
+        let started = std::time::Instant::now();
+        let res = hook(root, "claude", "PreToolUse", &payload);
+        let elapsed = started.elapsed();
+        assert_eq!(response(&res), json!({}));
+        elapsed
+    };
+    let fastest = |count| (0..3).map(|_| scan(count)).min().expect("three runs");
+    let (small, large) = (fastest(2_000), fastest(16_000));
     assert!(
-        started.elapsed().as_secs_f64() < 2.0,
-        "16k heredocs exceeded linear budget: {:?}",
-        started.elapsed()
+        large < small * 24,
+        "16k heredocs took {large:?} against {small:?} for 2k, so the scan is not linear"
     );
-    assert_eq!(response(&res), json!({}));
 }
 
 #[test]

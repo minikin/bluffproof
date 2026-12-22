@@ -505,8 +505,10 @@ oracle and `Actual` from your code.
 
 Edit the feature and run `bluffproof compile` again. It rewrites the three generated Lean
 blocks and the check module, appends a `sorry` stub for every `Rule:` that has no theorem
-yet, and keeps your model and proofs. A rule you delete from the feature leaves its theorem
-behind for you to remove.
+yet, and keeps your model and proofs. A stub `evaluate` or theorem that nobody has edited
+follows the feature. A rule you delete or rename leaves the theorem you proved behind, and
+`compile` exits 1 and names it until you remove it or change its `-- Rule <n>: <title>`
+comment. See [Placeholders and edited code](../reference/cli.md#placeholders-and-edited-code).
 
 `compile` also rewrites the two generated blocks of the parity test, so new scenarios,
 renamed fields and new invalid-wire inputs reach the test while your adapter stays. A new
@@ -522,8 +524,8 @@ message as `compile --check`. A renamed rule is the exception, because no genera
 holds a rule title. The old theorem no longer matches the new title, so `compile --check`
 and Spec Discovery fail with
 `missing a distinct public theorem for Rule 2: Charge the full cost of accepted requests (expected rule_2_charge_the_full_cost_of_accepted_requests or an immediately preceding rule annotation)`.
-Rename the theorem or its `-- Rule 2:` comment to match, or run `compile`, which appends a
-new stub, then move the proof into it and delete the old theorem.
+Change its `-- Rule 2:` comment to match, or run `compile`, which appends a new stub and names
+the old theorem, then move the proof into the stub and delete the old theorem.
 
 ## Gherkin reference
 

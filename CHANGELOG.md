@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The agent hooks notice features, `.bluffproof.toml` and hook registrations that a script,
+  build tool or patch changed without an approval prompt. `PostToolUse` reports the change
+  and `Stop` asks about it once. Run `bluffproof agents` to register `PostToolUse` for
+  Claude Code shell commands.
+- `init`, `compile` and `agents` print what they wrote, and `init` and `compile` print the
+  next step. `--check` still prints nothing when it passes.
+- `--help` describes the options of every command, `bluffproof help <command>` works for all
+  of them, and a mistyped command or option gets a suggestion.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
   specs, suites, settings, corpus lines and Lean build files that were removed, changed or
   added since the merge base. `--fail-on-weakening` exits 1 when something was removed,
@@ -25,13 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gh attestation verify`.
 - A `lake-cache` input on the GitHub Action. `"false"` builds the proofs from scratch.
 - `SECURITY.md`: how to report a verification bypass privately.
-
-### Security
-
-- `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
-  `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
-- The Action and the workflows pin third-party actions to commit SHAs.
-
 - Oracle Parity compares inputs at the constants of the Lean model. `verify` reads the Nat
   and String literals of `evaluate`, its helpers and the theorem statements, and every
   generated parity test compares `c - 1`, `c` and `c + 1` in each number field, so `>` in
@@ -43,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Half of the sampled inputs use a new seed in each run. A failure prints it, and
   `BLUFFPROOF_PARITY_SEED` repeats the run.
 
+### Security
+
+- `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
+  `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
+- The Action and the workflows pin third-party actions to commit SHAs.
+
 ### Fixed
 
 - **Breaking:** a generated parity test that no suite runs fails `verify`. Before, a `[suites]`
@@ -50,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the test. `compile` no longer writes a deleted test again when `[suites]` is set and another
   language still has one.
 - An `evaluate` that panics or throws is reported with its input, like any other mismatch.
+- `compile` refreshes the stub `evaluate` and rule stubs when the feature changes, as long as
+  nobody has edited them. Before, it left the old ones behind and exited 0.
+- An argument that is not valid UTF-8 exits 2 with a message instead of a panic.
 - Generated Rust parity adapters allow `clippy::expect_used`, `clippy::panic`, and
   `clippy::unwrap_used` on the generated items, and `rustfmt` leaves those items
   unchanged. A workspace that denies those lints, or formats with its own `rustfmt`
@@ -71,6 +81,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
   for a compiled feature must also compare every input in the file that
   `BLUFFPROOF_PARITY_INPUTS` names.
+- **Breaking:** `compile` and `compile --check` exit 1 when code outside the generated blocks
+  no longer fits the feature: a leftover scenario lookup, a model that reads a removed input
+  field, or a proved theorem for a rule that was renamed or removed. The message names the
+  line and the fix.
+- The agent rules, the skill and the help recommend
+  `bluffproof verify --proof-only --spec <Name>` between edits. A full
+  `bluffproof verify --require-suites` is still required.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
   most 1,000 combinations, compare every combination in the generated Rust, TypeScript
   and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.

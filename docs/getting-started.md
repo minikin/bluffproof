@@ -27,8 +27,8 @@ From your project root, the directory that holds `package.json`, `pyproject.toml
 bluffproof init 01-clamp --bdd --lang ts
 ```
 
-`init` prints nothing when it succeeds. It writes a one-scenario starter feature, compiles
-it, and installs the agent files:
+`init` writes a one-scenario starter feature, compiles it, and installs the agent files. It
+prints the files it created and the next step:
 
 ```text
 specs/01-clamp.feature.md         the starter feature

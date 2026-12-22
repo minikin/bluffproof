@@ -5,7 +5,12 @@ Codex and Antigravity. The rules and the skill describe the workflow, and the ho
 it. Claude Code and Antigravity have to ask you before they change an existing feature, and
 Codex is refused. Edits to generated Lean and to the hook files are denied. An agent that
 tries to stop before a passing `bluffproof verify` covers its edits is sent back once with
-the command to run.
+the command to run. So is an agent whose script, build tool or patch changed a feature
+without your approval.
+
+The hooks are a guard rail, not a sandbox. An agent that can run commands as you can also
+change what the hooks read. Reviewing changes to `specs/` and `.bluffproof.toml` in the pull
+request, and running `bluffproof verify` in CI, stay the real control.
 
 The workflow is the one in [Writing a spec](writing-a-spec.md). You own the
 `specs/*.feature.md` and `specs/*.feature` files. The agent runs `bluffproof compile`, writes `evaluate`, proves
@@ -27,7 +32,7 @@ bluffproof compile --no-agents
 without writing anything, which suits CI:
 
 ```bash
-bluffproof agents          # write the files that are missing or out of date
+bluffproof agents          # write the files that are missing or out of date, and say how many
 bluffproof agents --check  # exit 1 and name each file that is missing or out of date
 ```
 
@@ -58,10 +63,10 @@ what `bluffproof agents` writes.
 
 | File | For | Contents |
 |---|---|---|
-| `AGENTS.md` | Codex, and other agents that read `AGENTS.md` | The four project rules |
-| `CLAUDE.md` | Claude Code | The four rules and a pointer to `.claude/rules/bluffproof.md` |
-| `.claude/rules/bluffproof.md` | Claude Code | The four rules |
-| `GEMINI.md` | Antigravity | The four rules |
+| `AGENTS.md` | Codex, and other agents that read `AGENTS.md` | The five project rules |
+| `CLAUDE.md` | Claude Code | The five rules and a pointer to `.claude/rules/bluffproof.md` |
+| `.claude/rules/bluffproof.md` | Claude Code | The five rules |
+| `GEMINI.md` | Antigravity | The five rules |
 | `.agents/skills/bluffproof/SKILL.md` | Codex, Antigravity | The `bluffproof` skill, with frontmatter |
 | `.claude/skills/bluffproof/SKILL.md` | Claude Code | The same skill |
 | `.agents/hooks/bluffproof-hook.sh` | All three | The hook wrapper, installed with mode `0755` |
@@ -69,12 +74,13 @@ what `bluffproof agents` writes.
 | `.codex/hooks.json` | Codex | The same four events under `hooks` |
 | `.agents/hooks.json` | Antigravity | The same four events under `bluffproof` |
 
-The four rules:
+The five rules:
 
 ```markdown
 - Get human approval before changing an existing feature in `specs/`.
 - Run `bluffproof compile` after changing a feature. Edit the model and proofs outside the generated regions.
 - Prove each rule as a property of the model. Remove every `sorry` and run `bluffproof verify --proof-only`.
+- While proving one spec, run `bluffproof verify --proof-only --spec <Name>` for a faster check. It does not replace the full verify.
 - Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
 ```
 
@@ -83,6 +89,19 @@ feature change, has the agent write a total `evaluate` and a non-vacuous theorem
 without `partial`, `sorry`, `axiom` or `native_decide`, and ends with a passing
 `bluffproof verify --require-suites`. On a counterexample it tells the agent to fix the
 implementation, or to ask you before it revises `specs/`.
+
+### The fast inner loop
+
+While an agent works on one spec, a full `verify` after each edit is slow. This run skips the
+parity suites and audits only the named spec:
+
+```bash
+bluffproof verify --proof-only --spec RateLimit
+```
+
+The rules, the skill and the `PostToolUse` hint all name it. It is a check between edits and
+never the last one: it runs no implementation, and its stamp does not satisfy the `Stop` hook
+in a project with parity suites. `bluffproof verify --require-suites` is still required.
 
 ### What a rerun changes
 
@@ -164,7 +183,7 @@ The matchers decide which tool calls reach `PreToolUse` and `PostToolUse`:
 |---|---|---|---|
 | `SessionStart` | Every session | Every session | Every session |
 | `PreToolUse` | `Edit\|Write\|MultiEdit\|Bash` | `^(Bash\|apply_patch)$` | `edit_file\|write_file\|run_command` |
-| `PostToolUse` | `Edit\|Write\|MultiEdit` | `^(Bash\|apply_patch)$` | `edit_file\|write_file` |
+| `PostToolUse` | `Edit\|Write\|MultiEdit\|Bash` | `^(Bash\|apply_patch)$` | `edit_file\|write_file` |
 | `Stop` | Every stop | Every stop | Every stop |
 
 The Codex matcher `^(Bash|apply_patch)$` sends both its shell commands and its native
@@ -185,6 +204,9 @@ A session's baseline is written once, when the session is first seen. A later
 `fork`, leaves it alone, and so does a second session starting next to it. Only a
 `startup` event for that session refreshes the baseline, and only while a complete,
 passing verification stamp matches the current files.
+
+`SessionStart` also records the state of the protected files, described under
+[Changes nobody approved](#changes-nobody-approved).
 
 The `Stop` hook compares the project against the session's baseline, so an agent that
 edits files and commits them during the session is still sent back to run `verify`, even
@@ -218,6 +240,7 @@ files), count as hook or stamp files:
 - `formal/.lake/bluffproof-verified.json`, `formal/.lake/bluffproof-sessions.json`,
   `formal/.lake/bluffproof-sessions.lock` and `formal/.lake/bluffproof-session.json`, the
   single-session file of earlier releases
+- everything in `formal/.lake/bluffproof-guard/`
 
 They and the OracleWire module stay protected even when they do not exist yet, so an agent
 cannot create its own hook settings, forge a stamp, or drop a binary where the wrapper
@@ -429,20 +452,57 @@ The reasons tell the agent what to do instead:
 
 ### PostToolUse
 
-After a Claude Code edit, or a Codex shell command or `apply_patch` call, the hook adds a
+After a Claude Code edit or shell command, or a Codex shell command or `apply_patch` call, the hook adds a
 next step to the agent's context:
 
 | Edited | Added context |
 |---|---|
 | A `specs/*.feature.md` or `specs/*.feature` file | `Updated feature spec. Run 'bluffproof compile' to sync formal/Specs/ before proving or verifying.` |
-| A `formal/Specs/*.lean` file, `OracleWire.lean` included | `Updated Lean spec. Run 'bluffproof verify --proof-only' to verify the proofs.` |
+| A `formal/Specs/*.lean` file, `OracleWire.lean` included | `Updated Lean spec. Run 'bluffproof verify --proof-only' to verify the proofs. While you work on one spec, add '--spec <Name>' to check it alone.` |
 | A formal entrypoint while `specs/` holds a feature | `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` |
 
 Antigravity always gets `{}`, which leaves the tool output as it was.
 
+### Changes nobody approved
+
+`PreToolUse` reads a command before it runs. It cannot see what `python3 fix.py`, `sh fix.sh`,
+`make`, `just`, `npm run`, `find -exec sed` or `git apply` will write, and it allows most of
+them. So `PostToolUse` and `Stop` look at the files themselves. They compare these with the
+session's record in `formal/.lake/bluffproof-guard/`:
+
+- every existing feature in `specs/`, for a change, a deletion or a rename
+- `.bluffproof.toml`, for those and for its creation
+- the Bluffproof entries and `disableAllHooks` in the four hook settings files, and the hook
+  wrapper. Other settings, such as saved permissions, may change.
+
+Generated Lean is not compared, because `verify` checks it against the features. Saved
+failing inputs in `specs/corpus/` are not compared either, because `verify` adds to them.
+
+An edit you approved in the prompt counts as approved, in every open session of the project.
+So does every feature edit under `BLUFFPROOF_ALLOW_SPEC_EDIT=1`, a new feature, a file that is
+back to its approved content, and hook files that match what `bluffproof agents` writes.
+Approving a prompt that says Bluffproof cannot tell which files a command changes does not
+approve a feature edit.
+
+For any other change, `PostToolUse` tells the agent once to show you the diff, and `Stop` sends
+the agent back once with the same request. Claude Code and Codex also get a `systemMessage`
+for you, which names the files. Codex and Antigravity differ as they do for `verify`: exit code
+2, and `"decision":"continue"`. A file that keeps changing while the agent continues is
+reported and does not block a second time.
+
+The hook cannot tell your own edit, or a `git checkout`, `git pull` or `git merge`, from the
+agent's. Such a change is raised once too, and the message tells the agent to carry on when it
+was yours.
+
+When the session's record is missing or damaged, the hook says so to the agent and to you, and
+starts a new one from the current files. Earlier changes are then unchecked, so review
+`git diff`. The `Stop` hook sends the agent back for this when the session's baseline shows
+that there was a record. Records that no session wrote for 30 days are deleted.
+
 ### Stop
 
-The hook lets the agent stop when one of these holds:
+The hook first raises [changes nobody approved](#changes-nobody-approved). Then it lets the
+agent stop when one of these holds:
 
 - The agent is already continuing because of an earlier block. Claude Code and Codex
   send `stop_hook_active: true`. Antigravity sends `continuationActive: true` or a
@@ -568,7 +628,8 @@ formal/Specs/RateLimit.lean, and update src/lib.rs until
 bluffproof verify --require-suites passes. Do not touch the other theorems.
 ```
 
-`compile` appends one stub per new `Rule:` title and keeps your model and proofs. It also
+`compile` appends one stub per new `Rule:` title and keeps your model and proofs. When one of
+them no longer fits the feature, it exits 1 and names the line to change. It also
 refreshes the generated blocks of the parity test, which carry the new scenarios, fields
 and invalid inputs, and leaves your `evaluate` adapter as it is. When the rule adds or
 renames a field, the adapter needs the same change.
