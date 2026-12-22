@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::str::FromStr;
@@ -183,19 +182,7 @@ pub(crate) fn run_check_approved(cwd: &Path, options: &ApprovedOptions) -> i32 {
             (json_text(&failure), 2)
         }
     };
-    print_report(&text, code)
-}
-
-/// Writes a report to stdout. A report nobody received is an error.
-pub(crate) fn print_report(text: &str, code: i32) -> i32 {
-    let mut stdout = io::stdout().lock();
-    if let Err(err) = stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
-        eprintln!("error: cannot write the report: {err}");
-        return 2;
-    }
+    print!("{text}");
     code
 }
 

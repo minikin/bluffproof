@@ -1,3 +1,7 @@
+// First, because its macros apply to the modules after it.
+#[macro_use]
+mod output;
+
 mod agents;
 mod approved;
 mod build_config;
@@ -415,7 +419,7 @@ fn main() -> ExitCode {
         Ok(args) => run(&args.iter().map(String::as_str).collect::<Vec<_>>()),
         Err(message) => usage_error(&message),
     };
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+    ExitCode::from(u8::try_from(output::exit_code(code)).unwrap_or(1))
 }
 
 fn run(args: &[&str]) -> i32 {

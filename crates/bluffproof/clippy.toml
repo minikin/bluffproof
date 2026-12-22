@@ -1,0 +1,6 @@
+# Text for the terminal goes through src/output.rs, which makes escape sequences visible and
+# handles a closed stdout.
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "use print! or println!" },
+    { path = "std::io::stderr", reason = "use eprint! or eprintln!" },
+]

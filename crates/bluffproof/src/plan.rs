@@ -13,7 +13,7 @@ use std::thread;
 
 use serde::Serialize;
 
-use crate::approved::{Format, package_text, print_report};
+use crate::approved::{Format, package_text};
 use crate::build_config::{config_dir, is_build_config};
 use crate::config::PathPattern;
 use crate::diagnostics::{Outcome, SCHEMA_VERSION, Stage};
@@ -146,7 +146,8 @@ pub(crate) fn run_plan(cwd: &Path, options: &PlanOptions) -> i32 {
                 Format::Human => render(&report),
                 Format::Json => json_text(&report),
             };
-            print_report(&text, 0)
+            print!("{text}");
+            0
         }
         Err(message) => plan_error(&message, options.format),
     }
@@ -167,7 +168,8 @@ pub(crate) fn plan_error(message: &str, format: Format) -> i32 {
         "packages": [],
     });
     let failure = Outcome::error("plan", Stage::Plan, message, details);
-    print_report(&json_text(&failure), 2)
+    print!("{}", json_text(&failure));
+    2
 }
 
 fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
