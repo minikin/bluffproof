@@ -191,6 +191,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   256 MiB of content, and exit 2 past that.
 - The scan for forbidden words reads a `'` at the end of a Lean name as part of the name. After
   `a'"`, it took code for a comment and the other way round.
+- `bluffproof verify --fresh` no longer copies build output from a directory such as `.LAKE`, which
+  is `.lake` on a file system that ignores case. It refuses such a spelling.
+- `bluffproof verify` fails when it cannot read a directory of Lean sources. It used to skip the
+  directory.
 
 ### Fixed
 

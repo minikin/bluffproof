@@ -85,6 +85,15 @@ fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
     if builds.iter().any(|build| build == from) {
         return Ok(());
     }
+    // On a file system that ignores case, `.LAKE` is the build directory too.
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    if let Some(build) = builds.iter().find(|build| lower(build) == lower(from)) {
+        return Err(format!(
+            "{} differs from the build directory {} only in letter case, so --fresh cannot tell whether it holds build output. Delete or rename it.",
+            from.display(),
+            build.display()
+        ));
+    }
     if meta.is_dir() {
         fs::create_dir_all(to).map_err(failed)?;
         for entry in fs::read_dir(from).map_err(failed)? {
@@ -150,6 +159,19 @@ mod tests {
         let copy = fresh.root().to_path_buf();
         drop(fresh);
         assert!(!copy.exists());
+
+        for (spelling, build) in [("formal/.LAKE", ".lake"), ("formal/Out", "out")] {
+            let kept = root.path().join("formal").join(build);
+            let moved = root.path().join("kept");
+            fs::rename(&kept, &moved).expect("move the build directory");
+            write(root.path(), &format!("{spelling}/A.olean"));
+            let err = FreshProject::copy(root.path(), None, &lakefile)
+                .err()
+                .expect("another spelling of a build directory is refused");
+            assert!(err.contains("only in letter case"), "{err}");
+            fs::remove_dir_all(root.path().join(spelling)).expect("remove the other spelling");
+            fs::rename(&moved, &kept).expect("restore the build directory");
+        }
 
         std::os::unix::fs::symlink("/etc/hosts", root.path().join("formal/Specs/L.lean"))
             .expect("link");

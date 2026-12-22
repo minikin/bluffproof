@@ -1485,7 +1485,7 @@ impl ProtectedBinaries {
             .into_iter()
             .filter_map(env::var_os)
             .filter_map(|raw| normalize_env_path(&raw));
-        let built = ["bluffproof-oracle", "spec-oracle"].map(|name| {
+        let built = ORACLE_TARGETS.map(|name| {
             root.join(format!(
                 "formal/.lake/build/bin/{name}{}",
                 env::consts::EXE_SUFFIX
@@ -1886,49 +1886,26 @@ fn lake_outputs(root: &Path, lakefile: &toml::Table) -> Result<Option<LakeOutput
     let native_lib_dir = output_dir("nativeLibDir", "lib")?;
     let bin_dir = output_dir("binDir", "bin")?;
     let ir_dir = output_dir("irDir", "ir")?;
-    let mut base = formal_dir.clone();
-    push_relative(
-        &mut base,
-        &config_text(&package, "srcDir", ".", "the package")?,
-        "the package",
-    )?;
+    let base = source_dir(&formal_dir, &package, "the package")?;
     let mut source_roots = vec![base.clone()];
-    for kind in ["lean_lib", "lean_exe"] {
-        for target in lake_targets(lakefile, kind) {
-            let mut dir = base.clone();
-            push_relative(
-                &mut dir,
-                &config_text(target, "srcDir", ".", "a Lake target")?,
-                "a Lake target",
-            )?;
-            if !source_roots.contains(&dir) {
-                source_roots.push(dir);
-            }
+    for (_, target) in all_lake_targets(lakefile) {
+        let dir = source_dir(&base, target, "a Lake target")?;
+        if !source_roots.contains(&dir) {
+            source_roots.push(dir);
         }
     }
-    let outputs = [&lean_lib_dir, &native_lib_dir, &bin_dir, &ir_dir];
-    let holds_sources = outputs.iter().any(|output| {
-        std::iter::once(&formal_dir)
+    for output in [&lean_lib_dir, &native_lib_dir, &bin_dir, &ir_dir] {
+        let around_sources = std::iter::once(&formal_dir)
             .chain(&source_roots)
-            .any(|dir| dir.starts_with(output))
-            || files_under(output).is_some_and(|files| {
-                files
-                    .iter()
-                    .any(|file| file.extension().is_some_and(|ext| ext == "lean"))
-            })
-    });
-    if holds_sources {
-        return Err(format!(
-            "the package buildDir `{raw}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
-        ));
+            .any(|dir| dir.starts_with(output));
+        if around_sources || holds_lean_files(output)? {
+            return Err(format!(
+                "the package buildDir `{raw}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
+            ));
+        }
     }
     let mut files = lake_executables(lakefile, &bin_dir)?;
-    files.extend(lake_native_libraries(
-        lakefile,
-        &native_lib_dir,
-        &lean_lib_dir,
-        &base,
-    )?);
+    files.extend(lake_native_libraries(lakefile, &native_lib_dir)?);
     let relative = |path: PathBuf| {
         path.strip_prefix(root)
             .map(Path::to_path_buf)
@@ -1959,35 +1936,39 @@ fn lake_targets<'a>(
         .flatten()
 }
 
+/// Every library and executable, each with its kind.
+fn all_lake_targets(lakefile: &toml::Table) -> impl Iterator<Item = (&'static str, &toml::Value)> {
+    ["lean_lib", "lean_exe"]
+        .into_iter()
+        .flat_map(|kind| lake_targets(lakefile, kind).map(move |target| (kind, target)))
+}
+
+/// `base` with the `srcDir` of a package or target.
+fn source_dir(base: &Path, table: &toml::Value, owner: &str) -> Result<PathBuf, String> {
+    let mut dir = base.to_path_buf();
+    push_relative(&mut dir, &config_text(table, "srcDir", ".", owner)?, owner)?;
+    Ok(dir)
+}
+
 /// Every declared executable in `bin_dir`. `lake build` in verify builds all of them, not only
 /// the oracle, so each one is a build output.
 fn lake_executables(lakefile: &toml::Table, bin_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
-    for exe in lake_targets(lakefile, "lean_exe") {
-        let raw = config_text(exe, "name", "", "a Lake executable")?;
-        let default = lake_name(&raw).map_or_else(|| raw.clone(), |parts| parts.join("-"));
-        let mut path = bin_dir.to_path_buf();
-        push_relative(
-            &mut path,
-            &config_text(exe, "exeName", &default, "a Lake executable")?,
-            "a Lake executable `exeName`",
-        )?;
-        let mut path = path.into_os_string();
-        path.push(env::consts::EXE_SUFFIX);
-        files.push(PathBuf::from(path));
-    }
-    Ok(files)
+    lake_targets(lakefile, "lean_exe")
+        .map(|exe| {
+            let mut path = executable_path(exe, bin_dir, "a Lake executable `exeName`")?;
+            path.as_mut_os_string().push(env::consts::EXE_SUFFIX);
+            Ok(path)
+        })
+        .collect()
 }
 
-/// The static and shared library of each declared library in `native_lib_dir`, and the shared
-/// library in `lean_lib_dir` of each module that belongs to a library with `precompileModules`,
-/// named the way `Lake/Config/LeanLib.lean` and `Module.lean` name them. `base` is the package
-/// `srcDir`. A package name Lake cannot parse accounts for none, so those files stay inputs.
+/// The static and shared library of each declared library in `native_lib_dir`, named the way
+/// `Lake/Config/LeanLib.lean` names them. A package name Lake cannot parse accounts for none, so
+/// those files stay inputs. `lake_policy` refuses `precompileModules`, so no module has a shared
+/// library of its own.
 fn lake_native_libraries(
     lakefile: &toml::Table,
     native_lib_dir: &Path,
-    lean_lib_dir: &Path,
-    base: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     let package = toml::Value::Table(lakefile.clone());
     let raw_package = config_text(&package, "name", "", "the package")?;
@@ -2002,26 +1983,8 @@ fn lake_native_libraries(
         &["lib"]
     };
     let mut files = Vec::new();
-    // `LeanLib.precompileModules` in Lake v4.36 is the package flag or the library's own.
-    let package_precompiled = package.get("precompileModules") == Some(&toml::Value::Boolean(true));
     for lib in lake_targets(lakefile, "lean_lib") {
         let raw = config_text(lib, "name", "", "a Lake library")?;
-        if package_precompiled || lib.get("precompileModules") == Some(&toml::Value::Boolean(true))
-        {
-            let mut src_dir = base.to_path_buf();
-            push_relative(
-                &mut src_dir,
-                &config_text(lib, "srcDir", ".", "a Lake target")?,
-                "a Lake target",
-            )?;
-            for module in LibraryModules::of(lib, &raw)
-                .map(|modules| modules.under(&src_dir))
-                .unwrap_or_default()
-            {
-                files
-                    .push(lean_lib_dir.join(format!("{}.{shared}", mangle_name(&module, &prefix))));
-            }
-        }
         let configured = config_text(lib, "libName", "", "a Lake library")?;
         let name = if configured.is_empty() {
             let Some(parts) = lake_name(&raw) else {
@@ -2063,7 +2026,7 @@ enum ModuleGlob {
 
 impl LibraryModules {
     /// The configuration of `lib`, named `raw`, or `None` when a root or glob is not a name Lake
-    /// would parse, so its module libraries stay inputs.
+    /// would parse.
     fn of(lib: &toml::Value, raw: &str) -> Option<Self> {
         let names = |key: &str, default: Vec<String>| match lib.get(key) {
             None => Some(default),
@@ -2112,32 +2075,17 @@ impl LibraryModules {
     }
 
     /// The modules with a source under `src_dir` that the library holds.
-    fn under(&self, src_dir: &Path) -> Vec<Vec<String>> {
-        let mut modules = Vec::new();
-        for source in files_under(src_dir).unwrap_or_default() {
-            let Ok(relative) = source.strip_prefix(src_dir) else {
-                continue;
-            };
-            let parts = relative
+    fn under(&self, src_dir: &Path) -> Result<Vec<Vec<String>>, String> {
+        let sources = files_under(src_dir, |dir| dir.file_name() != Some(OsStr::new(".lake")))?;
+        let modules = sources.iter().filter_map(|source| {
+            let relative = source.strip_prefix(src_dir).ok()?.with_extension("");
+            let parts: Vec<String> = relative
                 .components()
-                .map(|part| part.as_os_str().to_str())
-                .collect::<Option<Vec<_>>>();
-            let Some(mut parts) = parts.filter(|parts| !parts.contains(&".lake")) else {
-                continue;
-            };
-            let Some(stem) = parts.pop().and_then(|file| file.strip_suffix(".lean")) else {
-                continue;
-            };
-            let module = parts
-                .into_iter()
-                .chain([stem])
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if self.holds(&module) {
-                modules.push(module);
-            }
-        }
-        modules
+                .map(|part| part.as_os_str().to_str().map(str::to_owned))
+                .collect::<Option<_>>()?;
+            (source.extension() == Some(OsStr::new("lean")) && self.holds(&parts)).then_some(parts)
+        });
+        Ok(modules.collect())
     }
 }
 
@@ -2198,25 +2146,35 @@ fn mangle_name(parts: &[String], prefix: &str) -> String {
     mangled
 }
 
-/// Every file under `dir`, without following symlinks. `None` when `dir` does not exist.
-fn files_under(dir: &Path) -> Option<Vec<PathBuf>> {
+/// Every file under `dir`, without following symlinks, in the directories that `enter` accepts.
+/// A directory that does not exist holds none, and one that cannot be read is an error.
+fn files_under(dir: &Path, enter: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
-    let mut found_root = false;
     while let Some(current) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            continue;
+        let failed = |err: std::io::Error| format!("cannot read {}: {err}", current.display());
+        let entries = match fs::read_dir(&current) {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            entries => entries.map_err(failed)?,
         };
-        found_root = true;
-        for entry in entries.flatten() {
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
-                Ok(_) => files.push(entry.path()),
-                Err(_) => {}
+        for entry in entries {
+            let entry = entry.map_err(failed)?;
+            let path = entry.path();
+            if !entry.file_type().map_err(failed)?.is_dir() {
+                files.push(path);
+            } else if enter(&path) {
+                pending.push(path);
             }
         }
     }
-    found_root.then_some(files)
+    Ok(files)
+}
+
+fn holds_lean_files(dir: &Path) -> Result<bool, String> {
+    let files = files_under(dir, |_| true)?;
+    Ok(files
+        .iter()
+        .any(|file| file.extension() == Some(OsStr::new("lean"))))
 }
 
 fn snapshot_excluding_lake_outputs(
@@ -2871,8 +2829,6 @@ fn save_failing_inputs(
     notes
 }
 
-/// Fails when a generated parity test exists that no suite ran, such as the Rust test of a
-/// project whose `[suites]` table only names TypeScript.
 /// Cargo runs a file in `tests/` unless the manifest says otherwise. `autotests = false`, or an
 /// entry with the test's name and another file, keeps an unchanged parity test from running.
 fn check_cargo_targets(root: &Path, features: &[FeatureSpec]) -> Result<(), String> {
@@ -2948,6 +2904,8 @@ fn check_cargo_targets(root: &Path, features: &[FeatureSpec]) -> Result<(), Stri
     Ok(())
 }
 
+/// Fails when a generated parity test exists that no suite ran, such as the Rust test of a
+/// project whose `[suites]` table only names TypeScript.
 fn check_generated_tests_ran(
     root: &Path,
     features: &[FeatureSpec],
@@ -3637,49 +3595,58 @@ fn resolve_oracle_target(
     formal_dir: &Path,
     lakefile: &toml::Table,
 ) -> Result<OracleTarget, String> {
-    let exes = lakefile
-        .get("lean_exe")
-        .and_then(toml::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let exe = ORACLE_TARGETS
-        .iter()
-        .find_map(|wanted| {
-            exes.iter()
-                .find(|exe| lake_name_is(exe.get("name").and_then(toml::Value::as_str), &[wanted]))
-        })
-        .ok_or(
-            "the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable",
-        )?;
+    let exe = declared_oracle(lakefile).ok_or(
+        "the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable",
+    )?;
     let package = toml::Value::Table(lakefile.clone());
     let raw_name = config_text(exe, "name", "", "the oracle executable")?;
-    let name_parts = lake_name(&raw_name)
-        .ok_or_else(|| format!("cannot resolve the oracle executable name `{raw_name}`"))?;
-    let name = name_parts.join(".");
+    let name = lake_name(&raw_name)
+        .ok_or_else(|| format!("cannot resolve the oracle executable name `{raw_name}`"))?
+        .join(".");
     let owner = format!("the `{name}` executable");
-    let root = config_text(exe, "root", &raw_name, &owner)?;
-    let mut entry = PathBuf::from("formal");
-    push_relative(
-        &mut entry,
-        &config_text(&package, "srcDir", ".", "the package")?,
-        &owner,
-    )?;
-    push_relative(
-        &mut entry,
-        &config_text(exe, "srcDir", ".", &owner)?,
-        &owner,
-    )?;
-    let parts = lake_name(&root)
-        .filter(|parts| {
-            parts
-                .iter()
-                .all(|part| part != "." && part != ".." && !part.contains(['/', '\\']))
-        })
-        .ok_or_else(|| format!("cannot resolve the root module `{root}` of {owner}"))?;
-    for part in &parts[..parts.len() - 1] {
-        entry.push(part);
+    let (module, entry) = oracle_entry(formal_dir, &package, exe, &raw_name, &owner)?;
+    let mut bin_dir = formal_dir.to_path_buf();
+    for (key, default) in [("buildDir", ".lake/build"), ("binDir", "bin")] {
+        let dir = config_text(&package, key, default, "the package")?;
+        push_relative(&mut bin_dir, &dir, &owner)?;
     }
-    entry.push(format!("{}.lean", parts[parts.len() - 1]));
+    let binary = executable_path(exe, &bin_dir, &owner)?;
+    refuse_shared_executable(lakefile, exe, &bin_dir, &binary, &name)?;
+    let mut binary = binary.into_os_string();
+    binary.push(env::consts::EXE_SUFFIX);
+    Ok(OracleTarget {
+        name,
+        module,
+        entry,
+        binary: PathBuf::from(binary),
+    })
+}
+
+/// The executable with the current name, or else the one with the name before the rename.
+fn declared_oracle(lakefile: &toml::Table) -> Option<&toml::Value> {
+    ORACLE_TARGETS.iter().find_map(|wanted| {
+        lake_targets(lakefile, "lean_exe")
+            .find(|exe| lake_name_is(exe.get("name").and_then(toml::Value::as_str), &[wanted]))
+    })
+}
+
+/// The root module of the oracle as Lean prints it, and its file relative to the project root.
+fn oracle_entry(
+    formal_dir: &Path,
+    package: &toml::Value,
+    exe: &toml::Value,
+    raw_name: &str,
+    owner: &str,
+) -> Result<(String, PathBuf), String> {
+    let root = config_text(exe, "root", raw_name, owner)?;
+    let base = source_dir(Path::new("formal"), package, owner)?;
+    let mut entry = source_dir(&base, exe, owner)?;
+    let in_a_file_name = |part: &String| part != "." && part != ".." && !part.contains(['/', '\\']);
+    let parts = lake_name(&root)
+        .filter(|parts| parts.iter().all(in_a_file_name))
+        .ok_or_else(|| format!("cannot resolve the root module `{root}` of {owner}"))?;
+    entry.extend(&parts);
+    entry.as_mut_os_string().push(".lean");
     let on_disk = formal_dir.join(entry.strip_prefix("formal").unwrap_or(&entry));
     if !on_disk.is_file() {
         return Err(format!(
@@ -3687,54 +3654,48 @@ fn resolve_oracle_target(
             entry.display()
         ));
     }
-    let mut binary = formal_dir.to_path_buf();
-    push_relative(
-        &mut binary,
-        &config_text(&package, "buildDir", ".lake/build", "the package")?,
-        &owner,
-    )?;
-    push_relative(
-        &mut binary,
-        &config_text(&package, "binDir", "bin", "the package")?,
-        &owner,
-    )?;
-    let exe_name = config_text(exe, "exeName", &name_parts.join("-"), &owner)?;
-    let artifact = |raw: &str, owner: &str| {
-        let mut path = binary.clone();
-        push_relative(&mut path, raw, owner)?;
-        Ok::<_, String>(path)
-    };
-    let exe_path = artifact(&exe_name, &owner)?;
-    // Lake writes both executables to the same path, so the artifact could be the other target.
-    // `./x` and `x` name the same file, so the artifact paths are compared, not the raw names.
-    // Names that differ only in case name the same file on a case-insensitive filesystem, the
-    // macOS and Windows default, so they collide on every host.
+    let segments: Vec<String> = parts
+        .iter()
+        .map(|part| canonical_lean_ident_segment(part))
+        .collect();
+    Ok((segments.join("."), entry))
+}
+
+/// Where Lake writes an executable, without the suffix of the platform. The file is named by
+/// `exeName`, or else by the parts of the target name with `-` between them.
+fn executable_path(exe: &toml::Value, bin_dir: &Path, owner: &str) -> Result<PathBuf, String> {
+    let raw = config_text(exe, "name", "", owner)?;
+    let default = lake_name(&raw).map_or_else(|| raw.clone(), |parts| parts.join("-"));
+    let file = config_text(exe, "exeName", &default, owner)?;
+    let mut path = bin_dir.to_path_buf();
+    push_relative(&mut path, &file, owner)?;
+    Ok(path)
+}
+
+/// Lake writes two executables with one `exeName` to the same path, so the artifact could be the
+/// other target. The paths are compared, because `./x` and `x` name the same file. Names that
+/// differ only in case name the same file on a case-insensitive file system, the default on macOS
+/// and Windows, so they collide on every host.
+fn refuse_shared_executable(
+    lakefile: &toml::Table,
+    oracle: &toml::Value,
+    bin_dir: &Path,
+    binary: &Path,
+    name: &str,
+) -> Result<(), String> {
     let folded = |path: &Path| path.to_string_lossy().to_lowercase();
-    let exe_key = folded(&exe_path);
-    for other in exes.iter().filter(|other| !std::ptr::eq(*other, exe)) {
-        let other_raw = config_text(other, "name", "", "a Lake executable")?;
-        let other_default =
-            lake_name(&other_raw).map_or_else(|| other_raw.clone(), |p| p.join("-"));
-        let other_exe = config_text(other, "exeName", &other_default, "a Lake executable")?;
-        if folded(&artifact(&other_exe, "a Lake executable `exeName`")?) == exe_key {
+    for other in lake_targets(lakefile, "lean_exe").filter(|exe| !std::ptr::eq(*exe, oracle)) {
+        let path = executable_path(other, bin_dir, "a Lake executable `exeName`")?;
+        if folded(&path) == folded(binary) {
+            let other = config_text(other, "name", "", "a Lake executable")?;
+            let other = lake_name(&other).map_or(other, |parts| parts.join("."));
+            let shared = binary.strip_prefix(bin_dir).unwrap_or(binary).display();
             return Err(format!(
-                "the `{name}` and `{}` executables share the executable name `{exe_name}`, so parity cannot tell which one Lake wrote to `{exe_name}`. Give each a distinct `exeName`.",
-                lake_name(&other_raw).map_or(other_raw.clone(), |p| p.join("."))
+                "the `{name}` and `{other}` executables share the executable name `{shared}`, so parity cannot tell which one Lake wrote to `{shared}`. Give each a distinct `exeName`."
             ));
         }
     }
-    let mut binary = exe_path.into_os_string();
-    binary.push(env::consts::EXE_SUFFIX);
-    Ok(OracleTarget {
-        name,
-        module: parts
-            .iter()
-            .map(|part| canonical_lean_ident_segment(part))
-            .collect::<Vec<_>>()
-            .join("."),
-        entry,
-        binary: PathBuf::from(binary),
-    })
+    Ok(())
 }
 
 /// The `Specs` directory Lake builds: inside the package `srcDir` and the `srcDir` of the library
@@ -3742,19 +3703,9 @@ fn resolve_oracle_target(
 /// proofs audited must be the ones Lake compiles.
 fn specs_source_dir(formal_dir: &Path, lakefile: &toml::Table) -> Result<PathBuf, String> {
     let package = toml::Value::Table(lakefile.clone());
-    let mut base = formal_dir.to_path_buf();
-    push_relative(
-        &mut base,
-        &config_text(&package, "srcDir", ".", "the package")?,
-        "the package",
-    )?;
+    let base = source_dir(formal_dir, &package, "the package")?;
     let mut dirs = BTreeSet::new();
-    for lib in lakefile
-        .get("lean_lib")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for lib in lake_targets(lakefile, "lean_lib") {
         let raw_name = lib.get("name").and_then(toml::Value::as_str);
         let name = raw_name.unwrap_or_default();
         let patterns: Vec<Vec<String>> = ["roots", "globs"]
@@ -3776,9 +3727,7 @@ fn specs_source_dir(formal_dir: &Path, lakefile: &toml::Table) -> Result<PathBuf
         };
         if names_children || names_aggregate {
             let owner = format!("the `{name}` library");
-            let mut dir = base.clone();
-            push_relative(&mut dir, &config_text(lib, "srcDir", ".", &owner)?, &owner)?;
-            let specs = dir.join("Specs");
+            let specs = source_dir(&base, lib, &owner)?.join("Specs");
             if names_children || specs.is_dir() {
                 dirs.insert(specs);
             }
@@ -4158,47 +4107,29 @@ fn push_unique_target(targets: &mut Vec<String>, target: &str) {
 /// be the file the source checks read.
 fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
     let package = toml::Value::Table(lakefile.clone());
-    let mut base = formal_dir.to_path_buf();
-    push_relative(
-        &mut base,
-        &config_text(&package, "srcDir", ".", "the package")?,
-        "the package",
-    )?;
+    let base = source_dir(formal_dir, &package, "the package")?;
     let mut sources: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
-    for kind in ["lean_lib", "lean_exe"] {
-        for target in lakefile
-            .get(kind)
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let raw = config_text(target, "name", "", "a Lake target")?;
-            let owner = format!("the `{raw}` target");
-            let mut dir = base.clone();
-            push_relative(
-                &mut dir,
-                &config_text(target, "srcDir", ".", &owner)?,
-                &owner,
-            )?;
-            let modules = if kind == "lean_lib" {
-                LibraryModules::of(target, &raw)
-            } else {
-                let root = config_text(target, "root", &raw, &owner)?;
-                LibraryModules::of(&toml::Value::Table(toml::Table::new()), &root)
-            };
-            let modules =
-                modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
-            for module in modules.under(&dir) {
-                let shown = module.join(".");
-                if let Some(other) = sources.insert(module, dir.clone())
-                    && other != dir
-                {
-                    return Err(format!(
-                        "module `{shown}` has a source file in both {} and {}. Rename one.",
-                        other.display(),
-                        dir.display()
-                    ));
-                }
+    for (kind, target) in all_lake_targets(lakefile) {
+        let raw = config_text(target, "name", "", "a Lake target")?;
+        let owner = format!("the `{raw}` target");
+        let dir = source_dir(&base, target, &owner)?;
+        let modules = if kind == "lean_lib" {
+            LibraryModules::of(target, &raw)
+        } else {
+            let root = config_text(target, "root", &raw, &owner)?;
+            LibraryModules::of(&toml::Value::Table(toml::Table::new()), &root)
+        };
+        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+        for module in modules.under(&dir)? {
+            let shown = module.join(".");
+            if let Some(other) = sources.insert(module, dir.clone())
+                && other != dir
+            {
+                return Err(format!(
+                    "module `{shown}` has a source file in both {} and {}. Rename one.",
+                    other.display(),
+                    dir.display()
+                ));
             }
         }
     }
@@ -4209,16 +4140,9 @@ fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<()
 /// so a broken non-default target or a stale oracle artifact cannot pass.
 fn lake_build_targets(lakefile: &toml::Table) -> Vec<String> {
     let mut targets = vec![String::from("@")];
-    for kind in ["lean_lib", "lean_exe"] {
-        for target in lakefile
-            .get(kind)
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(name) = target.get("name").and_then(toml::Value::as_str) {
-                push_unique_target(&mut targets, &lake_target_arg(name));
-            }
+    for (_, target) in all_lake_targets(lakefile) {
+        if let Some(name) = target.get("name").and_then(toml::Value::as_str) {
+            push_unique_target(&mut targets, &lake_target_arg(name));
         }
     }
     targets
@@ -8032,7 +7956,6 @@ def main : IO Unit := do
     fn lake_outputs_follow_the_package_layout() {
         let project = tempfile::tempdir().expect("build dir project");
         let root = project.path();
-        let formal = root.join("formal");
         let lakefile = lake_table(
             "name = \"f\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n[[lean_exe]]\nname = \"«+Worker»\"\nroot = \"Main\"\n",
         );
@@ -8075,7 +7998,6 @@ def main : IO Unit := do
         ] {
             assert_eq!(lake_outputs(root, &lake_table(default)), Ok(None));
         }
-        write(&formal.join("src/models/Specs/Alpha.lean"), "");
         let relocated = lake_outputs(
             root,
             &lake_table(
@@ -8083,14 +8005,6 @@ def main : IO Unit := do
             ),
         )
         .expect("relocated outputs")
-        .expect("a custom buildDir");
-        let precompiled = lake_outputs(
-            root,
-            &lake_table(
-                "name = \"f\"\nbuildDir = \"out\"\nirDir = \"c\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Specs\"\nsrcDir = \"models\"\nprecompileModules = true\n",
-            ),
-        )
-        .expect("precompiled outputs")
         .expect("a custom buildDir");
         assert_eq!(relocated.ir_dir, PathBuf::from("formal/out/c"));
         assert_eq!(
@@ -8102,30 +8016,16 @@ def main : IO Unit := do
         );
         let renamed = PathBuf::from(format!("formal/out/exe/oracle{}", env::consts::EXE_SUFFIX));
         assert!(relocated.files.contains(&renamed), "{:?}", relocated.files);
-        let module_library = PathBuf::from(format!("formal/out/lib/lean/f_Specs_Alpha.{shared}"));
-        assert!(
-            precompiled.files.contains(&module_library),
-            "{:?}",
-            precompiled.files
-        );
-        let shared_module = PathBuf::from(format!("formal/out/lib/lean/f_Specs_Alpha.{shared}"));
-        assert!(
-            !relocated.files.contains(&shared_module),
-            "{:?}",
-            relocated.files
-        );
     }
 
     #[test]
-    fn precompiled_module_libraries_belong_to_their_library() {
-        let project = tempfile::tempdir().expect("build dir project");
-        let root = project.path();
-        let formal = root.join("formal");
+    fn a_library_holds_the_modules_of_its_roots_and_globs() {
+        let project = tempfile::tempdir().expect("library project");
+        let src = project.path();
         for module in [
             "Specs",
             "Specs/Alpha",
             "Worker",
-            "Other",
             "Tools/Gen",
             "D",
             "D/Sub",
@@ -8135,64 +8035,57 @@ def main : IO Unit := do
             "F/Sub",
             "B/C/Deep",
             "B/Other",
+            ".lake/build/Specs/Old",
+            "tools/Tools/Gen",
         ] {
-            write(&formal.join(format!("src/{module}.lean")), "");
+            write(&src.join(format!("{module}.lean")), "");
         }
-        let shared = env::consts::DLL_EXTENSION;
-        let module_libraries = |config: &str| {
-            let outputs = lake_outputs(root, &lake_table(config))
-                .expect("output directories")
-                .expect("a custom buildDir");
-            outputs
-                .files
-                .iter()
-                .filter_map(|file| file.strip_prefix("formal/out/lib/lean").ok())
-                .filter_map(|file| file.to_str()?.strip_suffix(&format!(".{shared}")))
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>()
+        write(&src.join("Specs/Alpha.md"), "");
+        let held = |config: &str, dir: &Path| {
+            let lib = toml::Value::Table(lake_table(config));
+            let modules = LibraryModules::of(&lib, "Specs").expect("module names");
+            let modules = modules.under(dir).expect("readable sources");
+            let names: BTreeSet<String> = modules.iter().map(|parts| parts.join(".")).collect();
+            names.into_iter().collect::<Vec<_>>()
         };
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect::<BTreeSet<_>>()
-        };
-        let layout = "name = \"f\"\nbuildDir = \"out\"\nsrcDir = \"src\"\n";
-        let others = "[[lean_lib]]\nname = \"Other\"\n[[lean_exe]]\nname = \"«+Worker»\"\nroot = \"Worker\"\n";
+        assert_eq!(held("", src), ["Specs", "Specs.Alpha"]);
         assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Specs\"\nprecompileModules = true\n{others}"
-            )),
-            names(&["f_Specs", "f_Specs_Alpha"])
-        );
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}precompileModules = true\n[[lean_lib]]\nname = \"Specs\"\n{others}"
-            )),
-            names(&["f_Specs", "f_Specs_Alpha", "f_Other"])
-        );
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Globbed\"\nroots = [\"A\", \"B.C\"]\nglobs = [\"D.+\", \"E.*\", \"F\"]\nprecompileModules = true\n{others}"
-            )),
-            names(&["f_D_Sub", "f_E", "f_E_Sub", "f_F"]),
+            held(
+                "roots = [\"A\", \"B.C\"]\nglobs = [\"D.+\", \"E.*\", \"F\"]",
+                src
+            ),
+            ["D.Sub", "E", "E.Sub", "F"],
             "a root counts only when a glob matches it, as in `isBuildableModule`"
         );
-        write(&formal.join("src/tools/Tools/Gen.lean"), "");
         assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Tools\"\nsrcDir = \"tools\"\nglobs = [\"Tools.*\"]\nprecompileModules = true\n{others}"
-            )),
-            names(&["f_Tools_Gen"]),
+            held("globs = [\"Tools.*\"]", &src.join("tools")),
+            ["Tools.Gen"],
             "only modules under the library's own srcDir"
         );
-        assert_eq!(
-            module_libraries(&format!(
-                "{layout}[[lean_lib]]\nname = \"Specs\"\nglobs = 3\nprecompileModules = true\n{others}"
-            )),
-            names(&[]),
-            "an unreadable glob accounts for no module libraries"
-        );
+        let unreadable = toml::Value::Table(lake_table("globs = 3"));
+        assert!(LibraryModules::of(&unreadable, "Specs").is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_directory_that_cannot_be_read_is_not_an_empty_one() {
+        let project = tempfile::tempdir().expect("project");
+        let dir = project.path();
+        write(&dir.join("sub/A.lean"), "");
+        assert_eq!(files_under(&dir.join("missing"), |_| true), Ok(Vec::new()));
+        let err = files_under(&dir.join("sub/A.lean"), |_| true).expect_err("a file");
+        assert!(err.contains("cannot read"), "{err}");
+        assert_eq!(files_under(dir, |_| false), Ok(Vec::new()));
+
+        let sub = dir.join("sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root reads every directory.
+        if fs::read_dir(&sub).is_err() {
+            files_under(dir, |_| true).expect_err("an unreadable directory");
+            holds_lean_files(dir).expect_err("an unreadable directory");
+        }
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(holds_lean_files(dir), Ok(true));
     }
 
     #[test]
@@ -8200,7 +8093,7 @@ def main : IO Unit := do
         let project = tempfile::tempdir().expect("build dir project");
         let root = project.path();
         write(&root.join("formal/src/Specs/Alpha.lean"), "");
-        let targets = "[[lean_lib]]\nname = \"Specs\"\nprecompileModules = true\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n";
+        let targets = "[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n";
         for layout in [
             "buildDir = \"out\"",
             "buildDir = \".\"",
