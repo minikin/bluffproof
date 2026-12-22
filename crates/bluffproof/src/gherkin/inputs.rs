@@ -304,7 +304,9 @@ impl Guide<'_> {
                 .filter_map(|&nat| usize::try_from(nat).ok())
         };
         match ty {
-            KnownWireType::Nat => self.nats.iter().map(|&nat| json!(nat)).collect(),
+            KnownWireType::Nat => (std::iter::once(&0).chain(&self.nats))
+                .map(|nat| json!(nat))
+                .collect(),
             KnownWireType::Bool => vec![json!(false), json!(true)],
             KnownWireType::Enum { variants, .. } => {
                 variants.iter().map(|variant| json!(variant)).collect()
@@ -313,6 +315,7 @@ impl Guide<'_> {
                 let mut texts: BTreeSet<String> = lengths(MAX_STRING_LENGTH)
                     .map(|length| "a".repeat(length))
                     .collect();
+                texts.insert(String::new());
                 for text in self.strings {
                     let mut shorter = text.clone();
                     shorter.pop();
@@ -333,6 +336,7 @@ impl Guide<'_> {
                         Value::Array(repeated.take(length).cloned().collect())
                     })
                     .collect();
+                found.push(json!([]));
                 for new in self.values(element, &first) {
                     let rest = items.iter().skip(1).cloned();
                     found.push(Value::Array(std::iter::once(new).chain(rest).collect()));
@@ -549,4 +553,171 @@ pub(crate) fn save_failing_inputs(
     Ok(format!(
         "Saved the failing input to {name}. Commit that file: every later run compares it first."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE_LIMIT: &str = "\
+Feature: Rate limit
+  Rule: At most 1,000 units and 5_000 calls
+    Scenario: Accepted
+      Given limit is 10
+      And used is 4
+      And cost is 3
+      And plan is \"free\"
+      Then left is 77
+";
+
+    fn feature(source: &str) -> FeatureSpec {
+        super::super::parse_feature(Some("01-example"), source).expect("parse feature")
+    }
+
+    fn no_model(features: &[&FeatureSpec]) -> BTreeMap<String, Constants> {
+        features
+            .iter()
+            .map(|feature| (feature.module.clone(), Constants::default()))
+            .collect()
+    }
+
+    #[test]
+    fn numbers_in_rules_read_digit_separators() {
+        for (text, numbers) in [
+            ("at least 100", vec![100]),
+            ("1,000 or 5_000 units", vec![1_000, 5_000]),
+            ("between 3,4 and 1,0000", vec![3, 4, 1, 0]),
+            ("1,234,567, then 8", vec![1_234_567, 8]),
+            ("é 7_ x99999999999999999999999", vec![7]),
+            ("none", vec![]),
+        ] {
+            assert_eq!(numbers_in(text), numbers, "{text}");
+        }
+    }
+
+    #[test]
+    fn boundaries_stay_in_the_json_safe_range() {
+        let constants = Constants {
+            nats: BTreeSet::from([0, 7, MAX_SAFE_NAT, MAX_SAFE_NAT + 1, u64::MAX]),
+            ..Constants::default()
+        };
+        assert_eq!(
+            constants.boundaries().into_iter().collect::<Vec<_>>(),
+            [0, 1, 6, 7, 8, MAX_SAFE_NAT - 1, MAX_SAFE_NAT]
+        );
+    }
+
+    #[test]
+    fn guided_inputs_place_each_constant_and_relation_in_each_number_field() {
+        let feature = feature(RATE_LIMIT);
+        let mut constants = Constants::of_feature(&feature);
+        assert_eq!(constants.nats, BTreeSet::from([3, 4, 10, 77, 1_000, 5_000]));
+        constants.nats.insert(500);
+        constants.strings.insert("gold".into());
+        let inputs = guided_inputs(&feature, &constants);
+        let distinct: BTreeSet<_> = inputs.iter().map(canonical_json).collect();
+        assert_eq!(distinct.len(), inputs.len());
+        let row = |limit: u64, used: u64, cost: u64, plan: &str| json!({"limit": limit, "used": used, "cost": cost, "plan": plan});
+        for nat in [0, 499, 500, 501, 999, 1_000, 1_001] {
+            for expected in [
+                row(nat, 4, 3, "free"),
+                row(10, nat, 3, "free"),
+                row(10, 4, nat, "free"),
+            ] {
+                assert!(inputs.contains(&expected), "{expected}");
+            }
+        }
+        // limit next to used + cost, and next to each of them.
+        for limit in [6, 7, 8, 5, 2] {
+            assert!(inputs.contains(&row(limit, 4, 3, "free")), "{limit}");
+        }
+        for plan in ["gold", "gol", "golda", "", "aaa"] {
+            assert!(inputs.contains(&row(10, 4, 3, plan)), "{plan}");
+        }
+        assert!(
+            !inputs.contains(&row(10, 4, 3, "free")),
+            "the scenario itself"
+        );
+    }
+
+    #[test]
+    fn failing_inputs_are_appended_once_and_replayed_first() {
+        let dir = tempfile::tempdir().expect("project");
+        let root = dir.path();
+        let feature = [feature(RATE_LIMIT)];
+        let slugs = ["01-example".to_owned()];
+        let failing = json!({"used": 1, "limit": 2, "cost": 3, "plan": "é\n"});
+        let saved = root.join("specs/corpus/01-example.jsonl");
+        for note in ["Saved the failing input", "already in"] {
+            let found = save_failing_inputs(root, &feature[0], std::slice::from_ref(&failing))
+                .expect("save input");
+            assert!(found.contains(note), "{found}");
+            let line = fs::read_to_string(&saved).expect("corpus");
+            assert_eq!(line, format!("{}\n", canonical_json(&failing)));
+        }
+        // An entry somebody added by hand, without a final newline, survives the next append.
+        let by_hand = canonical_json(&json!({"used": 9, "limit": 9, "cost": 9, "plan": "x"}));
+        fs::write(&saved, &by_hand).expect("edit corpus");
+        save_failing_inputs(root, &feature[0], std::slice::from_ref(&failing)).expect("append");
+        let planned = ParityInputs::plan(root, &feature, &slugs, |sampled| Ok(no_model(sampled)))
+            .expect("plan");
+        assert_eq!(
+            planned.required("01-example")[..2],
+            [by_hand, canonical_json(&failing)]
+        );
+        assert!(
+            save_failing_inputs(root, &feature[0], &[json!({"used": 1})]).is_err(),
+            "an input outside the schema must not enter the corpus"
+        );
+    }
+
+    #[test]
+    fn a_linked_corpus_and_a_failed_extraction_are_errors() {
+        let dir = tempfile::tempdir().expect("project");
+        let root = dir.path();
+        let feature = [feature(RATE_LIMIT)];
+        let slugs = ["01-example".to_owned()];
+        let failed = ParityInputs::plan(root, &feature, &slugs, |_| Err("no Lean".into()));
+        assert_eq!(failed.expect_err("extraction failure"), "no Lean");
+        let missing = ParityInputs::plan(root, &feature, &slugs, |_| Ok(BTreeMap::new()));
+        assert!(missing.expect_err("missing module").contains("Example"));
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(root.join("specs")).expect("specs");
+            fs::create_dir(root.join("elsewhere")).expect("other directory");
+            std::os::unix::fs::symlink(root.join("elsewhere"), root.join(CORPUS)).expect("link");
+            let linked =
+                ParityInputs::plan(root, &feature, &slugs, |sampled| Ok(no_model(sampled)));
+            assert!(
+                linked
+                    .expect_err("linked corpus")
+                    .contains("not a file or a link")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extractor_failures_and_partial_output_are_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("fake toolchain");
+        let feature = feature(RATE_LIMIT);
+        let lake = dir.path().join("lake");
+        let path = std::env::join_paths(std::iter::once(dir.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .expect("PATH");
+        for (script, expected) in [
+            ("echo broken >&2; exit 1", "broken"),
+            ("exit 0", "no output for Specs.Example"),
+            ("echo noise", "unexpected output \"noise\""),
+        ] {
+            fs::write(&lake, format!("#!/bin/sh\n{script}\n")).expect("write lake");
+            fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).expect("chmod");
+            // `Command` resolves the program on the PATH given to the child.
+            let err = model_constants(dir.path(), &[&feature], &path, None)
+                .expect_err("extraction must fail");
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+    }
 }

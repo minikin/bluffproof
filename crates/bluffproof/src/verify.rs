@@ -5261,6 +5261,64 @@ Feature: Example
         fs::remove_dir_all(root).expect("remove parity test directory");
     }
 
+    #[test]
+    fn a_suite_that_hides_a_failure_or_skips_a_guided_input_fails() {
+        let root = temp_test_dir("guided-inputs");
+        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
+        write_script(
+            &binary,
+            "#!/bin/sh\nwhile IFS= read -r request; do printf '{\"result\":0}\\n'; done\n",
+        );
+        let corpus = root.join("specs/corpus/01-example.jsonl");
+        fs::create_dir_all(corpus.parent().expect("corpus parent")).expect("corpus directory");
+        fs::write(&corpus, "{\"value\":123456}\n").expect("saved input");
+        let features = [parity_feature()];
+        let slugs = ["01-example".to_owned()];
+        let inputs = ParityInputs::plan(&root, &features, &slugs, |sampled| {
+            Ok(sampled
+                .iter()
+                .map(|feature| (feature.module.clone(), inputs::Constants::default()))
+                .collect())
+        })
+        .expect("plan inputs");
+        let path_env = env::var_os("PATH").unwrap_or_default();
+        let compare = bdd_parity_runner("01-example", 1_001, 200, "valid");
+        let hidden = format!(
+            "{compare}\nprintf '{{\"spec\":\"01-example\",\"input\":{{\"value\":7}}}}\\n' >> \"$BLUFFPROOF_PARITY_FAILURES\""
+        );
+        for (runner, expected, saved) in [
+            (
+                &compare,
+                "no comparison for the guided input {\"value\":123456}",
+                1,
+            ),
+            (
+                &hidden,
+                "exited 0 after its parity test for \"01-example\" failed",
+                2,
+            ),
+        ] {
+            let plan = SuitePlan {
+                config_path: None,
+                require_suites: true,
+                filtered_by_name: false,
+                suites: vec![Suite::new("BDD", &root, &["sh", "-c", runner])],
+            };
+            let mut report = VerifyReport::default();
+            let specs = ParityFeatures {
+                inputs: &inputs,
+                ..ParityFeatures::slice(&features)
+            };
+            let oracle = Ok(binary.clone());
+            let code = run_parity(&root, oracle, &plan, specs, &path_env, None, &mut report);
+            assert_eq!(code, 1, "{report:?}");
+            assert!(report.suites[0].detail.contains(expected), "{report:?}");
+            let lines = fs::read_to_string(&corpus).expect("corpus");
+            assert_eq!(lines.lines().count(), saved, "{lines}");
+        }
+        fs::remove_dir_all(root).expect("remove parity test directory");
+    }
+
     const FLAGS_FEATURE: &str = r#"
 @slug(01-flags)
 Feature: Flags

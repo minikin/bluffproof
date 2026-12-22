@@ -497,8 +497,11 @@ Related failures from the same check:
 | `BLUFFPROOF_PARITY_REPORT has no matching oracle reply for spec "01-clamp", input <input>` | A line names an input that the oracle never answered, or more lines than replies name it |
 | `spec "01-clamp" disagrees with the compiled oracle` | A line's `actual` differs from the oracle's reply. The `counterexample input:`, `expected:` and `actual:` lines follow. |
 | `spec "01-clamp" is missing the implementation comparison for scenario "<title>"` | No matching line covers that scenario row's input |
-| `spec "01-clamp" needs at least 16 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 16, or fewer when the schema itself has fewer. A boolean and enum schema of at most 1,000 combinations needs every combination, plus one more comparison for each scenario, so repeating one input cannot hide a missing cell. |
-| `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with exactly `spec`, `input` and `actual` |
+| `spec "01-clamp" needs at least 200 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 200, or fewer when the schema allows fewer than 400. A boolean and enum schema of at most 1,000 combinations needs every combination, plus one more comparison for each scenario, so repeating one input cannot hide a missing cell. |
+| `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with `spec`, `input` and `actual`, and optionally `harness` |
+| `spec "01-clamp" has no comparison for the guided input <input>` | The parity test is older than this version of Bluffproof, so run `bluffproof compile`. A hand-written suite must compare every input in the file `BLUFFPROOF_PARITY_INPUTS` names. |
+| `tests/01_clamp_oracle.rs is a generated parity test, but no suite ran it` | `[suites]` has no suite for that language, or its command skips the test. Add one, or delete the test if the project has no implementation in that language. |
+| `specs/corpus/01-clamp.jsonl line 3 is not an input of this feature` | The feature's fields changed after the input was saved, or the line was edited. Correct or remove that line. |
 
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
 The code between the two generated blocks of the parity test still names `SCENARIOS`,

@@ -82,14 +82,16 @@ Oracle Parity even when its tests pass:
   comparison in `BLUFFPROOF_PARITY_REPORT`, for every scenario row plus the generated
   inputs. When every field is a boolean, an enum, or an object of those, and there are at
   most 1,000 combinations, the generated inputs are those combinations, each once.
-  Otherwise the suite generates 1,000 inputs. The comparisons must cover every scenario
+  Otherwise the suite generates 1,000 inputs or more. The comparisons must cover every scenario
   row. A small finite feature must also cover every combination, plus one more
   comparison for each scenario row, so repeating one input cannot stand in for a missing
-  cell or for another scenario. Any other feature must cover at least 16 distinct
-  inputs, or every input the schema can express when it has fewer. A suite with a `spec` key
+  cell or for another scenario. Any other feature must cover every
+  [guided input](../explanation/how-it-works.md#which-inputs-are-compared) and at least 200
+  distinct inputs, or fewer when the schema allows fewer than 400. A suite with a `spec` key
   covers that feature only. When compiled features are present, a run without `--suite`
   must cover every selected feature across its suites, and under `--spec` a `--suite` run
-  must still cover the selected features.
+  must still cover the selected features. A generated parity test that no suite ran fails the
+  run, except under `--suite`.
 - Otherwise the suite needs at least 100 non-error replies in total.
 
 With compiled features, `verify` also refuses to start the suites while a generated parity
@@ -240,11 +242,16 @@ the suite output contains one, and the stage or suite log. See
 | `BLUFFPROOF_ORACLE_BIN` | A shim that records calls and replies while running the real oracle |
 | `LEAN_ORACLE_BIN` | The same shim, for harnesses written against the old name |
 | `BLUFFPROOF_SPEC` | The suite's `spec` key, when set |
-| `BLUFFPROOF_PARITY_REPORT` | A file where generated parity tests append one `{"spec":"<slug>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the recorded oracle replies |
+| `BLUFFPROOF_PARITY_REPORT` | A file where generated parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the recorded oracle replies. `harness` is optional. |
+| `BLUFFPROOF_PARITY_INPUTS` | A JSON file with, for each sampled feature, the `inputs` the suite must compare and the `nats` and `strings` its generator should favour. See [Which inputs are compared](../explanation/how-it-works.md#which-inputs-are-compared). |
+| `BLUFFPROOF_PARITY_FAILURES` | A file where a parity test appends one `{"spec":"<slug>","input":<input>}` JSON line for a shrunk input that failed, for `verify` to save in `specs/corpus/<slug>.jsonl` |
 | `PATH` | The suite's `env.PATH` when set. Otherwise the Lean `bin` directory and `.venv/bin` from the project root, then the inherited `PATH`. |
 | `ELAN_HOME` | The elan directory `verify` found, unless the suite's `env` sets it |
 
-Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
+Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
+
+A generated parity test also reads `BLUFFPROOF_PARITY_SEED`, a whole number below 2^32 that
+`verify` passes on when it is set. A failing test prints the seed that repeats its run.
 
 ## init
 
@@ -381,7 +388,7 @@ Rust and TypeScript mark them with `//` comments and Python with `#`:
 
 ```text
 // BEGIN GENERATED PARITY HARNESS
-  imports, SLUG, SCHEMA, SCENARIOS, INVALID_INPUTS and the oracle client
+  imports, SLUG, SCHEMA, GUIDE, SCENARIOS, INVALID_INPUTS, the sampler and the oracle client
 // END GENERATED PARITY HARNESS
 
 fn evaluate(input: &Json) -> Json             yours, kept by compile

@@ -113,3 +113,7 @@ def fresh_seed():
     return seed
 
 
+def repeat_hint(seed):
+    return f"\nseed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)"
+
+

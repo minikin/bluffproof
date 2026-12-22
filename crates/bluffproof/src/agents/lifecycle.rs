@@ -637,6 +637,12 @@ fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
         {
             Some(Kind::Feature)
         }
+        // A saved counterexample guards against the bug it found, so removing one needs approval.
+        _ if relative.parent() == Some(Path::new("specs/corpus"))
+            && relative.extension().is_some_and(|ext| ext == "jsonl") =>
+        {
+            Some(Kind::Feature)
+        }
         "oraclewire.lean" if relative.parent() == Some(Path::new("formal/specs")) => {
             Some(Kind::Wire)
         }

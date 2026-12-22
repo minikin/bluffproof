@@ -150,7 +150,7 @@ fn compiler_checks_drift_and_preserves_models_proofs_and_tests() {
             .count(),
         2
     );
-    assert!(text(root, "tests/01_example_oracle.rs").contains("0..1_000"));
+    assert!(text(root, "tests/01_example_oracle.rs").contains("for offset in 0..500"));
     let entry = text(root, "formal/Main.lean");
     assert_eq!(entry.matches("Specs.Example.evalWireJson").count(), 1);
     succeeded(&run(root, &["compile", "--check"]));
@@ -1989,8 +1989,15 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
         .expect("polyglot suite evidence")
     {
         assert_eq!(suite["comparisonMode"], "suite_reported", "{suite}");
-        assert_eq!(suite["suiteReportedComparisons"], 1001, "{suite}");
-        assert_eq!(suite["oracleReplies"], 1001, "{suite}");
+        // One scenario, 1,000 sampled inputs, and the guided inputs.
+        assert!(
+            suite["suiteReportedComparisons"].as_u64() > Some(1001),
+            "{suite}"
+        );
+        assert_eq!(
+            suite["oracleReplies"], suite["suiteReportedComparisons"],
+            "{suite}"
+        );
     }
     assert_eq!(text(root, "target/oracle-eof"), "EOF\nEOF\nEOF\n");
 
@@ -2071,8 +2078,8 @@ fn typescript_fast_check_uses_nested_arbitraries_that_type_check() {
     succeeded(&run(root, &["compile", "--no-agents", "--lang", "ts"]));
     let path = "tests/01_example.oracle.test.ts";
     let generated = text(root, path);
-    assert!(generated.contains("fc.asyncProperty(arbitrary(SCHEMA), compare)"));
-    assert!(generated.contains("fc.array(arbitrary(shape[0])"));
+    assert!(generated.contains("fc.asyncProperty(related(guide)"));
+    assert!(generated.contains("fc.array(arbitrary(shape[0], guide)"));
     assert!(generated.contains("fc.record("));
     assert!(generated.contains("fc.constantFrom(...shape.$enum)"));
     assert!(!generated.contains("function random("));
@@ -6114,6 +6121,28 @@ fn hook_policy_fixture() -> TempDir {
     dir
 }
 
+#[test]
+fn removing_a_saved_failing_input_asks_first() {
+    let project = hook_policy_fixture();
+    let root = project.path();
+    fs::create_dir(root.join("specs/corpus")).expect("create corpus");
+    fs::write(
+        root.join("specs/corpus/01-example.jsonl"),
+        "{\"value\":1}\n",
+    )
+    .expect("write corpus");
+    expect_decisions(
+        root,
+        &[
+            ("ask", "rm specs/corpus/01-example.jsonl"),
+            ("ask", "echo > specs/corpus/01-example.jsonl"),
+            ("ask", "rm -r specs/corpus"),
+            ("ask", "rm specs/corpus/*"),
+            ("allow", "cat specs/corpus/01-example.jsonl"),
+        ],
+    );
+}
+
 /// Checks the Claude `PreToolUse` decision for each `(want, command)`. `{W}` stands for the
 /// shared `OracleWire` module, and `allow` means an empty response.
 fn expect_decisions(root: &Path, cases: &[(&str, &str)]) {
@@ -8463,9 +8492,9 @@ fn exhaustive_128_cell_harnesses_compare_every_cell_plus_scenarios() {
     let python = text(root, "tests/test_01_flags_oracle.py");
     for source in [&rust, &typescript, &python] {
         assert!(source.contains("CELLS"));
-        assert!(!source.contains("numRuns: 1000"));
-        assert!(!source.contains("cases: 1_000"));
-        assert!(!source.contains("max_examples=1000"));
+        assert!(!source.contains("numRuns"));
+        assert!(!source.contains("cases: 500"));
+        assert!(!source.contains("max_examples"));
     }
     let cell_block = rust
         .split_once("const CELLS: &[&str] = &[\n")

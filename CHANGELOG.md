@@ -14,8 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   six requests in all. A passing run reports 10 suite-reported comparisons:
   those six plus 4 scenario rows.
 
+- Oracle Parity compares inputs at the constants of the Lean model. `verify` reads the Nat
+  and String literals of `evaluate`, its helpers and the theorem statements, and every
+  generated parity test compares `c - 1`, `c` and `c + 1` in each number field, so `>` in
+  place of `≥` fails without a scenario at the boundary. Fields are also set equal to each
+  other and to sums and differences of each other.
+- A failing input is shrunk field by field in Rust, TypeScript and Python, with and without
+  proptest, fast-check or Hypothesis, and saved to `specs/corpus/<slug>.jsonl`. Later runs
+  compare the saved inputs first, and the agent hook asks before one is changed.
+- Half of the sampled inputs use a new seed in each run. A failure prints it, and
+  `BLUFFPROOF_PARITY_SEED` repeats the run.
+
 ### Fixed
 
+- **Breaking:** a generated parity test that no suite runs fails `verify`. Before, a `[suites]`
+  table could leave out a language whose code was broken. Add a suite for the test, or delete
+  the test. `compile` no longer writes a deleted test again when `[suites]` is set and another
+  language still has one.
+- An `evaluate` that panics or throws is reported with its input, like any other mismatch.
 - Generated Rust parity adapters allow `clippy::expect_used`, `clippy::panic`, and
   `clippy::unwrap_used` on the generated items, and `rustfmt` leaves those items
   unchanged. A workspace that denies those lints, or formats with its own `rustfmt`
@@ -31,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** run `bluffproof compile` once to update the generated parity tests. A
+  sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
+  for a compiled feature must also compare every input in the file that
+  `BLUFFPROOF_PARITY_INPUTS` names.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
   most 1,000 combinations, compare every combination in the generated Rust, TypeScript
   and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.

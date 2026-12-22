@@ -20,5 +20,5 @@
         if path:
             with open(path, "a", encoding="utf-8") as file:
                 file.write(canonical({"spec": SLUG, "input": value}) + "\n")
-        self.fail(f"{message}\nseed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)")
+        self.fail(message + repeat_hint(seed))
 
