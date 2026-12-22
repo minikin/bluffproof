@@ -30,7 +30,7 @@ npm install -D vitest fast-check     # or: pnpm add -D vitest fast-check
 ## How the test talks to the oracle
 
 `bluffproof verify` sets `BLUFFPROOF_ORACLE_BIN` before it runs vitest. The variable points
-at a shim that counts the non-error replies, at least 100 per suite, and runs `formal/.lake/build/bin/bluffproof-oracle`. The
+at a shim that records each request and reply and runs `formal/.lake/build/bin/bluffproof-oracle`. The
 oracle reads one request per line on stdin and writes one reply per line on stdout:
 
 ```text
@@ -41,16 +41,27 @@ oracle reads one request per line on stdin and writes one reply per line on stdo
 Numbers must be unsigned integers up to `Number.MAX_SAFE_INTEGER`. The
 [wire protocol](../reference/wire-protocol.md) has every rule.
 
+`verify` also sets `BLUFFPROOF_PARITY_REPORT`. The test appends one line per comparison to that
+file, with the output of your implementation as `actual`:
+
+```json
+{"spec":"01-clamp","input":{"value":15,"low":2,"high":10},"actual":{"result":10}}
+```
+
+After the suite ends, `verify` asks the oracle for each reported input again and compares the
+answers itself. It needs at least 100 distinct inputs for each hand-written spec.
+
 ## A persistent oracle client
 
 The [Quick start by hand](../../README.md#typescript) test starts one oracle process per batch.
 Starting the process costs more than answering a request, so a test that runs 1,000 cases
 should keep one process open. `tests/oracle.ts` does that with `spawn` and `readline`. The
 oracle answers in request order, so a queue of pending promises matches replies to
-requests.
+requests. `record` reports a comparison to `verify`.
 
 ```ts
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -58,11 +69,18 @@ import { fileURLToPath } from "node:url";
 type Waiter = { resolve: (line: string) => void; reject: (err: Error) => void };
 type OracleProcess = ChildProcessByStdio<Writable, Readable, null>;
 
+const REPLY_TIMEOUT_MS = 5_000;
+
 export function oracleBin(): string {
   return (
     process.env.BLUFFPROOF_ORACLE_BIN ??
     fileURLToPath(new URL("../formal/.lake/build/bin/bluffproof-oracle", import.meta.url))
   );
+}
+
+export function record(spec: string, input: unknown, actual: unknown): void {
+  const path = process.env.BLUFFPROOF_PARITY_REPORT;
+  if (path) appendFileSync(path, `${JSON.stringify({ spec, input, actual })}\n`);
 }
 
 export class OracleClient {
@@ -86,11 +104,17 @@ export class OracleClient {
 
   async ask(spec: string, input: unknown): Promise<unknown> {
     const child = this.start();
+    const request = JSON.stringify({ spec, input });
+    let timer: NodeJS.Timeout | undefined;
     const line = new Promise<string>((resolve, reject) => {
       this.waiting.push({ resolve, reject });
+      timer = setTimeout(() => {
+        reject(new Error(`no oracle reply within ${REPLY_TIMEOUT_MS} ms for ${request}`));
+        child.kill();
+      }, REPLY_TIMEOUT_MS);
     });
-    child.stdin.write(`${JSON.stringify({ spec, input })}\n`);
-    const reply = JSON.parse(await line);
+    child.stdin.write(`${request}\n`);
+    const reply = JSON.parse(await line.finally(() => clearTimeout(timer)));
     if (reply.error) throw new Error(`oracle rejected ${JSON.stringify(input)}: ${reply.error}`);
     return reply;
   }
@@ -113,7 +137,7 @@ Replace `tests/01_clamp.oracle.test.ts`:
 import fc from "fast-check";
 import { afterAll, expect, test } from "vitest";
 import { clamp } from "../src/clamp";
-import { OracleClient } from "./oracle";
+import { OracleClient, record } from "./oracle";
 
 const uint = fc.oneof(fc.nat(20), fc.constant(Number.MAX_SAFE_INTEGER), fc.maxSafeNat());
 const clampInput = fc.record({ value: uint, low: uint, high: uint });
@@ -126,6 +150,7 @@ test("clamp matches the Lean oracle", async () => {
     fc.asyncProperty(clampInput, async (input) => {
       const expected = await oracle.ask("01-clamp", input);
       const actual = { result: clamp(input.value, input.low, input.high) };
+      record("01-clamp", input, actual);
       // The trailing newline keeps vitest's "expected ... to deeply equal" text off the input.
       expect(actual, `counterexample input: ${JSON.stringify(input)}\n`).toEqual(expected);
     }),
@@ -138,7 +163,7 @@ test("clamp matches the Lean oracle", async () => {
       },
     },
   );
-});
+}, 60_000);
 
 test("the oracle rejects input outside the wire contract", async () => {
   await expect(oracle.ask("01-clamp", { value: 1, low: 2 })).rejects.toThrow(
@@ -153,6 +178,9 @@ test("the oracle rejects input outside the wire contract", async () => {
 The suite, 1,000 runs included, takes about 300 ms under `verify`. Under
 `"moduleResolution": "NodeNext"`, TypeScript wants the imports spelt `../src/clamp.js` and
 `./oracle.js`. vitest resolves either form.
+
+The `60_000` is the time limit of the whole test. vitest's default of 5 seconds can stop a slow
+run before the oracle client can say which input had no reply.
 
 Four choices in this test decide what the report can show:
 
@@ -182,7 +210,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (275ms, 1000 oracle replies, suite-asserted): ./node_modules/.bin/vitest run
+  [ok] TypeScript (275ms, 1000 suite-reported comparisons matched oracle): ./node_modules/.bin/vitest run
   Duration: 1.6s
 ```
 
@@ -254,6 +282,10 @@ For a `web/` package, run `npm ci` there with `working-directory: web` and keep
   `include` pattern in `vitest.config.ts`.
 - `oracle failed to start: spawn ... ENOENT` when running vitest directly. Run
   `bluffproof verify` once to build the oracle.
+- `needs at least 100 distinct inputs compared with the oracle, found 0`. The test does not
+  call `record`, or it ran without the `BLUFFPROOF_PARITY_REPORT` that `verify` sets.
+- `no oracle reply within 5000 ms for {...}`. The model does not finish on that input, or takes
+  too long. Run that request against the oracle by hand.
 - `oracle rejected {...}`. The generator produced a value the wire contract forbids, such
   as a float or a number above `Number.MAX_SAFE_INTEGER`.
 

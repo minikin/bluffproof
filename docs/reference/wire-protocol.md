@@ -87,11 +87,16 @@ scans the raw request text before parsing, so these forms never reach the model:
 | `"start":1.5` | `{"error":"non-canonical integer number token containing '.'"}` |
 | `"start":1e2` | `{"error":"non-canonical integer number token containing 'e'"}` |
 | `"start":-0` | `{"error":"negative or '-0' integer token is not allowed"}` |
+| a number of more than 64 digits | `{"error":"number token longer than 64 digits"}` |
 | `"start":9007199254740992` | `{"error":"field 'intervals[0].start' exceeds MAX_SAFE_INT (9007199254740991)"}` |
 
 The same scanner rejects unpaired UTF-16 surrogate escapes in strings, for example
 `{"error":"unpaired high UTF-16 surrogate escape in JSON string"}`. A valid surrogate pair
 such as `\uD83D\uDE00` is accepted.
+
+Requests must be UTF-8. Lean replaces invalid bytes with U+FFFD while it reads a line, so the
+oracle cannot tell them from a real U+FFFD and rejects both with an error that starts with
+`invalid UTF-8 in request`. To send that character, write the escape `\ufffd`.
 
 ## Object encoding
 
@@ -145,3 +150,8 @@ Each suite asserts that its own wire decoder and the oracle both reject every en
 
 `bluffproof init` writes a copy of `OracleWire.lean` into new projects. A unit test in
 `crates/bluffproof/src/verify.rs` keeps that template identical to the copy in `formal/`.
+
+`bluffproof compile` resets `formal/Specs/OracleWire.lean` to the shipped copy in a project
+with features. A project with only hand-written specs keeps the copy it started with. To take
+a newer one, run `bluffproof init example --no-agents` in an empty directory, copy its
+`formal/Specs/OracleWire.lean` over yours and run `bluffproof verify`.

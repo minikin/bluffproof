@@ -195,7 +195,7 @@ bluffproof toolchain --local
 | `formal/Specs/RateLimit.lean` | A stub `evaluate` that is yours, after a generated block with `SpecInput` and `SpecOutput` and before a generated `evalWireJson` block. A third generated block holds one `example` per scenario row, proved by `first \| decide \| (simp [evaluate]; done) \| rfl`. A `rule_<n>_<title>` theorem stub proved by `sorry` follows for each `Rule:`. |
 | `formal/Specs/RateLimitCheck.lean` | A `#print axioms` line per theorem, for the Axiom Audit |
 | `formal/Main.lean`, `formal/Specs.lean`, `formal/lakefile.toml` | The oracle's dispatch, the imports and the Lake project, kept in their generated form: `compile` rewrites them and `compile --check` rejects extra definitions or routes |
-| `tests/01_rate_limit_oracle.rs` | The parity test. It replays every scenario, checks that malformed inputs are rejected, compares 1,000 generated inputs over one oracle process and records each comparison in `BLUFFPROOF_PARITY_REPORT` for `verify` to check against the oracle's replies. Every `compile` refreshes its two generated blocks and keeps the `evaluate` adapter between them. |
+| `tests/01_rate_limit_oracle.rs` | The parity test. It replays every scenario, checks that malformed inputs are rejected, compares 1,000 generated inputs over one oracle process and records each comparison in `BLUFFPROOF_PARITY_REPORT` for `verify` to check against the oracle. Every `compile` refreshes its two generated blocks and keeps the `evaluate` adapter between them. |
 | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/`, `.codex/`, `.agents/` | Rules, skills and lifecycle hooks for Claude Code, Codex and Antigravity. `--no-agents` skips them. |
 
 The stubs fail `verify` until the work is done. The Forbidden Scan rejects `sorry`. Spec
@@ -235,8 +235,8 @@ a call to your implementation, such as the example's
 `bluffproof-bdd-rate-limit`, it is `bluffproof_bdd_rate_limit::evaluate`. Until then,
 `verify` refuses to run the suite with `uses the scaffolded SCENARIOS lookup`. Then the
 whole check passes. The test writes one `{"spec","input","actual"}` JSON line per
-comparison to `BLUFFPROOF_PARITY_REPORT`, and `verify` checks each `actual` against the
-oracle reply it recorded, requiring at least 1,008 matching comparisons, 1,000 plus one
+comparison to `BLUFFPROOF_PARITY_REPORT`, and `verify` asks the oracle for each input again
+and checks `actual` against the answer, requiring at least 1,008 matching comparisons, 1,000 plus one
 per scenario row, that cover every scenario and at least 16 distinct inputs. A feature
 whose fields are only booleans, enums and objects of those, with at most 1,000
 combinations, lists every combination once instead, and that count plus the scenario rows
@@ -293,8 +293,9 @@ you write yourself, which suits a model with recursive state or types that Gherk
 cannot express. You write the rules in `specs/01-clamp.md` and model them in
 `formal/Specs/Clamp.lean`. `bluffproof verify` checks the Lean proofs, compiles the model
 into `bluffproof-oracle` and runs your usual test command with `BLUFFPROOF_ORACLE_BIN`
-set. Your property test generates inputs, sends each one to the oracle as a JSON line and
-asserts that your code returns the same reply. The example below specifies
+set. Your property test generates inputs, sends each one to the oracle as a JSON line,
+asserts that your code returns the same reply and reports the output of your code for
+`verify` to check itself. The example below specifies
 `clamp(value, low, high)`.
 
 From the directory that holds your `package.json`, `pyproject.toml` or `Cargo.toml`:
@@ -385,6 +386,7 @@ up to 100 inputs to one oracle process through `spawnSync` and compares every re
 
 ```ts
 import { spawnSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import fc from "fast-check";
 import { expect, test } from "vitest";
 import { clamp } from "../src/clamp";
@@ -396,9 +398,19 @@ const clampInput = fc.record({ value: uint, low: uint, high: uint });
 
 function askOracle(bin: string, inputs: ClampInput[]): unknown[] {
   const requests = inputs.map((input) => JSON.stringify({ spec: "01-clamp", input }) + "\n");
-  const oracle = spawnSync(bin, [], { input: requests.join(""), encoding: "utf8" });
+  const oracle = spawnSync(bin, [], {
+    input: requests.join(""),
+    encoding: "utf8",
+    timeout: 10_000,
+  });
   expect(oracle.status, oracle.error?.message ?? oracle.stderr).toBe(0);
   return oracle.stdout.trim().split("\n").map((line) => JSON.parse(line));
+}
+
+// `verify` names this file and compares every line in it with the oracle.
+function record(input: ClampInput, actual: unknown): void {
+  const path = process.env.BLUFFPROOF_PARITY_REPORT;
+  if (path) appendFileSync(path, JSON.stringify({ spec: "01-clamp", input, actual }) + "\n");
 }
 
 test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("clamp matches the Lean oracle", () => {
@@ -409,6 +421,7 @@ test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("clamp matches the Lean oracle",
       expect(replies).toHaveLength(inputs.length);
       inputs.forEach((input, i) => {
         const actual = { result: clamp(input.value, input.low, input.high) };
+        record(input, actual);
         // The trailing newline keeps vitest's "expected X to deeply equal Y" text off the input.
         expect(actual, `counterexample input: ${JSON.stringify(input)}\n`).toEqual(replies[i]);
       });
@@ -422,7 +435,7 @@ test.skipIf(!process.env.BLUFFPROOF_ORACLE_BIN)("clamp matches the Lean oracle",
       },
     },
   );
-});
+}, 60_000);
 ```
 
 ```bash
@@ -432,7 +445,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (2.1s, 566 oracle replies, suite-asserted): ./node_modules/.bin/vitest run
+  [ok] TypeScript (2.1s, 566 suite-reported comparisons matched oracle): ./node_modules/.bin/vitest run
   Duration: 3.3s
 ```
 
@@ -492,6 +505,15 @@ def ask_oracle(inputs):
     return [json.loads(line) for line in oracle.stdout.splitlines()]
 
 
+def record(item, actual):
+    # `verify` names this file and compares every line in it with the oracle.
+    path = os.environ.get("BLUFFPROOF_PARITY_REPORT")
+    if path:
+        row = json.dumps({"spec": "01-clamp", "input": item, "actual": actual})
+        with open(path, "a", encoding="utf-8") as report:
+            report.write(row + "\n")
+
+
 def _mismatch(value, expected, actual):
     return f"counterexample input: {value}\nexpected: {expected}\nactual: {actual}"
 
@@ -504,6 +526,7 @@ def test_clamp_matches_lean_oracle(inputs):
     assert len(replies) == len(inputs)
     for item, expected in zip(inputs, replies):
         actual = {"result": clamp(item["value"], item["low"], item["high"])}
+        record(item, actual)
         assert expected == actual, _mismatch(item, expected, actual)
         assert type(actual["result"]) is int, _mismatch(item, expected, actual)
 ```
@@ -517,7 +540,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Python (2.2s, 861 oracle replies, suite-asserted): pytest
+  [ok] Python (2.2s, 861 suite-reported comparisons matched oracle): pytest
   Duration: 3.4s
 ```
 
@@ -550,6 +573,7 @@ Replace the starter `tests/01_clamp_oracle.rs`. Each proptest case sends a batch
 
 ```rust
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -590,6 +614,20 @@ fn ask_oracle(bin: &OsStr, inputs: &[ClampInput]) -> Vec<Value> {
         .collect()
 }
 
+/// `verify` names this file and compares every line in it with the oracle.
+fn record(input: &Value, actual: &Value) {
+    let Some(path) = std::env::var_os("BLUFFPROOF_PARITY_REPORT") else {
+        return;
+    };
+    let row = format!("{}\n", json!({"spec": "01-clamp", "input": input, "actual": actual}));
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut report| report.write_all(row.as_bytes()))
+        .expect("write parity report");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
@@ -603,6 +641,7 @@ proptest! {
         for (input, expected) in inputs.iter().zip(&replies) {
             let (value, low, high) = *input;
             let actual = json!({"result": clamp(value, low, high)});
+            record(&wire(input), &actual);
             // The trailing newline keeps proptest's " at file:line" suffix off the actual value.
             prop_assert!(
                 expected == &actual,
@@ -621,7 +660,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (2.4s, 4939 oracle replies, suite-asserted): cargo test --locked --workspace
+  [ok] Rust (2.4s, 4939 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 3.7s
 ```
 
@@ -649,10 +688,11 @@ Counterexample (Python suite)
 
 The report takes `Input` from the `counterexample input:` line of the failure message.
 `Expected` and `Actual` come from the `expected:` and `actual:` lines in the Python and
-Rust tests, and from vitest's own diff in the TypeScript one. A suite that exits 0
-without enough non-error replies from `BLUFFPROOF_ORACLE_BIN` fails as well, which
-catches ordinary unit tests, wire-rejection-only runs, smoke tests and tests that skipped
-themselves.
+Rust tests, and from vitest's own diff in the TypeScript one. `verify` also asks the oracle
+for every input in `BLUFFPROOF_PARITY_REPORT` itself. A suite that exits 0 fails when one
+reported output differs, or when it reports fewer than 100 distinct inputs for a spec. That
+catches ordinary unit tests, smoke tests, tests that skipped themselves and tests that
+swallow a mismatch.
 
 Without a config file, `verify` runs one suite for each manifest at the project root:
 `./node_modules/.bin/vitest run`, `pytest` and `cargo test --locked --workspace`. Tests in
@@ -683,21 +723,21 @@ the toolchain. The `Proofs | Corpus | Parity` line groups the five stages.
 |---|---|
 | `Proofs` | Forbidden Scan, Lake Build, Kernel Check, Axiom Audit |
 | `Corpus` | Lake Build, where every `example` is checked, and for Gherkin features the replay of every scenario through the built oracle |
-| `Parity` | Oracle Parity, with each suite on its own `[ok]` or `[FAIL]` line. A passing line counts the comparisons that matched the oracle for a Gherkin feature, or the oracle replies of a suite that asserts parity itself. |
+| `Parity` | Oracle Parity, with each suite on its own `[ok]` or `[FAIL]` line. A passing line counts the reported comparisons that matched the oracle. |
 
 `verify` stops at the first stage that fails and names it on a `Failed stage:` line. A
 failing suite adds a `Counterexample` section with the input, the oracle's value as
 `Expected` and your implementation's as `Actual`.
 
-A suite in a project without compiled features must receive at least 100 non-error
-replies from `BLUFFPROOF_ORACLE_BIN`. With compiled features the bar is per feature: one non-error
-reply and one matching comparison for every scenario row plus the generated inputs. A
+A suite must report at least 100 distinct inputs for each hand-written spec it covers. For a
+compiled feature the bar is one non-error reply and one matching comparison for every scenario row plus the generated inputs. A
 boolean and enum domain of at most 1,000 combinations generates every combination; every
 other domain generates 1,000 inputs. `verify` points the oracle variable at a shim
 that records calls and replies, so ordinary unit tests or error-only runs that exit 0 fail
 Oracle Parity.
-`--require-suites` covers the other case: a run in which no suite is selected fails,
-where without the flag it passes on the Lean stages alone.
+`--require-suites` covers two other cases. It fails a run in which no suite is selected, which
+otherwise passes on the Lean stages alone. It also fails a run whose `BLUFFPROOF_ORACLE_BIN`
+override is not the oracle that run built.
 
 | Exit code | Meaning |
 |---|---|
@@ -747,7 +787,7 @@ three standard axioms (`propext`, `Classical.choice`, `Quot.sound`), with no `so
 checks the private ones.
 
 Your implementation is tested, not proven: Oracle Parity covers the inputs your generators
-produce, checked by the assertions in your test suite. `formal/Main.lean` and
+produce, compared with the outputs that your test reports. `formal/Main.lean` and
 `formal/Specs/OracleWire.lean` carry no theorems, so the JSON decoding in them is trusted,
 along with Lean's compiler and runtime and the `leanchecker` binary. So is the spec: a
 theorem proves what it states, and a person has to read the statement to know it states

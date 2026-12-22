@@ -66,7 +66,7 @@ EXIT CODES
 | Flag | Default | Effect |
 |---|---|---|
 | `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With compiled features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
-| `--require-suites` | off, or `require_suites` from the config | Fail with exit 1 when no suite is selected. |
+| `--require-suites` | off, or `require_suites` from the config | Fail with exit 1 when no suite is selected, or when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a binary other than the oracle this run built. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
 | `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
 | `--spec <filter>` | every spec module | Run Kernel Check and Axiom Audit, and count theorems, only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. The Forbidden Scan still covers every file and Lake still builds every module. |
@@ -91,15 +91,23 @@ Oracle Parity even when its tests pass:
   covers that feature only. When compiled features are present, a run without `--suite`
   must cover every selected feature across its suites, and under `--spec` a `--suite` run
   must still cover the selected features.
-- Otherwise the suite needs at least 100 non-error replies in total.
+- Each hand-written spec the suite covers needs at least 100 non-error replies, and at least
+  100 distinct inputs in `BLUFFPROOF_PARITY_REPORT` with the output of your implementation.
+  `verify` asks the oracle for each reported input again and fails the suite on the first
+  difference, whatever the suite's exit status. An input that both sides reject is compared
+  but does not count. A suite without a `spec` key must do this for every selected spec.
+
+There is no lower minimum for a hand-written spec with a small domain, because `verify` cannot
+tell from a Lean model how many inputs exist. Write such a spec as a
+[feature](../guides/writing-a-spec.md), whose schema `verify` reads and checks in full.
 
 With compiled features, `verify` also refuses to start the suites while a generated parity
 test's adapter still names `SCENARIOS`, with
 ``<path> uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``
 `compile --check` and `--proof-only` skip this check.
 
-`--require-suites` governs only the case where no suite is selected at all: without it,
-such a run passes on the Lean stages alone.
+`--require-suites` does not change these minimums. Without it, a run with no suite passes on
+the Lean stages alone, and a run may use an oracle override that matches no source.
 
 `--suite` needs a `[suites]` table. With automatic detection there is nothing to select,
 and `verify` stops with `--suite requires at least one configured suite`. An unknown name
@@ -224,7 +232,7 @@ the suite output contains one, and the stage or suite log. See
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `failureExcerpt` | string or null | The log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
-| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, and `comparisonMode`: `suite_reported` for a compiled feature, with `suiteReportedComparisons` counting the report lines that matched the oracle, or `suite_assertions` when only the suite's own assertions compared the replies. |
+| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
 
@@ -241,7 +249,7 @@ the suite output contains one, and the stage or suite log. See
 | `BLUFFPROOF_ORACLE_BIN` | A shim that records calls and replies while running the real oracle |
 | `LEAN_ORACLE_BIN` | The same shim, for harnesses written against the old name |
 | `BLUFFPROOF_SPEC` | The suite's `spec` key, when set |
-| `BLUFFPROOF_PARITY_REPORT` | A file where generated parity tests append one `{"spec":"<slug>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the recorded oracle replies |
+| `BLUFFPROOF_PARITY_REPORT` | A file where parity tests append one `{"spec":"<slug>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the oracle |
 | `PATH` | The suite's `env.PATH` when set. Otherwise the Lean `bin` directory and `.venv/bin` from the project root, then the inherited `PATH`. |
 | `ELAN_HOME` | The elan directory `verify` found, unless the suite's `env` sets it |
 
@@ -320,8 +328,11 @@ The feature lands in `specs/<slug>.feature.md` for Markdown inputs or
 Without `--bdd` or `--from`, `init` writes a prose Markdown spec, `specs/<slug>.md`, and a
 hand-written starter Lean module that `compile` never touches. `--lang` defaults to `rust`. `ts` writes the starter test for vitest, `python` for pytest
 and `rust` for `cargo test`. Each starter test sends the 100 values 0 to 98 and
-`9007199254740991` to the oracle in one process and compares the replies with a starter
-`evaluate` that returns its input, which meets the 100-reply minimum of Oracle Parity. `init` writes the spec document, the Lean model and check
+`9007199254740991` to the oracle in one process, compares the replies with a starter
+`evaluate` that returns its input, and reports each comparison in `BLUFFPROOF_PARITY_REPORT`,
+which meets the 100-input minimum of Oracle Parity. It fails when the oracle does not answer
+in time, and names the input. The starter model rejects an output above `9007199254740991`.
+`init` writes the spec document, the Lean model and check
 modules, and a starter parity test, and creates `formal/` with its toolchain pin, lakefile,
 `OracleWire.lean`, `Specs.lean` and `Main.lean` when they are missing. It never overwrites
 a file. When `Specs.lean` or `Main.lean` already exists, it prints the lines to add under

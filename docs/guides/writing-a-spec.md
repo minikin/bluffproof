@@ -416,8 +416,8 @@ passes, the test appends one JSON line,
 `{"spec":"01-rate-limit","input":<input>,"actual":<your output>}`, to the file that `verify`
 names in `BLUFFPROOF_PARITY_REPORT`. The `actual` value is whatever your `evaluate` adapter
 returned, so the adapter is part of the trusted test harness. `verify` pairs each line with
-a non-error reply that its oracle shim recorded for the same input, one reply per line,
-and checks `actual` against that reply itself. The suite fails unless `verify` finds:
+a non-error reply that its oracle shim recorded for the same input, one reply per line.
+Then it asks the oracle for that input again and checks `actual` against the answer. The suite fails unless `verify` finds:
 
 - at least 1,008 suite-reported comparisons that match the oracle, 1,000 generated inputs
   plus one per scenario row. `01-rate-limit` has number fields, so it samples. A feature
@@ -825,8 +825,9 @@ report.
 
 **The parity test.** The starter test sends 100 fixed values, 0 to 98 and
 `9007199254740991`, through one oracle process, and returns early, or skips, when
-`BLUFFPROOF_ORACLE_BIN` is unset. That meets the minimum of 100 non-error replies that
-`verify` sets for a suite, but it checks only the starter identity model. Replace it with
+`BLUFFPROOF_ORACLE_BIN` is unset. It reports each comparison in `BLUFFPROOF_PARITY_REPORT`.
+That meets the minimum of 100 distinct inputs that `verify` sets for each hand-written spec,
+but it checks only the starter identity model. Replace it with
 a property test that:
 
 - starts `BLUFFPROOF_ORACLE_BIN` once and keeps it running, sending one
@@ -835,6 +836,10 @@ a property test that:
   the test also runs under plain `cargo test`
 - generates 1,000 or more inputs, weighted toward the edges the rules name, such as zero,
   one, the capacity and `9007199254740991`
+- appends `{"spec":"rate-limit","input":<SpecInput>,"actual":<your output>}` as one line per
+  case to the file named by `BLUFFPROOF_PARITY_REPORT`, before it asserts. `verify` checks
+  these lines against the oracle itself. For an input that your code rejects, report
+  `"actual":{"error":"<message>"}`
 - compares parsed JSON values, never raw strings
 - asserts with the oracle on the expected side, so a failure renders as a counterexample
   (see [Failure evidence](../explanation/how-it-works.md#failure-evidence))

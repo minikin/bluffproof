@@ -272,8 +272,7 @@ The generated test starts the oracle once, replays the five scenarios against bo
 oracle and your code, compares the two on 1,000 generated inputs, and checks that the
 oracle rejects 17 malformed inputs. For each comparison it appends a JSON line with the
 input and your code's `actual` output to the file named by `BLUFFPROOF_PARITY_REPORT`.
-`verify` matches each reported `actual` against the reply its oracle shim recorded for that
-input. The value comes from your `evaluate` adapter, so the adapter is part of the trusted
+`verify` asks the oracle for each reported input again and compares the answer with `actual`. The value comes from your `evaluate` adapter, so the adapter is part of the trusted
 test harness. Oracle Parity needs at least 1,005 suite-reported comparisons that match the
 oracle, 1,000 plus one per scenario row,
 covering every scenario row and at least 16 distinct inputs, and the same number of
@@ -281,7 +280,7 @@ non-error oracle replies to requests naming `01-clamp`. `01-clamp` has number fi
 stays on that sample. A feature whose fields are only booleans, enums and objects of those,
 with at most 1,000 combinations, compares each combination once instead, and the minimum is
 that count plus the scenario rows. Every combination has to appear. A hand-written suite for a Markdown
-spec, without a feature, needs at least 100 non-error replies instead.
+spec, without a feature, needs at least 100 distinct inputs that it reports the same way.
 
 `compile` writes one parity test for each of `Cargo.toml`, `package.json` and
 `pyproject.toml` at the project root, unless `.bluffproof.toml` has a `[suites]` table. If
