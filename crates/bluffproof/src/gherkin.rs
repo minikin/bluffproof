@@ -90,7 +90,7 @@ pub(crate) struct Scenario {
 pub(crate) struct FeatureSpec {
     pub(crate) slug: String,
     pub(crate) module: String,
-    rules: Vec<String>,
+    pub(crate) rules: Vec<String>,
     pub(crate) scenarios: Vec<Scenario>,
     input: Fields,
     output: Fields,
@@ -988,7 +988,7 @@ fn strip_list_marker(text: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
 }
 
-pub(super) fn section_heading(text: &str) -> bool {
+pub(crate) fn section_heading(text: &str) -> bool {
     matches!(
         text.split_once(':').map(|(key, _)| key),
         Some(

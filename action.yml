@@ -43,6 +43,10 @@ inputs:
   report-file:
     description: "Write the report to this path, relative to working-directory or absolute"
     default: ""
+  fail-on-weakening:
+    description: "Fail pull request runs that remove, change or loosen something Bluffproof checks, or that cannot be compared with the base commit"
+    required: false
+    default: "false"
   comment:
     description: "When to post or update a sticky pull request comment (on-failure, always, never; true and false alias always and never)"
     required: false
@@ -81,6 +85,9 @@ outputs:
   failed-suites:
     description: "Number of suites that failed verification"
     value: ${{ steps.run-verify.outputs.failed-suites }}
+  spec-diff:
+    description: "Comparison with the pull request's base commit ('clean', 'weakening' or 'unavailable'), empty on other events"
+    value: ${{ steps.spec-diff.outputs.result }}
   report-path:
     description: "Path to the rendered report"
     value: ${{ steps.run-verify.outputs.report-path }}
@@ -105,10 +112,15 @@ runs:
         PROOF_ONLY: ${{ inputs.proof-only }}
         COMMENT_MODE: ${{ inputs.comment }}
         LAKE_CACHE: ${{ inputs.lake-cache }}
+        FAIL_ON_WEAKENING: ${{ inputs.fail-on-weakening }}
       run: |
         case "${LAKE_CACHE:-true}" in
           true|false) ;;
           *) echo "::error::lake-cache must be true or false"; exit 2 ;;
+        esac
+        case "${FAIL_ON_WEAKENING:-false}" in
+          true|false) ;;
+          *) echo "::error::fail-on-weakening must be true or false"; exit 2 ;;
         esac
         case "$REQUIRE_SUITES/$PROOF_ONLY" in
           true/true|false/true|true/false|false/false) ;;
@@ -195,6 +207,29 @@ runs:
         path: ${{ env.BLUFFPROOF_ELAN_HOME || env.ELAN_HOME || '~/.elan' }}
         key: ${{ steps.elan-cache.outputs.cache-primary-key }}
 
+    - name: Install Bluffproof
+      id: install
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        VERSION: ${{ inputs.version }}
+        BINARY: ${{ inputs.binary }}
+      run: |
+        BLUFFPROOF_VERSION="${VERSION:-${BLUFFPROOF_VERSION:-}}" BLUFFPROOF_BINARY="${BINARY:-${BLUFFPROOF_BINARY:-}}" \
+          bash "$GITHUB_ACTION_PATH/scripts/action/install.sh"
+
+    # Before the proofs build and verification runs, since both run code from the pull request.
+    - name: Compare specs with the base commit
+      id: spec-diff
+      if: ${{ github.event_name == 'pull_request' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CLI: ${{ steps.install.outputs.binary }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        CONFIG: ${{ inputs.config }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action/spec-diff.sh"
+
     # Lake trusts the outputs it finds, so the cache is saved after `lake build` alone, before
     # any parity suite runs. `verify` runs `lake build --wfail` again and replays the warnings.
     - name: Restore formal Lake build cache
@@ -221,17 +256,6 @@ runs:
       with:
         path: ${{ inputs.working-directory }}/formal/.lake
         key: ${{ steps.lake-cache.outputs.cache-primary-key }}
-
-    - name: Install Bluffproof
-      id: install
-      shell: bash
-      working-directory: ${{ inputs.working-directory }}
-      env:
-        VERSION: ${{ inputs.version }}
-        BINARY: ${{ inputs.binary }}
-      run: |
-        BLUFFPROOF_VERSION="${VERSION:-${BLUFFPROOF_VERSION:-}}" BLUFFPROOF_BINARY="${BINARY:-${BLUFFPROOF_BINARY:-}}" \
-          bash "$GITHUB_ACTION_PATH/scripts/action/install.sh"
 
     - name: Run Bluffproof verification
       id: run-verify
@@ -281,7 +305,12 @@ runs:
       shell: bash
       env:
         REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
+        SPEC_DIFF_PATH: ${{ steps.spec-diff.outputs.path }}
       run: |
+        if [ -f "$SPEC_DIFF_PATH" ]; then
+          cat "$SPEC_DIFF_PATH" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+        fi
         if [ -f "$REPORT_PATH" ]; then
           cat "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
         fi
@@ -296,6 +325,8 @@ runs:
         COMMENT_MODE: ${{ steps.validate-inputs.outputs.comment-mode }}
         VERIFY_STATUS: ${{ steps.run-verify.outcome == 'cancelled' && 'cancelled' || (steps.run-verify.outcome == 'success' && (steps.run-verify.outputs.status || 'passed') || 'failed') }}
         REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
+        SPEC_DIFF_PATH: ${{ steps.spec-diff.outputs.path }}
+        SPEC_DIFF_RESULT: ${{ steps.spec-diff.outputs.result }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       with:
         github-token: ${{ inputs.github-token }}
@@ -312,6 +343,26 @@ runs:
             mode: process.env.COMMENT_MODE,
             status: process.env.VERIFY_STATUS,
             bodyPath: process.env.REPORT_PATH,
+            specDiffPath: process.env.SPEC_DIFF_PATH,
+            weakening: process.env.SPEC_DIFF_RESULT === "weakening",
             runUrl: process.env.RUN_URL,
             core,
           });
+
+    - name: Apply fail-on-weakening
+      if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.fail-on-weakening == 'true' }}
+      shell: bash
+      env:
+        RESULT: ${{ steps.spec-diff.outputs.result }}
+      run: |
+        case "$RESULT" in
+          clean) ;;
+          weakening)
+            echo "::error::fail-on-weakening: the spec diff lists possible weakenings. See the job summary."
+            exit 1
+            ;;
+          *)
+            echo "::error::fail-on-weakening: the specs could not be compared with the base commit."
+            exit 1
+            ;;
+        esac

@@ -44,26 +44,31 @@ its report to the job summary.
 ## What it does
 
 1. Reads `formal/lean-toolchain` in `working-directory` and fails if it is missing.
-2. Restores `~/.elan` and `formal/.lake` from the Actions cache, installs elan and the
-   pinned toolchain when they are not cached, and saves the caches. elan comes from a
-   pinned release whose SHA-256 is checked. See [Caching](#caching).
+2. Restores `~/.elan` from the Actions cache, or installs elan and the pinned toolchain and
+   saves them. elan comes from a pinned release whose SHA-256 is checked. See
+   [Caching](#caching).
 3. Installs `bluffproof`. By default it downloads the release archive matching the version
    in the Action's own `crates/bluffproof/Cargo.toml` and checks it against the release's
    `SHA256SUMS`. When no archive exists for the runner, it builds that version from source
    with `cargo install`. `version` and `binary` change this.
-4. Runs `bluffproof verify` with `--format`, `--output`, `--comment-marker` and
+4. On `pull_request` events, runs `bluffproof diff` against the base commit. See
+   [Spec diff](#spec-diff).
+5. Restores `formal/.lake` from the Actions cache, or builds the proofs and saves it.
+6. Runs `bluffproof verify` with `--format`, `--output`, `--comment-marker` and
    `--github-output`, plus `--proof-only` or `--require-suites`, `--config`, `--spec` and
    one `--suite` per name, from the inputs below.
-5. Appends the report to the job summary whenever `verify` produced one.
-6. On `pull_request` events, posts or updates a sticky comment according to `comment`. By
-   default (`on-failure`), a clean pass with no existing Bluffproof comment stays quiet, a
+7. Appends the spec diff, and the report whenever `verify` produced one, to the job summary.
+8. On `pull_request` events, posts or updates a sticky comment according to `comment`. By
+   default (`on-failure`), a clean pass with no existing Bluffproof comment stays quiet unless
+   the spec diff lists a possible weakening, a
    failed run posts a comment with the report (or a fallback link to the CI run if setup
    failed before `verify`), and a later passing push updates that existing comment to
    passed. Set `comment: always` (`true`) to comment on every PR run, or `never` (`false`)
    to skip PR comments altogether. Values are case-insensitive, and an empty string defaults
    to `on-failure`. The comment is matched by its first line, `comment-marker`.
 
-The Action step fails when `verify` exits non-zero. Steps 5 and 6 still run on both passing
+The Action step fails when `verify` exits non-zero, or when `fail-on-weakening` applies.
+Steps 7 and 8 still run on both passing
 and failing runs (skipping cancelled workflows), so a failure still leaves its report on the
 pull request.
 
@@ -88,6 +93,34 @@ before the Bluffproof step:
 [TypeScript](typescript.md#continuous-integration) and
 [Python](python.md#continuous-integration) guides show the setup steps for npm, uv and pip.
 
+## Spec diff
+
+`verify` checks the code against the specs in the pull request, so it passes when the pull
+request deletes a rule and compiles the model again. On `pull_request` events the Action
+also runs [`bluffproof diff`](../reference/cli.md#diff) on the commit under review, and
+puts the result at the top of the job summary and the comment: removed or changed rules,
+scenarios, theorem statements, suites, settings, toolchain and lakefile.
+
+The spec diff compares text and flags changes for a human. It does not judge what they
+mean, and it does not fail the run. To require a clean diff, set `fail-on-weakening`:
+
+```yaml
+      - uses: minikin/bluffproof@v1
+        with:
+          fail-on-weakening: "true"
+```
+
+Verification still runs first, so its report is not lost. With this input, a change to an
+existing rule needs someone who can merge past a failed check.
+
+The default checkout of `actions/checkout` is enough: the Action fetches the base commit by
+its SHA. When that is not possible, for example with `persist-credentials: false` in a
+private repository or a checkout of the pull request's head commit, the run shows a warning
+in place of the diff, and `fail-on-weakening` fails it. Set `fetch-depth: 0` on
+`actions/checkout` to fix that.
+
+The diff cannot protect the workflow file, which a pull request can edit too.
+
 ## Inputs
 
 | Input | Default | Effect |
@@ -103,12 +136,13 @@ before the Bluffproof step:
 | `working-directory` | `.` | Directory that contains `formal/`. |
 | `format` | `"pr-comment"` | `human`, `json`, `markdown` or `pr-comment`. Applies to the job summary and the comment. |
 | `report-file` | `""` | Also keep the report at this path, relative to `working-directory`, or absolute. Empty means a temporary file. |
-| `comment` | `"on-failure"` | Case-insensitive: `"on-failure"` (or `""`) posts on failure and updates an existing comment when fixed, `"always"` (or `"true"`) posts on every run, `"never"` (or `"false"`) skips PR comments. |
+| `fail-on-weakening` | `"false"` | On `pull_request` events, fail when the [spec diff](#spec-diff) lists a possible weakening or could not be made. No effect on other events. |
+| `comment` | `"on-failure"` | Case-insensitive: `"on-failure"` (or `""`) posts on failure or a possible weakening and updates an existing comment when fixed, `"always"` (or `"true"`) posts on every run, `"never"` (or `"false"`) skips PR comments. |
 | `comment-marker` | `<!-- bluffproof-report -->` | First line of the comment, used to find it again. |
 | `github-token` | `${{ github.token }}` | Token used for the comment. |
 
-`require-suites`, `proof-only` and `lake-cache` accept only `"true"` or `"false"`.
-Anything else fails the step with exit 2.
+`require-suites`, `proof-only`, `lake-cache` and `fail-on-weakening` accept only `"true"`
+or `"false"`. Anything else fails the step with exit 2.
 
 `require-suites` is `"true"` in `@v1` so that a workflow whose test suites are missing or
 misdetected fails instead of passing on proofs alone. Every suite that does run must call
@@ -153,11 +187,12 @@ does. The toolchain cache has no switch, and the same applies to it.
 | `axiom-free` | Spec modules whose public and private theorems use no axioms |
 | `oracle-suites` | Suites that ran |
 | `failed-suites` | Suites that failed |
+| `spec-diff` | `clean`, `weakening` or `unavailable`. Empty when the event is not `pull_request` |
 | `report-path` | Path of the rendered report |
 | `specs-verified`, `theorems-verified`, `report` | Older names for `specs`, `theorems` and `report-path` |
 
 Read them from a later step with `if: always()`, because the Bluffproof step fails when
-verification does. Every output comes from the `bluffproof verify` run. When the Action fails
+verification does. Every output except `spec-diff` comes from the `bluffproof verify` run. When the Action fails
 before it, on an invalid input or while installing the CLI or Lean, every output is empty, so
 check the step's `outcome` before reading an empty `failed-stage` as success:
 
