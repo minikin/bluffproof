@@ -1,31 +1,55 @@
 //! Code that a package's Cargo manifests and Rust files refer to. This finds plain path
 //! dependencies, `#[path]` and `include!` with a written path. It cannot find everything, so it
-//! only ever adds to what counts as an input.
+//! only ever adds to what counts as an input. A link counts as a reference to its target. What
+//! leads out of the compared files is reported, because a change there would go unseen.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use crate::repository::{RepoPath, Repository, file_name, join, parent, resolve, within};
+use super::PROSE;
+use crate::repository::{RepoPath, Repository, file_name, join, parent, resolve, shown, within};
 
 pub(super) struct References<'a> {
     repository: &'a Repository,
     present: &'a BTreeSet<RepoPath>,
+    links: &'a BTreeSet<RepoPath>,
     /// What each file refers to, because packages share dependencies.
-    seen: BTreeMap<RepoPath, Vec<RepoPath>>,
+    seen: BTreeMap<RepoPath, Vec<Target>>,
+}
+
+/// What a reference leads to.
+#[derive(Clone)]
+struct Target {
+    /// `None` when it is outside the repository.
+    path: Option<RepoPath>,
+    /// Whether it is certainly meant as a path. A string in a Rust file may only look like one.
+    certain: bool,
 }
 
 impl<'a> References<'a> {
-    pub(super) fn new(repository: &'a Repository, present: &'a BTreeSet<RepoPath>) -> Self {
+    pub(super) fn new(
+        repository: &'a Repository,
+        present: &'a BTreeSet<RepoPath>,
+        links: &'a BTreeSet<RepoPath>,
+    ) -> Self {
         Self {
             repository,
             present,
+            links,
             seen: BTreeMap::new(),
         }
     }
 
-    /// The files and directories the package refers to, directly or through a dependency.
-    pub(super) fn of(&mut self, package: &RepoPath) -> Result<BTreeSet<RepoPath>, String> {
+    /// The files and directories the package refers to, directly or through a dependency, and
+    /// the first reference whose target is not compared.
+    pub(super) fn of(
+        &mut self,
+        package: &RepoPath,
+    ) -> Result<(BTreeSet<RepoPath>, Option<String>), String> {
         let mut found = BTreeSet::new();
+        let mut unjudged = None;
         let mut searched: Vec<RepoPath> = Vec::new();
         let mut pending = vec![package.clone()];
         while let Some(at) = pending.pop() {
@@ -41,14 +65,32 @@ impl<'a> References<'a> {
                 .collect();
             for file in files {
                 for target in self.in_file(file)? {
-                    if self.exists(&target) && !target.is_empty() {
-                        pending.push(target.clone());
-                        found.insert(target);
+                    match target.path {
+                        Some(path) if self.exists(&path) => {
+                            if target.certain || !path.is_empty() {
+                                pending.push(path.clone());
+                                found.insert(path);
+                            }
+                        }
+                        // Nothing is there, so nothing there can change what is built.
+                        Some(path) if !self.on_disk(&path) => {}
+                        _ if target.certain => {
+                            unjudged.get_or_insert(format!(
+                                "{} leads to files that are not compared, because Git ignores them or they are outside the repository",
+                                shown(file)
+                            ));
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        Ok(found)
+        Ok((found, unjudged))
+    }
+
+    fn on_disk(&self, path: &[u8]) -> bool {
+        let path = self.repository.top.join(OsStr::from_bytes(path));
+        path.symlink_metadata().is_ok()
     }
 
     fn exists(&self, path: &RepoPath) -> bool {
@@ -61,7 +103,18 @@ impl<'a> References<'a> {
         }
     }
 
-    fn in_file(&mut self, path: &RepoPath) -> Result<Vec<RepoPath>, String> {
+    fn in_file(&mut self, path: &RepoPath) -> Result<Vec<Target>, String> {
+        if self.links.contains(path) {
+            let prose = PROSE.iter().any(|name| file_name(path) == name.as_bytes());
+            if prose || self.repository.node(path)?.is_none() {
+                return Ok(Vec::new());
+            }
+            let target = self.repository.read_link(path)?;
+            return Ok(vec![Target {
+                path: resolve(parent(path), Path::new(OsStr::from_bytes(&target))),
+                certain: true,
+            }]);
+        }
         let manifest = file_name(path) == b"Cargo.toml";
         if !manifest && !path.ends_with(b".rs") {
             return Ok(Vec::new());
@@ -74,22 +127,32 @@ impl<'a> References<'a> {
         let found = if manifest {
             self.in_manifest(path, &source)?
         } else {
-            self.in_rust(path, &source)
+            let targets = self.in_rust(path, &source).into_iter();
+            targets
+                .map(|path| Target {
+                    path: Some(path),
+                    certain: false,
+                })
+                .collect()
         };
         self.seen.insert(path.clone(), found.clone());
         Ok(found)
     }
 
-    fn in_manifest(&self, path: &[u8], source: &str) -> Result<Vec<RepoPath>, String> {
+    fn in_manifest(&self, path: &[u8], source: &str) -> Result<Vec<Target>, String> {
         let Ok(manifest) = source.parse::<toml::Table>() else {
             return Ok(Vec::new());
         };
         let dir = parent(path);
+        let target = |dir: &[u8], target: &str| Target {
+            path: resolve(dir, Path::new(target)),
+            certain: true,
+        };
         let mut found = Vec::new();
         let mut inherited = Vec::new();
         for (name, dependency) in dependencies(&manifest) {
-            if let Some(target) = dependency.get("path").and_then(toml::Value::as_str) {
-                found.extend(resolve(dir, Path::new(target)));
+            if let Some(path) = dependency.get("path").and_then(toml::Value::as_str) {
+                found.push(target(dir, path));
             } else if dependency.get("workspace").is_some() {
                 inherited.push(name);
             }
@@ -103,8 +166,8 @@ impl<'a> References<'a> {
             {
                 let shared = workspace.get("dependencies");
                 let targets = inherited.iter().filter_map(|name| {
-                    let target = shared?.get(name)?.get("path")?.as_str()?;
-                    resolve(at, Path::new(target))
+                    let path = shared?.get(name)?.get("path")?.as_str()?;
+                    Some(target(at, path))
                 });
                 found.extend(targets);
                 break;

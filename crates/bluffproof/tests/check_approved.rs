@@ -8,7 +8,7 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 use std::process::{Command, Output};
 
-use git_support::{commit, git, init, json, write};
+use git_support::{commit, forge, git, init, json, write};
 use serde_json::Value;
 
 const CONFIG: &str = "\
@@ -387,14 +387,6 @@ fn replacements_grafts_worktree_settings_and_environment_do_not_redirect_the_che
     assert_eq!(changes(&output), expected);
 }
 
-/// Rewrites the loose object `name` with the content of the object `other`.
-fn forge(root: &Path, name: &str, other: &str) {
-    let object = |oid: &str| root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
-    let target = object(name);
-    let _ = fs::remove_file(&target);
-    fs::copy(object(other), &target).expect("forge an object");
-}
-
 #[test]
 fn a_tampered_object_database_is_an_error() {
     for (algorithm, length) in [("sha1", 40), ("sha256", 64)] {
@@ -692,4 +684,202 @@ fn a_directory_a_suite_names_is_protected_or_noted() {
         report["packages"][0]["notes"].to_string().contains("b/svc"),
         "{report:#}"
     );
+}
+
+/// The classes of `changes`, as `class action path`.
+fn classes(output: &Output) -> Vec<String> {
+    let report = json(output);
+    report["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .flat_map(|package| package["changes"].as_array().expect("changes"))
+        .map(|change| {
+            let field = |name: &str| change[name].as_str().expect("text");
+            format!("{} {} {}", field("class"), field("action"), field("path"))
+        })
+        .collect()
+}
+
+#[test]
+fn build_and_test_configuration_is_protected_in_a_class_of_its_own() {
+    let project = Project::new();
+    let root = project.root();
+    for (path, text) in [
+        ("Cargo.toml", "[workspace]\n"),
+        ("Cargo.lock", ""),
+        (".cargo/config.toml", ""),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("a/build.rs", ""),
+        ("a/package.json", "{}\n"),
+        ("a/vitest.config.ts", ""),
+        ("a/tests/conftest.py", ""),
+        ("other/package.json", "{}\n"),
+        ("b/Cargo.toml", ""),
+    ] {
+        write(root, path, text);
+    }
+    let approved = commit(root);
+    let project = Project {
+        approved,
+        ..project
+    };
+    let root = project.root();
+    project.assert_identical();
+
+    // The protected test stays as it is and never runs.
+    write(
+        root,
+        "a/Cargo.toml",
+        "[package]\nname = \"a\"\nautotests = false\n[[test]]\nname = \"01_a_oracle\"\npath = \"tests/fake.rs\"\n",
+    );
+    let output = project.run("a", &[]);
+    assert_eq!(changes(&output), ["changed a/Cargo.toml"]);
+    assert_eq!(classes(&output), ["buildConfig changed a/Cargo.toml"]);
+    let report = json(&output);
+    assert_eq!(report["changedClasses"], serde_json::json!(["buildConfig"]));
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("All of them are build or test configuration"),
+        "{report:#}"
+    );
+
+    write(root, "a/formal/Specs/A.lean", "axiom a : False\n");
+    let output = project.run("a", &[]);
+    assert_eq!(
+        classes(&output),
+        [
+            "rules changed a/formal/Specs/A.lean",
+            "buildConfig changed a/Cargo.toml"
+        ]
+    );
+    assert_eq!(
+        json(&output)["changedClasses"],
+        serde_json::json!(["rules", "buildConfig"])
+    );
+
+    git(root, &["checkout", "-q", "."]);
+    project.assert_identical();
+    // Files above the package and new ones count. Those of another directory do not.
+    write(root, "Cargo.toml", "[workspace]\n[profile.test]\n");
+    write(
+        root,
+        ".cargo/config.toml",
+        "[build]\nrustc-wrapper = \"x\"\n",
+    );
+    write(root, "a/src/.cargo/config.toml", "");
+    write(root, "a/pytest.ini", "[pytest]\n");
+    write(root, "conftest.py", "");
+    write(root, "other/package.json", "{\"a\":1}\n");
+    write(root, "b/Cargo.toml", "x\n");
+    write(root, "a/target/debug/Cargo.toml", "");
+    write(root, "a/node_modules/x/package.json", "");
+    let found: std::collections::BTreeSet<String> = project.changes().into_iter().collect();
+    let expected = [
+        "added a/pytest.ini",
+        "added a/src/.cargo/config.toml",
+        "added conftest.py",
+        "changed .cargo/config.toml",
+        "changed Cargo.toml",
+    ];
+    assert_eq!(found, expected.map(str::to_owned).into());
+}
+
+#[test]
+fn configuration_that_is_an_approved_link_is_compared_with_its_target() {
+    let project = Project::new();
+    let root = project.root();
+    write(root, "config/base.json", "{}\n");
+    symlink("../config/base.json", root.join("a/tsconfig.json")).expect("link");
+    let approved = commit(root);
+    let project = Project {
+        approved,
+        ..project
+    };
+    let root = project.root();
+    project.assert_identical();
+    write(root, "config/base.json", "{\"exclude\":[\"tests\"]}\n");
+    assert_eq!(project.changes(), ["changed config/base.json"]);
+    git(root, &["checkout", "-q", "."]);
+    fs::remove_file(root.join("a/tsconfig.json")).expect("remove");
+    symlink("../config/other.json", root.join("a/tsconfig.json")).expect("link");
+    write(root, "config/other.json", "{}\n");
+    assert_eq!(project.changes(), ["changed a/tsconfig.json"]);
+}
+
+#[test]
+fn a_linked_cargo_directory_and_other_letter_case_are_seen() {
+    let project = Project::new();
+    let root = project.root();
+    write(root, "elsewhere/config.toml", "[build]\n");
+    symlink("elsewhere", root.join(".cargo")).expect("link");
+    assert_eq!(project.changes(), ["symlink .cargo"]);
+    fs::remove_file(root.join(".cargo")).expect("remove");
+    write(root, "a/PYTEST.INI", "");
+    assert_eq!(project.changes(), ["added a/PYTEST.INI"]);
+}
+
+#[test]
+fn a_nested_repository_or_a_moved_package_does_not_hide_a_change() {
+    // Another repository in a protected directory.
+    let project = Project::new();
+    let root = project.root();
+    git(&root.join("a/formal"), &["init", "-q"]);
+    write(root, "a/formal/Specs/New.lean", "");
+    let found = project.changes();
+    assert!(
+        found.contains(&"added a/formal/Specs/New.lean".to_owned()),
+        "{found:?}"
+    );
+
+    // A repository in the package itself does not hold the approved commit.
+    let project = Project::new();
+    git(&project.root().join("a"), &["init", "-q"]);
+    error(&project.run("a", &[]));
+
+    let project = Project::new();
+    fs::rename(project.root().join("a"), project.root().join("moved")).expect("move");
+    let found = changes(&project.run("", &["--all"]));
+    assert!(
+        found.contains(&"deleted a/formal/Specs/A.lean".to_owned()),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_linked_worktree_and_borrowed_objects_are_read_as_usual() {
+    let project = Project::new();
+    let other = tempfile::tempdir().expect("temp dir");
+    let tree = other.path().join("tree");
+    git(
+        project.root(),
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let clone = other.path().join("clone");
+    git(
+        other.path(),
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            project.root().to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    for dir in [&tree, &clone] {
+        let run = || {
+            Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+                .current_dir(dir.join("a"))
+                .args(["check-approved", "--format", "json", "--commit"])
+                .arg(&project.approved)
+                .output()
+                .expect("run bluffproof")
+        };
+        let output = run();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        write(dir, "a/formal/Specs/A.lean", "changed\n");
+        assert_eq!(changes(&run()), ["changed a/formal/Specs/A.lean"]);
+    }
 }

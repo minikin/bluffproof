@@ -18,7 +18,9 @@ use rustix::io::Errno;
 
 use crate::config::Config;
 use crate::digest::{Algorithm, hex, object_id};
+use crate::history::does_not_match;
 use crate::spec_diff::{git_command, is_oid, path_text, read_objects, sanitize};
+use crate::verify::is_valid_slug;
 
 /// Deeper directories are refused, so a hostile tree cannot exhaust the stack.
 const MAX_DEPTH: usize = 200;
@@ -45,6 +47,11 @@ pub(crate) fn within(path: &[u8], dir: &[u8]) -> bool {
         || path
             .strip_prefix(dir)
             .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
+/// `within`, for file systems on which letter case makes no difference.
+pub(crate) fn within_any_case(path: &[u8], dir: &[u8]) -> bool {
+    within(&path.to_ascii_lowercase(), &dir.to_ascii_lowercase())
 }
 
 pub(crate) fn parent(path: &[u8]) -> &[u8] {
@@ -153,9 +160,7 @@ impl Repository {
                 }
                 let algorithm = algorithm(oid)?;
                 if object_id(algorithm, kind, &content) != *oid {
-                    return Err(format!(
-                        "the content of {kind} {oid} does not match its name. The object database is damaged or was changed"
-                    ));
+                    return Err(does_not_match(kind, oid));
                 }
                 Ok(content)
             })
@@ -538,7 +543,7 @@ pub(crate) fn owner<'a>(packages: &'a BTreeSet<RepoPath>, path: &[u8]) -> Option
 }
 
 /// Returns the content of the file at a path, or `None` when there is no regular file.
-type ReadFile<'a> = dyn Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'a;
+pub(crate) type ReadFile<'a> = dyn Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'a;
 
 /// Where one version of a package keeps what its proofs are built from.
 #[derive(Debug, Default)]
@@ -557,6 +562,16 @@ fn read_text(path: &[u8], read: &ReadFile<'_>) -> Result<Option<String>, String>
     read(path)?
         .map(|bytes| String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", shown(path))))
         .transpose()
+}
+
+/// Whether `path` can be a file of saved parity inputs, `specs/corpus/<slug>.jsonl`. No Lean stage
+/// reads those. Anything else in that directory is a proof input like the rest of `specs/`.
+pub(crate) fn is_saved_inputs(specs: &[u8], path: &[u8]) -> bool {
+    parent(path) == join(specs, b"corpus")
+        && file_name(path)
+            .strip_suffix(b".jsonl")
+            .and_then(|slug| std::str::from_utf8(slug).ok())
+            .is_some_and(is_valid_slug)
 }
 
 impl Layout {
@@ -585,49 +600,89 @@ impl Layout {
 
     /// Reads the layout of `package` with `read`, which returns the content of a file or `None`.
     pub(crate) fn load(package: &[u8], read: &ReadFile<'_>) -> Result<Self, String> {
+        match Self::explore(package, read)? {
+            (layout, None) => Ok(layout),
+            (_, Some(problem)) => Err(problem),
+        }
+    }
+
+    /// `load`, except that a Lake configuration `verify` refuses only ends the search for more
+    /// packages. Returns what was found until then, and the first problem.
+    pub(crate) fn explore(
+        package: &[u8],
+        read: &ReadFile<'_>,
+    ) -> Result<(Self, Option<String>), String> {
         let mut layout = Self::basic(package, read)?;
-        let mut lake = std::mem::take(&mut layout.lake);
-        let mut builds = Vec::new();
+        layout.builds.clear();
+        let mut problem = None;
         let mut next = 0;
-        while let Some(dir) = lake.get(next).cloned() {
+        while let Some(dir) = layout.lake.get(next).cloned() {
             next += 1;
-            builds.push(join(&dir, b".lake"));
-            let path = join(&dir, b"lakefile.toml");
-            let Some(source) = read_text(&path, read)? else {
-                continue;
-            };
-            let invalid = |problem: &str| format!("{}: {problem}", shown(&path));
-            let lakefile: toml::Table = source
-                .parse()
-                .map_err(|err: toml::de::Error| invalid(err.message()))?;
-            if let Some(setting) = lakefile.get("buildDir") {
-                let build = setting
-                    .as_str()
-                    .and_then(|build| resolve(&dir, Path::new(build)))
-                    .filter(|build| *build != dir && within(build, &dir))
-                    .ok_or_else(|| invalid("`buildDir` must be a directory of its own"))?;
-                if !within(&build, &builds[next - 1]) {
-                    builds.push(build);
-                }
-            }
-            let requires = lakefile.get("require").and_then(toml::Value::as_array);
-            for require in requires.into_iter().flatten() {
-                let target = require
-                    .get("path")
-                    .and_then(toml::Value::as_str)
-                    .and_then(|path| resolve(&dir, Path::new(path)))
-                    .filter(|target| target != package && within(target, package))
-                    .ok_or_else(|| {
-                        invalid("a dependency is not a `path` to a directory in the package")
-                    })?;
-                if !lake.contains(&target) {
-                    lake.push(target);
-                }
+            layout.builds.push(join(&dir, b".lake"));
+            if let Err(err) = layout.add_lake_package(package, &dir, read) {
+                problem.get_or_insert(err);
             }
         }
-        layout.lake = lake;
-        layout.builds = builds;
-        Ok(layout)
+        // Lake writes there, so what is there is not compared as a source.
+        let hidden = layout
+            .lake
+            .iter()
+            .find(|dir| layout.builds.iter().any(|build| within(dir, build)));
+        if let Some(dir) = hidden {
+            problem.get_or_insert(format!(
+                "the Lake package {} is in a build directory",
+                shown(dir)
+            ));
+        }
+        Ok((layout, problem))
+    }
+
+    /// Adds what the `lakefile.toml` in `dir` names.
+    fn add_lake_package(
+        &mut self,
+        package: &[u8],
+        dir: &[u8],
+        read: &ReadFile<'_>,
+    ) -> Result<(), String> {
+        let path = join(dir, b"lakefile.toml");
+        let Some(source) = read_text(&path, read)? else {
+            return Ok(());
+        };
+        let invalid = |problem: &str| format!("{}: {problem}", shown(&path));
+        let lakefile: toml::Table = source
+            .parse()
+            .map_err(|err: toml::de::Error| invalid(err.message()))?;
+        let mut problem = None;
+        if let Some(setting) = lakefile.get("buildDir") {
+            let build = setting
+                .as_str()
+                .and_then(|build| resolve(dir, Path::new(build)))
+                .filter(|build| *build != dir && within(build, dir));
+            match build {
+                Some(build) if self.is_build_output(&build) => {}
+                Some(build) => self.builds.push(build),
+                None => problem = Some("`buildDir` must be a directory of its own"),
+            }
+        }
+        let requires = lakefile.get("require").and_then(toml::Value::as_array);
+        for require in requires.into_iter().flatten() {
+            let target = require
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .and_then(|path| resolve(dir, Path::new(path)))
+                .filter(|target| target != package && within(target, package));
+            let Some(target) = target else {
+                problem = Some("a dependency is not a `path` to a directory in the package");
+                continue;
+            };
+            if within_any_case(&target, &self.specs) {
+                problem = Some("a dependency is in `specs/`, which holds no Lake packages");
+            }
+            if !self.lake.contains(&target) {
+                self.lake.push(target);
+            }
+        }
+        problem.map_or(Ok(()), |problem| Err(invalid(problem)))
     }
 
     pub(crate) fn is_build_output(&self, path: &[u8]) -> bool {

@@ -143,6 +143,24 @@ fn resolve_packages(root: &Path, lakefile: &toml::Table) -> Result<Vec<LakePacka
                     relative.display()
                 ));
             }
+            // `specs/corpus` holds data that changes without a new proof.
+            if relative
+                .components()
+                .next()
+                .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case("specs"))
+            {
+                return Err(format!(
+                    "{owner} is in `{}`. The `specs/` directory holds specs and their saved inputs, not Lake packages. Move the package to another directory.",
+                    relative.display()
+                ));
+            }
+            let build = lakefile.get("buildDir").and_then(toml::Value::as_str);
+            if build.is_some_and(|build| dir.starts_with(root.join("formal").join(build))) {
+                return Err(format!(
+                    "{owner} is in the Lake build directory `{}`. Move the package to another directory.",
+                    relative.display()
+                ));
+            }
             if packages.iter().any(|package| package.dir == dir) {
                 continue;
             }
@@ -639,6 +657,12 @@ mod tests {
         write(&root.join("target/dep/lakefile.toml"), "name = \"dep\"\n");
         let err = require("path = \"../target/dep\"").expect_err("ignored directory");
         assert!(err.contains("stamp does not cover"), "{err}");
+        write(
+            &root.join("specs/corpus/dep/lakefile.toml"),
+            "name = \"dep\"\n",
+        );
+        let err = require("path = \"../specs/corpus/dep\"").expect_err("a package in specs/");
+        assert!(err.contains("not Lake packages. Move the package"), "{err}");
     }
 
     #[test]
