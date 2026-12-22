@@ -11,6 +11,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::proof_cache::Source;
+
 /// Safe ceiling below GitHub's 65,536-character PR comment limit.
 ///
 /// The renderer enforces it in bytes. A string that fits in bytes also fits in characters.
@@ -307,6 +309,61 @@ impl OpenSpecReport {
     }
 }
 
+/// What the proof cache did in a run that used one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProofCacheReport {
+    /// Whether the build, the kernel check and the audits were skipped.
+    pub(crate) used: bool,
+    /// Whether this run recorded its result.
+    pub(crate) stored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<String>,
+    /// Why the cache was not used, or the result not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+}
+
+impl ProofCacheReport {
+    pub(crate) fn new(source: Source) -> Self {
+        Self {
+            used: false,
+            stored: false,
+            source: Some(source),
+            key: None,
+            note: None,
+        }
+    }
+
+    pub(crate) fn unusable(reason: String) -> Self {
+        Self {
+            used: false,
+            stored: false,
+            source: None,
+            key: None,
+            note: Some(reason),
+        }
+    }
+
+    /// One line for a reader, or `None` when the proofs were checked as usual.
+    fn summary(&self) -> Option<String> {
+        if self.used {
+            let source = match self.source {
+                Some(Source::Trusted) => "trusted cache",
+                _ => "local cache",
+            };
+            let key = self.key.as_deref().unwrap_or_default();
+            return Some(format!(
+                "proofs were not checked again. They passed before for the same files ({source}, {})",
+                key.get(..19).unwrap_or(key)
+            ));
+        }
+        self.note.clone()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct VerifyReport {
@@ -336,6 +393,9 @@ pub(crate) struct VerifyReport {
     /// Set when the project keeps `OpenSpec` specs, so the ones left out are named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) openspec: Option<OpenSpecReport>,
+    /// Set when the run looked for its proofs in a cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) proof_cache: Option<ProofCacheReport>,
     pub(crate) failure_excerpt: Option<String>,
     pub(crate) specs: Vec<SpecReportEntry>,
     pub(crate) suites: Vec<SuiteReportEntry>,
@@ -445,6 +505,13 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     );
     if let Some(note) = &report.oracle_override {
         let _ = writeln!(out, "  Parity oracle override: {note}");
+    }
+    if let Some(cache) = report
+        .proof_cache
+        .as_ref()
+        .and_then(ProofCacheReport::summary)
+    {
+        let _ = writeln!(out, "  Proof cache: {cache}");
     }
     if let Some(openspec) = &report.openspec {
         let _ = writeln!(out, "  OpenSpec: {}", openspec.summary("in this run"));
@@ -763,6 +830,16 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
         body.push(
             "> [!WARNING]\n> No differential suite ran. The formal specification proofs hold, but no implementation was tested against the compiled reference.\n",
         );
+    }
+    if let Some(cache) = report
+        .proof_cache
+        .as_ref()
+        .and_then(ProofCacheReport::summary)
+    {
+        body.push(&format!(
+            "> [!NOTE]\n> Proof cache: {}.\n",
+            escape_text(&cache)
+        ));
     }
     if let Some(openspec) = &report.openspec {
         body.push(&format!(
@@ -2280,6 +2357,29 @@ mod tests {
         assert!(rate < general, "General sorts last");
         assert!(comment.contains("| `propext` | ✓ |"));
         assert!(comment.contains("| none | ✓ |"));
+    }
+
+    #[test]
+    fn cached_proofs_are_named_in_every_text_report() {
+        let mut cache = ProofCacheReport::new(Source::Trusted);
+        cache.used = true;
+        cache.key = Some("sha256:0123456789abcdef".into());
+        let mut report = VerifyReport {
+            passed: true,
+            proof_cache: Some(cache),
+            ..VerifyReport::default()
+        };
+        for text in [
+            render_human(&report),
+            render_pr_comment(&report, DEFAULT_MARKER),
+        ] {
+            assert!(text.contains("proofs were not checked again"), "{text}");
+            assert!(text.contains("trusted cache"), "{text}");
+        }
+        report.proof_cache = Some(ProofCacheReport::new(Source::Local));
+        assert!(!render_human(&report).contains("Proof cache"));
+        report.proof_cache = Some(ProofCacheReport::unusable("it is damaged".into()));
+        assert!(render_human(&report).contains("Proof cache: it is damaged"));
     }
 
     #[test]

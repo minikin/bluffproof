@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use crate::digest::{Algorithm, Digest};
 use crate::repository::{Layout, NodeKind, Repository, Visit, join, shown, within};
 
+const INCLUDE: &[u8] = b"include_str";
+
 /// What the key covers besides the files.
 #[derive(Clone, Copy)]
 pub(crate) struct ProofVersions<'a> {
@@ -14,13 +16,27 @@ pub(crate) struct ProofVersions<'a> {
     pub(crate) bluffproof: &'a str,
 }
 
+/// The key `verify` and `plan` use for the package on disk. The Lean version in it is the pinned
+/// one: a cache entry names the Lean that ran, because only `verify` can start it to ask.
+pub(crate) fn package_key(repository: &Repository, package: &[u8]) -> Result<String, String> {
+    let toolchain = join(package, b"formal/lean-toolchain");
+    let lean = repository.read_file(&toolchain)?.unwrap_or_default();
+    let lean = String::from_utf8_lossy(&lean);
+    let versions = ProofVersions {
+        lean: lean.trim(),
+        bluffproof: env!("CARGO_PKG_VERSION"),
+    };
+    proof_cache_key(repository, package, versions)
+}
+
 /// The key of a package's proofs: a hash of the specs, every file in `formal/` and in the Lake
 /// packages it requires (Lean sources, lakefiles, manifest and toolchain), the `[openspec]` table
 /// with the `OpenSpec` directory, and `versions`. Suites, the saved inputs in `specs/corpus` and
 /// build output are left out, because no Lean stage reads them.
 ///
 /// The key says nothing about the implementation: a cached proof never replaces Oracle Parity.
-/// A link or special file is an error, because its content is not known.
+/// A link or special file is an error, because its content is not known. So is a Lean file that
+/// uses `include_str`, which reads a file from anywhere.
 pub(crate) fn proof_cache_key(
     repository: &Repository,
     package: &[u8],
@@ -28,6 +44,12 @@ pub(crate) fn proof_cache_key(
 ) -> Result<String, String> {
     let layout = Layout::load(package, &|path| repository.read_file(path))?;
     let corpus = join(&layout.specs, b"corpus");
+    let is_lake_dir = |path: &[u8]| {
+        layout
+            .lake
+            .iter()
+            .any(|dir| within(path, &join(dir, b".lake")))
+    };
     let mut files = BTreeMap::new();
     let mut refused = None;
     let roots = layout
@@ -37,7 +59,14 @@ pub(crate) fn proof_cache_key(
         .chain(&layout.openspec);
     for root in roots {
         let start = repository.walk(root, &mut |path, node| {
-            if layout.is_build_output(path) || within(path, &corpus) {
+            if is_lake_dir(path) || within(path, &corpus) {
+                return Visit::Skip;
+            }
+            // `buildDir` can name a directory that also holds sources, and Lake reads those.
+            if layout.is_build_output(path)
+                && matches!(node.kind, NodeKind::File { .. })
+                && !path.ends_with(b".lean")
+            {
                 return Visit::Skip;
             }
             match node.kind {
@@ -76,8 +105,19 @@ pub(crate) fn proof_cache_key(
         let relative = path
             .strip_prefix(package)
             .map_or(&path[..], |rest| rest.strip_prefix(b"/").unwrap_or(rest));
+        let content = repository.read(path, node)?;
+        if path.ends_with(b".lean")
+            && content
+                .windows(INCLUDE.len())
+                .any(|window| window == INCLUDE)
+        {
+            return Err(format!(
+                "{} uses include_str, and the file it reads may be outside the proof inputs, so the proofs have no cache key",
+                shown(path)
+            ));
+        }
         feed(relative);
-        feed(&repository.read(path, node)?);
+        feed(&content);
     }
     Ok(format!("sha256:{}", digest.hex()))
 }
@@ -198,6 +238,36 @@ mod tests {
             "require_suites = true\n[openspec]\ncapabilities = \"all\"\n",
         );
         assert_eq!(key(&repository), original);
+    }
+
+    #[test]
+    fn sources_in_a_custom_build_directory_count() {
+        let (dir, repository) = project();
+        write(
+            dir.path(),
+            "p/formal/lakefile.toml",
+            "buildDir = \"Specs\"\n",
+        );
+        let original = key(&repository);
+        write(dir.path(), "p/formal/Specs/A.olean", "built");
+        assert_eq!(key(&repository), original);
+        write(dir.path(), "p/formal/Specs/A.lean", "def a := 2\n");
+        assert_ne!(key(&repository), original);
+    }
+
+    #[test]
+    fn a_source_that_reads_another_file_has_no_key() {
+        let (dir, repository) = project();
+        write(
+            dir.path(),
+            "p/formal/Specs/A.lean",
+            "def a := include_str \"../../../elsewhere\"\n",
+        );
+        let err = proof_cache_key(&repository, b"p", VERSIONS).expect_err("include_str");
+        assert!(
+            err.contains("p/formal/Specs/A.lean uses include_str"),
+            "{err}"
+        );
     }
 
     #[test]

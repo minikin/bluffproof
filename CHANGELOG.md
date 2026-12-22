@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.bluffproof.toml` lists the code a package compiles from other directories.
 - `bluffproof verify --fresh` builds the proofs and the oracle in a new directory, so prepared
   files in `formal/.lake` and a toolchain in the project's `.elan/` are not used.
+- `verify` skips the Lake Build, the Kernel Check and the Axiom Audit when they passed before for
+  the same specs, Lean files, build output and tools. Without a change, `--proof-only` on this
+  repository takes under a second instead of 25. The oracle is checked against the entry before it
+  is used, and the scan, the scenario replay and the suites always run. The report says when proofs
+  came from the cache. It is in your user cache directory, and is ignored in CI, with `--fresh` and
+  with `--no-cache`. See [Proof cache](docs/explanation/how-it-works.md#proof-cache).
+- `verify --fresh --save-proofs <dir>` saves proofs with their oracle, and `--proof-cache <dir>` or
+  `BLUFFPROOF_PROOF_CACHE` accepts them from a trusted directory, also in CI. `plan` reports
+  `proofCached`.
 - A guide for [coding agents in a pipeline](docs/guides/agent-pipelines.md) without network.
 - OpenSpec projects can compile and verify their capabilities in place. List them under
   `[openspec]` in `.bluffproof.toml`: each requirement needs its own theorem and each

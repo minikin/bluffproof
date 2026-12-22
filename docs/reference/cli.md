@@ -54,6 +54,9 @@ OPTIONS
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
   --fresh                  Build in a new directory and trust no existing formal/.lake
+  --no-cache               Check the proofs even when they passed before for the same files
+  --proof-cache <dir>      Accept saved proofs from this trusted directory, also in CI
+  --save-proofs <dir>      Save the proofs of a passing --fresh run for --proof-cache
   --format <format>        Render human, json, markdown, or pr-comment (default: human)
   --pr-comment             Alias for --format pr-comment
   --comment-marker <text>  Set the sticky PR comment marker
@@ -148,6 +151,30 @@ the record of a passed run for the agent hooks, `bluffproof-verified.json`, is w
 
 `--fresh` does not cover what your test runner built before: see
 [Coding agents in a pipeline](../guides/agent-pipelines.md#build-directories).
+
+### Proof cache
+
+When the specs, the Lean files and the tools are the same as in a run that passed, `verify` skips
+the Lake Build, the Kernel Check and the Axiom Audit. The Forbidden Scan, the scenario replay and
+the parity suites always run. The report says so in a `Proof cache:` line and in the `proofCache`
+object, and it also gives the reason when an entry was ignored.
+[How the cache works](../explanation/how-it-works.md#proof-cache) says what it is worth.
+
+| Run | Cache |
+|---|---|
+| On your computer | Reads and writes `$XDG_CACHE_HOME/bluffproof/proofs`, by default `~/.cache/bluffproof/proofs` |
+| `CI` is set, and neither empty, `0` nor `false` | None |
+| `--fresh` | None |
+| `--proof-cache <dir>`, or `BLUFFPROOF_PROOF_CACHE=<dir>` | Reads only `<dir>`, also in CI and with `--fresh` |
+| `--no-cache` | None, whatever the environment says |
+| `--fresh --save-proofs <dir>` | Checks everything and then writes to `<dir>` |
+
+`--save-proofs` keeps the oracle and the compiled modules with the result, about 125 MB for a small
+project, so that `--proof-cache` works where nothing was built. It fails when it cannot save. A run
+with `--spec` can use a cached result, but never stores one. No cache directory may be inside the
+project's repository.
+
+A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
 ### Output
 
@@ -265,6 +292,7 @@ the suite output contains one, and the stage or suite log. See
 | `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without compiled features or after an earlier stage failed. |
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
+| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
 | `failureExcerpt` | string or null | The log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, and `comparisonMode`: `suite_reported` for a compiled feature, with `suiteReportedComparisons` counting the report lines that matched the oracle, or `suite_assertions` when only the suite's own assertions compared the replies. |
@@ -703,9 +731,10 @@ The working tree is compared with the merge base of HEAD and <ref>, for every pa
 the repository. The decision is needs_proof, needs_comparison, not_needed or error.
 
 OPTIONS
-  --base <ref>       Branch, tag or commit that was verified
-  --format <format>  Render human or json (default: human)
-  -h, --help         Print help
+  --base <ref>         Branch, tag or commit that was verified
+  --proof-cache <dir>  Look for saved proofs in this trusted directory
+  --format <format>    Render human or json (default: human)
+  -h, --help           Print help
 
 EXIT CODES
   0  A decision was made
@@ -745,13 +774,16 @@ among the proof inputs always needs a proof.
 `json` output has `schemaVersion` `1`, `command`, `decision`, `reason`, `proofNeeded`,
 `comparisonNeeded`, `base`, `baseCommit`, `mergeBases`, `affectedPackages`, `packages`,
 `irrelevantChanges`, `irrelevantChangeCount` and `notes`. Each package has `path`, `decision`,
-`reason`, both flags, `specs`, `proofKey`, `changeCount`, `changes` and `warnings`. `specs` names
+`reason`, both flags, `specs`, `proofKey`, `proofCached`, `changeCount`, `changes` and `warnings`. `specs` names
 the Lean modules the change concerns. It is there to read, not to narrow a run: `verify` the
 whole package. The lists of changes stop at 50 entries.
 
 `proofKey` is a hash of everything the proofs depend on: specs, Lean files, lakefiles, the
 manifest, the pinned toolchain, the `[openspec]` settings and the version of Bluffproof. It is
-`null` when a symlink is among them. `verify` does not read a proof cache.
+`null` when a symlink or a Lean file with `include_str` is among them. `proofCached` says whether
+the [proof cache](#proof-cache) that `verify` would read here holds that key. It does not change
+`proofNeeded`, and it is no promise: `plan` does not start Lean, so only `verify` notices that
+another Lean version made the entry.
 
 ## agents
 

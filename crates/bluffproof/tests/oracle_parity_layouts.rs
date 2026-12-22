@@ -556,6 +556,8 @@ fn a_lakefile_lean_is_rejected_without_running_lake() {
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_bluffproof"))
         .current_dir(root)
+        // Keeps the test out of the proof cache of whoever runs it.
+        .env("CI", "true")
         .env_remove("ELAN_HOME")
         .env_remove("BLUFFPROOF_ELAN_HOME")
         .env("BLUFFPROOF_TEST_LAKE_LOG", &log)

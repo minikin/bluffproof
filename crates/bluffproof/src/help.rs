@@ -93,6 +93,9 @@ OPTIONS
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
   --fresh                  Build in a new directory and trust no existing formal/.lake
+  --no-cache               Check the proofs even when they passed before for the same files
+  --proof-cache <dir>      Accept saved proofs from this trusted directory, also in CI
+  --save-proofs <dir>      Save the proofs of a passing --fresh run for --proof-cache
   --format <format>        Render human, json, markdown, or pr-comment (default: human)
   --pr-comment             Alias for --format pr-comment
   --comment-marker <text>  Set the sticky PR comment marker
@@ -223,9 +226,10 @@ The working tree is compared with the merge base of HEAD and <ref>, for every pa
 the repository. The decision is needs_proof, needs_comparison, not_needed or error.
 
 OPTIONS
-  --base <ref>       Branch, tag or commit that was verified
-  --format <format>  Render human or json (default: human)
-  -h, --help         Print help
+  --base <ref>         Branch, tag or commit that was verified
+  --proof-cache <dir>  Look for saved proofs in this trusted directory
+  --format <format>    Render human or json (default: human)
+  -h, --help           Print help
 
 EXIT CODES
   0  A decision was made

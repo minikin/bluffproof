@@ -157,6 +157,36 @@ impl LeanTools {
         Ok(tools)
     }
 
+    /// Names this installation of the toolchain on this computer. A toolchain that was installed
+    /// again or replaced gets another name, also in the same place.
+    pub(super) fn installation(&self) -> Result<String, String> {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut name = self.sysroot.display().to_string();
+        let tools = ["lean", "lake", "leanchecker"].map(|tool| self.tool(tool));
+        for path in tools.iter().chain([&self.sysroot]) {
+            let meta = fs::metadata(path)
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            let (dev, ino) = (meta.dev(), meta.ino());
+            let (size, time, nanos) = (meta.size(), meta.ctime(), meta.ctime_nsec());
+            let _ = write!(name, ":{dev}-{ino}-{size}-{time}-{nanos}");
+        }
+        Ok(name)
+    }
+
+    /// The version, commit and platform of this Lean, as it prints them.
+    pub(super) fn version(&self) -> Result<String, String> {
+        let mut cmd = self.command("lean")?;
+        cmd.arg("--version");
+        let output = run(cmd, CHECK_TIMEOUT, "`lean --version`")?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        } else {
+            Err(failure_text(&output))
+        }
+    }
+
     fn tool(&self, name: &str) -> PathBuf {
         self.sysroot
             .join("bin")
