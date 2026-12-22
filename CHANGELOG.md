@@ -182,6 +182,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No command passes escape sequences from the project to the terminal, for example from a suite
   name, a command, a toolchain name or a configuration error. They are shown as `\u001b`, which
   in a JSON report is the same character as before.
+- `bluffproof diff` quotes the names of directories in its notes, so a name in a pull request
+  can no longer put links, images or HTML into the comment and the job summary.
+- `bluffproof diff` lists a Lean toolchain in `.elan/`. Adding or changing one in a commit is a
+  weakening, because `verify` runs it.
+- A commit whose directories repeat each other without end, which takes 2 KB, no longer hangs
+  `diff`, `plan` and `check-approved`. They read at most 1,000,000 files and directories and
+  256 MiB of content, and exit 2 past that.
+- The scan for forbidden words reads a `'` at the end of a Lean name as part of the name. After
+  `a'"`, it took code for a comment and the other way round.
 
 ### Fixed
 
@@ -245,6 +254,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the parity suites run, and caches saved by earlier versions are not reused.
 - A closed stdout, as in `bluffproof verify | head -1`, ends every command with an error message
   and exit code 2. `verify`, `doctor` and `help` panicked with exit code 101.
+- `bluffproof diff` compares strings after a `'\"'` in a Lean file. It could report a changed one
+  as no change. It also lists every file whose bytes differ, one with only another comment too.
+- `bluffproof diff` no longer takes minutes for a file with thousands of nested namespaces or of
+  theorems with the same name. Nested namespaces whose names have more than 2,000 bytes together
+  are an error.
 
 ### Changed
 

@@ -665,11 +665,11 @@ change means. A renamed rule, scenario, theorem or file is listed as removed and
 | `rule`, `scenario`, `enum`, `type` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, `@enum` variants, and the `@int` and `@optional` tags of each field, matched by name |
 | `feature` | The whole feature file when it is added or removed, or when one version does not parse. Also other text in it, such as the feature description |
 | `theorem` | The text of every public theorem statement in `formal/` and in each Lake package it requires by `path`, without comments and proof |
-| `lean` | Whole Lean files: definitions, proofs and private theorems |
+| `lean` | Whole Lean files: definitions, proofs and private theorems. A change of comments or spacing alone is listed as such |
 | `spec` | Hand-written Markdown specs under `specs/`, by file |
 | `corpus` | Lines of `specs/corpus/*.jsonl` |
 | `suite`, `setting` | The `[suites.<name>]` tables and every other key of `.bluffproof.toml` and of the `--config` file |
-| `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, and `lakefile.toml`, `lakefile.lean` and `lake-manifest.json` in `formal/` and in each required package |
+| `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, and `lakefile.toml`, `lakefile.lean` and `lake-manifest.json` in `formal/` and in each required package. `toolchain` is also a Lean toolchain in `.elan/`, in the project or in a directory of the repository above it, because `verify` takes `lean` from there |
 | `requirement`, `scenario`, `enum`, `type` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values, `@enum` variants, and `@int` and `@optional` tags |
 | `openspec` | Every other file in the OpenSpec directory, by file. Also a listed spec whose text changed outside the requirements and scenario values |
 | `file` | Any other file under `specs/`, `formal/` or a required Lake package |
@@ -679,7 +679,7 @@ Each change has one class:
 | Class | Changes |
 |---|---|
 | `weakening` | Anything above that was removed or reads differently, except as listed under `other`. Also a loosened setting, a setting `diff` does not know, a first `[suites]` table (it turns suite detection off), a second lakefile, a capability taken off `[openspec] capabilities`, and a version whose OpenSpec specs cannot be read |
-| `other` | Changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files of OpenSpec changes, the `[openspec]` keys `changes` and `root`, and kind `file` |
+| `other` | Changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files of OpenSpec changes, the `[openspec]` keys `changes` and `root`, kind `file`, files that differ only in comments, spacing or the order of entries, and a toolchain in `.elan/` that is not in a commit or was removed |
 | `addition` | New items, and settings made stricter |
 
 Read the `other` changes too. A theorem keeps its text when a definition it uses changes,
@@ -693,6 +693,13 @@ has and this version lacks. The status is `behind` when that is all there is. A 
 `path`, and `name`, `before`, `after`, `detail` and `error` where they apply. Paths start
 at the top of the Git repository. The `github` format is Markdown of at most about 20 KB
 that shows text from the repository as code.
+
+Every file whose bytes differ has at least one entry, except when only its line endings changed.
+
+Limits keep a small file or commit from taking all memory. A commit may hold 1,000,000 files
+and directories with paths of 128 MiB together, and the compared files 256 MiB. Past that, `diff`
+exits 2, and so do `plan` and `check-approved`. In a Lean file, the names of nested namespaces may
+have 2,000 bytes together. `diff` compares a file past that as a whole, and `verify` refuses it.
 
 When the comparison cannot be made, `diff` exits 2 and says why, never "no changes". For a
 missing commit, a shallow clone or a missing merge base it prints the `git fetch` command

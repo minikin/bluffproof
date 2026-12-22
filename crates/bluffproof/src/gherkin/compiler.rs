@@ -3142,7 +3142,7 @@ fn check_generated(
     let examples = render_examples(feature)?;
     let blocks = [types.as_str(), wire.as_str(), examples.as_str()];
     let stripped = strip_lean_comments_and_literals(&source)?;
-    let (_, examples_found) = extract_theorems_and_examples(&stripped);
+    let (_, examples_found) = extract_theorems_and_examples(&stripped)?;
     if !regions(&source).is_some_and(|ranges| {
         ranges
             .iter()
@@ -6141,7 +6141,7 @@ fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2
         ));
     }
     let decl_code = restore_escaped_idents(&source, &stripped);
-    let (theorems, _) = extract_theorems_and_examples(&decl_code);
+    let (theorems, _) = extract_theorems_and_examples(&decl_code)?;
     let mut check = format!("import Specs.{}\n\n", feature.module);
     for theorem in theorems {
         let _ = writeln!(check, "#print axioms {theorem}");

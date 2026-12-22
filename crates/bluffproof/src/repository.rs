@@ -25,6 +25,24 @@ use crate::verify::is_valid_slug;
 /// Deeper directories are refused, so a hostile tree cannot exhaust the stack.
 const MAX_DEPTH: usize = 200;
 
+/// The content one request to Git may return. A few bytes in a repository can name gigabytes.
+pub(crate) const MAX_CONTENT_BYTES: usize = 256 << 20;
+
+/// What the directories of one commit may hold together. A tree can name the same tree many
+/// times, so a commit of 2 KB can hold more paths than any disk.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    /// Files and directories.
+    entries: usize,
+    /// The length of all their paths.
+    path_bytes: usize,
+}
+
+const LIMITS: Limits = Limits {
+    entries: 1_000_000,
+    path_bytes: 128 << 20,
+};
+
 /// A path from the top of the repository, as bytes, because Git does not require UTF-8.
 pub(crate) type RepoPath = Vec<u8>;
 
@@ -169,59 +187,118 @@ impl Repository {
 
     /// Every file of `commit`, whose name must be a full hash.
     pub(crate) fn tree_files(&self, commit: &str) -> Result<TreeFiles, String> {
-        let algorithm = algorithm(commit)?;
+        self.tree_files_within(commit, LIMITS)
+    }
+
+    fn tree_files_within(&self, commit: &str, limits: Limits) -> Result<TreeFiles, String> {
         let content = self.objects("commit", &[commit])?.remove(0);
-        let root = content
-            .strip_prefix(b"tree ")
-            .and_then(|rest| rest.split(|&byte| byte == b'\n').next())
-            .and_then(|oid| std::str::from_utf8(oid).ok())
-            .filter(|oid| is_oid(oid) && oid.len() == commit.len())
-            .ok_or_else(|| format!("commit {commit} does not name a tree"))?;
-        let mut files = TreeFiles::new();
-        let mut level = vec![(RepoPath::new(), root.to_owned())];
+        let mut expansion = Expansion {
+            commit,
+            algorithm: algorithm(commit)?,
+            left: limits,
+            files: TreeFiles::new(),
+        };
+        let mut level = vec![(RepoPath::new(), root_tree(commit, &content)?)];
         for _ in 0..MAX_DEPTH {
             if level.is_empty() {
-                return Ok(files);
+                return Ok(expansion.files);
             }
-            // One tree can stand at many paths, so each is read once.
-            let oids: BTreeSet<&str> = level.iter().map(|(_, oid)| oid.as_str()).collect();
-            let oids: Vec<&str> = oids.into_iter().collect();
-            let contents = self.objects("tree", &oids)?;
-            let trees: BTreeMap<&str, Vec<u8>> = oids.into_iter().zip(contents).collect();
-            let mut next = Vec::new();
-            for (dir, oid) in &level {
-                for (mode, name, child) in parse_tree(algorithm, &trees[oid.as_str()])
-                    .ok_or_else(|| format!("tree {oid} is not well formed"))?
-                {
-                    let path = join(dir, name);
-                    let kind = match mode {
-                        b"40000" => {
-                            next.push((path, child));
-                            continue;
-                        }
-                        b"100755" => TreeKind::File { executable: true },
-                        b"100644" | b"100664" => TreeKind::File { executable: false },
-                        b"120000" => TreeKind::Link,
-                        b"160000" => TreeKind::Submodule,
-                        _ => {
-                            return Err(format!("{} has an unknown mode in Git", shown(&path)));
-                        }
-                    };
-                    if files
-                        .insert(path.clone(), TreeEntry { kind, oid: child })
-                        .is_some()
-                    {
-                        return Err(format!("the commit holds {} twice", shown(&path)));
-                    }
-                }
-            }
-            level = next;
+            level = self.expand(&level, &mut expansion)?;
         }
         Err(format!("commit {commit} has directories that are too deep"))
     }
 
+    /// Adds what is in the directories of `level`, and returns the directories in them.
+    fn expand(
+        &self,
+        level: &[(RepoPath, String)],
+        expansion: &mut Expansion<'_>,
+    ) -> Result<Vec<(RepoPath, String)>, String> {
+        // One tree can stand at many paths, so each is read once.
+        let oids: BTreeSet<&str> = level.iter().map(|(_, oid)| oid.as_str()).collect();
+        let oids: Vec<&str> = oids.into_iter().collect();
+        let contents = self.objects("tree", &oids)?;
+        let trees: BTreeMap<&str, Vec<u8>> = oids.into_iter().zip(contents).collect();
+        let mut below = Vec::new();
+        for (dir, oid) in level {
+            let entries = parse_tree(expansion.algorithm, &trees[oid.as_str()])
+                .ok_or_else(|| format!("tree {oid} is not well formed"))?;
+            for entry in entries {
+                below.extend(expansion.add(dir, entry)?);
+            }
+        }
+        Ok(below)
+    }
+
     pub(crate) fn blob(&self, oid: &str) -> Result<Vec<u8>, String> {
         Ok(self.objects("blob", &[oid])?.remove(0))
+    }
+}
+
+/// The name of the tree in the content of `commit`.
+fn root_tree(commit: &str, content: &[u8]) -> Result<String, String> {
+    content
+        .strip_prefix(b"tree ")
+        .and_then(|rest| rest.split(|&byte| byte == b'\n').next())
+        .and_then(|oid| std::str::from_utf8(oid).ok())
+        .filter(|oid| is_oid(oid) && oid.len() == commit.len())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("commit {commit} does not name a tree"))
+}
+
+/// The files of a commit while its directories are read.
+struct Expansion<'a> {
+    commit: &'a str,
+    algorithm: Algorithm,
+    /// How much more the commit may hold.
+    left: Limits,
+    files: TreeFiles,
+}
+
+impl Expansion<'_> {
+    /// Adds an entry of the directory `dir`, or returns its path and tree when it is one itself.
+    fn add(
+        &mut self,
+        dir: &[u8],
+        (mode, name, oid): RawEntry<'_>,
+    ) -> Result<Option<(RepoPath, String)>, String> {
+        let length = dir.len() + 1 + name.len();
+        let (Some(entries), Some(path_bytes)) = (
+            self.left.entries.checked_sub(1),
+            self.left.path_bytes.checked_sub(length),
+        ) else {
+            return Err(format!(
+                "commit {} has too many files to read: at most {} files and directories, with paths of {} MiB together. A small commit can reach this only when it repeats directories, which no ordinary project does",
+                self.commit,
+                LIMITS.entries,
+                LIMITS.path_bytes >> 20
+            ));
+        };
+        self.left = Limits {
+            entries,
+            path_bytes,
+        };
+        let path = join(dir, name);
+        if mode == b"40000" {
+            return Ok(Some((path, oid)));
+        }
+        let kind = file_kind(mode)
+            .ok_or_else(|| format!("{} has an unknown mode in Git", shown(&path)))?;
+        if self.files.contains_key(&path) {
+            return Err(format!("the commit holds {} twice", shown(&path)));
+        }
+        self.files.insert(path, TreeEntry { kind, oid });
+        Ok(None)
+    }
+}
+
+fn file_kind(mode: &[u8]) -> Option<TreeKind> {
+    match mode {
+        b"100755" => Some(TreeKind::File { executable: true }),
+        b"100644" | b"100664" => Some(TreeKind::File { executable: false }),
+        b"120000" => Some(TreeKind::Link),
+        b"160000" => Some(TreeKind::Submodule),
+        _ => None,
     }
 }
 
@@ -687,5 +764,91 @@ impl Layout {
 
     pub(crate) fn is_build_output(&self, path: &[u8]) -> bool {
         self.builds.iter().any(|dir| within(path, dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    use super::*;
+
+    /// Runs `git args` in `dir` with `input` and returns the object name it prints.
+    fn git(dir: &Path, args: &[&str], input: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run git");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input).expect("write to git");
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait for git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .expect("UTF-8")
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_commit_that_repeats_its_directories_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        git(dir.path(), &["init", "-q"], b"");
+        let blob = git(dir.path(), &["hash-object", "-w", "--stdin"], b"x");
+        let mut entry = format!("100644 blob {blob}");
+        // Ten names for one tree on each of three levels: 10 + 100 directories and 1,000 files.
+        for _ in 0..3 {
+            let lines: Vec<String> = (0..10).map(|n| format!("{entry}\t{n}\n")).collect();
+            let tree = lines.concat();
+            let tree = git(dir.path(), &["mktree"], tree.as_bytes());
+            entry = format!("040000 tree {tree}");
+        }
+        let tree = entry.rsplit(' ').next().expect("tree");
+        let commit = git(dir.path(), &["commit-tree", tree, "-m", "x"], b"");
+        let (repository, _) = Repository::find(dir.path()).expect("repository");
+        let read = |entries, path_bytes| {
+            let limits = Limits {
+                entries,
+                path_bytes,
+            };
+            repository.tree_files_within(&commit, limits)
+        };
+        // The paths have 10 * 2 + 100 * 3 + 1,000 * 5 bytes.
+        assert_eq!(read(1_110, 10_000).expect("within").len(), 1_000);
+        for (entries, path_bytes) in [(1_109, 10_000), (50, 10_000), (1_110, 5_000)] {
+            let err = read(entries, path_bytes).expect_err("over the limit");
+            assert!(err.contains("too many files to read"), "{err}");
+        }
+    }
+
+    #[test]
+    fn file_modes_are_known_or_refused() {
+        assert_eq!(
+            file_kind(b"100755"),
+            Some(TreeKind::File { executable: true })
+        );
+        assert_eq!(
+            file_kind(b"100664"),
+            Some(TreeKind::File { executable: false })
+        );
+        assert_eq!(file_kind(b"120000"), Some(TreeKind::Link));
+        assert_eq!(file_kind(b"160000"), Some(TreeKind::Submodule));
+        assert_eq!(file_kind(b"100000"), None);
+    }
+
+    #[test]
+    fn a_commit_without_a_tree_is_refused() {
+        let commit = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let content = format!("tree {tree}\nauthor x");
+        assert_eq!(root_tree(&commit, content.as_bytes()), Ok(tree));
+        for bad in ["", "tree b\n", "parent x\n"] {
+            assert!(root_tree(&commit, bad.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 }
