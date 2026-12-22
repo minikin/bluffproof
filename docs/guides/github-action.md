@@ -44,9 +44,9 @@ its report to the job summary.
 ## What it does
 
 1. Reads `formal/lean-toolchain` in `working-directory` and fails if it is missing.
-2. Restores `~/.elan` and `formal/.lake` from the Actions cache, keyed on the runner, the
-   toolchain and a hash of the Lean sources, then installs elan and the pinned toolchain
-   when they are not cached.
+2. Restores `~/.elan` and `formal/.lake` from the Actions cache, installs elan and the
+   pinned toolchain when they are not cached, and saves the caches. elan comes from a
+   pinned release whose SHA-256 is checked. See [Caching](#caching).
 3. Installs `bluffproof`. By default it downloads the release archive matching the version
    in the Action's own `crates/bluffproof/Cargo.toml` and checks it against the release's
    `SHA256SUMS`. When no archive exists for the runner, it builds that version from source
@@ -94,6 +94,7 @@ before the Bluffproof step:
 |---|---|---|
 | `require-suites` | `"true"` | Pass `--require-suites`, so a run in which no suite is selected fails. Set `"false"` to omit the flag (if `.bluffproof.toml` sets `require_suites = true`, suites are still required, so use `proof-only: "true"` to skip them). |
 | `proof-only` | `"false"` | Pass `--proof-only` instead of `--require-suites` to run Lean stages only and skip suites (still reads `.bluffproof.toml` and validates `--suite`). |
+| `lake-cache` | `"true"` | Restore and save `formal/.lake`. `"false"` builds the proofs from scratch. |
 | `config` | `""` | Pass `--config` with this path. |
 | `suite` | `""` | Suite names, separated by commas or newlines. Each becomes one `--suite`. |
 | `spec` | `""` | Pass `--spec` with this module-name filter. |
@@ -106,12 +107,39 @@ before the Bluffproof step:
 | `comment-marker` | `<!-- bluffproof-report -->` | First line of the comment, used to find it again. |
 | `github-token` | `${{ github.token }}` | Token used for the comment. |
 
-`require-suites` and `proof-only` accept only `"true"` or `"false"`. Anything else fails
-the step with exit 2.
+`require-suites`, `proof-only` and `lake-cache` accept only `"true"` or `"false"`.
+Anything else fails the step with exit 2.
 
 `require-suites` is `"true"` in `@v1` so that a workflow whose test suites are missing or
 misdetected fails instead of passing on proofs alone. Every suite that does run must call
 the oracle regardless of this input.
+
+## Caching
+
+The Action saves each cache as soon as it is built and before `bluffproof verify` runs, so
+a failing run keeps it and the next push does not start cold.
+
+| Cache | Contents | Saved | Key |
+|---|---|---|---|
+| Toolchain | `~/.elan`, or `BLUFFPROOF_ELAN_HOME` | After elan and Lean are installed | Runner, elan release, `lean-toolchain` |
+| Proofs | `formal/.lake` in `working-directory` | After a `lake build` of its own, unless the run was cancelled | Runner, `working-directory`, `lean-toolchain`, hash of the Lean sources |
+
+A proof cache from other sources can be restored as a starting point. That alone cannot
+hide an error: Lake hashes each module's inputs, rebuilds what changed and replays the
+warnings of what it keeps, so `lake build --wfail` still fails on them.
+
+A tampered cache can hide one. Lake does not check that an output it keeps, including the
+compiled oracle, was built from the inputs recorded beside it, and `leanchecker` trusts the
+modules that a spec imports. So a cache is only as trustworthy as everything that can write
+it. The Action saves before the parity suites run, so code under test cannot reach the
+saved copy through them. Lean code run while the proofs build, earlier steps of the job and
+other workflows that write caches for the same branch still can, and a later commit on
+that branch restores what they wrote. GitHub does not let other branches read a pull
+request's caches.
+
+Where that matters, for example on the branch you release from or on pull requests from
+people you do not trust, set `lake-cache: "false"`. This repository's release workflow
+does. The toolchain cache has no switch, and the same applies to it.
 
 ## Outputs
 

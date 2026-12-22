@@ -566,22 +566,19 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
     };
     let mut ready = toolchain_tools_available(&path_env, repo_root, &mut block);
     if command_in_path(Path::new("elan"), &path_env, repo_root) {
-        let mut elan = Command::new("elan");
-        elan.env("PATH", &path_env).current_dir(repo_root);
-        if let Some(home) = &elan_home {
-            elan.env("ELAN_HOME", home);
+        if !doctor_pinned_toolchain(
+            repo_root,
+            &path_env,
+            elan_home.as_deref(),
+            &toolchain,
+            &mut block,
+        ) {
+            ready = false;
         }
-        match toolchain_installed(&mut elan, &toolchain) {
-            Ok(true) => println!("  Toolchain: installed"),
-            Ok(false) => {
-                println!("  Toolchain: not installed via elan");
-                ready = false;
-                block(format!(
-                    "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
-                ));
-            }
-            Err(err) => {
-                println!("  Toolchain: {err}");
+    } else if ready {
+        for tool in ["lean", "lake"] {
+            if let Err(err) = direct_tool_version(tool, &path_env) {
+                println!("  {tool}: {err}");
                 ready = false;
                 block(err);
             }
@@ -591,8 +588,8 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
     let plan = match SuitePlan::resolve(repo_root, options, false) {
         Ok(plan) => plan,
         Err(err) => {
-            eprintln!("error: {err}");
-            return 2;
+            block(err);
+            return doctor_verdict(ready, blocker);
         }
     };
     if let Some(path) = &plan.config_path {
@@ -644,6 +641,63 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
     doctor_verdict(ready, blocker)
 }
 
+fn doctor_pinned_toolchain(
+    repo_root: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    toolchain: &str,
+    block: &mut impl FnMut(String),
+) -> bool {
+    let mut elan = Command::new("elan");
+    elan.env("PATH", path_env).current_dir(repo_root);
+    if let Some(home) = elan_home {
+        elan.env("ELAN_HOME", home);
+    }
+    match toolchain_installed(&mut elan, toolchain) {
+        Ok(true) => {
+            println!("  Toolchain: installed");
+            let elan_program = elan_home
+                .map(|home| {
+                    home.join("bin")
+                        .join(format!("elan{}", env::consts::EXE_SUFFIX))
+                })
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| PathBuf::from("elan"));
+            if let Err(err) = toolchain_commands_run(&elan_program, elan_home, toolchain) {
+                println!("  Toolchain: {err}");
+                block(err);
+                return false;
+            }
+            true
+        }
+        Ok(false) => {
+            println!("  Toolchain: not installed via elan");
+            block(format!(
+                "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
+            ));
+            false
+        }
+        Err(err) => {
+            println!("  Toolchain: {err}");
+            block(err);
+            false
+        }
+    }
+}
+
+fn direct_tool_version(tool: &str, path_env: &OsStr) -> Result<(), String> {
+    let mut cmd = Command::new(tool);
+    cmd.env("PATH", path_env)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match cmd.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!("{tool} --version failed ({})", output.status)),
+        Err(err) => Err(format!("cannot run {tool}: {err}")),
+    }
+}
+
 fn toolchain_tools_available(
     path_env: &OsStr,
     repo_root: &Path,
@@ -673,6 +727,8 @@ fn doctor_verdict(toolchain_ready: bool, blocker: Option<String>) -> i32 {
     if toolchain_ready { 1 } else { 2 }
 }
 
+const ELAN_INSTALL: &str = include_str!("elan-install.sh");
+
 pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     let toolchain = read_toolchain(repo_root);
     let home = match scope {
@@ -700,68 +756,39 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
             .then(|| PathBuf::from("elan"))
     });
 
+    let resolved_home = home.clone().or(default_home.clone());
     if let Some(bin) = elan_bin {
-        return finish_toolchain(&bin, home.as_deref(), &toolchain);
+        return finish_toolchain(&bin, resolved_home.as_deref(), &toolchain);
     }
 
-    let temp_dir = match TempDirGuard::new("bluffproof-elan-init") {
-        Ok(dir) => dir,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
+    let Some(install_home) = home.or(default_home) else {
+        eprintln!("error: HOME is not set, so elan has no install directory");
+        return 1;
     };
-    let tmp_script = temp_dir.path().join("elan-init.sh");
-
-    let download = Command::new("curl")
-        .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "-o"])
-        .arg(&tmp_script)
-        .arg("https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh")
-        .status();
-
-    match download {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("error: curl failed to download elan installer ({status})");
-            return 1;
-        }
-        Err(err) => {
-            eprintln!("failed to run curl for elan installer: {err}");
-            return 1;
-        }
-    }
-
-    if !tmp_script.is_file() {
-        eprintln!("error: elan installer script was not written");
+    if let Err(err) = install_elan(&install_home, &toolchain) {
+        eprintln!("error: {err}");
         return 1;
     }
+    let bin = install_home
+        .join("bin")
+        .join(format!("elan{}", env::consts::EXE_SUFFIX));
+    finish_toolchain(&bin, Some(&install_home), &toolchain)
+}
 
+/// Installs elan and `toolchain` with [`ELAN_INSTALL`], which only runs a release archive whose
+/// SHA-256 matches the pinned one.
+fn install_elan(home: &Path, toolchain: &str) -> Result<(), String> {
+    let temp_dir = TempDirGuard::new("bluffproof-elan-init")?;
+    let script = temp_dir.path().join("elan-install.sh");
+    fs::write(&script, ELAN_INSTALL)
+        .map_err(|err| format!("cannot write the elan installer script: {err}"))?;
     let mut cmd = Command::new("sh");
-    cmd.arg(&tmp_script)
-        .args(["-y", "--no-modify-path", "--default-toolchain"])
-        .arg(&toolchain);
-    if let Some(home) = &home {
-        cmd.env("ELAN_HOME", home);
-    }
+    cmd.arg(&script).arg(toolchain).env("ELAN_HOME", home);
     match cmd.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("error: installation failed ({status})");
-            return 1;
-        }
-        Err(err) => {
-            eprintln!("error: failed to install {toolchain}: {err}");
-            return 1;
-        }
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("installation failed ({status})")),
+        Err(err) => Err(format!("failed to install {toolchain}: {err}")),
     }
-    let Some(bin) = home.as_ref().map(|home| {
-        home.join("bin")
-            .join(format!("elan{}", env::consts::EXE_SUFFIX))
-    }) else {
-        eprintln!("error: elan was installed without a home directory");
-        return 1;
-    };
-    finish_toolchain(&bin, home.as_deref(), &toolchain)
 }
 
 fn apply_elan_env(cmd: &mut Command, home: Option<&Path>) {
@@ -788,7 +815,7 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
             return 1;
         }
     };
-    if listed && toolchain_commands_run(home).is_ok() {
+    if listed && toolchain_commands_run(bin, home, toolchain).is_ok() {
         println!("{toolchain} is already installed.");
         return 0;
     }
@@ -805,7 +832,7 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
             return 1;
         }
     }
-    if let Err(err) = toolchain_commands_run(home) {
+    if let Err(err) = toolchain_commands_run(bin, home, toolchain) {
         eprintln!("error: {err}");
         return 1;
     }
@@ -813,11 +840,11 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
     0
 }
 
-fn toolchain_commands_run(home: Option<&Path>) -> Result<(), String> {
+fn toolchain_commands_run(bin: &Path, home: Option<&Path>, toolchain: &str) -> Result<(), String> {
     for tool in ["lean", "lake"] {
-        let mut cmd = Command::new(tool);
+        let mut cmd = Command::new(bin);
         apply_elan_env(&mut cmd, home);
-        cmd.arg("--version")
+        cmd.args(["run", toolchain, tool, "--", "--version"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         match cmd.output() {
@@ -3995,7 +4022,7 @@ struct ReportedRow {
 #[derive(Default)]
 struct VerifiedComparisons {
     count: usize,
-    inputs: BTreeSet<String>,
+    inputs: BTreeMap<String, usize>,
 }
 
 /// `value` with sorted keys. Numbers keep the digits they were written with, so integers that a
@@ -4173,7 +4200,7 @@ impl ParityLogs {
             if !answer.rejected {
                 let evidence = verified.entry(row.key.0).or_default();
                 evidence.count += 1;
-                evidence.inputs.insert(row.key.1);
+                *evidence.inputs.entry(row.key.1).or_default() += 1;
             }
         }
         for (key, logged) in &observed.by_input {
@@ -4404,7 +4431,7 @@ fn check_classic_comparisons(
         let inputs: BTreeSet<&str> = comparisons
             .iter()
             .filter(|(route, _)| routes.contains(route.as_str()))
-            .flat_map(|(_, evidence)| evidence.inputs.iter().map(String::as_str))
+            .flat_map(|(_, evidence)| evidence.inputs.keys().map(String::as_str))
             .collect();
         if inputs.len() < requirements.min_distinct {
             let route = routes.first().map_or(label.as_str(), String::as_str);
@@ -4422,6 +4449,38 @@ fn check_classic_comparisons(
             return Err(format!(
                 "suite needs at least {} distinct inputs compared with the oracle in BLUFFPROOF_PARITY_REPORT, found {found}",
                 requirements.min_distinct
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every exhaustive cell must be compared, and each scenario needs one more
+/// comparison than the cell pass already supplied.
+fn check_exhaustive_coverage(
+    feature: &FeatureSpec,
+    evidence: &VerifiedComparisons,
+) -> Result<(), String> {
+    let Some(cells) = gherkin::harness::exhaustive_inputs(feature) else {
+        return Ok(());
+    };
+    let cell_inputs: BTreeSet<String> = cells.iter().map(canonical_json).collect();
+    for cell in &cell_inputs {
+        if evidence.inputs.get(cell).copied().unwrap_or(0) == 0 {
+            return Err(format!(
+                "spec {:?} is missing exhaustive parity input {cell}",
+                feature.slug
+            ));
+        }
+    }
+    for scenario in &feature.scenarios {
+        let input = canonical_json(&Value::Object(scenario.input.clone()));
+        let need = 1 + usize::from(cell_inputs.contains(&input));
+        let got = evidence.inputs.get(&input).copied().unwrap_or(0);
+        if got < need {
+            return Err(format!(
+                "spec {:?} needs {need} comparisons for scenario {:?}, found {got}",
+                feature.slug, scenario.title
             ));
         }
     }
@@ -4474,13 +4533,14 @@ fn check_parity_logs(
         }
         for scenario in &feature.scenarios {
             let input = canonical_json(&Value::Object(scenario.input.clone()));
-            if !evidence.inputs.contains(&input) {
+            if !evidence.inputs.contains_key(&input) {
                 return Err(format!(
                     "spec {slug:?} is missing the implementation comparison for scenario {:?}",
                     scenario.title
                 ));
             }
         }
+        check_exhaustive_coverage(feature, evidence)?;
         let minimum = gherkin::harness::min_distinct_bdd_inputs(feature);
         if evidence.inputs.len() < minimum {
             return Err(format!(
@@ -5573,6 +5633,40 @@ Feature: Flags
         """
 "#;
 
+    fn exhaustive_case_rows(
+        cells: &[Value],
+    ) -> Vec<(&'static str, Vec<Value>, Option<&'static str>)> {
+        let mut duplicated = cells.to_vec();
+        duplicated.remove(1);
+        while duplicated.len() < cells.len() + 2 {
+            duplicated.push(cells[0].clone());
+        }
+        let mut covered = cells.to_vec();
+        covered.push(cells[0].clone());
+        covered.push(cells[127].clone());
+        let mut repeated_scenario = cells.to_vec();
+        repeated_scenario.push(cells[0].clone());
+        repeated_scenario.push(cells[0].clone());
+        let mut outside = cells.to_vec();
+        outside[1] = json!({"outside": true});
+        outside.push(cells[0].clone());
+        outside.push(cells[127].clone());
+        vec![
+            (
+                "duplicate",
+                duplicated,
+                Some("missing exhaustive parity input"),
+            ),
+            ("outside", outside, Some("missing exhaustive parity input")),
+            (
+                "repeated-scenario",
+                repeated_scenario,
+                Some("needs 2 comparisons for scenario \"All set\""),
+            ),
+            ("covered", covered, None),
+        ]
+    }
+
     #[test]
     fn exhaustive_parity_requires_every_cell_and_keeps_scenario_rows() {
         let root = temp_test_dir("exhaustive-cells");
@@ -5599,23 +5693,8 @@ while IFS= read -r input; do
 done < "$1" >> "$BLUFFPROOF_PARITY_REPORT"
 "#,
         );
-        let mut duplicated = cells.clone();
-        duplicated.remove(1);
-        while duplicated.len() < cells.len() + 2 {
-            duplicated.push(cells[0].clone());
-        }
-        let mut covered = cells.clone();
-        covered.push(cells[0].clone());
-        covered.push(cells[127].clone());
         let path_env = env::var_os("PATH").unwrap_or_default();
-        for (name, rows, failure) in [
-            (
-                "duplicate",
-                &duplicated,
-                Some("128 distinct parity inputs, found 127"),
-            ),
-            ("covered", &covered, None),
-        ] {
+        for (name, rows, failure) in exhaustive_case_rows(&cells) {
             let rows_path = root.join(format!("{name}.ndjson"));
             let body = rows
                 .iter()

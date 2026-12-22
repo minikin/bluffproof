@@ -1,6 +1,8 @@
 
+#[rustfmt::skip]
 struct Rng(u64);
 
+#[rustfmt::skip]
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -11,6 +13,8 @@ impl Rng {
     }
 }
 
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 fn sample(shape: &Shape, rng: &mut Rng) -> Json {
     match shape {
         Shape::Nat => Json::Nat(match rng.next() % 6 {
