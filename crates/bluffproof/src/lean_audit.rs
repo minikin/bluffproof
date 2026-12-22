@@ -1850,10 +1850,13 @@ pub(crate) fn verify_meaning(
         })
         .collect();
     if !rejected.is_empty() {
-        // An instance or a name that hides another causes most of what else fails.
+        // An instance or a name that hides another also changes statements and examples.
         let is_cause = |text: &&str| text.starts_with("INSTANCE:") || text.starts_with("NAME:");
-        let causes: Vec<_> = rejected.iter().copied().filter(is_cause).collect();
-        let shown = if causes.is_empty() { rejected } else { causes };
+        let is_effect =
+            |text: &&str| text.starts_with("STATEMENT:") || text.starts_with("EXAMPLE:");
+        let (mut shown, rest): (Vec<_>, Vec<_>) = rejected.into_iter().partition(is_cause);
+        let hides = !shown.is_empty();
+        shown.extend(rest.into_iter().filter(|text| !(hides && is_effect(text))));
         return Err(shown.join("\n"));
     }
     let complete = lines.pop();
