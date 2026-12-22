@@ -6,11 +6,12 @@ it is checked with. This page shows a pipeline that notices, in a container with
 ## What to provide
 
 - `bluffproof`, `git` and the Lean toolchain, installed where the agent cannot write. Set
-  `BLUFFPROOF_ELAN_HOME` to the toolchain's elan directory. `verify` needs no network once the
+  `BLUFFPROOF_ELAN_HOME` to the toolchain's elan directory. A `.elan/` in the project can hold a
+  `lean` that accepts any proof: `--fresh` does not use it, and a run without `--fresh` warns. `verify` needs no network once the
   toolchain and your test dependencies are installed.
 - The full hash of the commit a human approved. Check its signature or review yourself:
   Bluffproof does not know who approved it.
-- A clone that holds the history between that commit and the branch. A shallow clone may not.
+- A clone that holds that commit. The history between it and the branch is not needed.
 - A checkout that nothing writes to any more. Stop the agent before the first step.
 
 ## The steps
@@ -20,7 +21,7 @@ it is checked with. This page shows a pipeline that notices, in a container with
 set -eu
 approved=$1   # full commit hash, from a trusted source
 
-# 1. The specs, proofs and oracle tests are those of the approved commit.
+# 1. The specs, proofs, oracle tests and build settings are those of the approved commit.
 bluffproof check-approved --commit "$approved" --all
 
 # 2. Which packages does the change concern?
@@ -38,8 +39,23 @@ done
 change that is meant to edit a spec stops here: have it reviewed, and pass the new commit as the
 approved one.
 
+`Cargo.toml`, `package.json`, lockfiles, `conftest.py` and similar files are protected too, because
+they decide which tests run. A change that adds a dependency therefore stops here as well. To give it
+a shorter review, look at `changedClasses` in the JSON report:
+
+```sh
+bluffproof check-approved --commit "$approved" --all --format json | jq -c .changedClasses
+```
+
+`["buildConfig"]` means that the specs, proofs, settings and parity tests are the approved ones and
+only build or test configuration differs. The reviewer checks that the parity tests still run, for
+example that no `autotests = false`, `[[test]]` entry, `exclude`, plugin or changed `test` script
+gets in their way. Then approve that commit. Do not skip the review: with such a change, a passing
+`verify` can come from another test.
+
 [`plan`](../reference/cli.md#plan) needs a base that passed `verify` itself. If the approved
-commit was not verified, leave out step 2 and verify every package. If you test for a decision
+commit was not verified, leave out step 2 and verify every package. The files are compared with that
+commit itself, so an older checkout is a change like any other. If you test for a decision
 in your own code, skip a package only when it is exactly `not_needed`, and stop on `error`.
 
 [`verify --fresh`](../reference/cli.md#building-from-clean) builds the proofs and the oracle in a
@@ -93,6 +109,11 @@ Prepared build files can stand in for the code that was reviewed:
   patched test runner there. Start the last step without them: delete them and install again from
   a cache the agent cannot write to, or point `CARGO_TARGET_DIR` and its counterparts at an empty
   directory.
+
+Suites run the agent's implementation, its build scripts and whatever `package.json` or a build
+configuration calls. That code can do anything the user running `verify` can, also write false
+report lines. Run the check in a container that holds nothing else, and list scripts and imported
+configuration files under `[protect] paths`.
 
 The same holds for programs the agent could put on `PATH`, and for files in its home directory
 such as `~/.cargo/config.toml`. Use a new container for the check where you can.

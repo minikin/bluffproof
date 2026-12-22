@@ -17,12 +17,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bluffproof check-approved --commit <hash>` compares specs, proofs, settings and oracle tests
   with a commit a human approved, byte for byte. Changed, deleted, new and ignored files,
   symlinks and changed modes all fail, and neither Git settings nor a changed object database
-  can hide them. The commit decides what is protected, and `[protect] paths` adds to it.
+  can hide them. The commit decides what is protected, and `[protect] paths` adds to it. Build and
+  test configuration such as `Cargo.toml`, `package.json`, `conftest.py` and lockfiles is protected
+  as well, in the package and above it, because it decides which tests run. Such changes have the
+  class `buildConfig`, all others `rules`.
 - `bluffproof plan --base <ref>` says in well under a second which packages of a repository a
-  change needs a proof or a comparison for, without starting Lean. `inputs` in
+  change needs a proof or a comparison for, without starting Lean. It compares the files with that
+  commit itself, computes the hash of every object it reads from Git again, and answers
+  `needs_proof` when the proofs have no key or an input cannot be compared. `inputs` in
   `.bluffproof.toml` lists the code a package compiles from other directories.
 - `bluffproof verify --fresh` builds the proofs and the oracle in a new directory, so prepared
   files in `formal/.lake` and a toolchain in the project's `.elan/` are not used.
+- `verify` names the Lean installation it used, `toolchainPath` in JSON. When it is inside the
+  repository, as after `bluffproof toolchain --local`, the run still passes and every format warns
+  that whoever can change the project can change what it accepts (`toolchainInProject`).
+- `verify` fails when `Cargo.toml` keeps Cargo from running a generated parity test, with
+  `autotests = false` or a `[[test]]` entry that gives its name to another file.
 - `verify` skips the Lake Build, the Kernel Check and the Axiom Audit when they passed before for
   the same specs, Lean files, build output and tools. Without a change, `--proof-only` on this
   repository takes under a second instead of 25. The oracle is checked against the entry before it
@@ -51,7 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
   specs, suites, settings, corpus lines and Lean build files that were removed, changed or
   added since the merge base. `--fail-on-weakening` exits 14 when something was removed,
-  changed or loosened. It compares text for a human reviewer and does not judge meaning.
+  changed or loosened. It compares text for a human reviewer and does not judge meaning. Lean
+  packages outside `formal/` and files that Git ignores are compared too. Changes that only the
+  base has are listed apart as something this version lacks (`behind`), and never as weakenings.
 - On pull requests the GitHub Action shows that comparison at the top of the job summary
   and the comment. The new input `fail-on-weakening` (default `false`) makes it block, and
   the new output `spec-diff` holds the result. With `comment: on-failure`, a possible
@@ -173,6 +185,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `verify` refuses a Lake package under `specs/` or in the Lake build directory. The
+  proof cache and `plan` left `specs/corpus/` out, so changed Lean code there went unnoticed. Only the
+  saved inputs in `specs/corpus/<slug>.jsonl` are left out now. Move such a package elsewhere.
 - **Breaking:** exit codes say what failed. 1 is now an unexpected error only. 2 also covers a
   feature that does not parse and every `doctor` problem. 10 means generated files or
   agent files are out of date, 11 a proof failed, 12 a scenario failed, 13 parity failed, 14

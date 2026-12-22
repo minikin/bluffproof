@@ -175,14 +175,19 @@ and rejects every setting that is not on this list:
 `verify` does not support `lakefile.lean`, because Lake runs it as a program. Convert it with
 `cd formal && lake translate-config toml`, then delete it.
 
-A dependency must be a `path` dependency inside the project, outside directories the
-verification stamp skips such as `target` and `docs`. Its Lake configuration and Lean sources
+A dependency must be a `path` dependency inside the project, outside `specs/`, the build directory
+and directories the verification stamp skips such as `target` and `docs`. Its Lake configuration and Lean sources
 follow the same rules as yours. `verify` does not support Git and registry dependencies. Copy
 the package into the project, for example as a Git submodule. That does not help for a package
 that defines tactics or macros, such as Mathlib, because the scan rejects them.
 
 `formal/lean-toolchain` must name an official Lean release, such as
 `leanprover/lean4:v4.36.0`, `leanprover/lean4:stable` or a nightly.
+
+A Lean toolchain in the project, as `bluffproof toolchain --local` installs it, is used and
+trusted like the project's other files. Whoever can change the project can replace it with one
+that accepts any proof, so the report names the path of the toolchain and warns when it is in the
+repository. `verify --fresh` uses only a toolchain outside the repository.
 
 ### Time limits
 
@@ -195,7 +200,7 @@ limit in seconds for all of them.
 Checking the same proofs again gives the same answer, so a later `verify` can skip the Lake Build,
 the Kernel Check and the Axiom Audit. An entry is found by a key, a hash of the content of the
 specs, every file in `formal/` and in its path dependencies, the `[openspec]` settings and the
-versions. File times do not count. It is used only when all of this holds:
+versions. Of `specs/corpus/`, only the saved inputs in `<slug>.jsonl` are left out. File times do not count. It is used only when all of this holds:
 
 - The same `bluffproof` program made it, and `lean --version` prints the same version and platform.
 - The entry covers every spec in the project, with the same number of theorems and examples.
@@ -486,6 +491,12 @@ or deletes the file. A line that does not match the feature's inputs, for exampl
 was renamed, fails `verify` with the file and the line number, and so does a corpus file whose
 feature is gone.
 A feature whose combinations are all compared in every run has no corpus.
+
+Cargo does not run a test file that `autotests = false` turns off, or whose name a `[[test]]` entry
+gives to another file. `verify` fails when `Cargo.toml` does that to a generated parity test. The
+report lines that a suite writes do not show which file wrote them. In a project that others can
+change, compare the test and build configuration with
+[`check-approved`](../reference/cli.md#check-approved) first.
 
 ## What is proven and what is tested
 
