@@ -132,6 +132,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record. The guided inputs no longer count toward the 1,000 generated ones.
 - A scenario lookup below the generated blocks of a parity test, which replaces the adapter in
   TypeScript and Python, stops `verify`. So does code outside those blocks that uses the oracle.
+- **Breaking:** a project's Lean files may hold only a short list of commands: imports,
+  `namespace`, `section`, `open`, definitions, types, instances, theorems, examples and
+  `#print axioms`. `notation`, `variable`, `include`, `local`, `scoped`, `export`, `#guard_msgs`,
+  `include_str` and all others fail the Forbidden Scan with the line and what to write instead.
+  They could make a theorem mean something else than its text, hide an error, or leave an old
+  build in place. Lean's own parser reads the files before the build, dependencies included.
+- **Breaking:** `verify` elaborates each theorem statement, generated example and decoder again,
+  outside the project, and compares it with the compiled one. `evaluate` of a compiled feature
+  must have exactly the type `SpecInput → SpecOutput`.
+- **Breaking:** an instance must be for a type the project declares, so `100`, `=` and `≤` keep
+  their meaning. A handwritten instance that differs from one Lean already finds is refused, and
+  so is a declaration that hides a name such as `min` or `true`. New code: `BP207`.
+- **Breaking:** the oracle's `main` may use only its own module, `Specs.OracleWire` and the
+  `evalWireJson` of each spec. In a spec without a feature file, `evalWireJson` must use
+  `evaluate` when the module declares it.
+- A private `evaluate` in another module no longer counts as the model in a theorem.
 - The GitHub Action puts `human` and `json` reports into a code block in the job summary and the
   comment, so text printed by a test cannot render as Markdown or HTML there.
 - `verify` no longer lets Lake take build files from its shared artifact cache.
@@ -185,6 +201,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The TypeScript test shows how `actual` differs when it prints like `expected`: a class
   instance, a field that is `undefined`, or `-0`.
 - The report no longer says that parity passed when a suite's command hid the failure of its test.
+- Field and variant names such as `admit`, `repeat`, `extern` and `using` work. `compile` writes
+  them as `«admit»`, and refuses names that Lean declares for every type, such as `rec`.
 - `verify` no longer takes the recorded oracle replies or the test's exit status as proof.
   After each suite it asks the oracle it built for every reported input again, in one process,
   and compares the answers with the reported outputs. A test that swallows a mismatch, sends

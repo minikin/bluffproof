@@ -314,6 +314,45 @@ fn check_options(options: &toml::Value, owner: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The options that change how the project's text elaborates, as `lakefile` sets them for the
+/// package and its libraries. `check_options` has already refused every other kind.
+pub(crate) fn lean_options(lakefile: &toml::Table) -> serde_json::Map<String, Json> {
+    fn collect(table: &toml::Table, prefix: &str, found: &mut serde_json::Map<String, Json>) {
+        for (key, value) in table {
+            let name = format!("{prefix}{key}");
+            let plain = name.strip_prefix("weak.").unwrap_or(&name);
+            let value = match value {
+                toml::Value::Table(inner) => {
+                    collect(inner, &format!("{name}."), found);
+                    continue;
+                }
+                toml::Value::Boolean(value) => Json::from(*value),
+                toml::Value::Integer(value) => Json::from(*value),
+                _ => continue,
+            };
+            if SAFE_OPTIONS.contains(&plain) {
+                found.insert(plain.to_owned(), value);
+            }
+        }
+    }
+    let mut found = serde_json::Map::new();
+    let mut read = |owner: &toml::Table| match owner.get("leanOptions") {
+        Some(toml::Value::Table(options)) => collect(options, "", &mut found),
+        Some(toml::Value::Array(options)) => {
+            for option in options.iter().filter_map(toml::Value::as_table) {
+                if let (Some(name), Some(value)) = (text(option, "name"), option.get("value")) {
+                    let table = toml::Table::from_iter([(name.to_owned(), value.clone())]);
+                    collect(&table, "", &mut found);
+                }
+            }
+        }
+        _ => {}
+    };
+    read(lakefile);
+    tables(lakefile, "lean_lib").for_each(&mut read);
+    found
+}
+
 fn option_names(table: &toml::Table, prefix: &str, names: &mut Vec<String>) {
     for (key, value) in table {
         let name = format!("{prefix}{key}");

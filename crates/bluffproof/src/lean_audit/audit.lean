@@ -3,10 +3,11 @@
 evaluating the declarations that attributes and `initialize` register. -/
 
 /-- Extensions whose entries are plain data in any project module. An entry anywhere else can make
-Lean run project code or compile a definition to something else, so it fails the audit. -/
+Lean run project code, compile a definition to something else or give text another meaning, so it
+fails the audit. -/
 private def dataExtensions : Std.HashSet String := .ofList [
   "Lean.protectedExt", "Lean.errorExplanationExt", "_private.Lean.Namespace.0.Lean.namespacesExt",
-  "Lean.aliasExtension", "Lean.auxRecExt", "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt",
+  "Lean.auxRecExt", "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt",
   "Lean.noConfusionExt", "Lean.declRangeExt", "Lean.docStringExt",
   "_private.Lean.DocString.Extension.0.Lean.inheritDocStringExt",
   "_private.Lean.DocString.Extension.0.Lean.moduleDocExt", "Lean.noncomputableExt",
@@ -17,12 +18,11 @@ private def dataExtensions : Std.HashSet String := .ofList [
   "Lean.auxParentProjInfoExt", "_private.Lean.Structure.0.Lean.structureExt", "Lean.Linter.linterSetsExt",
   "envLinterSnapshotExt", "_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt", "Lean.matchPatternAttr",
   "Lean.Meta.Match.Extension.extension", "Lean.Meta.matcherLikeExt", "Lean.Meta.instanceExtension",
-  "Lean.Meta.defaultInstanceExtension", "Lean.Compiler.nospecializeAttr", "Lean.Compiler.weakSpecializeAttr",
+  "Lean.Compiler.nospecializeAttr", "Lean.Compiler.weakSpecializeAttr",
   "Lean.Compiler.specializeAttr", "Lean.IR.declMapExt", "Lean.indirectModUseExt",
   "_private.Lean.ExtraModUses.0.Lean.extraModUses", "_private.Lean.ExtraModUses.0.Lean.isExtraRevModUseExt",
   "Lean.ppUsingAnonymousConstructorAttr", "Lean.ppNoDotAttr",
-  "Lean.PrettyPrinter.Delaborator.appUnexpanderAttribute", "Lean.Meta.coeExt", "Lean.Parser.parserExtension",
-  "Lean.Parser.Term.Doc.recommendedSpellingByNameExt", "Lean.Parser.Term.Doc.recommendedSpellingExt",
+  "Lean.Meta.coeExt", "Lean.Parser.Term.Doc.recommendedSpellingByNameExt", "Lean.Parser.Term.Doc.recommendedSpellingExt",
   "Lean.Meta.coeDeclAttr", "Lean.Linter.deprecatedAttr", "Lean.Elab.deprecatedSyntaxExt",
   "Lean.neverExtractAttr", "Lean.IR.UnboxResult.unboxAttr",
   "_private.Lean.Compiler.LCNF.MonoTypes.0.Lean.Compiler.LCNF.trivialStructureInfoExt",
@@ -41,10 +41,8 @@ private def dataExtensions : Std.HashSet String := .ofList [
   "Lean.Meta.eqnOptionsExt", "Lean.Meta.congrKindsExt", "Lean.Meta.congrExtension",
   "Lean.Meta.simpExtension", "Lean.Meta.sevalSimpExtension", "Lean.Meta.completionBlackListExt",
   "_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt",
-  "Lean.Linter.lintLogExt", "Lean.Linter.codeQualityLogExt", "Lean.Meta.customEliminatorExt",
-  "Lean.identifierSuggestForAttr.existingToIncorrect", "Lean.identifierSuggestForAttr.incorrectToExisting",
-  "Lean.Elab.deprecatedArgExt", "Lean.Elab.Term.elabWithoutExpectedTypeAttr", "Lean.Elab.Term.elabAsElim",
-  "Lean.Elab.Structural.eqnInfoExt", "Lean.Elab.WF.eqnInfoExt",
+  "Lean.Linter.lintLogExt", "Lean.Linter.codeQualityLogExt",   "Lean.identifierSuggestForAttr.existingToIncorrect", "Lean.identifierSuggestForAttr.incorrectToExisting",
+  "Lean.Elab.deprecatedArgExt",   "Lean.Elab.Structural.eqnInfoExt", "Lean.Elab.WF.eqnInfoExt",
   "_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsAttr",
   "_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsSimpExtension", "Lean.Elab.WF.wfPreprocessSimpExtension",
   "Lean.Elab.PartialFixpoint.eqnInfoExt", "Lean.Meta.Monotonicity.monotoneExt", "Lean.Meta.funIndInfoExt",
@@ -65,8 +63,7 @@ private def dataExtensions : Std.HashSet String := .ofList [
   "_private.Lean.Elab.Tactic.Grind.Lint.0.Lean.Elab.Tactic.Grind.muteExt", "Std.Internal.treeTacExt",
   "Lean.Elab.Tactic.Do.SpecAttr.mvcgenSimpExt", "specMap", "internalSpecMap",
   "Lean.Elab.Tactic.Do.SpecAttr.specInvariantAttr", "Lean.Elab.Command.assertExistsExt",
-  "Lean.Meta.unificationHintExtension",
-  "_private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.triggerDenyListExt"
+    "_private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.triggerDenyListExt"
 ]
 
 private def isInductiveCtorIdxPair (env : Environment) (idx implementation : Name) : Bool :=
@@ -100,11 +97,6 @@ private structure ModuleAudit where
   index : ModuleIdx
   isEntry : Bool
 
-private def ModuleAudit.inProject (audit : ModuleAudit) (name : Name) : Bool :=
-  match audit.env.getModuleIdxFor? name with
-  | some index => !audit.fromToolchain[index.toNat]!
-  | none => false
-
 private def ModuleAudit.reject (audit : ModuleAudit) (reason : String) (name : Name) : IO Unit :=
   emit "forbidden" [("reason", .str reason), ("name", jsonName name),
     ("module", jsonName audit.env.header.moduleNames[audit.index.toNat]!)]
@@ -123,12 +115,19 @@ private def ModuleAudit.extensions (audit : ModuleAudit) (data : ModuleData) : I
   for attr in [regularInitAttr, builtinInitAttr] do
     for (name, _) in attr.ext.getModuleEntries env index ++ attr.ext.getModuleIREntries env index do
       reject "attribute" name
-  -- `notation` declares its own syntax kind and a macro for it. A macro for any other kind
-  -- changes what existing syntax means.
   for entry in Elab.macroAttribute.ext.ext.getModuleEntries env index do
     let entry := match entry with | .global entry | .scoped _ entry => entry
-    unless audit.inProject entry.key do reject "macro" entry.key
-  let checked := [``Lean.Compiler.implementedByAttr, ``Lean.externAttr, ``Lean.exportAttr,
+    reject "macro" entry.key
+  -- A scoped instance changes the text after an `open`, wherever that stands.
+  for entry in Meta.instanceExtension.ext.getModuleEntries env index do
+    if let .scoped _ entry := entry then reject "scoped" (entry.globalName?.getD .anonymous)
+  -- Lean tags the eliminators it derives from a type itself.
+  for name in Elab.Term.elabAsElim.ext.getModuleEntries env index do
+    let derived := isAuxRecursor env name || match env.find? name.getPrefix with
+      | some (.inductInfo _) | some (.ctorInfo _) => true
+      | _ => false
+    unless derived do reject "attribute" name
+  let checked := [``Lean.Elab.Term.elabAsElim, ``Lean.Compiler.implementedByAttr, ``Lean.externAttr, ``Lean.exportAttr,
     ``Lean.regularInitAttr, ``Lean.builtinInitAttr, ``Lean.Elab.macroAttribute]
   for (extension, entries) in data.entries do
     if entries.size > 0 && !checked.contains extension && !dataExtensions.contains (toString extension) then
@@ -251,6 +250,28 @@ private def importClosure (env : Environment) (roots : Array Name) : NameSet := 
         pending := pending.push used.module
   return seen
 
+/-- What the compiled `main` can run, by the names in its definitions. Lean compiles a recursive
+definition from `f._unsafe_rec`. The walk stops at each spec's `evalWireJson`, and what it finds
+outside the entry module, `Specs.OracleWire` and the toolchain fails. -/
+private def auditOracle (env : Environment) (fromToolchain : Array Bool) (entry : Name) :
+    IO Unit := do
+  let mut seen : NameSet := {}
+  let mut pending := #[`main]
+  while let some name := pending.back? do
+    pending := pending.pop
+    if seen.contains name then continue
+    seen := seen.insert name
+    let some index := env.getModuleIdxFor? name | continue
+    if fromToolchain[index.toNat]! then continue
+    let owner := env.header.moduleNames[index.toNat]!
+    if name == owner ++ `evalWireJson && (`Specs).isPrefixOf owner then continue
+    unless owner == entry || owner == `Specs.OracleWire do
+      emit "forbidden" [("reason", "oracle"), ("name", jsonName name), ("module", jsonName owner)]
+      continue
+    let some info := env.find? name | continue
+    pending := pending ++ usedConstants info
+    if env.contains (.str name "_unsafe_rec") then pending := pending.push (.str name "_unsafe_rec")
+
 def main (args : List String) : IO UInt32 := do
   let [path] := args | throw <| IO.userError "expected one input file"
   let input ← readInput path
@@ -269,6 +290,7 @@ def main (args : List String) : IO UInt32 := do
     audit.extensions data
     audit.constants data
     roots := roots ++ data.constNames
+  if let some entry := input.entry? then auditOracle env fromToolchain entry
   let (ids, marks) ← axiomUsers env roots
   let axiomsOf (name : Name) : Array Name := match ids[name]? with
     | some id => marks.filterMap fun (ax, marked) => if marked[id]! then some ax else none

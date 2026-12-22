@@ -16,7 +16,7 @@ use crate::diagnostics::{Code, CommandReport, Failure, Stage};
 use crate::lean_audit::{
     bdd_rules, bdd_theorem_rules, canonical_lean_ident_segment, canonical_lean_name,
     check_bdd_theorems, extract_theorems_and_examples, format_spec_module_name, is_lean_id_first,
-    is_lean_id_rest, is_lean_keyword, lean_code_tokens_with_offsets, line_offsets,
+    is_lean_id_rest, is_lean_keyword, lean_code_tokens_with_offsets, lean_field_name, line_offsets,
     parse_lean_ident_segment, require_bdd_rule_coverage, restore_escaped_idents,
     runtime_initializer, split_lean_dots, strip_lean_comments, strip_lean_comments_and_literals,
     strip_lean_decl_suffix,
@@ -1975,7 +1975,8 @@ pub(crate) struct CheckedFeatures {
     pub(crate) features: Vec<FeatureSpec>,
     pub(crate) all_slugs: Vec<String>,
     pub(crate) all_modules: BTreeSet<String>,
-    pub(crate) type_ranges: BTreeMap<String, (usize, usize)>,
+    /// The generated blocks of each selected feature, by Lean module.
+    pub(crate) blocks: BTreeMap<String, GeneratedBlocks>,
     pub(crate) openspec: Option<crate::report::OpenSpecReport>,
 }
 
@@ -2040,7 +2041,7 @@ pub(crate) fn verify_features(
     }
 
     let mut features = Vec::new();
-    let mut type_ranges = BTreeMap::new();
+    let mut blocks = BTreeMap::new();
     for feature in discovered
         .into_iter()
         .filter(|feature| matches_filter(&feature.module))
@@ -2050,17 +2051,17 @@ pub(crate) fn verify_features(
         check_bdd_theorems(&source, &feature.module, &feature.rules)
             .map_err(|err| format!("formal/Specs/{}.lean: {err}", feature.module))
             .map_err(failed(Code::RuleMissing))?;
-        let types = generated_type_line_range(&source)
+        let found = GeneratedBlocks::find(&source, feature.scenarios.len())
             .ok_or_else(|| out_of_sync(&spec_path(root, &feature)))
             .map_err(failed(Code::OutOfSync))?;
-        type_ranges.insert(format!("Specs.{}", feature.module), types);
+        blocks.insert(format!("Specs.{}", feature.module), found);
         features.push(feature);
     }
     Ok(CheckedFeatures {
         features,
         all_slugs,
         all_modules: modules,
-        type_ranges,
+        blocks,
         openspec,
     })
 }
@@ -5845,11 +5846,30 @@ pub(super) fn model_and_blocks(source: &str) -> Option<(Range<usize>, [&str; 2])
     Some((types.end..wire.start, [&source[types], &source[examples]]))
 }
 
-pub(crate) fn generated_type_line_range(source: &str) -> Option<(usize, usize)> {
-    let [types, _, _] = regions(source)?;
-    let start = source[..types.start].lines().count() + 1;
-    let end = start + source[types].lines().count() - 1;
-    Some((start, end))
+/// The first and last line of each generated block of a Lean module, counted from one.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct GeneratedBlocks {
+    types: (usize, usize),
+    wire: (usize, usize),
+    examples: (usize, usize),
+    /// How many scenarios the examples block states.
+    #[serde(skip)]
+    pub(crate) scenarios: usize,
+}
+
+impl GeneratedBlocks {
+    pub(crate) fn find(source: &str, scenarios: usize) -> Option<Self> {
+        let [types, wire, examples] = regions(source)?.map(|region| {
+            let start = source[..region.start].lines().count() + 1;
+            (start, start + source[region].lines().count() - 1)
+        });
+        Some(Self {
+            types,
+            wire,
+            examples,
+            scenarios,
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7771,6 +7791,7 @@ fn render_declarations(out: &mut String, ty: &KnownWireType) {
             }
             let _ = writeln!(out, "structure {name} where");
             for (field, ty) in fields {
+                let field = lean_field_name(field);
                 let _ = writeln!(out, "  {field} : {}", type_name(ty));
             }
         }
@@ -7899,7 +7920,11 @@ fn render_object(fields: &Fields, value: &super::Bindings, name: &str) -> Result
             let value = value
                 .get(key)
                 .ok_or_else(|| format!("missing field {key:?} in {name}"))?;
-            Ok(format!("{key} := {}", render_value(ty, value)?))
+            Ok(format!(
+                "{} := {}",
+                lean_field_name(key),
+                render_value(ty, value)?
+            ))
         })
         .collect::<Result<Vec<_>, String>>()?
         .join(", ");
@@ -7972,6 +7997,37 @@ pub(super) fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is refused in the feature or gives a module that the forbidden scan accepts.
+    #[test]
+    fn names_the_scan_looks_for_are_quoted_or_refused() {
+        let dir = tempfile::tempdir().expect("formal directory");
+        let mut accepted = 0;
+        for name in crate::lean_audit::scanned_words() {
+            let field = format!(
+                "Feature: F\n  Rule: R\n    Scenario: S\n      Given {name} is 1\n      When run\n      Then ok is true\n"
+            );
+            let variant = format!(
+                "@enum(kind: {name}, other)\nFeature: F\n  Rule: R\n    Scenario: S\n      Given kind is {name}\n      When run\n      Then ok is true\n"
+            );
+            for source in [field, variant] {
+                let Ok(feature) = crate::gherkin::parse_feature(Some("01-names"), &source) else {
+                    continue;
+                };
+                accepted += 1;
+                let module = render_types(&feature)
+                    + &render_wire(&feature)
+                    + &render_examples(&feature).expect("examples");
+                fs::write(dir.path().join("Names.lean"), module).expect("write module");
+                crate::lean_audit::scan_forbidden_tokens_with_main(
+                    dir.path(),
+                    &dir.path().join("Main.lean"),
+                )
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            }
+        }
+        assert!(accepted > 50, "{accepted}");
+    }
 
     #[test]
     fn unchanged_files_do_not_count_toward_the_size_preflight() {

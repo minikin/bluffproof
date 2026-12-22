@@ -121,6 +121,9 @@ codes! {
     Audit "BP206" exit 11:
         "The Axiom Audit rejected a theorem or a decoder, or could not run",
         "Prove the theorem without extra axioms, and keep the generated decoder";
+    Meaning "BP207" exit 11:
+        "Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another",
+        "Remove or rename what the message names";
     Scenario "BP211" exit 12:
         "The model gives a different result than a scenario",
         "Correct `evaluate` in the Lean model";
@@ -443,6 +446,16 @@ fn locate(root: &Path, text: &str) -> Option<Location> {
     })
 }
 
+/// How the meaning check starts its messages.
+const MEANING_LABELS: [&str; 6] = [
+    "INSTANCE:",
+    "NAME:",
+    "STATEMENT:",
+    "EXAMPLE:",
+    "INVALID_MODEL:",
+    "SOURCE:",
+];
+
 /// What a line of a compiled Lean module belongs to.
 #[derive(Debug, PartialEq, Eq)]
 enum LeanItem {
@@ -690,10 +703,17 @@ impl<'a> Index<'a> {
                 .any(|said| text.contains(said))
         {
             Code::RuleMissing
+        } else if MEANING_LABELS.iter().any(|label| text.contains(label)) {
+            Code::Meaning
         } else {
             stage.code()
         };
         let mut found = Diagnostic::new(stage, code, headline(text));
+        // Each line of a meaning error names a problem of its own.
+        let text = match code {
+            Code::Meaning => text.lines().nth(1).unwrap_or(text),
+            _ => text,
+        };
         for feature in &self.features {
             if !text.contains(&format!("Specs.{}", feature.module)) {
                 continue;

@@ -108,7 +108,7 @@ impl ProofCache {
             report.key = Some(key.clone());
         }
         self.key = Some(key.clone());
-        let needs_oracle = !opts.proof_only || !check.type_ranges.is_empty();
+        let needs_oracle = !opts.proof_only || !check.blocks.is_empty();
         match self.look_up(&key, check, (path_env, elan_home), oracle, needs_oracle) {
             Ok(hit) => {
                 if let (Some(_), Some(report)) = (&hit, &mut self.report) {

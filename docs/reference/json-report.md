@@ -145,6 +145,7 @@ one counts.
 | `BP204` | 11 | A rule has no theorem of its own, or a theorem says nothing |
 | `BP205` | 11 | The Lean kernel rejected a module |
 | `BP206` | 11 | The Axiom Audit rejected a theorem or a decoder, or could not run |
+| `BP207` | 11 | Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another |
 | `BP211` | 12 | The model gives a different result than a scenario |
 | `BP212` | 12 | The compiled oracle gives a different result than a scenario |
 | `BP301` | 13 | The implementation and the model give different results |
