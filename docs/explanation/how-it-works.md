@@ -364,7 +364,7 @@ test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wir
 
 A suite under its minimum fails with a message such as
 `spec "Clamp" needs at least 100 distinct inputs compared with the oracle, found 3` or
-`spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.
+`spec "01-clamp" needs at least 3113 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.
 
 A generated parity test that no suite ran also fails the run, because the code it covers
 would go unchecked: a `[suites]` table that names only a Python suite fails while
@@ -477,10 +477,11 @@ same in every run, and a suite fails if it leaves one out:
 - Each value of an enum, a boolean or a null is combined with the values above in every other
   field, and so are two number or string fields at a time.
 
-Every kind has its own limit, about 3,000 to 6,000 inputs for most features and never more
-than 20,000. When a kind has more, the first scenario row and the simplest changes come first,
+Every kind has its own limit. A feature with a few fields gets between a hundred and 6,000
+guided inputs, and none gets more than 20,000. When a kind has more, the first scenario row and the simplest changes come first,
 and pairs of fields are spread evenly over all of them. Inputs above 1,000 bytes stop at 8 MB
 per feature. With more than 16 constants, combinations use those of the model and the rules.
+Sums, products and other relations between fields use the first eight number fields by name.
 
 `verify` writes them to a JSON file that `BLUFFPROOF_PARITY_INPUTS` names for the suite:
 
@@ -526,8 +527,41 @@ kernel and the three standard axioms, with no `sorry`, `axiom`, `opaque`, `unsaf
 
 Your implementation is tested, not proven. Oracle Parity checks it against the model on the
 inputs your generators produce and the fixtures you replay. For a compiled feature those
-include the values at every constant of the model. A bug that needs a value unrelated to any
-constant, in a range too narrow for 1,000 samples, can still pass.
+include the values at every constant of the model.
+
+### Mistakes parity can miss
+
+A passing run means that no compared input showed a difference. We measure what that is worth
+by planting mistakes in correct implementations and running `verify`. The set has 43 mistakes
+in Rust, TypeScript or Python code for four features and 17 in TypeScript code for eleven
+others:
+
+| Planted mistake | Found |
+|---|---|
+| `>` for `≥`, off by one, wrong or missing sign, at constants of the model | always |
+| Lengths up to the caps above, also counted in bytes or UTF-16 units | always |
+| Sums of a list, order, duplicates and neighbours in a list | always |
+| Case, white space, CRLF, NUL and Unicode normalization | always |
+| A boundary that is wrong for one enum value, or for two or three fields at constants at once | always |
+| Products, percentages computed with floating point, 32-bit overflow | always |
+| One value that no rule mentions, such as `amount == 777` | only by chance |
+| Large numbers with a rare remainder, such as `used % 512 == 77` above a million | only by chance |
+
+These kinds can still pass, so look for them in review:
+
+- a special case for a value or a text that is in neither the model, the theorems nor the
+  feature
+- a rare pattern in large numbers or long text, such as one remainder in many
+- a mistake that needs four or more fields at certain values at once, or three when the model
+  has many constants
+- strings above 10,000 characters and arrays above 5,000 items, unless a sum or a neighbour
+  shows the mistake earlier
+- constants that `verify` cannot read as a number, for example one computed from an input
+- anything outside the result of `evaluate`: time, files, network, other threads, state kept
+  between calls, and how much time or memory the code takes
+- code that is written to deceive the test. It runs in the test's process, so it can ask the
+  oracle itself and copy the answers. The record that a test finished stops accidents and
+  simple tricks, not that.
 
 `formal/Main.lean` and `formal/Specs/OracleWire.lean` carry no theorems. The JSON decoding
 and dispatch in them, Lean's compiler and runtime, the `leanchecker` binary, and the test

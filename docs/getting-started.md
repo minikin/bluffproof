@@ -269,15 +269,15 @@ back as an error. A wrong reply fails the `Corpus` stage.
 ## 6. Connect the parity test
 
 The generated test starts the oracle once, replays the five scenarios against both the
-oracle and your code, compares the two on inputs at every constant your model uses and on
+oracle and your code, compares the two on inputs around every constant your model uses and on
 1,000 sampled inputs, and checks that the oracle rejects 17 malformed inputs. For each comparison it appends a JSON line with the
 input and your code's `actual` output to the file named by `BLUFFPROOF_PARITY_REPORT`.
 `verify` asks the oracle for each reported input again and compares the answer with `actual`. The value comes from your `evaluate` adapter, so the adapter is part of the trusted
-test harness. Oracle Parity needs at least 1,005 suite-reported comparisons that match the
-oracle, 1,000 plus one per scenario row,
-covering every scenario row, every input at a constant of the model and at least 200
-distinct inputs, and the same number of
-non-error oracle replies to requests naming `01-clamp`. `01-clamp` has number fields, so it
+test harness. Oracle Parity needs at least 3,113 suite-reported comparisons that match the
+oracle, 1,000 plus the 5 scenario rows and the 2,108 inputs around constants. They have to
+cover each of those rows and inputs and at least 200 distinct inputs, and there must be as many
+non-error oracle replies to requests naming `01-clamp`. The test must also record that it
+reached its end. `01-clamp` has number fields, so it
 stays on that sample. A feature whose fields are only booleans, enums and objects of those,
 with at most 1,000 combinations, compares each combination once instead, and the minimum is
 that count plus the scenario rows. Every combination has to appear. A hand-written suite for a Markdown
@@ -398,15 +398,15 @@ In the TypeScript project:
 ```text
 bluffproof verify PASSED: 1/1 specs, 2 theorems, 5 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (1.1s, 1218 suite-reported comparisons matched oracle): node --test tests/01_clamp.oracle.test.ts
+  [ok] TypeScript (1.7s, 3113 suite-reported comparisons matched oracle): node --test tests/01_clamp.oracle.test.ts
   Duration: 4.9s
 ```
 
 The suite line names the command that `verify` ran and the number of comparisons it
-matched against the oracle: 5 scenario rows, 213 inputs at constants and 1,000 samples. The Python project reports
-`[ok] Python (915ms, 1218 suite-reported comparisons matched oracle): python3 -m unittest discover -s tests -p test_*_oracle.py`,
+matched against the oracle: 5 scenario rows, 2,108 inputs around constants and 1,000 samples. The Python project reports
+`[ok] Python (…, 3113 suite-reported comparisons matched oracle): python3 -m unittest discover -s tests -p test_*_oracle.py`,
 or the same with `pytest` once `.venv/bin/pytest` exists, and the Rust project
-`[ok] Rust (2.1s, 1218 suite-reported comparisons matched oracle): cargo test --locked --workspace`.
+`[ok] Rust (…, 3113 suite-reported comparisons matched oracle): cargo test --locked --workspace`.
 Tests elsewhere, or
 another command, need a [`.bluffproof.toml`](reference/config.md). `--require-suites`
 fails the run when no suite is found.
@@ -438,14 +438,11 @@ Counterexample (TypeScript suite)
   Input: {"high":0,"low":8,"value":0}
   Expected: {"result":0}
   Actual: {"result":8}
-  Actual: { result: 8 },
-  Expected: { result: 0 },
 ```
 
 The generated test fails with `counterexample input:`, `expected:` and `actual:` lines in
 all three languages, and the report turns them into `Input`, `Expected` (the oracle) and
-`Actual` (your code). Under `node --test`, the last two lines repeat the values from
-Node's own assertion error. The Python and Rust projects report the same input and
+`Actual` (your code). The Python and Rust projects report the same input and
 values. The scenario for rule 2 catches the bug first, when the test replays it against
 your code. Without that scenario, the generated inputs reach
 the same case, because `verify` puts 0 and the values next to each constant in every number

@@ -550,12 +550,12 @@ your implementation. For each input, append one line to the file that
 **`spec "Clamp" needs at least 100 non-error oracle replies, found 3`.** The same suite must
 also get at least 100 non-error replies through `BLUFFPROOF_ORACLE_BIN`.
 
-**`spec "01-clamp" needs at least NMIN non-error oracle replies, found NLESS`.** With a
+**`spec "01-clamp" needs at least 3113 non-error oracle replies, found 3103`.** With a
 compiled feature, each suite that covers it needs one non-error reply per scenario row,
 [guided or saved input](explanation/how-it-works.md#which-inputs-are-compared) and generated
 input, counted only for requests whose `spec` is the full slug. `01-clamp`
 has number fields, so it generates 1,000 inputs and the minimum is 1,000 plus 5 scenario
-rows and NGUIDED guided inputs. A feature of only booleans, enums and objects of those, with at most 1,000
+rows and 2,108 guided inputs. A feature of only booleans, enums and objects of those, with at most 1,000
 combinations, generates each combination once: 128 combinations and 5 scenarios need 133
 replies. Requests to the
 `clamp` alias, wire rejections and generated inputs that the oracle rejects do not count.
@@ -574,7 +574,7 @@ as `npm test || true`, or stops the test early.
 The generated test is older than this version of Bluffproof, so run `bluffproof compile`. In a
 hand-written test, leave `harness` out of the lines.
 
-**`spec "01-clamp" needs at least NMIN suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
+**`spec "01-clamp" needs at least 3113 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
 The oracle answered, but no test reported its comparisons. The generated parity test
 appends one line per comparison, `{"spec":"01-clamp","input":<input>,"actual":<actual>}`,
 to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when the oracle
