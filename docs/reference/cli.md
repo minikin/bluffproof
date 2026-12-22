@@ -497,9 +497,10 @@ When elan is already there and `lean --version` and `lake --version` both succee
 `toolchain` prints `<toolchain> is already installed.` and exits 0. Otherwise it runs
 `elan toolchain install` for the pinned version, including when elan only has that name
 recorded and has not downloaded it. The command does not return until both binaries run.
-If elan is missing, it downloads `elan-init.sh` with `curl` and installs elan with the
-pinned version as its default, without editing shell profiles, then installs and checks
-the toolchain the same way. Running it twice is safe.
+If elan is missing, it downloads a pinned elan release with `curl`, checks its SHA-256 and
+installs it with the pinned version as its default, without editing shell profiles, then
+installs and checks the toolchain the same way. A checksum mismatch installs nothing and
+exits 1. Running it twice is safe.
 
 ## doctor
 

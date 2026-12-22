@@ -68,10 +68,12 @@ TypeScript example.
 
 CI, in [.github/workflows/ci.yml](.github/workflows/ci.yml), runs `fmt`, `lint` and `doc`,
 builds the CLI, runs the repository's own Action against it with `require-suites: "true"`,
-and then runs `verify-examples`. A `v*` tag triggers
-[.github/workflows/release.yml](.github/workflows/release.yml), which builds four Unix
-release archives, smoke-tests the Linux archive through the Action, publishes them with
-`SHA256SUMS`, publishes the crate to crates.io when `CARGO_REGISTRY_TOKEN` is configured,
+runs `cargo test --workspace --locked`, and then runs `verify-examples`. A macOS job runs
+the Rust tests and verifies the Rust example. A `v*` tag triggers
+[.github/workflows/release.yml](.github/workflows/release.yml), which first requires a
+successful CI run on `main` for the tagged commit, then builds four Unix
+release archives, smoke-tests the Linux archive through the Action, attests their build
+provenance, publishes them with `SHA256SUMS`, publishes the crate to crates.io when `CARGO_REGISTRY_TOKEN` is configured,
 and moves the floating `v1` tag on stable releases.
 
 ## Releasing
@@ -88,6 +90,10 @@ and moves the floating `v1` tag on stable releases.
    request.
 4. After it merges, tag `vX.Y.Z` on `main` and push the tag. Check that the
    `CARGO_REGISTRY_TOKEN` secret is set, or the crate is not published.
+
+Third-party actions are pinned to a commit SHA with the version in a comment, and elan to
+a release and SHA-256 in `crates/bluffproof/src/elan-install.sh`. A test rejects an
+unpinned `uses:`.
 
 Pull requests add their user-visible changes under `[Unreleased]` in the CHANGELOG.
 

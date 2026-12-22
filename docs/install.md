@@ -44,6 +44,18 @@ four Unix targets and a `SHA256SUMS` file.
 On Windows, run Bluffproof inside WSL2 using the Linux target. Native Windows shells are
 not supported.
 
+Releases newer than 0.1.0 also carry a build provenance attestation for each archive. With
+the [GitHub CLI](https://cli.github.com), check that the release workflow of this
+repository built the file you downloaded:
+
+```bash
+gh attestation verify <archive>.tar.gz --repo minikin/bluffproof \
+  --signer-workflow minikin/bluffproof/.github/workflows/release.yml
+```
+
+`SHA256SUMS` comes from the same place as the archive, so it detects a damaged download,
+not a replaced one. The attestation is signed separately.
+
 For release `v0.1.0`, this picks the target from `uname`, downloads its archive and
 `SHA256SUMS`, checks the archive against its line in `SHA256SUMS` with `sha256sum` or
 `shasum`, unpacks the `bluffproof` binary and runs it. On any other OS or CPU, the chain
@@ -102,8 +114,9 @@ bluffproof toolchain --local
 `--local` installs elan and the pinned toolchain into `.elan/` in the project root, which
 `verify` and `doctor` find without any `PATH` change. Add `.elan/` to `.gitignore`.
 Without `--local`, the toolchain goes into `$ELAN_HOME`, or `~/.elan` when that is unset.
-When elan is not installed yet, `toolchain` downloads its installer with `curl` and runs it
-with `sh`.
+When elan is not installed yet, `toolchain` downloads a pinned elan release with `curl`,
+checks its SHA-256 with `sha256sum` or `shasum`, and only then runs it. It does this on
+Linux and macOS, x86_64 and arm64. Elsewhere, install elan yourself first.
 
 The command is idempotent. A second run prints
 `leanprover/lean4:v4.36.0 is already installed.`

@@ -21,6 +21,10 @@ inputs:
   proof-only:
     description: "Verify Lean proofs without running differential suites"
     default: "false"
+  lake-cache:
+    description: "Restore and save formal/.lake between runs; false builds the proofs from scratch"
+    required: false
+    default: "true"
   config:
     description: "Path to a Bluffproof configuration file"
     default: ""
@@ -100,7 +104,12 @@ runs:
         REQUIRE_SUITES: ${{ inputs.require-suites }}
         PROOF_ONLY: ${{ inputs.proof-only }}
         COMMENT_MODE: ${{ inputs.comment }}
+        LAKE_CACHE: ${{ inputs.lake-cache }}
       run: |
+        case "${LAKE_CACHE:-true}" in
+          true|false) ;;
+          *) echo "::error::lake-cache must be true or false"; exit 2 ;;
+        esac
         case "$REQUIRE_SUITES/$PROOF_ONLY" in
           true/true|false/true|true/false|false/false) ;;
           *) echo "::error::require-suites and proof-only must be true or false"; exit 2 ;;
@@ -120,6 +129,8 @@ runs:
       id: lean-toolchain
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
       run: |
         if [[ ! -s formal/lean-toolchain ]]; then
           echo "::error::Bluffproof requires formal/lean-toolchain in the working directory to verify Lean proofs."
@@ -141,20 +152,19 @@ runs:
           exit 2
         fi
         echo "version=$version" >> "$GITHUB_OUTPUT"
+        elan_version=$(sed -n 's/^ELAN_VERSION=//p' "$GITHUB_ACTION_PATH/crates/bluffproof/src/elan-install.sh")
+        echo "elan-version=$elan_version" >> "$GITHUB_OUTPUT"
+        # A cache key cannot contain a comma.
+        echo "directory-key=${WORKING_DIRECTORY//,/_}" >> "$GITHUB_OUTPUT"
 
-    - name: Cache elan toolchain
-      uses: actions/cache@v4
+    # The elan cache is saved right after the install, so a failed verification keeps it and
+    # nothing that verification runs can write into it.
+    - name: Restore elan toolchain cache
+      id: elan-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ env.BLUFFPROOF_ELAN_HOME || env.ELAN_HOME || '~/.elan' }}
-        key: ${{ runner.os }}-${{ runner.arch }}-elan-${{ steps.lean-toolchain.outputs.version }}
-
-    - name: Cache formal Lake build artifacts
-      uses: actions/cache@v4
-      with:
-        path: ${{ inputs.working-directory }}/formal/.lake
-        key: ${{ runner.os }}-${{ runner.arch }}-lake-${{ steps.lean-toolchain.outputs.version }}-${{ hashFiles(format('{0}/formal/lake*.toml', inputs.working-directory), format('{0}/formal/lake-manifest.json', inputs.working-directory), format('{0}/formal/**/*.lean', inputs.working-directory)) }}
-        restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-lake-${{ steps.lean-toolchain.outputs.version }}-
+        key: ${{ runner.os }}-${{ runner.arch }}-elan-${{ steps.lean-toolchain.outputs.elan-version }}-${{ steps.lean-toolchain.outputs.version }}
 
     - name: Install elan and pinned Lean 4 toolchain
       shell: bash
@@ -169,9 +179,7 @@ runs:
         esac
         export ELAN_HOME="${BLUFFPROOF_ELAN_HOME:-${ELAN_HOME:-$HOME/.elan}}"
         if [[ ! -x "$ELAN_HOME/bin/elan" ]]; then
-          tmp=$(mktemp -d)
-          curl -fsSL --retry 3 -o "$tmp/elan-init.sh" https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh
-          sh "$tmp/elan-init.sh" -y --no-modify-path --default-toolchain "$LEAN_TOOLCHAIN"
+          sh "$GITHUB_ACTION_PATH/crates/bluffproof/src/elan-install.sh" "$LEAN_TOOLCHAIN"
         else
           "$ELAN_HOME/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
         fi
@@ -179,6 +187,40 @@ runs:
         if [[ -n "${BLUFFPROOF_ELAN_HOME:-}" ]]; then
           printf 'ELAN_HOME=%s\n' "$ELAN_HOME" >> "$GITHUB_ENV"
         fi
+
+    - name: Save elan toolchain cache
+      if: ${{ steps.elan-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.BLUFFPROOF_ELAN_HOME || env.ELAN_HOME || '~/.elan' }}
+        key: ${{ steps.elan-cache.outputs.cache-primary-key }}
+
+    # Lake trusts the outputs it finds, so the cache is saved after `lake build` alone, before
+    # any parity suite runs. `verify` runs `lake build --wfail` again and replays the warnings.
+    - name: Restore formal Lake build cache
+      id: lake-cache
+      if: ${{ inputs.lake-cache == 'true' }}
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ inputs.working-directory }}/formal/.lake
+        key: ${{ runner.os }}-${{ runner.arch }}-lake2-${{ steps.lean-toolchain.outputs.directory-key }}-${{ steps.lean-toolchain.outputs.version }}-${{ hashFiles(format('{0}/formal/lake*.toml', inputs.working-directory), format('{0}/formal/lake-manifest.json', inputs.working-directory), format('{0}/formal/**/*.lean', inputs.working-directory)) }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-lake2-${{ steps.lean-toolchain.outputs.directory-key }}-${{ steps.lean-toolchain.outputs.version }}-
+
+    - name: Build the proofs before saving their cache
+      if: ${{ inputs.lake-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}/formal
+      run: |
+        lake build || echo "::notice::lake build failed; bluffproof verify reports why."
+
+    # Not after a cancel, which can leave a partly written .lake.
+    - name: Save formal Lake build cache
+      if: ${{ !cancelled() && inputs.lake-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ inputs.working-directory }}/formal/.lake
+        key: ${{ steps.lake-cache.outputs.cache-primary-key }}
 
     - name: Install Bluffproof
       id: install
@@ -246,7 +288,7 @@ runs:
 
     - name: Upsert sticky PR comment
       if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.validate-inputs.outcome == 'success' && steps.validate-inputs.outputs.comment-mode != 'never' }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
       env:
         ACTION_PATH: ${{ github.action_path }}
         DEFAULT_TOKEN: ${{ inputs.github-token == github.token }}

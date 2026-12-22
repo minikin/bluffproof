@@ -656,6 +656,8 @@ fn doctor_verdict(toolchain_ready: bool, blocker: Option<String>) -> i32 {
     if toolchain_ready { 1 } else { 2 }
 }
 
+const ELAN_INSTALL: &str = include_str!("elan-install.sh");
+
 pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     let toolchain = read_toolchain(repo_root);
     let home = match scope {
@@ -687,55 +689,9 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
         return finish_toolchain(&bin, home.as_deref(), &toolchain);
     }
 
-    let temp_dir = match TempDirGuard::new("bluffproof-elan-init") {
-        Ok(dir) => dir,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
-    };
-    let tmp_script = temp_dir.path().join("elan-init.sh");
-
-    let download = Command::new("curl")
-        .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "-o"])
-        .arg(&tmp_script)
-        .arg("https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh")
-        .status();
-
-    match download {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("error: curl failed to download elan installer ({status})");
-            return 1;
-        }
-        Err(err) => {
-            eprintln!("failed to run curl for elan installer: {err}");
-            return 1;
-        }
-    }
-
-    if !tmp_script.is_file() {
-        eprintln!("error: elan installer script was not written");
+    if let Err(err) = install_elan(home.as_deref(), &toolchain) {
+        eprintln!("error: {err}");
         return 1;
-    }
-
-    let mut cmd = Command::new("sh");
-    cmd.arg(&tmp_script)
-        .args(["-y", "--no-modify-path", "--default-toolchain"])
-        .arg(&toolchain);
-    if let Some(home) = &home {
-        cmd.env("ELAN_HOME", home);
-    }
-    match cmd.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("error: installation failed ({status})");
-            return 1;
-        }
-        Err(err) => {
-            eprintln!("error: failed to install {toolchain}: {err}");
-            return 1;
-        }
     }
     let Some(bin) = home.as_ref().map(|home| {
         home.join("bin")
@@ -745,6 +701,25 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
         return 1;
     };
     finish_toolchain(&bin, home.as_deref(), &toolchain)
+}
+
+/// Installs elan and `toolchain` with [`ELAN_INSTALL`], which only runs a release archive whose
+/// SHA-256 matches the pinned one.
+fn install_elan(home: Option<&Path>, toolchain: &str) -> Result<(), String> {
+    let temp_dir = TempDirGuard::new("bluffproof-elan-init")?;
+    let script = temp_dir.path().join("elan-install.sh");
+    fs::write(&script, ELAN_INSTALL)
+        .map_err(|err| format!("cannot write the elan installer script: {err}"))?;
+    let mut cmd = Command::new("sh");
+    cmd.arg(&script).arg(toolchain);
+    if let Some(home) = home {
+        cmd.env("ELAN_HOME", home);
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("installation failed ({status})")),
+        Err(err) => Err(format!("failed to install {toolchain}: {err}")),
+    }
 }
 
 fn apply_elan_env(cmd: &mut Command, home: Option<&Path>) {
