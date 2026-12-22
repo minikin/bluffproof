@@ -104,15 +104,15 @@ impl Project {
         assert_eq!(report["decision"], "identical", "{report:#}");
         assert_eq!(report["passed"], true, "{report:#}");
     }
+}
 
-    #[track_caller]
-    fn error(&self, output: &Output) -> String {
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        let report = json(output);
-        assert_eq!(report["decision"], "error", "{report:#}");
-        assert_eq!(report["passed"], false, "{report:#}");
-        report["error"].as_str().expect("error").to_owned()
-    }
+#[track_caller]
+fn error(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let report = json(output);
+    assert_eq!(report["decision"], "error", "{report:#}");
+    assert_eq!(report["passed"], false, "{report:#}");
+    report["error"].as_str().expect("error").to_owned()
 }
 
 #[track_caller]
@@ -405,10 +405,10 @@ fn a_tampered_object_database_is_an_error() {
             assert_eq!(project.changes(), ["changed a/formal/Specs/A.lean"]);
             let oid = |commit: &str| git(root, &["rev-parse", &format!("{commit}{what}")]);
             forge(root, &oid(&project.approved), &oid(&evil));
-            let error = project.error(&project.run("a", &[]));
+            let message = error(&project.run("a", &[]));
             assert!(
-                error.contains("does not match its name") || error.contains("git"),
-                "{algorithm} {what:?}: {error}"
+                message.contains("does not match its name") || message.contains("git"),
+                "{algorithm} {what:?}: {message}"
             );
         }
     }
@@ -444,7 +444,7 @@ fn a_missing_object_is_an_error() {
     ] {
         git(project.root(), &["config", key, value]);
     }
-    project.error(&project.run("a", &[]));
+    error(&project.run("a", &[]));
     assert!(
         !marker.exists(),
         "a program from the repository's settings ran"
@@ -524,7 +524,7 @@ fn only_a_full_commit_hash_is_accepted() {
             .args(["check-approved", "--format", "json", "--commit", bad])
             .output()
             .expect("run bluffproof");
-        project.error(&output);
+        error(&output);
     }
 }
 
@@ -608,13 +608,13 @@ fn what_cannot_be_checked_is_an_error() {
     write(dir.path(), "README.md", "");
     let approved = commit(dir.path());
     let project = Project { dir, approved };
-    let error = project.error(&project.run("", &["--all"]));
-    assert!(error.contains("no Bluffproof package"), "{error}");
+    let message = error(&project.run("", &["--all"]));
+    assert!(message.contains("no Bluffproof package"), "{message}");
 
     // No package here.
     let project = Project::new();
-    let error = project.error(&project.run("", &[]));
-    assert!(error.contains("Its packages: a, b"), "{error}");
+    let message = error(&project.run("", &[]));
+    assert!(message.contains("Its packages: a, b"), "{message}");
 
     // A pattern that protects nothing, an invalid configuration, sources in the build output.
     for (path, text, expected) in [
@@ -643,8 +643,8 @@ fn what_cannot_be_checked_is_an_error() {
             approved,
             ..project
         };
-        let error = project.error(&project.run("b", &[]));
-        assert!(error.contains(expected), "{expected}: {error}");
+        let message = error(&project.run("b", &[]));
+        assert!(message.contains(expected), "{expected}: {message}");
     }
 }
 
@@ -657,7 +657,7 @@ fn an_unreadable_file_is_an_error() {
         // Root reads it all the same.
         return;
     }
-    project.error(&project.run("a", &[]));
+    error(&project.run("a", &[]));
 }
 
 #[test]
