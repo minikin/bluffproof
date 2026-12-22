@@ -684,7 +684,9 @@ fn init_and_compile_say_what_they_wrote_and_what_is_next() {
     }
     let again = run(root, &["compile"]);
     succeeded(&again);
-    assert!(stdout(&again).starts_with("Every generated file is up to date.\nNext: "));
+    assert!(stdout(&again).starts_with(
+        "Every generated file is up to date.\nFields read from the scenarios, input => output:\n  Example: value: Nat => result: Nat\nNext: "
+    ));
     assert!(again.stderr.is_empty());
 
     let feature = "specs/01-example.feature.md";

@@ -5,10 +5,66 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::FeatureSpec;
-use super::compiler::{PlannedCompile, exists_or_symlink, read_optional, spec_path};
+use super::compiler::{PlannedCompile, describe_type, exists_or_symlink, read_optional, spec_path};
 use super::placeholder;
+use super::{FeatureSpec, Fields};
 use crate::diagnostics::{Code, CommandReport, Failure, Stage};
+
+/// How the fields of one feature were read.
+struct Types {
+    slug: String,
+    module: String,
+    input: Vec<(String, String)>,
+    output: Vec<(String, String)>,
+}
+
+impl Types {
+    fn new(feature: &FeatureSpec) -> Self {
+        let describe = |fields: &Fields| {
+            fields
+                .iter()
+                .map(|(name, ty)| (name.clone(), describe_type(ty)))
+                .collect()
+        };
+        Self {
+            slug: feature.slug.clone(),
+            module: feature.module.clone(),
+            input: describe(&feature.input),
+            output: describe(&feature.output),
+        }
+    }
+
+    fn line(&self) -> String {
+        let list = |fields: &[(String, String)]| {
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|(name, ty)| format!("{name}: {ty}"))
+                .collect();
+            fields.join(", ")
+        };
+        format!(
+            "{}: {} => {}",
+            self.module,
+            list(&self.input),
+            list(&self.output)
+        )
+    }
+
+    fn json(&self) -> Value {
+        let object = |fields: &[(String, String)]| -> Map<String, Value> {
+            fields
+                .iter()
+                .map(|(name, ty)| (name.clone(), json!(ty)))
+                .collect()
+        };
+        json!({
+            "slug": self.slug,
+            "module": self.module,
+            "input": object(&self.input),
+            "output": object(&self.output),
+        })
+    }
+}
 
 /// The result of a run. The default, for `compile --check`, prints nothing.
 #[derive(Default)]
@@ -21,6 +77,9 @@ pub(crate) struct Outcome {
     pub(super) notes: Vec<String>,
     /// Code that no longer fits the feature.
     stale: Vec<String>,
+    /// What `compile` has printed about `OpenSpec` already.
+    pub(super) openspec_notes: Vec<String>,
+    features: Vec<Types>,
     next: Option<String>,
 }
 
@@ -59,6 +118,7 @@ impl Outcome {
     /// Looks at the written modules for stale code and the next step.
     pub(super) fn finish(&mut self, root: &Path, features: &[FeatureSpec]) -> Result<(), String> {
         self.stale = placeholder::stale_edits(root, features)?;
+        self.features = features.iter().map(Types::new).collect();
         let mut unfinished = Vec::new();
         for feature in features {
             let path = spec_path(root, feature);
@@ -110,6 +170,12 @@ impl Outcome {
             1 => println!("Installed or updated 1 agent file."),
             count => println!("Installed or updated {count} agent files."),
         }
+        if !self.features.is_empty() {
+            println!("Fields read from the scenarios, input => output:");
+            for feature in &self.features {
+                println!("  {}", feature.line());
+            }
+        }
         for note in &self.notes {
             eprintln!("note: {note}");
         }
@@ -134,7 +200,14 @@ impl Outcome {
             ("updated".into(), names(&self.updated)),
             ("removed".into(), names(&self.removed)),
             ("agentFiles".into(), json!(self.agent_files)),
-            ("notes".into(), json!(self.notes)),
+            (
+                "notes".into(),
+                json!([self.openspec_notes.as_slice(), &self.notes].concat()),
+            ),
+            (
+                "features".into(),
+                self.features.iter().map(Types::json).collect(),
+            ),
         ]
         .into_iter()
         .collect();

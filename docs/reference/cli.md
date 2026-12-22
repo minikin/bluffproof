@@ -540,7 +540,9 @@ the generated files, names each place on stderr and exits 10:
 `compile --check` fails with the same messages.
 
 A successful run prints the files it created, updated or removed, the number of agent files it
-wrote and the next step on stdout. `compile --check` prints nothing when it passes.
+wrote, the type of every field in one line per feature and the next step on stdout. Check the
+types once after you change a feature: they show at a glance when a value was read as something
+else. `compile --check` prints nothing when it passes.
 
 ### Parity test blocks
 

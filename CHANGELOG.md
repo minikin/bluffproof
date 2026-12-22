@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `compile` prints the type of every field in one line per feature, and lists them under
+  `features` in its JSON report, so that a misread value shows at once.
+- When a feature file or its `@slug` was renamed, `compile` says how to keep the old name or move
+  the module and the parity test, instead of telling you to delete your model and proofs.
+- `compile` prints a note when a listed OpenSpec change removes a requirement that the main spec
+  does not have.
 - The JSON report of `verify` has a `decision`: `passed`, `failed`, `not_checked` or `error`.
   It is never `passed` without comparisons, so a run with `--proof-only` or without a suite is
   `not_checked` and still exits 0. `comparisons` counts how often the suites compared the
@@ -145,6 +151,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An `Examples:` column that no step uses is an error. Before, rows that expected `false` could
+  compile as `true`. A placeholder can have any column name, such as `<max.a>` or `<größe>`,
+  instead of staying in the text, and an unknown one is an error.
+- A cell with `,` or ` and ` no longer adds a second value to its step. In `"<name>"` the cell is
+  plain text, and in JSON a placeholder outside quotes needs a JSON value.
+- `inconsistent value types`, `mismatched field keys` and
+  `the same input has contradictory scenario outputs` name the line of the other scenario, and the
+  first shows both values.
 - `verify` no longer takes the recorded oracle replies or the test's exit status as proof.
   After each suite it asks the oracle it built for every reported input again, in one process,
   and compares the answers with the reported outputs. A test that swallows a mismatch, sends
@@ -188,6 +202,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `verify` refuses a Lake package under `specs/` or in the Lake build directory. The
   proof cache and `plan` left `specs/corpus/` out, so changed Lean code there went unnoticed. Only the
   saved inputs in `specs/corpus/<slug>.jsonl` are left out now. Move such a package elsewhere.
+- **Breaking:** text without quotes in a feature or OpenSpec scenario must be one plain word.
+  `not true`, `True`, `yes`, `none`, `>= 5`, `1 # one`, `5 kg`, `1_000`, `[1, 2]`, `**1**` and
+  `over the limit` used to become strings without a word. The error names the likely intention,
+  and quotes keep the exact text. Variants of an `@enum` need no quotes. Invisible characters
+  are refused in quoted text too.
+- **Breaking:** a table under a step needs the header `| field | value |` in `.feature` and
+  `.feature.md` files, as in OpenSpec. A list written as a table was read as fields and values.
+- **Breaking:** values in `When` text and in the text above a table or JSON block are errors in
+  features, as they were in OpenSpec. A bare word that names another field, a `Given` or `When`
+  after a `Then`, other text or tags inside a scenario, keywords in another case and
+  `# language:` other than `en` are errors too. None of them was checked before.
+- **Breaking:** in a quoted table cell only `\|` is an escape of the table. The others are those
+  of the quoted text, so `"C:\\new"` is `C:\new` and no longer holds a line break.
 - **Breaking:** exit codes say what failed. 1 is now an unexpected error only. 2 also covers a
   feature that does not parse and every `doctor` problem. 10 means generated files or
   agent files are out of date, 11 a proof failed, 12 a scenario failed, 13 parity failed, 14
