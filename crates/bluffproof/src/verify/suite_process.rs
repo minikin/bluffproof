@@ -165,6 +165,7 @@ mod unix {
         stdout: &mut Stream,
         stderr: &mut Stream,
         timeout: Duration,
+        what: &str,
     ) -> io::Result<ExitStatus> {
         let start = Instant::now();
         let mut buffer = [0; 8192];
@@ -184,11 +185,15 @@ mod unix {
         }
         Err(io::Error::new(
             ErrorKind::TimedOut,
-            format!("suite timed out ({}s limit)", timeout.as_secs()),
+            format!("{what} timed out ({}s limit)", timeout.as_secs()),
         ))
     }
 
-    pub(super) fn output(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    pub(super) fn output(
+        mut cmd: Command,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<Output, String> {
         let (mut stdout, stdout_writer) = Stream::pipe().map_err(|err| err.to_string())?;
         let (mut stderr, stderr_writer) = Stream::pipe().map_err(|err| err.to_string())?;
         handle_termination()?;
@@ -197,9 +202,9 @@ mod unix {
             .stdout(stdout_writer)
             .stderr(stderr_writer);
         let mut child =
-            RunningSuite::spawn(cmd).map_err(|err| format!("failed spawning suite: {err}"))?;
+            RunningSuite::spawn(cmd).map_err(|err| format!("failed spawning {what}: {err}"))?;
 
-        match wait(&mut child, &mut stdout, &mut stderr, timeout) {
+        match wait(&mut child, &mut stdout, &mut stderr, timeout, what) {
             Ok(status) => Ok(Output {
                 status,
                 stdout: stdout.bytes,
@@ -255,10 +260,27 @@ mod unix {
 
 pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {
     #[cfg(unix)]
-    return unix::output(cmd, timeout);
+    return unix::output(cmd, timeout, "suite");
     #[cfg(not(unix))]
     {
         let _ = (cmd, timeout);
         Err("running parity suites requires a Unix host (use WSL on Windows)".into())
+    }
+}
+
+/// Runs a Lean tool named `what` like a suite: in its own process group, which is killed on
+/// timeout.
+pub(super) fn tool_output(
+    #[cfg_attr(unix, expect(unused_mut))] mut cmd: Command,
+    timeout: Duration,
+    what: &str,
+) -> Result<Output, String> {
+    #[cfg(unix)]
+    return unix::output(cmd, timeout, what);
+    #[cfg(not(unix))]
+    {
+        let _ = timeout;
+        cmd.output()
+            .map_err(|err| format!("failed spawning {what}: {err}"))
     }
 }

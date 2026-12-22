@@ -53,6 +53,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Breaking:** `verify` rejects Lake settings that can change the proofs or the oracle
+  binary, such as `moreLinkArgs`, `moreLeanArgs`, `plugins`, `extern_lib`,
+  `precompileModules` and `leanOptions` outside a short list. The
+  [allowed settings](docs/explanation/how-it-works.md#lake-configuration) are documented.
+- **Breaking:** `verify` and `doctor` no longer support `formal/lakefile.lean`, which Lake
+  runs as a program. Convert it with `cd formal && lake translate-config toml`.
+- **Breaking:** Lake dependencies must be `path` dependencies inside the project. Their
+  configuration and sources follow the same rules as `formal/`. Git and registry
+  dependencies fail.
+- **Breaking:** `formal/lean-toolchain` must name an official Lean release.
+- **Breaking:** every spec, hand-written ones included, needs a theorem that says something
+  about its model. A spec without one, or a public theorem such as `True` or `x = x`, fails
+  the Axiom Audit.
+- The Axiom Audit reads the compiled modules as data, so code in a spec can no longer change
+  its output. It also rejects axioms in any declaration, code that runs in Lean's elaborator,
+  and names such as `evaluate._unsafe_rec` that the compiler runs in place of `evaluate`. It
+  recognizes toolchain modules by location instead of by name.
+- Kernel Check covers every module the project builds, including Check files, helper modules,
+  `Main` and dependencies, not only specs.
+- The Forbidden Scan rejects more ways to run code in the elaborator, such as
+  `command_elab`, `simproc` and `run_tac`, and reads `.lake` directories inside the source
+  tree.
+- `verify` runs `lean` and `leanchecker` from the pinned toolchain by path, so an executable
+  in the project or its virtual environment cannot replace them.
 - `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
   `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
 - The Action and the workflows pin third-party actions to commit SHAs.
@@ -95,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The agent rules, the skill and the help recommend
   `bluffproof verify --proof-only --spec <Name>` between edits. A full
   `bluffproof verify --require-suites` is still required.
+- The Axiom Audit runs once over all modules instead of once per theorem, which makes
+  `verify` on many specs much faster.
+- `lake build` stops after 30 minutes and other Lean processes after 10. Set
+  `BLUFFPROOF_LEAN_TIMEOUT` to change the limit.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
   most 1,000 combinations, compare every combination in the generated Rust, TypeScript
   and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.

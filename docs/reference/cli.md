@@ -80,7 +80,7 @@ EXIT CODES
 | `--require-suites` | off, or `require_suites` from the config | Fail with exit 1 when no suite is selected. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
 | `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
-| `--spec <filter>` | every spec module | Run Kernel Check and Axiom Audit, and count theorems, only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. The Forbidden Scan still covers every file and Lake still builds every module. |
+| `--spec <filter>` | every spec module | Report and count theorems only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. Kernel Check covers those modules and what they import. The Forbidden Scan still covers every file, Lake still builds every module, and the Axiom Audit still rejects forbidden declarations in every module the oracle imports. |
 
 While you edit one spec, `bluffproof verify --proof-only --spec <Name>` is the fastest check:
 it skips the suites and audits that spec alone. A full `bluffproof verify --require-suites` is
@@ -183,6 +183,9 @@ cannot be written fails the run with `Failed stage: Output`. When a passing run'
 fingerprint check or stamp write then fails, `verify` replaces the reports it already wrote
 with the failed result, and cuts the GitHub output file back to its earlier length, or
 deletes it when the run created it, before it appends the failed values.
+
+`lake build` may run for 30 minutes and every other Lean process for 10. Set
+`BLUFFPROOF_LEAN_TIMEOUT` to a number of seconds to use one limit for all of them.
 
 A passing run writes the verification stamp `formal/.lake/bluffproof-verified.json` unless
 it was `--proof-only` in a project with parity suites. `verify` stages the stamp file
@@ -662,7 +665,8 @@ bluffproof toolchain [--local]
 ```
 
 Installs the toolchain named in `formal/lean-toolchain`, or `leanprover/lean4:stable`
-when the file is missing. With `--local` the elan home is `.elan/` in the project root.
+when the file is missing. A name that is not an official Lean release is an error. With
+`--local` the elan home is `.elan/` in the project root.
 Without it, `$ELAN_HOME`, else `~/.elan`.
 
 Set `BLUFFPROOF_ELAN_HOME` to share a cache used by `toolchain --local`, `verify` and
@@ -713,9 +717,9 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 | `Parity suites` | Printed when no suite is selected, as `none selected` or `required but none selected` |
 | `Ready.` / `Not ready:` | `Ready.` when every check passed. Otherwise the first failure, on stderr |
 
-`doctor` resolves the oracle the way `verify` does, from `formal/lakefile.lean` through
-`lake translate-config` when that file exists, else from `formal/lakefile.toml`. See
-[Oracle Parity](../explanation/how-it-works.md#oracle-parity).
+`doctor` resolves the oracle from `formal/lakefile.toml` the way `verify` does, and reports
+what breaks the [Lake configuration](../explanation/how-it-works.md#lake-configuration) or
+toolchain rules. See [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
 `doctor` exits 0 when everything is ready, 1 when the toolchain is ready but the config,
 oracle, or a suite is not, and 2 when Lean, Lake, or the pinned toolchain is missing.
