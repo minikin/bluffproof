@@ -1,6 +1,6 @@
-# Rust SemVer Caret Example
+# Rust: caret version matching
 
-Standalone Rust crate and Lean 4 formal specification checking Cargo caret version matching (`^M.m.p`) between the `semver` crate and `Specs.SemverCaret`.
+This example checks how the `semver` crate matches Cargo caret requirements (`^M.m.p`) against a hand-written spec and its model in `formal/Specs/SemverCaret.lean`. It also holds [a caught bluff](#a-caught-bluff): code with a bug that its own tests miss.
 
 ## Files
 

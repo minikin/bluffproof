@@ -1,0 +1,174 @@
+# Parity evidence
+
+A test suite that exits 0 proves little by itself: it may have skipped the parity test, or
+never started the oracle. So `verify` counts what each suite did and fails a suite that did not
+show enough. This page has the exact rules. The [glossary](glossary.md) explains the terms.
+
+<!-- pending: evidence rules for hand-written specs and parallel suites -->
+
+## How the evidence is collected
+
+`verify` runs each suite with `BLUFFPROOF_ORACLE_BIN` pointing at a small shell shim in a
+temporary directory. The shim runs the real oracle and records every request and reply. It
+exits as the oracle exits, so a suite sees a crash as a crash.
+
+A generated parity test also appends one JSON line per comparison to the file that
+`BLUFFPROOF_PARITY_REPORT` names:
+
+```json
+{"spec":"01-clamp","harness":"rust","input":{"high":10,"low":2,"value":15},"actual":{"result":10}}
+```
+
+`actual` is what your `evaluate` adapter returned. `harness` is `rust`, `typescript` or
+`python`, and a test you write yourself can leave it out.
+
+`verify` does not rely on the assertions in the test. It pairs each line with a non-error reply
+that the shim recorded for the same spec and input, uses each reply once, and compares `actual`
+with it. A line that differs fails the suite as a counterexample. A line without a reply fails
+with `BLUFFPROOF_PARITY_REPORT has no matching oracle reply`.
+
+`verify` can check that the reported value matches the oracle. It cannot check that the value
+came from your production code. The adapter is trusted.
+
+## What a suite must show
+
+Every suite must exit 0 and start the oracle through the shim. The minimum depends on the spec.
+
+### Gherkin features and OpenSpec capabilities
+
+For each feature that the suite covers:
+
+| Inputs of the feature | Required comparisons | Which inputs |
+|---|---|---|
+| Only booleans, enums and objects of those, with at most 1,000 combinations | One per combination, plus one per scenario row | Every combination and every scenario row. A repeated input cannot stand in for a missing one. |
+| Anything else | 1,000, plus one per scenario row | Every scenario row, every saved failing input, every [guided input](#which-inputs-are-compared), and at least 200 distinct inputs |
+
+- There must be as many non-error oracle replies to requests that name the full slug, such as
+  `01-clamp`. Replies on the short name `clamp` can back a comparison but do not count here.
+- A feature with fewer than 400 possible inputs needs half of them as distinct inputs, or all
+  of them when there are 64 or fewer.
+- A suite with a `spec` key covers that feature only. Without `--suite`, the suites together
+  must cover every selected feature. Under `--spec`, a `--suite` run must still cover the
+  selected features.
+- Every generated parity test needs a suite that runs it. A `[suites]` table that names only a
+  Python suite fails while `tests/01_clamp_oracle.rs` exists. Add a suite for it, or delete the
+  test if the project has no implementation in that language. `--suite` skips this check.
+- The adapter must call your code. While it still names `SCENARIOS`, the placeholder lookup,
+  `verify` stops before any suite runs.
+
+### Hand-written specs
+
+The suite needs at least 100 non-error oracle replies in total. The assertions in your own test
+compare them with your code, and `verify` does not repeat that comparison. A test without an
+assertion can pass, so review it.
+
+Replies count only on routes that are
+[proven to evaluate a spec](stages.md#oracle-routes). A suite without a `spec` key counts replies
+on any such route. Under `--spec`, it needs 100 for each selected hand-written spec, and every
+selected spec needs a suite.
+
+### No suite at all
+
+Without `--require-suites`, a run that finds no suite passes on the Lean stages alone and leaves
+your code unchecked. With the flag, or `require_suites = true` in
+[`.bluffproof.toml`](config.md), it fails.
+
+## Which inputs are compared
+
+A random sample rarely lands on the one value where `>` and `≥` differ. For each feature that is
+sampled, `verify` therefore reads constants from four places:
+
+- the compiled model: `evaluate` and every definition of the project that it uses, in any
+  module. A closed sum or product such as `10 * 60` counts as 600, and as 10 and 60.
+- the statements of the theorems in the module and in the project modules it imports. Proofs
+  do not count.
+- the numbers and strings in the scenario rows
+- the numbers in the rule titles
+
+Constants in Lean itself do not count. A constant that only
+appears after arithmetic with an input is not solved for: `input.minutes * 60 ≥ 3600` gives
+60 and 3600, not the boundary at 60 minutes unless 60 is itself a constant, as it is here.
+
+Each number `c` gives `c - 1`, `c` and `c + 1`. `verify` puts each of them in each number
+field of each scenario row, one field at a time, and does the same with the strings. A
+number also gives strings and arrays of that length. Zero, the empty string and the empty
+array are always tried. It then sets each number field equal to
+another field, to the sum and to the difference of two others, and to the values next to
+those. These are the **guided inputs**. A suite fails if it leaves one out.
+
+`verify` writes them to a JSON file that `BLUFFPROOF_PARITY_INPUTS` names for the suite:
+
+```json
+{"01-clamp":{"inputs":[{"high":10,"low":0,"value":9}],"nats":[9,10,11],"strings":[]}}
+```
+
+`inputs` are the inputs to compare first, and `nats` and `strings` are values for the test's
+own generator to favour. If the constants cannot be read, Oracle Parity fails. A generated
+test that runs outside `verify` uses the constants of the feature file instead.
+
+After the guided inputs, the generated test draws 1,000 more, with proptest, fast-check or
+Hypothesis when the project depends on it. Numbers are drawn by size first, so small,
+medium and large ones are equally likely, or taken from the constants and from other fields
+of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
+A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run.
+
+## Saved failing inputs
+
+When an input fails, the test shrinks the input itself, field by field, until no simpler one
+fails, so a bug that starts at 5,000 is reported at exactly 5,000 in every language. An
+`evaluate` that panics or throws counts as a failure too.
+
+The test appends the shrunk input to the file that `BLUFFPROOF_PARITY_FAILURES` names. After the
+suite has ended, `verify` adds it to `specs/corpus/<slug>.jsonl`, one input per line, without
+duplicates. Only a failed run adds a line, so saving never changes the inputs of a run that
+passes. A line that does not fit the feature fails `verify`, and so does a file whose feature is
+gone. A feature whose combinations are all compared in every run has no such file.
+
+[Work with failing inputs](../guides/failing-inputs.md) shows what to do with one.
+
+## How the report finds a counterexample
+
+When a suite fails, the report reads the suite's output and looks for the counterexample. The `human` format prints it under `Counterexample (<name> suite)` as `Input`,
+`Expected` and `Actual` lines. The `markdown` and `pr-comment` formats render it as a
+**Counterexample** block holding a `diff` code block. Lines are classified as follows.
+
+| Diff prefix | Source line |
+|---|---|
+| `-` (expected, the oracle) | Starts with `expected`, `left:`, `want:` or `oracle:`. After a `- Expected` legend or an `@@` hunk header, any line starting with `- `. |
+| `+` (actual, the implementation) | Starts with `actual`, `received`, `right:`, `got:` or `implementation:`. After the same legend, any line starting with `+ `. |
+| `!` (witness) | Contains `counterexample`, `minimal failing input`, `falsifying example`, `failed after`, `shrunk`, `seed:` or `reproduce_failure`, plus up to six indented lines after it. |
+
+The report treats the left or expected side as the oracle. Write assertions so that the
+oracle value lands there:
+
+| Framework | Assertion | What the report shows |
+|---|---|---|
+| Rust | `assert_eq!(oracle, implementation)` | `left:` becomes `-`, `right:` becomes `+` |
+| vitest | `expect(implementation).toStrictEqual(oracle)` | vitest prints the oracle under `- Expected` and the implementation under `+ Received` |
+| Any | A failure message whose lines start with `counterexample input:`, `expected:` and `actual:` | The first line becomes the witness, the other two become `-` and `+` |
+| Any | Print a one-line JSON object with `expected` and `actual` keys | Each key becomes one diff line |
+
+The [Python](../guides/python.md) and [Rust](../guides/rust.md) guides use the
+`counterexample input:` form. The [TypeScript](../guides/typescript.md) guide uses the vitest
+form and starts the assertion message with `counterexample input:`.
+
+A JSON line is the most portable form. The report reads the first key it finds from
+`expected`, `oracle`, `want` for the expected side and from `actual`, `received`, `got`,
+`implementation` for the actual side, and adds `spec`, `seed`, `input`, `request` and
+`case` as witness lines. This line:
+
+```json
+{"spec":"TokenBucket","input":{"capacity":5},"expected":{"allowed":true},"actual":{"allowed":false}}
+```
+
+renders as:
+
+```diff
+! spec: "TokenBucket"
+! input: {"capacity":5}
+- expected: {"allowed":true}
++ actual: {"allowed":false}
+```
+
+The block keeps at most 16 evidence lines of up to 240 bytes each. The raw log excerpt
+follows it in a collapsed section.

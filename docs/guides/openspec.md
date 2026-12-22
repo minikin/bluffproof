@@ -53,7 +53,9 @@ The system SHALL refuse a parcel that weighs more than 30000 grams.
 - Declare an enum on its own line in the Purpose or in a requirement's text, before its first
   scenario: `` `@enum(zone: domestic, international)` ``.
 
-Keys, values and types follow the [Gherkin reference](writing-a-spec.md#gherkin-reference).
+<!-- pending: Int and Option types -->
+
+Keys, values and types follow the [Gherkin reference](../reference/gherkin.md).
 
 ## 3. Compile, prove and verify
 

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The documentation has a new structure. The README is a short introduction with a five-minute
+  start, and the tutorial goes from an empty directory to a caught bug. New pages: trust
+  boundary, hand-written specs, review of spec changes, failing inputs, verification stages,
+  parity evidence, agent hooks, Gherkin reference and glossary. `docs/SUMMARY.md` lists them all.
+
 ### Added
 
 - OpenSpec projects can compile and verify their capabilities in place. List them under
@@ -56,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `verify` rejects Lake settings that can change the proofs or the oracle
   binary, such as `moreLinkArgs`, `moreLeanArgs`, `plugins`, `extern_lib`,
   `precompileModules` and `leanOptions` outside a short list. The
-  [allowed settings](docs/explanation/how-it-works.md#lake-configuration) are documented.
+  [allowed settings](docs/reference/stages.md#lake-configuration) are documented.
 - **Breaking:** `verify` and `doctor` no longer support `formal/lakefile.lean`, which Lake
   runs as a program. Convert it with `cd formal && lake translate-config toml`.
 - **Breaking:** Lake dependencies must be `path` dependencies inside the project. Their

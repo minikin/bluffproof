@@ -23,7 +23,7 @@ Every request and reply on this page was produced by
 
 | Source | Value |
 |---|---|
-| `BLUFFPROOF_ORACLE_BIN` | Set by `bluffproof verify` for every suite it runs. Points at a recording shim, not at the binary itself. See [How it works](../explanation/how-it-works.md#oracle-parity). |
+| `BLUFFPROOF_ORACLE_BIN` | Set by `bluffproof verify` for every suite it runs. Points at a recording shim, not at the binary itself. See [Parity evidence](evidence.md#how-the-evidence-is-collected). |
 | `LEAN_ORACLE_BIN` | Legacy alias. `verify` sets it to the same shim. |
 | `formal/.lake/build/bin/bluffproof-oracle` | Default build output. A hand-written harness may fall back to it when neither variable is set, as the language guides do, so its tests also run outside `verify`. The parity tests that `compile` generates have no fallback: without `BLUFFPROOF_ORACLE_BIN`, the Rust and TypeScript tests return early and the Python test is skipped. Run them through `bluffproof verify --require-suites`. |
 
@@ -46,7 +46,7 @@ A request is an envelope object with exactly two keys:
 
 `spec` dispatches to the module's `evalWireJson` function through the `dispatchSpec` match
 in `formal/Main.lean`. Each spec documents its input and output shapes in its own Wire
-contract section. [specs/README.md](../../specs/README.md) lists every slug in the corpus.
+contract section. [specs/README.md](../../specs/README.md) lists every slug in the spec library.
 
 The `formal/Main.lean` in this repository also routes a bare object with `config` and
 `requests` keys, with no envelope, to `Specs.TokenBucket`. This keeps the first token-bucket harness
@@ -77,6 +77,8 @@ disagree on validity. For inputs that are meant to be invalid, assert that both 
 and the implementation reject them.
 
 ## Number encoding
+
+<!-- pending: Int and Option types -->
 
 Every numeric field is an unsigned integer in `0 .. 9007199254740991` (2^53 - 1), the range
 JavaScript represents exactly. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
@@ -119,7 +121,7 @@ Keys are `camelCase`. A field listed in a spec's wire contract must be present, 
 ## Shared fixtures
 
 [tests/fixtures/shared_wire_rejections.json](../../tests/fixtures/shared_wire_rejections.json)
-holds 42 rejections and 2 acceptances that the Rust, TypeScript and Python corpus suites
+holds 42 rejections and 2 acceptances that the Rust, TypeScript and Python suites of the spec library
 all replay. Each entry has a `spec` slug, a human-readable `reason` and the `raw` input
 text:
 

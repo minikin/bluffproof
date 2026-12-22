@@ -46,7 +46,7 @@ env = { RUST_BACKTRACE = "1" }
 | `env` | table of strings | none | Extra environment variables for the suite. |
 | `timeout_seconds` | positive integer | `600` | Time limit for the suite process and for its output streams to close. |
 | `[hook]` | table | none | Settings for the agent hook. |
-| `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](../guides/agents.md#allowing-commands-the-hook-cannot-model). |
+| `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](hooks.md#allowing-commands-the-hook-cannot-model). |
 | `[openspec]` | table | none | The [OpenSpec](../guides/openspec.md) capabilities to compile and verify. |
 | `capabilities` | array of strings or `"all"` | required | Capability paths under `<root>/specs/`, such as `"identity/user-auth"`. |
 | `changes` | array of strings | none | Changes under `<root>/changes/` whose deltas are applied to those capabilities, in this order. |
@@ -62,17 +62,14 @@ value for the suite.
 
 `env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`,
 `BLUFFPROOF_PARITY_INPUTS` or `BLUFFPROOF_PARITY_FAILURES`. `verify` always points the first two at its recording shim,
-which counts the suite's non-error replies from the oracle: at least 100, or, for each
-compiled feature the suite covers, the scenario count plus either every combination of a
-boolean and enum domain of at most 1,000 values or 1,000 generated inputs. For a compiled feature,
-`verify` also reads the JSON comparison lines that generated tests append to
-`BLUFFPROOF_PARITY_REPORT` and checks each one against a recorded oracle reply. A suite
-with `spec` set to a feature's slug covers only that feature. See
-[Oracle Parity](../explanation/how-it-works.md#oracle-parity).
+and records what the suite did. A suite with `spec` set to a feature's slug covers only that
+feature. [Parity evidence](evidence.md#what-a-suite-must-show) says how much a suite must show.
 
 Every generated parity test needs a suite that runs it. A `[suites]` table that leaves one
 out fails `verify`, and the message names the test. Delete the test if the project has no
 implementation in that language. `compile` does not write it again.
+
+<!-- pending: parallel suites -->
 
 Suites run one at a time, in name order. If a suite exceeds its time limit, `verify` stops
 its process group and reports the timeout and any output it captured.
@@ -82,18 +79,23 @@ its process group and reports the timeout and any output it captured.
 Without a `[suites]` table, `verify` looks for these manifests in the project root and runs
 one suite for each it finds, in this order:
 
-| Manifest | Suite name | Command |
+| Manifest | Command | Used when |
 |---|---|---|
-| `Cargo.toml` | `Rust` | `cargo test --locked --workspace` |
-| `package.json` | `TypeScript` | `./node_modules/.bin/vitest run` |
-| `pyproject.toml` | `Python` | `pytest` |
+| `Cargo.toml` | `cargo test --locked --workspace` | Always |
+| `package.json` | `./node_modules/.bin/vitest run` | vitest is installed in `node_modules/.bin` or declared in `package.json`, or the fallback below does not apply |
+| `package.json` | `node --test tests/<name>.oracle.test.ts` for every generated TypeScript test | vitest is neither installed nor declared, and at least one `tests/*.oracle.test.ts` file exists |
+| `pyproject.toml` | `pytest`, from `.venv/bin` or `PATH` | `.venv/bin/pytest` exists, or the fallback below does not apply |
+| `pyproject.toml` | `python3 -m unittest discover -s tests -p test_*_oracle.py` | `.venv/bin/pytest` is absent, `specs/` holds a `.feature.md` or `.feature` file, and at least one `tests/*_oracle.py` file exists |
 
-When vitest is neither in `node_modules/.bin` nor declared in `package.json`, the
-TypeScript suite runs the generated `tests/*.oracle.test.ts` files with `node --test`
-instead. When `.venv/bin/pytest` is absent and `specs/` holds a feature, the Python suite
-runs `python3 -m unittest discover -s tests -p test_*_oracle.py`. Each fallback applies
-only when such generated tests exist. [Install](../install.md#test-runners) has the
-details.
+When vitest is declared in `package.json` but `npm ci` has not run, `verify` and `doctor`
+report `./node_modules/.bin/vitest` as missing and tell you to run `npm ci`. The fallbacks let
+the parity tests that `bluffproof compile` generates run without extra packages. A
+TypeScript test under `node --test` needs a Node.js release that strips TypeScript types by
+default. The generated Rust test needs only `cargo`. When `proptest`, `fast-check`,
+`hypothesis` or vitest becomes a dependency, the next `bluffproof compile` switches the
+generated test to it.
+
+The suites are named `Rust`, `TypeScript` and `Python` in the report.
 
 Every suite runs in the project root. Manifests in subdirectories are not detected. A
 monorepo whose tests live below the root needs `[suites]` tables with `cwd`. The
