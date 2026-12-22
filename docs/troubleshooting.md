@@ -186,7 +186,7 @@ messages.
 | `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
 | `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](guides/writing-a-spec.md#text-without-quotes) has the rules. |
 | `no step uses the Examples column "ok"` or `appears only in text that is not checked` | Use `<ok>` in a `Given` or `Then` value, put it in the scenario title if it is a note, or delete the column |
-| `reads as a value, but When text is not checked` | Move the value to a `Given` step, or reword the text. In OpenSpec the message says `WHEN`. |
+| `reads as a value, but When text is not checked` | Move the value to a `Given` step. If it is not a value, reword it: `When the checkout is submitted` is fine. In OpenSpec the message says `WHEN`. |
 | `reads as a value, but this step takes its values from the table or JSON under it` | Move the value into the table or the JSON, or reword the text above it |
 | `a table under a step has two columns and starts with` | Add the header `\| field \| value \|`. A list of things goes in a JSON block, as the message shows. |
 | `reads as the value of the field "limit"` | Write the value itself. A scenario cannot refer to another field. |

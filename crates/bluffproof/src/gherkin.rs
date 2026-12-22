@@ -1966,7 +1966,7 @@ fn scenario<'a>(
                     return Err(error(
                         step.text.0,
                         format!(
-                            "`{lost}` reads as a value, but When text is not checked; move it to a Given step, or reword the text"
+                            "`{lost}` reads as a value, but When text is not checked; move it to a Given step. If it is not a value, reword it, as in `When the {lost}`"
                         ),
                     ));
                 }

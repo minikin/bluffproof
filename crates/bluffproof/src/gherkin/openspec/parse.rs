@@ -1334,7 +1334,7 @@ fn check_values(scenario: &mut Scenario) -> Result<(), String> {
                 return Err(error(
                     bullet.at,
                     format!(
-                        "`{lost}` reads as a value, but WHEN text is not checked; move it to a `- **GIVEN**` bullet, {ATTACH}, or reword the text"
+                        "`{lost}` reads as a value, but WHEN text is not checked; move it to a `- **GIVEN**` bullet, {ATTACH}. If it is not a value, reword it, as in `the {lost}`"
                     ),
                 ));
             }
