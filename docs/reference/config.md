@@ -62,8 +62,8 @@ resolved against `cwd`. `verify` puts the Lean `bin` directory and `.venv/bin` f
 project root in front of the inherited `PATH`. Setting `PATH` in `env` replaces that whole
 value for the suite.
 
-`env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN` or
-`BLUFFPROOF_PARITY_REPORT`. `verify` always points the first two at its recording shim,
+`env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`,
+`BLUFFPROOF_PARITY_INPUTS` or `BLUFFPROOF_PARITY_FAILURES`. `verify` always points the first two at its recording shim,
 which records each request and reply. The suite must also append one JSON line per comparison
 to the third, with the output of your implementation. `verify` asks the oracle for each of
 those inputs again and compares the answers itself. Each hand-written spec that the suite
@@ -72,6 +72,10 @@ either every combination of a boolean and enum domain of at most 1,000 values or
 generated inputs, which the generated parity tests report. A suite
 with `spec` set to a feature's slug covers only that feature, and a suite without `spec` must cover every selected spec. See
 [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
+
+Every generated parity test needs a suite that runs it. A `[suites]` table that leaves one
+out fails `verify`, and the message names the test. Delete the test if the project has no
+implementation in that language. `compile` does not write it again.
 
 Up to `max_parallel_suites` suites run at the same time, and the report lists them in name
 order. Most test runners already use several cores, so the default leaves half of the cores

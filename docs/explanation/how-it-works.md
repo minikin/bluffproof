@@ -204,8 +204,9 @@ directory. The shim records every request and reply, so `verify` can count the n
 JSON replies per spec. It exits with the oracle's exit code, and when a signal ends the oracle,
 the shim ends with the same signal, so a suite sees a crash as a crash. It also sets
 `BLUFFPROOF_PARITY_REPORT` to a file where parity tests append one JSON line per comparison,
-`{"spec":"<slug>","input":<input>,"actual":<actual>}`. The generated tests and the starter
-tests from `init` do this already.
+`{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}`. `harness` is `rust`,
+`typescript` or `python`, and a hand-written suite can leave it out. The generated tests and the
+starter tests from `init` write these lines already.
 
 `verify` checks those lines itself rather than trusting the test's assertions, its exit
 status or the shim's logs. After the suite ends, it starts the oracle it built, without the
@@ -229,10 +230,12 @@ A suite passes only when it exits 0, invoked the shim and reached its minimum:
   slug, and one suite-reported comparison that matches the oracle, for every scenario row
   plus the generated inputs. A domain of only booleans, enums and objects of those, with
   at most 1,000 combinations, generates every combination. Every other domain generates
-  1,000 inputs. The comparisons must include every scenario row. A small finite domain
+  1,000 inputs or more. The comparisons must include every scenario row. A small finite domain
   must also include every combination, plus one more comparison for each scenario row,
   so repeating one input cannot hide a missing cell or another scenario. Any other schema
-  needs at least 16 distinct inputs, or every possible input when it has fewer.
+  needs every [guided input](#which-inputs-are-compared) and at least 200 distinct inputs.
+  A schema with fewer than 400 possible inputs needs half of them, or all of them when
+  there are 64 or fewer.
 - for each hand-written spec it covers, at least 100 non-error replies and at least 100
   distinct reported inputs that the oracle accepts and answers with the same output. A test
   that stops early, or sends one input 100 times, does not reach it.
@@ -263,6 +266,12 @@ test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wir
 A suite under its minimum fails with a message such as
 `spec "Clamp" needs at least 100 distinct inputs compared with the oracle, found 3` or
 `spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.
+
+A generated parity test that no suite ran also fails the run, because the code it covers
+would go unchecked: a `[suites]` table that names only a Python suite fails while
+`tests/01_clamp_oracle.rs` exists. Add a suite that runs the test, or delete the test if the
+project has no implementation in that language. A run limited with `--suite` skips this
+check.
 
 Every suite that runs is held to these rules. `--require-suites` controls two other cases:
 whether an oracle override that matches no source, or finding no suite at all, fails the run. Without it, a run with no suite passes the
@@ -328,6 +337,63 @@ renders as:
 The block keeps at most 16 evidence lines of up to 240 bytes each. The raw log excerpt
 follows it in a collapsed section.
 
+### Which inputs are compared
+
+A random sample rarely lands on the one value where `>` and `≥` differ. For each compiled
+feature that is sampled, `verify` therefore reads constants from four places:
+
+- the compiled model: `evaluate` and every definition of the project that it uses, in any
+  module. A closed sum or product such as `10 * 60` counts as 600, and as 10 and 60.
+- the statements of the theorems in the module and in the project modules it imports. Proofs
+  do not count.
+- the numbers and strings in the scenario rows
+- the numbers in the rule titles
+
+Constants in Lean itself and in downloaded packages do not count. A constant that only
+appears after arithmetic with an input is not solved for: `input.minutes * 60 ≥ 3600` gives
+60 and 3600, not the boundary at 60 minutes unless 60 is itself a constant, as it is here.
+
+Each number `c` gives `c - 1`, `c` and `c + 1`. `verify` puts each of them in each number
+field of each scenario row, one field at a time, and does the same with the strings. A
+number also gives strings and arrays of that length. Zero, the empty string and the empty
+array are always tried. It then sets each number field equal to
+another field, to the sum and to the difference of two others, and to the values next to
+those. These are the guided inputs. A suite fails if it leaves one out.
+
+`verify` writes them to a JSON file that `BLUFFPROOF_PARITY_INPUTS` names for the suite:
+
+```json
+{"01-clamp":{"inputs":[{"high":10,"low":0,"value":9}],"nats":[9,10,11],"strings":[]}}
+```
+
+`inputs` are the inputs to compare first, and `nats` and `strings` are values for the test's
+own generator to favour. If the constants cannot be read, Oracle Parity fails. A generated
+test that runs outside `verify` uses the constants of the feature file instead.
+
+After the guided inputs, the generated test draws 1,000 more, with proptest, fast-check or
+Hypothesis when the project depends on it. Numbers are drawn by size first, so small,
+medium and large ones are equally likely, or taken from the constants and from other fields
+of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
+A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run.
+
+### Failing inputs are kept
+
+When an input fails, the test shrinks the input itself, field by field, until no simpler one
+fails, so a bug that starts at 5,000 is reported at exactly 5,000 in every language. An
+`evaluate` that panics or throws counts as a failure too.
+
+The test does not write to `specs/`. It appends the shrunk input to the file that
+`BLUFFPROOF_PARITY_FAILURES` names, and `verify` adds it to `specs/corpus/<slug>.jsonl` once
+the suite has ended: one input per line, no duplicates. Only a failed run adds a line, so
+saving never changes the inputs of a run that passes. Later runs compare the lines
+before anything else, in every language.
+
+Commit the file. `verify` never removes a line, and the agent hook asks before an agent edits
+or deletes the file. A line that does not match the feature's inputs, for example after a field
+was renamed, fails `verify` with the file and the line number, and so does a corpus file whose
+feature is gone.
+A feature whose combinations are all compared in every run has no corpus.
+
 ## What is proven and what is tested
 
 The Lean stages establish that each spec module's theorems hold for its model under Lean's
@@ -335,8 +401,9 @@ kernel and the three standard axioms, with no `sorry`, `axiom`, `opaque`, `unsaf
 `@[implemented_by]` or `@[extern]` in the path.
 
 Your implementation is tested, not proven. Oracle Parity checks it against the model on the
-inputs your generators produce and the fixtures you replay. Coverage depends on those
-generators.
+inputs your generators produce and the fixtures you replay. For a compiled feature those
+include the values at every constant of the model. A bug that needs a value unrelated to any
+constant, in a range too narrow for 1,000 samples, can still pass.
 
 `formal/Main.lean` and `formal/Specs/OracleWire.lean` carry no theorems. The JSON decoding
 and dispatch in them, Lean's compiler and runtime, the `leanchecker` binary, and the test

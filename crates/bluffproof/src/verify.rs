@@ -1,4 +1,4 @@
-mod suite_process;
+pub(crate) mod suite_process;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::agents::LakeOutputs;
 use crate::config::Config;
 use crate::gherkin::FeatureSpec;
+use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
     AxiomAudit, DiscoveredSpec, build_combined_axiom_check_script, discover_specs,
     format_spec_module_name, module_axioms, scan_forbidden_tokens_with_main, verify_axiom_output,
@@ -42,12 +43,12 @@ const SHARED_ELAN_HOME: &str = "BLUFFPROOF_ELAN_HOME";
 
 static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
 
-struct TempDirGuard {
+pub(crate) struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
         #[cfg_attr(not(unix), expect(unused_mut))]
@@ -60,7 +61,7 @@ impl TempDirGuard {
         Ok(Self { path })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -2255,8 +2256,26 @@ fn verify_project(
         report.passed = true;
         return 0;
     }
+    let inputs = if plan.suites.is_empty() {
+        ParityInputs::default()
+    } else {
+        let planned = ParityInputs::plan(
+            repo_root,
+            &gates.checked.features,
+            &gates.checked.all_slugs,
+            |sampled| {
+                let formal_dir = repo_root.join("formal");
+                inputs::model_constants(&formal_dir, sampled, &path_env, elan_home.as_deref())
+            },
+        );
+        match planned {
+            Ok(inputs) => inputs,
+            Err(err) => return parity_failed(report, err),
+        }
+    };
     let parity_specs = ParityFeatures {
         selected: &gates.checked.features,
+        inputs: &inputs,
         all_slugs: &gates.checked.all_slugs,
         filtered_by_spec: opts.spec_filter.is_some(),
         classic_scope: Some(ClassicScope {
@@ -2281,9 +2300,7 @@ fn verify_project(
         report.oracle_override_unmatched = !matches_built_oracle(oracle, &gates.oracle);
         if plan.require_suites && !plan.suites.is_empty() && report.oracle_override_unmatched {
             mark_oracle_override(report, oracle);
-            report.oracle_parity = GateStatus::Failed;
-            report.failure_excerpt = Some(unmatched_override_error(oracle, &gates.oracle));
-            return 1;
+            return parity_failed(report, unmatched_override_error(oracle, &gates.oracle));
         }
     }
     let code = run_parity(
@@ -2347,6 +2364,8 @@ struct LeanGateResult {
 #[derive(Clone, Copy)]
 struct ParityFeatures<'a> {
     selected: &'a [FeatureSpec],
+    /// The inputs every suite must compare, whatever else it generates.
+    inputs: &'a ParityInputs,
     all_slugs: &'a [String],
     filtered_by_spec: bool,
     classic_scope: Option<ClassicScope<'a>>,
@@ -2355,8 +2374,11 @@ struct ParityFeatures<'a> {
 #[cfg(test)]
 impl<'a> ParityFeatures<'a> {
     fn slice(selected: &'a [FeatureSpec]) -> Self {
+        static NONE: std::sync::LazyLock<ParityInputs> =
+            std::sync::LazyLock::new(ParityInputs::default);
         Self {
             selected,
+            inputs: &NONE,
             all_slugs: &[],
             filtered_by_spec: false,
             classic_scope: None,
@@ -2375,6 +2397,12 @@ fn empty_suite_parity(require_suites: bool, report: &mut VerifyReport) -> i32 {
     report.oracle_parity = GateStatus::Pending;
     report.passed = true;
     0
+}
+
+fn parity_failed(report: &mut VerifyReport, reason: String) -> i32 {
+    report.oracle_parity = GateStatus::Failed;
+    report.failure_excerpt = Some(reason);
+    1
 }
 
 fn run_parity(
@@ -2436,29 +2464,32 @@ fn run_parity(
         return 1;
     }
 
-    let oracle_bin = match oracle_bin {
-        Ok(path) => path,
-        Err(err) => {
-            report.oracle_parity = GateStatus::Failed;
-            report.failure_excerpt = Some(err);
-            return 1;
-        }
-    };
-    let oracle = match TrustedOracle::new(root, oracle_bin) {
+    let oracle = match oracle_bin.and_then(|binary| TrustedOracle::new(root, binary)) {
         Ok(oracle) => oracle,
-        Err(err) => {
-            report.oracle_parity = GateStatus::Failed;
-            report.failure_excerpt = Some(err);
-            return 1;
-        }
+        Err(err) => return parity_failed(report, err),
     };
-    report.suites.extend(run_in_order(
-        &suite_runs,
-        plan.max_parallel,
-        |(suite, requirements)| run_suite_cmd(suite, &oracle, path_env, elan_home, requirements),
-    ));
+    let runs = run_in_order(&suite_runs, plan.max_parallel, |(suite, requirements)| {
+        run_suite(suite, &oracle, path_env, elan_home, requirements)
+    });
+    let mut tested = BTreeSet::new();
+    for (mut entry, observed) in runs {
+        for note in save_failing_inputs(root, features, &observed.failing) {
+            entry.detail.push('\n');
+            entry.detail.push_str(&note);
+        }
+        tested.extend(observed.tested);
+        report.suites.push(entry);
+    }
 
     let all_suites_ok = report.suites.iter().all(|s| s.passed);
+    if all_suites_ok
+        && !plan.filtered_by_name
+        && let Err(err) = check_generated_tests_ran(root, features, &tested)
+    {
+        report.oracle_parity = GateStatus::Failed;
+        report.failure_excerpt = Some(err);
+        return 1;
+    }
     report.oracle_parity = if all_suites_ok {
         GateStatus::Passed
     } else {
@@ -2516,6 +2547,50 @@ fn run_in_order<T: Sync, R: Send>(
     });
     results.sort_by_key(|(index, _)| *index);
     results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Adds the failing inputs a suite reported to `specs/corpus`, and returns a note per feature.
+fn save_failing_inputs(
+    root: &Path,
+    features: &[FeatureSpec],
+    failing: &[(String, Value)],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for feature in features {
+        let found: Vec<Value> = failing
+            .iter()
+            .filter(|(slug, _)| *slug == feature.slug)
+            .map(|(_, input)| input.clone())
+            .collect();
+        if !found.is_empty() {
+            notes.push(
+                inputs::save_failing_inputs(root, feature, &found)
+                    .unwrap_or_else(|err| format!("Could not save the failing input: {err}")),
+            );
+        }
+    }
+    notes
+}
+
+/// Fails when a generated parity test exists that no suite ran, such as the Rust test of a
+/// project whose `[suites]` table only names TypeScript.
+fn check_generated_tests_ran(
+    root: &Path,
+    features: &[FeatureSpec],
+    tested: &BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    for feature in features {
+        for (tag, path) in gherkin::harness::generated_tests(root, feature) {
+            if !tested.contains(&(feature.slug.clone(), tag.to_owned())) {
+                let path = path.strip_prefix(root).unwrap_or(&path).display();
+                return Err(format!(
+                    "{path} is a generated parity test, but no suite ran it, so the {tag} implementation of {:?} is unchecked. Add a suite that runs it to `[suites]` in .bluffproof.toml, or delete the file if the project has no {tag} implementation.",
+                    feature.slug
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The routes whose replies count for `stem`: those whose arm is proven to evaluate it.
@@ -2715,6 +2790,7 @@ fn plan_suite_requirements<'a>(
                 min_valid_replies,
                 min_distinct: CLASSIC_MIN_DISTINCT,
                 targets,
+                inputs: specs.inputs,
                 aliases,
                 route_groups,
                 unscoped: suite.spec.is_none(),
@@ -3866,6 +3942,7 @@ struct ParityRequirements<'a> {
     /// Distinct reported inputs each hand-written spec needs.
     min_distinct: usize,
     targets: Vec<&'a FeatureSpec>,
+    inputs: &'a ParityInputs,
     aliases: &'a BTreeMap<&'a str, &'a str>,
     /// Labelled route sets that each need their own minimum of non-error replies.
     route_groups: Vec<(String, BTreeSet<String>)>,
@@ -4009,6 +4086,10 @@ struct ParityLogs {
     requests: PathBuf,
     replies: PathBuf,
     report: PathBuf,
+    /// What each parity test must compare, for the suite to read.
+    inputs: PathBuf,
+    /// Where the suite writes the shrunk inputs that failed.
+    failures: PathBuf,
 }
 
 #[derive(Default)]
@@ -4026,6 +4107,8 @@ struct OracleAnswer {
 #[serde(deny_unknown_fields)]
 struct Comparison {
     spec: String,
+    /// The language of the generated parity test that wrote the row.
+    harness: Option<String>,
     input: Value,
     actual: Value,
 }
@@ -4033,18 +4116,36 @@ struct Comparison {
 struct ReportedRow {
     /// The normalized spec and the canonical input.
     key: (String, String),
+    harness: Option<String>,
     actual: Reply,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailingInput {
+    spec: String,
+    input: Value,
+}
+
+/// What a suite run showed beyond pass or fail.
+#[derive(Default)]
+struct SuiteObservations {
+    /// The slug and shrunk input of each counterexample.
+    failing: Vec<(String, Value)>,
+    /// The slug and language of each generated parity test with enough comparisons.
+    tested: BTreeSet<(String, String)>,
 }
 
 #[derive(Default)]
 struct VerifiedComparisons {
     count: usize,
     inputs: BTreeMap<String, usize>,
+    harnesses: BTreeMap<String, usize>,
 }
 
 /// `value` with sorted keys. Numbers keep the digits they were written with, so integers that a
 /// 64-bit float cannot tell apart stay different.
-fn canonical_json(value: &Value) -> String {
+pub(crate) fn canonical_json(value: &Value) -> String {
     fn sorted(value: &Value) -> Value {
         match value {
             Value::Object(object) => {
@@ -4069,12 +4170,35 @@ impl ParityLogs {
             requests: root.join("requests"),
             replies: root.join("replies"),
             report: root.join("comparisons.ndjson"),
+            inputs: root.join("inputs.json"),
+            failures: root.join("failures.ndjson"),
         };
         for path in [&logs.requests, &logs.replies] {
             fs::create_dir(path)
                 .map_err(|err| format!("failed creating {}: {err}", path.display()))?;
         }
         Ok(logs)
+    }
+
+    /// The counterexamples the suite reported, whether or not it then failed.
+    fn failing_inputs(&self) -> Result<Vec<(String, Value)>, String> {
+        let rows = match fs::read_to_string(&self.failures) {
+            Ok(rows) => rows,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(format!("reading BLUFFPROOF_PARITY_FAILURES: {err}")),
+        };
+        rows.lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let row: FailingInput = serde_json::from_str(line).map_err(|err| {
+                    format!(
+                        "invalid BLUFFPROOF_PARITY_FAILURES line {}: {err}",
+                        index + 1
+                    )
+                })?;
+                Ok((row.spec, row.input))
+            })
+            .collect()
     }
 
     /// Reads the shim's logs line by line. A request the oracle rejected may be any bytes, but an
@@ -4172,6 +4296,7 @@ impl ParityLogs {
                         requirements.normalize(&row.spec).to_owned(),
                         canonical_json(&row.input),
                     ),
+                    harness: row.harness,
                     actual: Reply::new(&row.actual),
                 })
             })
@@ -4218,6 +4343,9 @@ impl ParityLogs {
                 let evidence = verified.entry(row.key.0).or_default();
                 evidence.count += 1;
                 *evidence.inputs.entry(row.key.1).or_default() += 1;
+                if let Some(harness) = row.harness {
+                    *evidence.harnesses.entry(harness).or_default() += 1;
+                }
             }
         }
         for (key, logged) in &observed.by_input {
@@ -4328,18 +4456,21 @@ exit "$status"
     Ok(shim_path)
 }
 
-fn run_suite_cmd(
+fn run_suite(
     suite: &Suite,
     oracle: &TrustedOracle,
     path_env: &OsStr,
     elan_home: Option<&Path>,
     requirements: &ParityRequirements<'_>,
-) -> SuiteReportEntry {
+) -> (SuiteReportEntry, SuiteObservations) {
     let start = Instant::now();
+    let mut observations = SuiteObservations::default();
     let result = (|| {
         suite.check(path_env)?;
         let shim_dir = TempDirGuard::new("bluffproof-oracle-shim")?;
         let logs = ParityLogs::new(shim_dir.path())?;
+        fs::write(&logs.inputs, requirements.inputs.file())
+            .map_err(|err| format!("writing {}: {err}", logs.inputs.display()))?;
         let shim_bin = create_oracle_shim(&shim_dir, &oracle.binary, &logs)?;
         let mut cmd = Command::new(suite.program());
         cmd.args(&suite.argv[1..])
@@ -4350,7 +4481,9 @@ fn run_suite_cmd(
             .env("PATH", suite.path_env(path_env))
             .env("BLUFFPROOF_ORACLE_BIN", &shim_bin)
             .env("LEAN_ORACLE_BIN", &shim_bin)
-            .env("BLUFFPROOF_PARITY_REPORT", &logs.report);
+            .env("BLUFFPROOF_PARITY_REPORT", &logs.report)
+            .env("BLUFFPROOF_PARITY_INPUTS", &logs.inputs)
+            .env("BLUFFPROOF_PARITY_FAILURES", &logs.failures);
         if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
             cmd.env("ELAN_HOME", eh);
         }
@@ -4364,10 +4497,21 @@ fn run_suite_cmd(
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        let failing = logs.failing_inputs();
+        if let Ok(failing) = &failing {
+            observations.failing.clone_from(failing);
+        }
         if !out.status.success() {
             return Err(combined);
         }
-        check_parity_logs(&logs, requirements, oracle).map_err(|mut detail| {
+        let checked = match failing?.first() {
+            None => check_parity_logs(&logs, requirements, oracle),
+            Some((slug, input)) => Err(format!(
+                "the suite exited 0 after its parity test for {slug:?} failed\ncounterexample input: {}",
+                canonical_json(input)
+            )),
+        };
+        checked.map_err(|mut detail| {
             if !combined.trim().is_empty() {
                 detail.push_str("\n\n");
                 detail.push_str(combined.trim_end());
@@ -4376,10 +4520,13 @@ fn run_suite_cmd(
         })
     })();
     let (evidence, detail) = match result {
-        Ok(evidence) => (Some(evidence), String::new()),
+        Ok(mut evidence) => {
+            observations.tested = std::mem::take(&mut evidence.tested);
+            (Some(evidence), String::new())
+        }
         Err(err) => (None, err),
     };
-    SuiteReportEntry {
+    let entry = SuiteReportEntry {
         language: suite.name.clone(),
         command: suite.argv.join(" "),
         passed: evidence.is_some(),
@@ -4388,12 +4535,14 @@ fn run_suite_cmd(
         oracle_replies: evidence.as_ref().map(|evidence| evidence.oracle_replies),
         suite_reported_comparisons: evidence.as_ref().map(|evidence| evidence.comparisons),
         comparison_mode: evidence.map(|_| "suite_reported"),
-    }
+    };
+    (entry, observations)
 }
 
 struct SuiteEvidence {
     oracle_replies: usize,
     comparisons: usize,
+    tested: BTreeSet<(String, String)>,
 }
 
 /// Checks each route group's minimum and returns the replies counted across all groups.
@@ -4538,6 +4687,7 @@ fn check_parity_logs(
     let comparisons = logs.verify_comparisons(requirements, &mut observed, oracle)?;
     check_classic_comparisons(&comparisons, requirements)?;
     let empty = VerifiedComparisons::default();
+    let mut tested = BTreeSet::new();
     for feature in &requirements.targets {
         let slug = &feature.slug;
         let evidence = comparisons.get(slug).unwrap_or(&empty);
@@ -4558,6 +4708,21 @@ fn check_parity_logs(
             }
         }
         check_exhaustive_coverage(feature, evidence)?;
+        if let Some(missing) = requirements
+            .inputs
+            .required(slug)
+            .iter()
+            .find(|input| !evidence.inputs.contains_key(*input))
+        {
+            return Err(format!(
+                "spec {slug:?} has no comparison for the guided input {missing}. A suite must compare every input listed for its spec in the file BLUFFPROOF_PARITY_INPUTS names. Run `bluffproof compile` to update a generated parity test."
+            ));
+        }
+        for (harness, &count) in &evidence.harnesses {
+            if count >= minimum {
+                tested.insert((slug.clone(), harness.clone()));
+            }
+        }
         let minimum = gherkin::harness::min_distinct_bdd_inputs(feature);
         if evidence.inputs.len() < minimum {
             return Err(format!(
@@ -4573,6 +4738,7 @@ fn check_parity_logs(
             total
         },
         comparisons: comparisons.values().map(|evidence| evidence.count).sum(),
+        tested,
     })
 }
 
@@ -4753,6 +4919,7 @@ command = ["broken"]
         let all_slugs = vec!["01-a".into(), "02-b".into()];
         let specs = ParityFeatures {
             selected: &features,
+            inputs: ParityFeatures::slice(&[]).inputs,
             all_slugs: &all_slugs,
             filtered_by_spec: false,
             classic_scope: None,
@@ -4777,6 +4944,7 @@ command = ["broken"]
             &[second_suite],
             ParityFeatures {
                 selected: selected_only_first,
+                inputs: ParityFeatures::slice(&[]).inputs,
                 all_slugs: &all_slugs,
                 filtered_by_spec: true,
                 classic_scope: None,
@@ -4797,6 +4965,7 @@ command = ["broken"]
             &[classic_suite],
             ParityFeatures {
                 selected: selected_only_first,
+                inputs: ParityFeatures::slice(&[]).inputs,
                 all_slugs: &all_slugs,
                 filtered_by_spec: true,
                 classic_scope: None,
@@ -4932,11 +5101,22 @@ command = ["broken"]
         }
     }
 
+    fn run_suite_cmd(
+        suite: &Suite,
+        oracle: &TrustedOracle,
+        path_env: &OsStr,
+        elan_home: Option<&Path>,
+        requirements: &ParityRequirements<'_>,
+    ) -> SuiteReportEntry {
+        run_suite(suite, oracle, path_env, elan_home, requirements).0
+    }
+
     fn single_reply() -> ParityRequirements<'static> {
         ParityRequirements {
             min_valid_replies: 1,
             min_distinct: 0,
             targets: Vec::new(),
+            inputs: ParityFeatures::slice(&[]).inputs,
             aliases: &EMPTY_ALIASES,
             route_groups: Vec::new(),
             unscoped: true,
@@ -5371,53 +5551,53 @@ Feature: Example
             (
                 "01-example",
                 1,
-                16,
+                200,
                 "valid",
                 Some("non-error oracle replies, found 1"),
             ),
             (
                 "example",
                 1_001,
-                16,
+                200,
                 "valid",
                 Some("non-error oracle replies, found 0"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "empty",
                 Some("BLUFFPROOF_PARITY_REPORT, found 0"),
             ),
             (
                 "01-example",
                 1_001,
-                1,
+                199,
                 "valid",
-                Some("16 distinct parity inputs, found 1"),
+                Some("200 distinct parity inputs, found 199"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "fabricated",
                 Some("no matching oracle reply"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "wrong",
                 Some("actual: {\"result\":7}"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "no-scenario",
                 Some("scenario \"Still zero\""),
             ),
-            ("01-example", 1_001, 16, "valid", None),
+            ("01-example", 1_001, 200, "valid", None),
         ] {
             let runner = bdd_parity_runner(route, requests, unique, mode);
             let plan = SuitePlan {
@@ -5622,6 +5802,65 @@ values = [value for value in range(120) if value != 13]
         assert_eq!(most.load(Ordering::SeqCst), 3);
         assert_eq!(run_in_order(&items, 1, |&item| item), items);
         assert!(run_in_order(&[], 4, |&item: &u64| item).is_empty());
+    }
+
+    #[test]
+    fn a_suite_that_hides_a_failure_or_skips_a_guided_input_fails() {
+        let root = temp_test_dir("guided-inputs");
+        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
+        write_script(
+            &binary,
+            "#!/bin/sh\nwhile IFS= read -r request; do printf '{\"result\":0}\\n'; done\n",
+        );
+        let corpus = root.join("specs/corpus/01-example.jsonl");
+        fs::create_dir_all(corpus.parent().expect("corpus parent")).expect("corpus directory");
+        fs::write(&corpus, "{\"value\":123456}\n").expect("saved input");
+        let features = [parity_feature()];
+        let slugs = ["01-example".to_owned()];
+        let inputs = ParityInputs::plan(&root, &features, &slugs, |sampled| {
+            Ok(sampled
+                .iter()
+                .map(|feature| (feature.module.clone(), inputs::Constants::default()))
+                .collect())
+        })
+        .expect("plan inputs");
+        let path_env = env::var_os("PATH").unwrap_or_default();
+        let compare = bdd_parity_runner("01-example", 1_001, 200, "valid");
+        let hidden = format!(
+            "{compare}\nprintf '{{\"spec\":\"01-example\",\"input\":{{\"value\":7}}}}\\n' >> \"$BLUFFPROOF_PARITY_FAILURES\""
+        );
+        for (runner, expected, saved) in [
+            (
+                &compare,
+                "no comparison for the guided input {\"value\":123456}",
+                1,
+            ),
+            (
+                &hidden,
+                "exited 0 after its parity test for \"01-example\" failed",
+                2,
+            ),
+        ] {
+            let plan = SuitePlan {
+                config_path: None,
+                require_suites: true,
+                filtered_by_name: false,
+                max_parallel: 1,
+                suites: vec![Suite::new("BDD", &root, &["sh", "-c", runner])],
+            };
+            let mut report = VerifyReport::default();
+            let specs = ParityFeatures {
+                inputs: &inputs,
+                ..ParityFeatures::slice(&features)
+            };
+            let oracle = Ok(binary.clone());
+            let code = run_parity(&root, oracle, &plan, specs, &path_env, None, &mut report);
+            assert_eq!(code, 1, "{report:?}");
+            assert!(report.suites[0].detail.contains(expected), "{report:?}");
+            let lines = fs::read_to_string(&corpus).expect("corpus");
+            assert_eq!(lines.lines().count(), saved, "{lines}");
+        }
+        fs::remove_dir_all(root).expect("remove parity test directory");
     }
 
     const FLAGS_FEATURE: &str = r#"
@@ -5924,14 +6163,23 @@ done
     }
 
     #[test]
-    fn oracle_wire_template_matches_workspace_oracle_wire() {
-        let workspace_wire =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/Specs/OracleWire.lean");
-        let Ok(expected) = fs::read_to_string(&workspace_wire) else {
+    fn oracle_wire_template_matches_the_workspace_and_every_example() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !workspace.join("formal/Specs/OracleWire.lean").is_file() {
             // Standalone cargo package builds omit the repository formal/ directory.
             return;
-        };
-        assert_eq!(ORACLE_WIRE_TEMPLATE, expected);
+        }
+        let mut projects = vec![workspace.clone()];
+        for example in fs::read_dir(workspace.join("examples")).expect("examples") {
+            projects.push(example.expect("example").path());
+        }
+        assert!(projects.contains(&workspace.join("examples/openspec-shipping")));
+        for project in projects.iter().filter(|project| project.is_dir()) {
+            let wire = project.join("formal/Specs/OracleWire.lean");
+            let copy = fs::read_to_string(&wire)
+                .unwrap_or_else(|err| panic!("reading {}: {err}", wire.display()));
+            assert!(copy == ORACLE_WIRE_TEMPLATE, "{} is stale", wire.display());
+        }
     }
 
     #[test]
@@ -6309,6 +6557,7 @@ done
     fn classic_only(scope: ClassicScope<'_>, filtered_by_spec: bool) -> ParityFeatures<'_> {
         ParityFeatures {
             selected: &[],
+            inputs: ParityFeatures::slice(&[]).inputs,
             all_slugs: &[],
             filtered_by_spec,
             classic_scope: Some(scope),
@@ -6415,6 +6664,7 @@ done
         );
         let aliases = BTreeMap::new();
         let requirements = ParityRequirements {
+            inputs: ParityFeatures::slice(&[]).inputs,
             min_valid_replies: CLASSIC_MIN_REPLIES,
             targets: Vec::new(),
             aliases: &aliases,

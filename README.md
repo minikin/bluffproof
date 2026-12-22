@@ -119,7 +119,7 @@ Write the behavior as a Gherkin feature in Cucumber Markdown, `specs/<slug>.feat
 keyword is a heading and each step a list item, so the feature reads as a normal document on
 GitHub. `bluffproof compile` turns it into a Lean model
 with a strict JSON decoder, one example per scenario that Lean checks as it builds, one theorem stub per
-`Rule:` and a parity test that runs 1,000 generated inputs against the compiled oracle. You
+`Rule:` and a parity test that runs over 1,000 generated inputs against the compiled oracle. You
 or your coding agent then write the model, prove the rules and connect the test to the
 production code. This is the whole feature from
 [examples/bdd-rate-limit](examples/bdd-rate-limit):
@@ -196,7 +196,7 @@ bluffproof toolchain --local
 | `formal/Specs/RateLimit.lean` | A stub `evaluate` that is yours, after a generated block with `SpecInput` and `SpecOutput` and before a generated `evalWireJson` block. A third generated block holds one `example` per scenario row, proved by `first \| decide \| (simp [evaluate]; done) \| rfl`. A `rule_<n>_<title>` theorem stub proved by `sorry` follows for each `Rule:`. |
 | `formal/Specs/RateLimitCheck.lean` | A `#print axioms` line per theorem, for the Axiom Audit |
 | `formal/Main.lean`, `formal/Specs.lean`, `formal/lakefile.toml` | The oracle's dispatch, the imports and the Lake project, kept in their generated form: `compile` rewrites them and `compile --check` rejects extra definitions or routes |
-| `tests/01_rate_limit_oracle.rs` | The parity test. It replays every scenario, checks that malformed inputs are rejected, compares 1,000 generated inputs over one oracle process and records each comparison in `BLUFFPROOF_PARITY_REPORT` for `verify` to check against the oracle. Every `compile` refreshes its two generated blocks and keeps the `evaluate` adapter between them. |
+| `tests/01_rate_limit_oracle.rs` | The parity test. It replays every scenario, checks that malformed inputs are rejected, compares over 1,000 generated inputs, including the values next to each constant of the model, over one oracle process and records each comparison in `BLUFFPROOF_PARITY_REPORT` for `verify` to check against the oracle. Every `compile` refreshes its two generated blocks and keeps the `evaluate` adapter between them. |
 | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/`, `.codex/`, `.agents/` | Rules, skills and lifecycle hooks for Claude Code, Codex and Antigravity. `--no-agents` skips them. |
 
 The stubs fail `verify` until the work is done. The Forbidden Scan rejects `sorry`. Spec
@@ -238,7 +238,8 @@ a call to your implementation, such as the example's
 whole check passes. The test writes one `{"spec","input","actual"}` JSON line per
 comparison to `BLUFFPROOF_PARITY_REPORT`, and `verify` asks the oracle for each input again
 and checks `actual` against the answer, requiring at least 1,008 matching comparisons, 1,000 plus one
-per scenario row, that cover every scenario and at least 16 distinct inputs. A feature
+per scenario row, that cover every scenario, the values next to each constant of the model
+and at least 200 distinct inputs. A feature
 whose fields are only booleans, enums and objects of those, with at most 1,000
 combinations, lists every combination once instead, and that count plus the scenario rows
 is the minimum. A repeated input cannot fill in a missing combination.
@@ -247,7 +248,7 @@ is the minimum. A repeated input cannot fill in a missing combination.
 $ bluffproof verify --require-suites
 bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (430ms, 1008 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  [ok] Rust (430ms, 1292 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 1.6s
 ```
 
@@ -733,7 +734,7 @@ failing suite adds a `Counterexample` section with the input, the oracle's value
 A suite must report at least 100 distinct inputs for each hand-written spec it covers. For a
 compiled feature the bar is one non-error reply and one matching comparison for every scenario row plus the generated inputs. A
 boolean and enum domain of at most 1,000 combinations generates every combination; every
-other domain generates 1,000 inputs. `verify` points the oracle variable at a shim
+other domain generates 1,000 inputs, plus inputs at the constants of the model. `verify` points the oracle variable at a shim
 that records calls and replies, so ordinary unit tests or error-only runs that exit 0 fail
 Oracle Parity.
 `--require-suites` covers two other cases. It fails a run in which no suite is selected, which

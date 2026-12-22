@@ -1,0 +1,24 @@
+    def minimize(self, value):
+        """Shrink `value` to the simplest input that still disagrees, with its message."""
+        message = self.mismatch(value)
+        if message is None:
+            raise AssertionError(f"evaluate gave two different results for input {canonical(value)}")
+        budget = 10_000
+        candidates = simpler_values(SCHEMA, value)
+        while budget > 0 and (candidate := next(candidates, None)) is not None:
+            budget -= 1
+            found = self.mismatch(candidate)
+            if found is not None:
+                value, message = candidate, found
+                candidates = simpler_values(SCHEMA, value)
+        return value, message
+
+    def fail_with(self, value, seed):
+        """Shrink a failing input, hand it to `bluffproof verify` to save, and fail the test."""
+        value, message = self.minimize(value)
+        path = os.environ.get("BLUFFPROOF_PARITY_FAILURES")
+        if path:
+            with open(path, "a", encoding="utf-8") as file:
+                file.write(canonical({"spec": SLUG, "input": value}) + "\n")
+        self.fail(message + repeat_parity_hint(seed))
+

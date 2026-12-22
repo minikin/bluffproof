@@ -1,0 +1,62 @@
+#[rustfmt::skip]
+/// Shrinks `input` to the simplest input that still disagrees, with its message.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn minimize_input(oracle: &mut Oracle, input: &Json) -> (Json, String) {
+    let mut best = input.clone();
+    let Err(mut message) = compare(oracle, &best, None) else {
+        panic!("evaluate gave two different results for input {}", best.encode());
+    };
+    let mut budget = 10_000;
+    let mut candidates = simpler_values(&SCHEMA, &best).into_iter();
+    while let Some(candidate) = candidates.next().filter(|_| budget > 0) {
+        budget -= 1;
+        if let Err(simpler_message) = compare(oracle, &candidate, None) {
+            message = simpler_message;
+            best = candidate;
+            candidates = simpler_values(&SCHEMA, &best).into_iter();
+        }
+    }
+    (best, message)
+}
+
+#[rustfmt::skip]
+/// Runs `work` without printing the panics it catches, such as one per shrinking step.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn without_panic_output<T>(work: impl FnOnce() -> T) -> T {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = catch_unwind(AssertUnwindSafe(work));
+    std::panic::set_hook(hook);
+    result.unwrap_or_else(|cause| panic!("{}", panic_text(cause.as_ref())))
+}
+
+#[rustfmt::skip]
+/// Shrinks a failing input, hands it to `bluffproof verify` to save, and fails the test.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn fail_parity(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
+    let (input, message) = without_panic_output(|| minimize_input(oracle, input));
+    if let Some(path) = std::env::var_os("BLUFFPROOF_PARITY_FAILURES") {
+        let line = format!("{{\"spec\":\"{SLUG}\",\"input\":{}}}\n", input.encode());
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(line.as_bytes()))
+            .expect("append to BLUFFPROOF_PARITY_FAILURES");
+    }
+    panic!("{message}\nseed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)");
+}
+
+#[rustfmt::skip]
+/// A new 32-bit seed for each run, or the one in `BLUFFPROOF_PARITY_SEED`.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn fresh_parity_seed() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let seed = std::env::var("BLUFFPROOF_PARITY_SEED").map_or_else(
+        |_| std::collections::hash_map::RandomState::new().build_hasher().finish() >> 32,
+        |seed| seed.parse().expect("BLUFFPROOF_PARITY_SEED must be a whole number"),
+    );
+    assert!(u32::try_from(seed).is_ok(), "BLUFFPROOF_PARITY_SEED must fit 32 bits");
+    seed
+}
+

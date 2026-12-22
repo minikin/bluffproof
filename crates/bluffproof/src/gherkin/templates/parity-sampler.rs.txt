@@ -1,48 +1,201 @@
 
 #[rustfmt::skip]
-struct Rng(u64);
-
-#[rustfmt::skip]
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
+/// Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
+/// with the constants of the Lean model; without one, the constants of the feature are used.
+#[derive(Debug)]
+struct InputGuide {
+    inputs: Vec<Json>,
+    nats: Vec<u64>,
+    strings: Vec<String>,
 }
 
 #[rustfmt::skip]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn sample(shape: &Shape, rng: &mut Rng) -> Json {
-    match shape {
-        Shape::Nat => Json::Nat(match rng.next() % 6 {
-            0 => 0,
-            1 => MAX_SAFE_INT,
-            2 => rng.next() % 16,
-            _ => rng.next() & MAX_SAFE_INT,
-        }),
-        Shape::Bool => Json::Bool(rng.next().is_multiple_of(2)),
-        Shape::String => Json::String(match rng.next() % 4 {
+impl InputGuide {
+    fn load() -> Self {
+        let text = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").map_or_else(
+            || format!("{{\"{SLUG}\":{GUIDE}}}"),
+            |path| std::fs::read_to_string(path).expect("read BLUFFPROOF_PARITY_INPUTS"),
+        );
+        let Some(Json::Object(mut specs)) = Json::parse(&text) else {
+            panic!("BLUFFPROOF_PARITY_INPUTS is not a JSON object");
+        };
+        let Some(Json::Object(mut guide)) = specs.remove(SLUG) else {
+            panic!("BLUFFPROOF_PARITY_INPUTS has no entry for {SLUG}");
+        };
+        let mut list = |key: &str| match guide.remove(key) {
+            Some(Json::Array(items)) => items,
+            _ => panic!("BLUFFPROOF_PARITY_INPUTS has no {key} list for {SLUG}"),
+        };
+        Self {
+            inputs: list("inputs"),
+            nats: list("nats")
+                .into_iter()
+                .filter_map(|item| if let Json::Nat(value) = item { Some(value) } else { None })
+                .collect(),
+            strings: list("strings")
+                .into_iter()
+                .filter_map(|item| if let Json::String(value) = item { Some(value) } else { None })
+                .collect(),
+        }
+    }
+}
+
+#[rustfmt::skip]
+/// Draws one input. `nats` and `strings` hold the values already placed in it, so fields can
+/// equal each other, differ by one, or add up to one another.
+struct InputSampler<'a> {
+    state: u64,
+    guide: &'a InputGuide,
+    nats: Vec<u64>,
+    strings: Vec<String>,
+}
+
+#[rustfmt::skip]
+impl<'a> InputSampler<'a> {
+    fn draw(guide: &'a InputGuide, seed: u64) -> Json {
+        Self { state: seed, guide, nats: Vec::new(), strings: Vec::new() }.sample(&SCHEMA)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (value ^ (value >> 31)) % limit.max(1)
+    }
+
+    fn index(&mut self, length: usize) -> usize {
+        usize::try_from(self.below(length as u64)).unwrap_or(0)
+    }
+
+    fn known_nat(&mut self) -> u64 {
+        let placed = self.index(self.nats.len());
+        let guided = self.index(self.guide.nats.len());
+        let guided = self.guide.nats.get(guided).copied().unwrap_or(0);
+        if self.below(2) == 0 { guided } else { self.nats.get(placed).copied().unwrap_or(guided) }
+    }
+
+    fn nat(&mut self) -> u64 {
+        match self.below(8) {
+            0 => self.below(2) * MAX_SAFE_INT,
+            1 => self.below(16),
+            2 | 3 => (self.known_nat() + self.below(3)).saturating_sub(1).min(MAX_SAFE_INT),
+            4 => {
+                let (left, right) = (self.known_nat(), self.known_nat());
+                let base = if self.below(2) == 0 { left + right } else { left.abs_diff(right) };
+                (base + self.below(3)).saturating_sub(1).min(MAX_SAFE_INT)
+            }
+            _ => {
+                let bits = self.below(54);
+                self.below(1 << bits)
+            }
+        }
+    }
+
+    fn string(&mut self) -> String {
+        let number = self.below(1 << 53).to_string();
+        match self.below(8) {
             0 => String::new(),
             1 => String::from("a\"b\\é\n😀"),
-            _ => rng.next().to_string(),
-        }),
-        Shape::Enum(variants) => {
-            let index =
-                usize::try_from(rng.next() % variants.len() as u64).expect("enum index fits usize");
-            Json::String(variants[index].into())
+            2 | 3 => {
+                let index = self.index(self.guide.strings.len());
+                self.guide.strings.get(index).cloned().unwrap_or(number)
+            }
+            4 => {
+                let index = self.index(self.strings.len());
+                self.strings.get(index).cloned().unwrap_or(number)
+            }
+            5 => "a".repeat(self.index(64)),
+            _ => number,
         }
-        Shape::Object(fields) => Json::Object(
-            fields
-                .iter()
-                .map(|(key, field)| ((*key).into(), sample(field, rng)))
-                .collect(),
-        ),
-        Shape::Array(item) => {
-            Json::Array((0..rng.next() % 16).map(|_| sample(item, rng)).collect())
+    }
+
+    fn sample(&mut self, shape: &Shape) -> Json {
+        match shape {
+            Shape::Nat => {
+                let value = self.nat();
+                self.nats.push(value);
+                Json::Nat(value)
+            }
+            Shape::Bool => Json::Bool(self.below(2) == 0),
+            Shape::String => {
+                let value = self.string();
+                self.strings.push(value.clone());
+                Json::String(value)
+            }
+            Shape::Enum(variants) => Json::String(variants[self.index(variants.len())].into()),
+            Shape::Object(fields) => Json::Object(
+                fields.iter().map(|(key, field)| ((*key).into(), self.sample(field))).collect(),
+            ),
+            Shape::Array(item) => {
+                Json::Array((0..self.below(16)).map(|_| self.sample(item)).collect())
+            }
         }
+    }
+}
+
+#[rustfmt::skip]
+/// `items` without one run of neighbours, longest runs first.
+fn shorter_values<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    let mut found = Vec::new();
+    let mut size = items.len();
+    while size > 0 {
+        for start in (0..=items.len() - size).step_by(size) {
+            found.push([&items[..start], &items[start + size..]].concat());
+        }
+        size /= 2;
+    }
+    found
+}
+
+#[rustfmt::skip]
+/// The values one step simpler than `value`, the largest steps first.
+fn simpler_values(shape: &Shape, value: &Json) -> Vec<Json> {
+    match (shape, value) {
+        (Shape::Nat, Json::Nat(value)) => std::iter::successors(Some(*value), |step| Some(step / 2))
+            .take_while(|step| *step > 0)
+            .map(|step| Json::Nat(value - step))
+            .collect(),
+        (Shape::Bool, Json::Bool(true)) => vec![Json::Bool(false)],
+        (Shape::String, Json::String(value)) => {
+            let chars: Vec<char> = value.chars().collect();
+            let plain = (0..chars.len()).filter(|index| chars[*index] != 'a').map(|index| {
+                let mut copy = chars.clone();
+                copy[index] = 'a';
+                copy
+            });
+            let shorter = shorter_values(&chars).into_iter();
+            shorter.chain(plain).map(|chars| Json::String(chars.into_iter().collect())).collect()
+        }
+        (Shape::Enum(variants), Json::String(value)) => variants
+            .iter()
+            .take_while(|variant| *variant != value)
+            .map(|variant| Json::String((*variant).into()))
+            .collect(),
+        (Shape::Array(item), Json::Array(items)) => {
+            let mut found: Vec<Json> = shorter_values(items).into_iter().map(Json::Array).collect();
+            for (index, old) in items.iter().enumerate() {
+                for new in simpler_values(item, old) {
+                    let mut copy = items.clone();
+                    copy[index] = new;
+                    found.push(Json::Array(copy));
+                }
+            }
+            found
+        }
+        (Shape::Object(shapes), Json::Object(fields)) => {
+            let mut found = Vec::new();
+            for (key, field) in *shapes {
+                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler_values(field, old)) {
+                    let mut copy = fields.clone();
+                    copy.insert((*key).into(), new);
+                    found.push(Json::Object(copy));
+                }
+            }
+            found
+        }
+        _ => Vec::new(),
     }
 }
 
