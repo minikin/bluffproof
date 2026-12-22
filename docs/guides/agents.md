@@ -201,7 +201,7 @@ payload the same way. The decision depends on the target.
 
 | Target | File tool edit or `apply_patch` | Shell command |
 |---|---|---|
-| An existing `specs/*.feature.md` or `specs/*.feature` | Ask in Claude Code, force a prompt in Antigravity, deny in Codex | The same |
+| An existing `specs/*.feature.md`, `specs/*.feature` or `specs/corpus/*.jsonl` | Ask in Claude Code, force a prompt in Antigravity, deny in Codex | The same |
 | A new `specs/*.feature.md` or `specs/*.feature` | Allow | Allow |
 | A `formal/Specs/*.lean` file with generated markers | Deny when a generated block changes, allow `*** Delete File:` for an orphan with no matching feature in `specs/`, allow otherwise | Deny, except `rm`, `unlink`, `shred` and `git rm` on an orphan with no matching feature in `specs/` |
 | `formal/Specs/OracleWire.lean` | Deny | Deny |
