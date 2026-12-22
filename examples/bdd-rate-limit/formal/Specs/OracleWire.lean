@@ -12,6 +12,16 @@ def checkSafeNat (field : String) (v : Nat) : Except String Unit :=
   else
     Except.error s!"field '{field}' exceeds MAX_SAFE_INT ({maxSafeInt})"
 
+/-- The longest number token the oracle reads. A JSON-safe integer has at most 16 digits, and
+parsing time grows with the square of the length. -/
+def maxNumberDigits : Nat := 64
+
+/-- Lean decodes each invalid UTF-8 sequence in a request to this character. -/
+private def replacementChar : Char := '\uFFFD'
+
+private def invalidUtf8 : Except String Unit :=
+  Except.error "invalid UTF-8 in request; write a genuine U+FFFD as the escape \\ufffd"
+
 private def hexDigitVal (c : Char) : Option Nat :=
   if '0' ≤ c && c ≤ '9' then
     some (c.toNat - '0'.toNat)
@@ -39,7 +49,7 @@ private inductive ScanMode where
   | top
   | str
   | numAfterMinus
-  | numBody
+  | numBody (digits : Nat)
 
 private def scanTokens (allowSigned : Bool) (mode : ScanMode) (chars : List Char) :
     Except String Unit :=
@@ -60,11 +70,15 @@ private def scanTokens (allowSigned : Bool) (mode : ScanMode) (chars : List Char
             else
               Except.error "negative or '-0' integer token is not allowed"
           else if c.isDigit then
-            scanTokens allowSigned .numBody rest
+            scanTokens allowSigned (.numBody 1) rest
+          else if c == replacementChar then
+            invalidUtf8
           else
             scanTokens allowSigned .top rest
       | .str =>
-          if 0xD800 ≤ c.toNat && c.toNat ≤ 0xDFFF then
+          if c == replacementChar then
+            invalidUtf8
+          else if 0xD800 ≤ c.toNat && c.toNat ≤ 0xDFFF then
             Except.error "unpaired surrogate code point in JSON string"
           else if c == '\\' then
             match rest with
@@ -98,16 +112,21 @@ private def scanTokens (allowSigned : Bool) (mode : ScanMode) (chars : List Char
           if c == '0' then
             Except.error "'-0' or '-0...' integer token is not allowed"
           else if c.isDigit then
-            scanTokens allowSigned .numBody rest
+            scanTokens allowSigned (.numBody 1) rest
           else
             Except.error "invalid '-' outside string literal"
-      | .numBody =>
+      | .numBody digits =>
           if c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' then
             Except.error s!"non-canonical integer number token containing '{c}'"
           else if c.isDigit then
-            scanTokens allowSigned .numBody rest
+            if digits < maxNumberDigits then
+              scanTokens allowSigned (.numBody (digits + 1)) rest
+            else
+              Except.error s!"number token longer than {maxNumberDigits} digits"
           else if c == '"' then
             scanTokens allowSigned .str rest
+          else if c == replacementChar then
+            invalidUtf8
           else
             scanTokens allowSigned .top rest
 termination_by chars.length
