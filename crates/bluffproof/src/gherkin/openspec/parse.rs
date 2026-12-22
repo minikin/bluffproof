@@ -138,9 +138,20 @@ impl Spec {
                 (field.trim().to_owned(), variants.join(", "))
             })
             .collect();
+        // Archiving a change may only reflow blank lines, so whitespace does not count.
+        let mut verified = visible(&self.tags);
+        for requirement in &self.requirements {
+            let _ = write!(
+                verified,
+                "\n{}\n{}",
+                requirement.name,
+                visible(&requirement.lines[1..])
+            );
+        }
         Text {
             requirements,
             enums,
+            verified,
             context: self.context.clone(),
         }
     }
@@ -1848,6 +1859,14 @@ WHEN an order is light the system SHALL say so.
                 continue;
             };
             let spec = result.unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert_eq!(
+                spec.text().verified,
+                parse_main(&mut sources, "archived.md".into(), &archived)
+                    .expect("archived")
+                    .text()
+                    .verified,
+                "{case}"
+            );
             let overlaid = to_feature(&sources, "shipping", "shipping", &spec);
             assert_eq!(
                 describe(overlaid.unwrap_or_else(|err| panic!("{case}: {err}"))),

@@ -420,3 +420,163 @@ fn verify_proves_a_capability_and_fails_when_its_spec_moves_on() {
     let failed = report(&verify().expect("lean"));
     assert_eq!(failed["passed"], false, "a stub must not verify: {failed}");
 }
+
+/// A project with the hooks installed, where the change `edit` is listed as `changes` says, in a
+/// session that has started. The capability has a nested path.
+fn guarded(changes: &str) -> TempDir {
+    let project = project(&format!(
+        "[openspec]\ncapabilities = [\"shipping\", \"billing/tax\"]\nchanges = [{changes}]\n"
+    ));
+    let root = project.path();
+    write(
+        &root.join("openspec/specs/billing/tax/spec.md"),
+        &fixture("added", "main.md"),
+    );
+    write(
+        &root.join("openspec/changes/edit/specs/shipping/spec.md"),
+        &fixture("all", "delta.md"),
+    );
+    passes(root, &["agents"]);
+    event(root, "SessionStart", "");
+    project
+}
+
+/// Runs one hook event of a session and returns what the agent is told about unapproved changes.
+fn event(root: &Path, name: &str, command: &str) -> String {
+    let mut child = cli(root)
+        .args(["hook", "--agent", "claude", "--event", name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("hook");
+    let payload = json!({
+        "cwd": root, "session_id": "S", "source": "startup",
+        "tool_name": "Bash", "tool_use_id": command, "tool_input": {"command": command}
+    });
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(payload.to_string().as_bytes())
+        .expect("payload");
+    let output = child.wait_with_output().expect("hook output");
+    let reply: Value = serde_json::from_slice(&output.stdout).expect("hook JSON");
+    let text = [
+        &reply["hookSpecificOutput"]["additionalContext"],
+        &reply["reason"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .collect::<String>();
+    if text.contains("changed without an approval") {
+        text
+    } else {
+        String::new()
+    }
+}
+
+/// Changes files behind the hook's back and returns what it reports.
+fn behind(root: &Path, edit: impl FnOnce()) -> String {
+    event(root, "PreToolUse", "make");
+    edit();
+    event(root, "PostToolUse", "make")
+}
+
+#[test]
+fn the_guard_notices_script_edits_of_verified_specs() {
+    let project = guarded("\"edit\"");
+    let root = project.path();
+    for spec in [
+        "openspec/specs/billing/tax/spec.md",
+        "openspec/changes/edit/specs/shipping/spec.md",
+    ] {
+        let path = root.join(spec);
+        let text = fs::read_to_string(&path).expect("spec");
+        let told = behind(root, || {
+            write(
+                &path,
+                &text
+                    .replace("cents is 2500", "cents is 1")
+                    .replace("cents is 2600", "cents is 1"),
+            );
+        });
+        assert!(told.contains(&format!("{spec} was modified")), "{told}");
+        write(&path, &text);
+    }
+    let gone = root.join("openspec/specs/billing/tax/spec.md");
+    let told = behind(root, || fs::remove_file(&gone).expect("remove"));
+    assert!(told.contains("billing/tax/spec.md was deleted"), "{told}");
+    assert!(event(root, "Stop", "").contains("billing/tax/spec.md was deleted"));
+}
+
+#[test]
+fn the_guard_leaves_drafts_and_archived_changes_alone() {
+    let project = guarded("\"edit\"");
+    let root = project.path();
+    let draft = root.join("openspec/changes/draft/specs/shipping/spec.md");
+    for text in ["## ADDED Requirements\n", "## MODIFIED Requirements\n"] {
+        assert_eq!(behind(root, || write(&draft, text)), "");
+    }
+    let changes = root.join("openspec/changes");
+    let archive = || {
+        fs::create_dir_all(changes.join("archive")).expect("archive");
+        fs::rename(
+            changes.join("edit"),
+            changes.join("archive/2026-01-31-edit"),
+        )
+        .expect("move");
+        write(
+            &root.join("openspec/specs/shipping/spec.md"),
+            &fixture("all", "archived.md"),
+        );
+    };
+    event(root, "PreToolUse", "openspec archive edit -y");
+    archive();
+    assert_eq!(event(root, "PostToolUse", "openspec archive edit -y"), "");
+    assert_eq!(event(root, "Stop", ""), "");
+}
+
+#[test]
+fn the_guard_notices_an_archive_that_says_something_else() {
+    let project = guarded("\"edit\"");
+    let root = project.path();
+    let told = behind(root, || {
+        fs::remove_dir_all(root.join("openspec/changes/edit")).expect("remove");
+        fs::create_dir_all(root.join("openspec/changes/archive/2026-01-31-edit")).expect("move");
+        write(
+            &root.join("openspec/specs/shipping/spec.md"),
+            &fixture("all", "archived.md").replace("cents is 2600", "cents is 1"),
+        );
+    });
+    assert!(
+        told.contains("openspec/specs/shipping/spec.md was modified"),
+        "{told}"
+    );
+}
+
+#[test]
+fn taking_a_spec_off_the_list_does_not_hide_an_edit() {
+    let project = guarded("");
+    let root = project.path();
+    let config = root.join(".bluffproof.toml");
+    let spec = root.join("openspec/specs/billing/tax/spec.md");
+    let told = behind(root, || {
+        write(&config, CONFIG);
+        write(&spec, "# Nothing\n");
+    });
+    assert!(
+        told.contains(".bluffproof.toml was modified")
+            && told.contains("billing/tax/spec.md was modified"),
+        "{told}"
+    );
+
+    // Once the user approves the shorter list, the spec is free to change.
+    let project = guarded("");
+    let root = project.path();
+    let command = "echo x > .bluffproof.toml";
+    event(root, "PreToolUse", command);
+    write(&root.join(".bluffproof.toml"), CONFIG);
+    assert_eq!(event(root, "PostToolUse", command), "");
+    let spec = root.join("openspec/specs/billing/tax/spec.md");
+    assert_eq!(behind(root, || write(&spec, "# Nothing\n")), "");
+}

@@ -36,6 +36,8 @@ pub(crate) struct Text {
     pub(crate) enums: Vec<(String, String)>,
     /// Everything outside the Requirements section.
     pub(crate) context: String,
+    /// All tags and requirements, scenarios included: everything verification rests on.
+    pub(crate) verified: String,
 }
 
 /// What the project keeps in `OpenSpec` beyond the capabilities it compiles.
@@ -587,27 +589,81 @@ pub(crate) fn is_verified_spec(root: &Path, relative: &Path) -> bool {
         }
     };
     let folded = |text: &str| text.to_lowercase();
-    let base = PathBuf::from(folded(&config.root().to_string_lossy()));
-    let Some(rest) = relative
-        .strip_prefix(&base)
-        .ok()
-        .and_then(|rest| rest.parent()?.to_str())
-        .map(|rest| rest.replace('\\', "/"))
-    else {
+    let Some((change, id)) = spec_location(&config, relative) else {
         return false;
     };
-    let id = rest.strip_prefix("specs/").or_else(|| {
-        let (change, id) = rest.strip_prefix("changes/")?.split_once("/specs/")?;
+    change.is_none_or(|change| config.changes.iter().any(|listed| folded(listed) == change))
+        && match &config.capabilities {
+            Capabilities::All(_) => true,
+            Capabilities::Listed(ids) => ids.iter().any(|listed| folded(listed) == id),
+        }
+}
+
+/// The change, unless it is a main spec, and the capability of a `spec.md`, all lower-case.
+fn spec_location(config: &OpenSpecConfig, relative: &Path) -> Option<(Option<String>, String)> {
+    let relative = relative.to_str()?.replace('\\', "/").to_lowercase();
+    let base = config.root().to_str()?.to_lowercase();
+    let rest = relative
+        .strip_prefix(&base)?
+        .strip_prefix('/')?
+        .strip_suffix("/spec.md")?;
+    if let Some(id) = rest.strip_prefix("specs/") {
+        return Some((None, id.to_owned()));
+    }
+    let (change, id) = rest.strip_prefix("changes/")?.split_once("/specs/")?;
+    Some((Some(change.to_owned()), id.to_owned()))
+}
+
+/// The lower-case capability a spec file belongs to.
+pub(crate) fn capability_of(root: &Path, relative: &Path) -> Option<String> {
+    let config = configured(root).ok().flatten()?;
+    spec_location(&config, relative).map(|(_, id)| id)
+}
+
+/// The specs verification reads and what each of their capabilities requires, for the guard that
+/// notices changes to them.
+#[derive(Default)]
+pub(crate) struct Verified {
+    /// Each spec file, from the project root.
+    pub(crate) files: Vec<PathBuf>,
+    /// `Text::verified` by lower-case capability. One that cannot be read is left out.
+    pub(crate) requirements: BTreeMap<String, String>,
+}
+
+pub(crate) fn verified(root: &Path) -> Verified {
+    let mut found = Verified::default();
+    let Ok(Some(config)) = configured(root) else {
+        return found;
+    };
+    let tree = Tree::Disk(root);
+    let changes = config.root().join("changes");
+    let dirs = std::iter::once(config.root().join("specs")).chain(
         config
             .changes
             .iter()
-            .any(|listed| folded(listed) == change)
-            .then_some(id)
-    });
-    id.is_some_and(|id| match &config.capabilities {
-        Capabilities::All(_) => true,
-        Capabilities::Listed(ids) => ids.iter().any(|listed| folded(listed) == id),
-    })
+            .map(|change| changes.join(change).join("specs")),
+    );
+    for dir in dirs {
+        for (id, path) in discover(tree, &dir).unwrap_or_default() {
+            let listed = match &config.capabilities {
+                Capabilities::All(_) => true,
+                Capabilities::Listed(ids) => ids.contains(&id),
+            };
+            if listed {
+                found.files.push(path);
+            }
+        }
+    }
+    if let Ok(selection) = select(tree, &config) {
+        for id in &selection.ids {
+            if let Ok(Some(capability)) = read_capability(tree, &selection, id) {
+                found
+                    .requirements
+                    .insert(id.to_lowercase(), capability.text.verified);
+            }
+        }
+    }
+    found
 }
 
 /// Whether `relative` lies in a directory whose specs verification reads.

@@ -79,7 +79,8 @@ in the `verify` output as not applied.
 
 An agent with the [lifecycle hooks](agents.md) needs your approval to edit a verified spec: the
 main spec of a listed capability, or its delta in a listed change. It can write new changes
-freely.
+freely, and it can archive a listed change without a prompt, because that leaves the verified
+requirements as they were. The hooks report an archive that does not.
 
 `bluffproof diff` compares listed capabilities by requirement and scenario, with the listed
 changes applied. Archiving a change you had listed therefore shows no weakening, while taking
