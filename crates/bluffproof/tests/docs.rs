@@ -69,6 +69,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         "toolchain",
         "init",
         "compile",
+        "diff",
         "agents",
         "hook",
     ] {
@@ -85,6 +86,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         help(&["init"]),
         help(&["toolchain"]),
         help(&["compile"]),
+        help(&["diff"]),
         help(&["agents"]),
         help(&["hook"]),
     ]

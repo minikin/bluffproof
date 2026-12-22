@@ -9,10 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
+  specs, suites, settings, corpus lines and Lean build files that were removed, changed or
+  added since the merge base. `--fail-on-weakening` exits 1 when something was removed,
+  changed or loosened. It compares text for a human reviewer and does not judge meaning.
+- On pull requests the GitHub Action shows that comparison at the top of the job summary
+  and the comment. The new input `fail-on-weakening` (default `false`) makes it block, and
+  the new output `spec-diff` holds the result. With `comment: on-failure`, a possible
+  weakening now also posts a comment on a passing run.
 - `examples/bdd-access` decides which API token a signed-in user may create.
   The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
   six requests in all. A passing run reports 10 suite-reported comparisons:
   those six plus 4 scenario rows.
+- Build provenance attestations for release archives, checked with
+  `gh attestation verify`.
+- A `lake-cache` input on the GitHub Action. `"false"` builds the proofs from scratch.
+- `SECURITY.md`: how to report a verification bypass privately.
+
+### Security
+
+- `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
+  `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
+- The Action and the workflows pin third-party actions to commit SHAs.
 
 - Oracle Parity compares inputs at the constants of the Lean model. `verify` reads the Nat
   and String literals of `evaluate`, its helpers and the theorem statements, and every
@@ -44,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Oracle Parity for a small finite domain requires every enumerated input, and one
   extra comparison for each scenario row. An input outside the domain cannot stand
   in for a missing cell, and repeating one scenario cannot cover the others.
+- The GitHub Action keeps its caches when verification fails. The proof cache is saved
+  before the parity suites run, and caches saved by earlier versions are not reused.
 
 ### Changed
 
@@ -57,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Oracle Parity requires every enumerated input, plus one more comparison for each
   scenario row. A verification stamp from an earlier rules epoch does not satisfy the
   stop hook.
+- Release builds use full LTO and strip symbols, which makes the binary about 28% smaller.
 
 ## [0.1.0] - 2026-12-08
 

@@ -24,12 +24,16 @@ jobs:
   preflight:
     if: github.event_name == 'workflow_dispatch' || github.ref_name != 'v1'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
     outputs:
       sha: ${{ steps.check.outputs.sha }}
     steps:
       - name: Validate version tag
         run: '[[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
@@ -39,6 +43,25 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/bluffproof/Cargo.toml","rb"))["package"]["version"])')
           test "$TAG" = "v$version"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # The tests are not repeated here: nothing is built or published unless CI passed on
+      # main for this exact commit. A run still in progress is waited for.
+      - name: Require a successful CI run for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          for attempt in $(seq 100); do
+            runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --commit "$SHA" \
+              --limit 50 --json event,status,conclusion \
+              --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.status)/\(.conclusion)"')
+            if grep -qx 'completed/success' <<< "$runs"; then exit 0; fi
+            # Give up once every run has ended, or when none has appeared after 5 minutes.
+            if [[ -n $runs ]] && ! grep -qv '^completed/' <<< "$runs"; then break; fi
+            if [[ -z $runs ]] && ((attempt >= 10)); then break; fi
+            sleep 30
+          done
+          echo "::error::No successful CI run on main for $SHA. Fix CI, or run the CI workflow on main at this commit, then run this release again."
+          exit 1
 
   build:
     needs: preflight
@@ -54,13 +77,14 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
+          toolchain: stable
       - name: Build locked release binary
         shell: bash
         run: cargo build --locked --release --package bluffproof --bin bluffproof --target "$TARGET"
@@ -82,6 +106,7 @@ jobs:
           working-directory: examples/rust-semver
           proof-only: "true"
           comment: "false"
+          lake-cache: "false"
           binary: ${{ env.ARCHIVED_BINARY }}
       - name: Check Action report and outputs
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -95,19 +120,35 @@ jobs:
           test "$EXIT_CODE" = 0
           test "$THEOREMS" -gt 0
           test -s "$REPORT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-${{ matrix.target }}
           path: bluffproof-${{ env.TAG }}-${{ matrix.target }}.*
           if-no-files-found: error
 
-  publish:
+  attest:
     needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: artifacts
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/bluffproof-*
+
+  publish:
+    needs: [build, attest]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: binary-*
           merge-multiple: true
@@ -118,7 +159,7 @@ jobs:
           archives=(bluffproof-"$TAG"-*)
           test "${#archives[@]}" -eq 4
           sha256sum "${archives[@]}" > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.TAG }}
           files: artifacts/*
@@ -134,11 +175,13 @@ jobs:
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Publish bluffproof to crates.io
         run: |
           if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
@@ -154,7 +197,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           fetch-depth: 0

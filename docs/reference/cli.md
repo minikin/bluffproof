@@ -5,6 +5,7 @@
 | `bluffproof verify` | Run the Lean stages and the oracle parity suites |
 | `bluffproof init` | Scaffold a spec from a prose Markdown document or, with `--bdd` or `--from`, a Gherkin feature, with its Lean modules and a parity test |
 | `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md` and `specs/*.feature` |
+| `bluffproof diff` | List what changed in specs, theorem statements and verification settings since a base commit |
 | `bluffproof agents` | Install or check the rules, skills and hooks for Claude Code, Codex and Antigravity |
 | `bluffproof hook` | Answer one lifecycle event from a coding agent |
 | `bluffproof toolchain` | Install the Lean toolchain pinned in `formal/lean-toolchain` |
@@ -18,7 +19,7 @@ Settings resolve in one order everywhere: a command-line flag overrides
 
 ## Project root
 
-`verify`, `toolchain` and `doctor` work on the nearest directory, starting from the current
+`verify`, `toolchain`, `doctor` and `diff` work on the nearest directory, starting from the current
 one and walking up, that contains `formal/lakefile.toml`, a regular `specs/` directory
 with at least one regular `.feature` or `.feature.md` file, or `.git`.
 `.bluffproof.toml`, `formal/`, `.elan/` and `.venv/` are all looked up there.
@@ -448,6 +449,74 @@ and a rule without a theorem makes it print
 `missing a distinct public theorem for Rule 2: <title> (expected rule_2_<title> or an immediately preceding rule annotation)`.
 `verify` reports the same messages in Spec Discovery.
 
+## diff
+
+<!-- output: bluffproof diff --help -->
+```text
+USAGE
+  bluffproof diff --base <ref> [options]
+
+Compares the working tree with its merge base with <ref>. It flags changed text for a human to
+review and does not judge meaning.
+
+OPTIONS
+  --base <ref>         Branch, tag or commit the change will merge into
+  --head <ref>         Compare this commit instead of the working tree
+  --config <path>      Also compare this config file, next to .bluffproof.toml
+  --format <format>    Render human, json, or github (default: human)
+  --fail-on-weakening  Exit 1 when something was removed, changed or loosened
+  -h, --help           Print help
+
+EXIT CODES
+  0  The comparison was made
+  1  A possible weakening was found, with --fail-on-weakening
+  2  Invalid arguments, or the comparison could not be made
+```
+
+`verify` checks a project against its current specs, so it passes after a rule is deleted
+and the model compiled again. `diff` shows that deletion. It compares the working tree,
+including untracked files that Git does not ignore, with the merge base of `HEAD` and
+`--base`, so commits that only the base branch has are not listed.
+
+`diff` compares text and flags changes for a human to review. It does not judge what a
+change means. A renamed rule, scenario, theorem or file is listed as removed and added.
+
+| Kind | What is compared |
+|---|---|
+| `rule`, `scenario`, `enum` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, and `@enum` variants, matched by name |
+| `feature` | The whole feature file when it is added or removed, or when one version does not parse. Also other text in it, such as the feature description |
+| `theorem` | The text of every public theorem statement in `formal/`, without comments and proof |
+| `lean` | Whole Lean files: definitions, proofs and private theorems |
+| `spec` | Hand-written Markdown specs under `specs/`, by file |
+| `corpus` | Lines of `specs/corpus/*.jsonl` |
+| `suite`, `setting` | The `[suites.<name>]` tables and every other key of `.bluffproof.toml` and of the `--config` file |
+| `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, `formal/lakefile.toml`, `formal/lakefile.lean` and `formal/lake-manifest.json` |
+| `openspec` | Files under `openspec/`, by file |
+| `file` | Any other file under `specs/` or `formal/` |
+
+Each change has one class:
+
+| Class | Changes |
+|---|---|
+| `weakening` | Anything above that was removed or reads differently, except as listed under `other`. Also a loosened setting, a setting `diff` does not know, a first `[suites]` table (it turns suite detection off) and a second lakefile |
+| `other` | Changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files under `openspec/changes/`, and kind `file` |
+| `addition` | New items, and settings made stricter |
+
+Read the `other` changes too. A theorem keeps its text when a definition it uses changes,
+yet it can then state something weaker. `diff` does not look at test files, so it does not
+notice a parity test that was edited.
+
+The `json` format has `schemaVersion` `1`, `status` (`unchanged`, `changed` or
+`unavailable`), `base`, `head`, `mergeBases`, `summary` with a count per class, `changes`
+and `notes`. A change has `class`, `action` (`removed`, `changed` or `added`), `kind` and
+`path`, and `name`, `before`, `after`, `detail` and `error` where they apply. Paths start
+at the top of the Git repository. The `github` format is Markdown of at most about 20 KB
+that shows text from the repository as code.
+
+When the comparison cannot be made, `diff` exits 2 and says why, never "no changes". For a
+missing commit, a shallow clone or a missing merge base it prints the `git fetch` command
+to run.
+
 ## agents
 
 <!-- output: bluffproof agents --help -->
@@ -506,9 +575,10 @@ pinned toolchain, through `elan run`, `toolchain` prints `<toolchain> is already
 and exits 0. A global install uses `$ELAN_HOME` or `~/.elan` for those checks. Otherwise it runs
 `elan toolchain install` for the pinned version, including when elan only has that name
 recorded and has not downloaded it. The command does not return until both binaries run.
-If elan is missing, it downloads `elan-init.sh` with `curl` and installs elan with the
-pinned version as its default, without editing shell profiles, then installs and checks
-the toolchain the same way. Running it twice is safe.
+If elan is missing, it downloads a pinned elan release with `curl`, checks its SHA-256 and
+installs it with the pinned version as its default, without editing shell profiles, then
+installs and checks the toolchain the same way. A checksum mismatch installs nothing and
+exits 1. Running it twice is safe.
 
 ## doctor
 
@@ -558,5 +628,5 @@ A missing `--config` file is `Not ready:`, with that same exit.
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | A verification stage or suite failed, `--require-suites` found no suite, or a report file could not be written |
-| `2` | Invalid arguments, an invalid or unreadable config file, a report path that is a verification input, or `lake` not found |
+| `1` | A verification stage or suite failed, `diff --fail-on-weakening` found a possible weakening, `--require-suites` found no suite, or a report file could not be written |
+| `2` | Invalid arguments, a `diff` that could not be made, an invalid or unreadable config file, a report path that is a verification input, or `lake` not found |
