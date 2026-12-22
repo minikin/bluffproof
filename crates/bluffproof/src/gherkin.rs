@@ -1,6 +1,8 @@
 pub(crate) mod compiler;
 pub(crate) mod harness;
 mod markdown;
+mod outcome;
+mod placeholder;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
