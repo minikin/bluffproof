@@ -40,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gh attestation verify`.
 - A `lake-cache` input on the GitHub Action. `"false"` builds the proofs from scratch.
 - `SECURITY.md`: how to report a verification bypass privately.
+- Oracle Parity compares inputs at the constants of the Lean model. `verify` reads the Nat
+  and String literals of `evaluate`, its helpers and the theorem statements, and every
+  generated parity test compares `c - 1`, `c` and `c + 1` in each number field, so `>` in
+  place of `≥` fails without a scenario at the boundary. Fields are also set equal to each
+  other and to sums and differences of each other.
+- A failing input is shrunk field by field in Rust, TypeScript and Python, with and without
+  proptest, fast-check or Hypothesis, and saved to `specs/corpus/<slug>.jsonl`. Later runs
+  compare the saved inputs first, and the agent hook asks before one is changed.
+- Half of the sampled inputs use a new seed in each run. A failure prints it, and
+  `BLUFFPROOF_PARITY_SEED` repeats the run.
 
 ### Security
 
@@ -49,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Breaking:** a generated parity test that no suite runs fails `verify`. Before, a `[suites]`
+  table could leave out a language whose code was broken. Add a suite for the test, or delete
+  the test. `compile` no longer writes a deleted test again when `[suites]` is set and another
+  language still has one.
+- An `evaluate` that panics or throws is reported with its input, like any other mismatch.
 - `compile` refreshes the stub `evaluate` and rule stubs when the feature changes, as long as
   nobody has edited them. Before, it left the old ones behind and exited 0.
 - An argument that is not valid UTF-8 exits 2 with a message instead of a panic.
@@ -69,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** run `bluffproof compile` once to update the generated parity tests. A
+  sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
+  for a compiled feature must also compare every input in the file that
+  `BLUFFPROOF_PARITY_INPUTS` names.
 - **Breaking:** `compile` and `compile --check` exit 1 when code outside the generated blocks
   no longer fits the feature: a leftover scenario lookup, a model that reads a removed input
   field, or a proved theorem for a rule that was renamed or removed. The message names the

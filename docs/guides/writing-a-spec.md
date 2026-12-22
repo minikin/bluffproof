@@ -184,14 +184,16 @@ Two features that map to the same module, parity test or route stop `compile` an
 `Cargo.toml`, TypeScript for `package.json` and Python for `pyproject.toml`. `--lang` adds
 one more language. With no manifest and no `--lang` it writes the Rust test. A `[suites]`
 table in [`.bluffproof.toml`](../reference/config.md) replaces the per-manifest tests with
-one, for `--lang` or else the first manifest in that order. The name and generator follow
+one, for `--lang`, or else for the languages that already have a parity test, or else for
+the first manifest in that order. Every parity test in the project needs a suite that runs
+it. The name and generator follow
 the language:
 
 | Language | Parity test | Generator |
 |---|---|---|
-| Rust | `tests/01_rate_limit_oracle.rs` | `proptest` when it is a dependency, else a built-in PRNG |
-| TypeScript | `tests/01_rate_limit.oracle.test.ts` | `fast-check` when it is a dependency, else a built-in PRNG, in a vitest test when vitest is declared and a `node:test` test otherwise |
-| Python | `tests/test_01_rate_limit_oracle.py` | Hypothesis when the project depends on it, else `random`, in a `unittest` test case that pytest also runs |
+| Rust | `tests/01_rate_limit_oracle.rs` | A `proptest` strategy when it is a dependency, else a built-in sampler |
+| TypeScript | `tests/01_rate_limit.oracle.test.ts` | A `fast-check` arbitrary when it is a dependency, else a built-in sampler, in a vitest test when vitest is declared and a `node:test` test otherwise |
+| Python | `tests/test_01_rate_limit_oracle.py` | A Hypothesis strategy when the project depends on it, else a built-in sampler, in a `unittest` test case that pytest also runs |
 
 Without a `.bluffproof.toml`, `verify` runs the test with these commands:
 
@@ -396,24 +398,25 @@ you trust it, the way you would review any test.
 
 The generated test starts `BLUFFPROOF_ORACLE_BIN` once and keeps it open. It sends every
 scenario and checks both the oracle and your implementation against the feature's output,
-then compares the two on 1,000 generated inputs, or on every combination when the input
-is only booleans, enums and objects of those and there are at most 1,000 of them, then
+then compares the two on the inputs saved in `specs/corpus/01-rate-limit.jsonl`, on inputs at
+the constants of the model, the theorem statements and the feature, and on 1,000 sampled
+inputs, or on every combination when the input is only booleans, enums and objects of those and there are at most 1,000 of them, then
 sends malformed inputs and expects an error reply for each. The file has two generated
 blocks and your adapter between them:
 
 ```text
 // BEGIN GENERATED PARITY HARNESS             rewritten by every compile
-  imports, SLUG, SCHEMA, SCENARIOS, INVALID_INPUTS, the oracle client
+  imports, SLUG, SCHEMA, GUIDE, SCENARIOS, INVALID_INPUTS, the sampler, the oracle client
 // END GENERATED PARITY HARNESS
 fn evaluate(input: &Json) -> Json             yours, kept by compile
 // BEGIN GENERATED PARITY TESTS               rewritten by every compile
-  scenario replay, generated inputs, wire-rejection checks
+  scenario replay, saved, guided and sampled inputs, shrinking, wire-rejection checks
 // END GENERATED PARITY TESTS
 ```
 
 TypeScript uses the same `//` markers and Python uses `#`. For every comparison that
 passes, the test appends one JSON line,
-`{"spec":"01-rate-limit","input":<input>,"actual":<your output>}`, to the file that `verify`
+`{"spec":"01-rate-limit","harness":"rust","input":<input>,"actual":<your output>}`, to the file that `verify`
 names in `BLUFFPROOF_PARITY_REPORT`. The `actual` value is whatever your `evaluate` adapter
 returned, so the adapter is part of the trusted test harness. `verify` pairs each line with
 a non-error reply that its oracle shim recorded for the same input, one reply per line,
@@ -426,9 +429,10 @@ and checks `actual` against that reply itself. The suite fails unless `verify` f
   scenario rows
 - a comparison for every scenario row of the feature
 - every combination, when the feature is one of those small finite domains, so a repeated
-  input cannot hide a missing cell. Any other schema needs at least 16 distinct inputs, or
-  as many as the input schema allows when it has fewer possible values, such as two for a
-  single `Bool` field
+  input cannot hide a missing cell. Any other schema needs at least 200 distinct inputs, or
+  fewer when the schema allows fewer than 400
+- a comparison for every saved input and for every
+  [guided input](../explanation/how-it-works.md#which-inputs-are-compared)
 - at least as many non-error oracle replies to requests naming `01-rate-limit` as
   comparisons. For this feature that is 1,008. Replies on the `rate-limit` alias can back a
   comparison but do not count here.
@@ -473,7 +477,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (1.8s, 1008 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  [ok] Rust (1.8s, 1292 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 4.1s
 ```
 

@@ -1,0 +1,20 @@
+  /** Shrinks a failing input, hands it to `bluffproof verify` to save, and fails the test. */
+  async function failParity(input: Json, seed: number): Promise<never> {
+    let best = input;
+    let message = await mismatch(best);
+    assert(message, `evaluate gave two different results for input ${JSON.stringify(best)}`);
+    let candidates = simpler(SCHEMA, best);
+    for (let budget = 10_000; budget > 0; budget--) {
+      const next = candidates.next();
+      if (next.done) break;
+      const found = await mismatch(next.value);
+      if (found) {
+        [best, message] = [next.value, found];
+        candidates = simpler(SCHEMA, best);
+      }
+    }
+    const failures = process.env.BLUFFPROOF_PARITY_FAILURES;
+    if (failures) appendFileSync(failures, JSON.stringify({ spec: SLUG, input: best }) + '\n');
+    const repeat = `seed: ${seed} (set BLUFFPROOF_PARITY_SEED=${seed} to repeat this run)`;
+    throw new Error(`${message}\n${repeat}`);
+  }

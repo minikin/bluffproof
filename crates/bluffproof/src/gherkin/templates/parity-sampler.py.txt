@@ -1,14 +1,119 @@
-def sample(shape, rng):
+def load_input_guide():
+    """Values the sampler favours, and inputs every run compares.
+
+    `bluffproof verify` names a file with the constants of the Lean model. Without one, the
+    constants of the feature are used.
+    """
+    path = os.environ.get("BLUFFPROOF_PARITY_INPUTS")
+    if not path:
+        return GUIDE
+    return json.loads(Path(path).read_text(encoding="utf-8"))[SLUG]
+
+
+def sample_input(shape, below, guide, nats, strings):
+    """Draw one input, where `below(n)` picks a number from 0 to n - 1.
+
+    `nats` and `strings` hold the values already placed in it, so fields can equal each other,
+    differ by one, or add up to one another.
+    """
+    def pick(items, default):
+        return items[below(len(items))] if items else default
+
+    def known_nat():
+        guided = pick(guide["nats"], 0)
+        return guided if below(2) == 0 else pick(nats, guided)
+
+    def near(value):
+        return min(MAX_SAFE_INT, max(0, value + below(3) - 1))
+
+    def nat():
+        kind = below(8)
+        if kind == 0:
+            return below(16)
+        if kind == 1:
+            return below(2) * MAX_SAFE_INT
+        if kind in (2, 3):
+            return near(known_nat())
+        if kind == 4:
+            left, right = known_nat(), known_nat()
+            return near(left + right if below(2) == 0 else abs(left - right))
+        return below(1 << below(54))
+
+    def string():
+        kind = below(8)
+        if kind == 0:
+            return ""
+        if kind == 1:
+            return 'a"b\\é\n😀'
+        if kind == 2:
+            return "a" * below(64)
+        number = str(below(1 << 53))
+        if kind in (3, 4):
+            return pick(guide["strings"], number)
+        return pick(strings, number) if kind == 5 else number
+
     if shape == "Nat":
-        return rng.choice([0, MAX_SAFE_INT, rng.randrange(16), rng.randrange(MAX_SAFE_INT + 1)])
+        nats.append(nat())
+        return nats[-1]
     if shape == "Bool":
-        return bool(rng.getrandbits(1))
+        return below(2) == 1
     if shape == "String":
-        return rng.choice(["", 'a"b\\é\n😀', str(rng.getrandbits(32))])
+        strings.append(string())
+        return strings[-1]
     if isinstance(shape, list):
-        return [sample(shape[0], rng) for _ in range(rng.randrange(16))]
-    if "$enum" in shape:
-        return rng.choice(shape["$enum"])
-    return {key: sample(field, rng) for key, field in shape.items()}
+        return [sample_input(shape[0], below, guide, nats, strings) for _ in range(below(16))]
+    if isinstance(shape.get("$enum"), list):
+        return pick(shape["$enum"], None)
+    return {key: sample_input(field, below, guide, nats, strings) for key, field in shape.items()}
+
+
+def shorter_values(items):
+    """Yield `items` without one run of neighbours, longest runs first."""
+    size = len(items)
+    while size > 0:
+        for start in range(0, len(items) - size + 1, size):
+            yield items[:start] + items[start + size:]
+        size //= 2
+
+
+def simpler_values(shape, value):
+    """Yield the values one step simpler than `value`, the largest steps first."""
+    if shape == "Nat":
+        step = value
+        while step > 0:
+            yield value - step
+            step //= 2
+    elif shape == "Bool":
+        if value:
+            yield False
+    elif shape == "String":
+        yield from shorter_values(value)
+        for index, char in enumerate(value):
+            if char != "a":
+                yield value[:index] + "a" + value[index + 1:]
+    elif isinstance(shape, list):
+        yield from shorter_values(value)
+        for index, old in enumerate(value):
+            for new in simpler_values(shape[0], old):
+                yield value[:index] + [new] + value[index + 1:]
+    elif isinstance(shape.get("$enum"), list):
+        yield from shape["$enum"][:shape["$enum"].index(value)]
+    else:
+        for key, field in shape.items():
+            for new in simpler_values(field, value[key]):
+                yield {**value, key: new}
+
+
+def fresh_parity_seed():
+    """Return a new 32-bit seed for each run, or the one in BLUFFPROOF_PARITY_SEED."""
+    chosen = os.environ.get("BLUFFPROOF_PARITY_SEED")
+    seed = random.SystemRandom().getrandbits(32) if chosen is None else int(chosen)
+    if not 0 <= seed < 1 << 32:
+        raise ValueError("BLUFFPROOF_PARITY_SEED must fit 32 bits")
+    return seed
+
+
+def repeat_parity_hint(seed):
+    return f"\nseed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)"
 
 

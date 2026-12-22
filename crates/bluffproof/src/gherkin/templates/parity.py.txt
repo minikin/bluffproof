@@ -19,7 +19,7 @@ if (PROJECT_ROOT / "src").is_dir():
 SLUG = "@slug@"
 MAX_SAFE_INT = 9007199254740991
 SCHEMA = json.loads(@schema@)
-@cells@SCENARIOS = json.loads(@scenarios@)
+@cells@@guide@SCENARIOS = json.loads(@scenarios@)
 INVALID_INPUTS = json.loads(@invalid@)
 TIMEOUT_SECONDS = 5
 
@@ -110,6 +110,12 @@ def evaluate(value):
 
 
 # BEGIN GENERATED PARITY TESTS
+def parity_message(raw, actual, expected):
+    if actual == expected:
+        return None
+    return f"counterexample input: {raw}\nexpected: {expected}\nactual: {actual}"
+
+
 class OracleParity(unittest.TestCase):
     def setUp(self):
         binary = os.environ.get("BLUFFPROOF_ORACLE_BIN")
@@ -119,22 +125,27 @@ class OracleParity(unittest.TestCase):
         self.addCleanup(self.oracle.abort)
 
     def assert_parity(self, raw, actual, expected):
-        actual_json = canonical(actual)
-        expected_json = canonical(expected)
-        self.assertEqual(
-            actual_json, expected_json,
-            f"\ncounterexample input: {raw}\nexpected: {expected_json}\nactual: {actual_json}",
-        )
+        message = parity_message(raw, canonical(actual), canonical(expected))
+        if message:
+            self.fail(message)
 
-    def compare(self, value):
+    def mismatch(self, value, record=False):
+        """Compare evaluate with the oracle, and return a message when they disagree."""
         raw = canonical(value)
-        actual = evaluate(value)
-        self.assert_parity(raw, actual, self.oracle.query(raw))
-        self.record_comparison(raw, actual)
+        expected = canonical(self.oracle.query(raw))
+        try:
+            actual = evaluate(value)
+            actual_json = canonical(actual)
+        except Exception as error:  # An adapter that raises is a counterexample too.
+            return parity_message(raw, f"raised {type(error).__name__}: {error}", expected)
+        message = parity_message(raw, actual_json, expected)
+        if record and message is None:
+            self.record_comparison(raw, actual)
+        return message
 
-    def record_comparison(self, raw, actual):
+@runner@    def record_comparison(self, raw, actual):
         if self.report:
-            line = canonical({"spec": SLUG, "input": json.loads(raw), "actual": actual})
+            line = canonical({"spec": SLUG, "harness": "python", "input": json.loads(raw), "actual": actual})
             with open(self.report, "a", encoding="utf-8") as file:
                 file.write(line + "\n")
 

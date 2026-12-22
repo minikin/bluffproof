@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::compiler::{
     block_offsets, exists_or_symlink, generated_markers, out_of_sync, read_optional,
 };
+use super::inputs::Constants;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::{InitLanguage, canonical_target};
 
@@ -17,11 +18,26 @@ const RUST: &str = include_str!("templates/parity.rs.txt");
 const PYTHON: &str = include_str!("templates/parity.py.txt");
 const TYPESCRIPT: &str = include_str!("templates/parity.ts.txt");
 const RUST_SAMPLER: &str = include_str!("templates/parity-sampler.rs.txt");
+const RUST_RUNNER: &str = include_str!("templates/parity-runner.rs.txt");
+const RUST_PROPTEST_RUNNER: &str = concat!(
+    include_str!("templates/parity-proptest.rs.txt"),
+    include_str!("templates/parity-runner.rs.txt")
+);
 const PYTHON_SAMPLER: &str = include_str!("templates/parity-sampler.py.txt");
+const PYTHON_HYPOTHESIS_SAMPLER: &str = concat!(
+    include_str!("templates/parity-sampler.py.txt"),
+    include_str!("templates/parity-hypothesis.py.txt")
+);
+const PYTHON_RUNNER: &str = include_str!("templates/parity-runner.py.txt");
+const TS_RUNNER: &str = include_str!("templates/parity-runner.ts.txt");
 
 /// Generated parity enumerates every input of a boolean and enum domain up to this
-/// size, and draws this many samples for every larger or unbounded domain.
+/// size, and draws this many samples for every larger or unbounded domain. The templates
+/// draw half of them from a fixed seed and half from a seed that is new in each run.
 const GENERATED_INPUTS: usize = 1_000;
+
+/// The distinct inputs a sampled domain must reach, when it has that many to offer.
+const DISTINCT_FLOOR: usize = 200;
 
 const LANGUAGES: [InitLanguage; 3] = [
     InitLanguage::Rust,
@@ -69,9 +85,41 @@ pub(super) fn compile_languages(
         languages.push(language);
     }
     if languages.is_empty() {
+        languages = generated_languages(root)?;
+    }
+    if languages.is_empty() {
         languages.push(crate::verify::bdd_language(root));
     }
     Ok(languages)
+}
+
+/// The languages that already have a generated parity test. With a `[suites]` table these are
+/// the ones the project tests, so `compile` does not bring back a test somebody deleted.
+fn generated_languages(root: &Path) -> Result<Vec<InitLanguage>, String> {
+    let tests = root.join("tests");
+    let entries = match fs::read_dir(&tests) {
+        Ok(entries) => entries,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(format!("reading {}: {err}", tests.display())),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|err| format!("reading {}: {err}", tests.display()))?
+            .path();
+        if let Some(language) = harness_filename_language(&path)
+            && !found.contains(&language)
+            && fs::read(&path).is_ok_and(|bytes| has_live_harness_marker(&bytes, language))
+        {
+            found.push(language);
+        }
+    }
+    Ok(LANGUAGES
+        .into_iter()
+        .filter(|language| found.contains(language))
+        .collect())
 }
 
 fn missing_markers(path: &Path) -> String {
@@ -131,6 +179,23 @@ pub(super) fn existing_active_languages(root: &Path, feature: &FeatureSpec) -> V
     LANGUAGES
         .into_iter()
         .filter(|&language| exists_or_symlink(&path(root, feature, language)))
+        .collect()
+}
+
+/// The `harness` value the generated parity test of `language` writes in each report row.
+pub(crate) fn report_tag(language: InitLanguage) -> &'static str {
+    match language {
+        InitLanguage::Rust => "rust",
+        InitLanguage::TypeScript => "typescript",
+        InitLanguage::Python => "python",
+    }
+}
+
+/// The generated parity tests of `feature`: the report tag of each, and its path.
+pub(crate) fn generated_tests(root: &Path, feature: &FeatureSpec) -> Vec<(&'static str, PathBuf)> {
+    existing_active_languages(root, feature)
+        .into_iter()
+        .map(|language| (report_tag(language), path(root, feature, language)))
         .collect()
 }
 
@@ -478,16 +543,37 @@ fn enumerate_type(ty: &KnownWireType) -> Vec<Value> {
     }
 }
 
-fn sampled_distinct_floor(fields: &Fields) -> usize {
+/// The number of values in a sampled domain, counted up to twice the distinct-input floor.
+/// Arrays are sampled up to 15 elements long.
+fn sampled_domain_size(fields: &Fields) -> usize {
     fields.values().fold(1, |size, field| {
-        let field_size = match field {
-            KnownWireType::Bool => 2,
-            KnownWireType::Enum { variants, .. } => variants.len().min(16),
-            KnownWireType::Object { fields, .. } => sampled_distinct_floor(fields),
-            KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => 16,
-        };
-        (size * field_size).min(16)
+        size.saturating_mul(sampled_type_size(field))
+            .min(2 * DISTINCT_FLOOR)
     })
+}
+
+fn sampled_type_size(ty: &KnownWireType) -> usize {
+    match ty {
+        KnownWireType::Bool => 2,
+        KnownWireType::Enum { variants, .. } => variants.len(),
+        KnownWireType::Object { fields, .. } => sampled_domain_size(fields),
+        KnownWireType::Nat | KnownWireType::String => 2 * DISTINCT_FLOOR,
+        KnownWireType::Array(element) => {
+            let element = sampled_type_size(element);
+            (0..15).fold(1, |size: usize, _| {
+                size.saturating_mul(element)
+                    .saturating_add(1)
+                    .min(2 * DISTINCT_FLOOR)
+            })
+        }
+    }
+}
+
+/// Every input of a domain with at most 64 of them, half of a larger one, and never more than
+/// `DISTINCT_FLOOR`, so a random sample of a domain just above the floor cannot fall short.
+fn sampled_distinct_floor(fields: &Fields) -> usize {
+    let size = sampled_domain_size(fields);
+    size.min((size / 2).max(64)).min(DISTINCT_FLOOR)
 }
 
 pub(crate) fn min_distinct_bdd_inputs(feature: &FeatureSpec) -> usize {
@@ -662,8 +748,13 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
         ("@imports@", parts.imports),
         ("@random_test@", parts.random_test),
         ("@cells@", parts.cells.as_str()),
+        ("@guide@", parts.guide.as_str()),
         ("@sampler@", parts.sampler),
+        ("@runner@", parts.runner),
         ("@random_import@", parts.random_import),
+        ("@fs_imports@", parts.fs_imports),
+        ("@crypto_import@", parts.crypto_import),
+        ("@guide_type@", parts.guide_type),
         ("@generator@", parts.generator),
         ("@max_safe@", parts.max_safe),
     ];
@@ -677,8 +768,14 @@ struct RenderParts {
     imports: &'static str,
     random_test: &'static str,
     cells: String,
+    /// The constants of the feature, which the sampler uses outside `bluffproof verify`.
+    guide: String,
     sampler: &'static str,
+    runner: &'static str,
     random_import: &'static str,
+    fs_imports: &'static str,
+    crypto_import: &'static str,
+    guide_type: &'static str,
     generator: &'static str,
     max_safe: &'static str,
 }
@@ -699,15 +796,46 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
     let framework = !exhaustive && uses_framework(root, language);
     let (schema, scenarios, imports, random_test) =
         language_fixtures(root, feature, language, &scenarios, framework, exhaustive);
-    let (cells, sampler, random_import) = cell_placeholders(language, exhaustive, &cell_json);
+    let (cells, mut sampler, random_import) = cell_placeholders(language, exhaustive, &cell_json);
+    if framework && language == InitLanguage::Python {
+        sampler = PYTHON_HYPOTHESIS_SAMPLER;
+    }
+    let runner = match language {
+        _ if exhaustive => "",
+        InitLanguage::Rust if framework => RUST_PROPTEST_RUNNER,
+        InitLanguage::Rust => RUST_RUNNER,
+        InitLanguage::Python => PYTHON_RUNNER,
+        InitLanguage::TypeScript => TS_RUNNER,
+    };
     RenderParts {
         schema,
         scenarios,
         imports,
         random_test,
         cells,
+        guide: if exhaustive {
+            String::new()
+        } else {
+            guide_fixture(feature, language)
+        },
         sampler,
+        runner,
         random_import,
+        fs_imports: if exhaustive {
+            "appendFileSync"
+        } else {
+            "appendFileSync, readFileSync"
+        },
+        crypto_import: if exhaustive {
+            ""
+        } else {
+            "import { randomInt } from 'node:crypto';\n"
+        },
+        guide_type: if exhaustive {
+            ""
+        } else {
+            "type InputGuide = { inputs: Json[]; nats: number[]; strings: string[] };\n"
+        },
         generator: if exhaustive {
             ""
         } else if framework {
@@ -720,6 +848,15 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
         } else {
             "const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;\n"
         },
+    }
+}
+
+fn guide_fixture(feature: &FeatureSpec, language: InitLanguage) -> String {
+    let guide = Constants::of_feature(feature).guide(&[]).to_string();
+    match language {
+        InitLanguage::Rust => format!("#[rustfmt::skip]\nconst GUIDE: &str = {guide:?};\n"),
+        InitLanguage::TypeScript => format!("const GUIDE: InputGuide = {guide};\n"),
+        InitLanguage::Python => format!("GUIDE = json.loads({})\n", json!(guide)),
     }
 }
 
@@ -744,7 +881,7 @@ fn language_fixtures(
             rust_object(&feature.input),
             rust_scenarios(scenarios),
             if framework {
-                "#[rustfmt::skip]\nuse proptest::prelude::any;\n#[rustfmt::skip]\nuse proptest::test_runner::{Config, TestCaseError, TestRunner};\n"
+                "#[rustfmt::skip]\nuse proptest::prelude::any;\n#[rustfmt::skip]\nuse proptest::strategy::{NewTree, Strategy, ValueTree};\n#[rustfmt::skip]\nuse proptest::test_runner::{\n    Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner,\n};\n"
             } else {
                 ""
             },
@@ -777,7 +914,7 @@ fn language_fixtures(
             json!(shape_object(&feature.input).to_string()).to_string(),
             json!(Value::Array(scenarios.to_vec()).to_string()).to_string(),
             if framework {
-                "from hypothesis import given, settings, strategies as st"
+                "from hypothesis import HealthCheck, Phase, Verbosity, given, settings\nfrom hypothesis import seed as hypothesis_seed\nfrom hypothesis import strategies as st"
             } else {
                 ""
             },
@@ -977,7 +1114,7 @@ fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
     }
 }
 
-fn sample_value(ty: &KnownWireType) -> Value {
+pub(super) fn sample_value(ty: &KnownWireType) -> Value {
     match ty {
         KnownWireType::Nat => json!(0),
         KnownWireType::Bool => json!(false),
@@ -1056,42 +1193,162 @@ fn python_has_hypothesis(root: &Path) -> bool {
         || value.get("dependency-groups").is_some_and(groups)
 }
 
-const RUST_PRNG: &str = r#"    for seed in 0..1_000 {
-        compare(
-            &mut oracle,
-            &sample(&SCHEMA, &mut Rng(seed)),
-            report.as_mut(),
-        )
-        .unwrap_or_else(|message| panic!("{message}"));
+const RUST_PRNG: &str = r"    let guide = InputGuide::load();
+    let fresh = fresh_parity_seed();
+    for input in &guide.inputs {
+        if compare(&mut oracle, input, report.as_mut()).is_err() {
+            fail_parity(&mut oracle, input, fresh);
+        }
+    }
+    for start in [0, fresh] {
+        for offset in 0..500 {
+            let input = InputSampler::draw(&guide, start << 32 | offset);
+            if compare(&mut oracle, &input, report.as_mut()).is_err() {
+                fail_parity(&mut oracle, &input, fresh);
+            }
+        }
+    }";
+const RUST_PROPTEST: &str = r#"    let guide = InputGuide::load();
+    let fresh = fresh_parity_seed();
+    for input in &guide.inputs {
+        if compare(&mut oracle, input, report.as_mut()).is_err() {
+            fail_parity(&mut oracle, input, fresh);
+        }
+    }
+    for start in [0, fresh] {
+        let config = Config {
+            cases: 500,
+            failure_persistence: None,
+            max_shrink_iters: 10_000,
+            ..Config::default()
+        };
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&start.to_le_bytes());
+        let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
+        let mut runner = TestRunner::new_with_rng(config, rng);
+        let state = std::cell::RefCell::new((&mut oracle, &mut report, false));
+        let result = without_panic_output(|| runner.run(&ParityInputs(&guide), |input| {
+            let (oracle, report, broken) = &mut *state.borrow_mut();
+            // Once the oracle itself has failed, end the run without more queries.
+            if std::mem::replace(broken, true) {
+                return Ok(());
+            }
+            let result = compare(oracle, &input, report.as_mut()).map_err(TestCaseError::fail);
+            *broken = false;
+            result
+        }));
+        let broken = state.borrow().2;
+        match result {
+            Ok(()) => {}
+            Err(TestError::Fail(_, input)) if !broken => fail_parity(&mut oracle, &input, fresh),
+            Err(error) => panic!("{error}"),
+        }
     }"#;
-const RUST_PROPTEST: &str = r#"    let mut runner = TestRunner::new(Config {
-        cases: 1_000,
-        failure_persistence: None,
-        ..Config::default()
-    });
-    let oracle_cell = std::cell::RefCell::new((&mut oracle, &mut report));
-    runner
-        .run(&any::<u64>(), |seed| {
-            let (oracle, report) = &mut *oracle_cell.borrow_mut();
-            compare(oracle, &sample(&SCHEMA, &mut Rng(seed)), report.as_mut())
-                .map_err(TestCaseError::fail)
-        })
-        .unwrap_or_else(|message| panic!("{message}"));"#;
-const TS_SAMPLE: &str = include_str!("templates/parity-sample.ts.txt");
-const TS_ARBITRARY: &str = include_str!("templates/parity-arbitrary.ts.txt");
-const TS_PRNG: &str = "    for (let seed = 0; seed < 1000; seed++) {\n      await compare(sample(SCHEMA, random(seed)));\n    }";
-const TS_FAST_CHECK: &str =
-    "    await fc.assert(fc.asyncProperty(arbitrary(SCHEMA), compare), { numRuns: 1000 });";
-const PY_PRNG: &str = "        for seed in range(1000):\n            self.compare(sample(SCHEMA, random.Random(seed)))";
-const PY_HYPOTHESIS: &str = "        @settings(max_examples=1000, deadline=None)\n        @given(st.integers(min_value=0, max_value=MAX_SAFE_INT))\n        def check(seed):\n            self.compare(sample(SCHEMA, random.Random(seed)))\n\n        check()";
+const TS_SAMPLE: &str = concat!(
+    include_str!("templates/parity-guide.ts.txt"),
+    include_str!("templates/parity-sample.ts.txt")
+);
+const TS_ARBITRARY: &str = concat!(
+    include_str!("templates/parity-guide.ts.txt"),
+    include_str!("templates/parity-arbitrary.ts.txt")
+);
+const TS_PRNG: &str = r"    const guide = loadInputGuide();
+    const seed = freshParitySeed();
+    for (const input of guide.inputs) {
+      if (await mismatch(input, true)) await failParity(input, seed);
+    }
+    for (const start of [0, seed]) {
+      for (let offset = 0; offset < 500; offset++) {
+        const input = sampleInput(SCHEMA, randomBelow(start, offset), guide);
+        if (await mismatch(input, true)) await failParity(input, seed);
+      }
+    }";
+const TS_FAST_CHECK: &str = r"    const guide = loadInputGuide();
+    const seed = freshParitySeed();
+    for (const input of guide.inputs) {
+      if (await mismatch(input, true)) await failParity(input, seed);
+    }
+    for (const start of [0, seed]) {
+      let broken: unknown;
+      const agrees = fc.asyncProperty(relatedInputs(guide), async (input) => {
+        // Once the oracle itself has failed, end the run without more queries.
+        if (broken) return true;
+        try {
+          return !(await mismatch(input, true));
+        } catch (error) {
+          broken = error;
+          return true;
+        }
+      });
+      const result = await fc.check(agrees, { numRuns: 500, seed: start });
+      if (broken) throw broken;
+      if (result.counterexample) await failParity(result.counterexample[0], seed);
+      assert(!result.failed, 'fast-check did not finish its runs');
+    }";
+const PY_PRNG: &str = r#"        guide = load_input_guide()
+        fresh = fresh_parity_seed()
+        for value in guide["inputs"]:
+            if self.mismatch(value, record=True):
+                self.fail_with(value, fresh)
+        for start in (0, fresh):
+            for offset in range(500):
+                below = random.Random(start << 32 | offset).randrange
+                value = sample_input(SCHEMA, below, guide, [], [])
+                if self.mismatch(value, record=True):
+                    self.fail_with(value, fresh)"#;
+const PY_HYPOTHESIS: &str = r#"        guide = load_input_guide()
+        fresh = fresh_parity_seed()
+        for value in guide["inputs"]:
+            if self.mismatch(value, record=True):
+                self.fail_with(value, fresh)
+        state = {"compared": 0}
+
+        @settings(max_examples=500, deadline=None, database=None, verbosity=Verbosity.quiet,
+                  phases=(Phase.generate, Phase.shrink), report_multiple_bugs=False,
+                  suppress_health_check=list(HealthCheck))
+        @given(parity_inputs(guide))
+        def check(value):
+            # Once the oracle itself has failed, end the run without more queries.
+            if "broken" in state:
+                return
+            state["compared"] += 1
+            try:
+                message = self.mismatch(value, record=True)
+            except Exception as error:
+                state["broken"] = error
+                return
+            if message:
+                state["failing"] = value
+                raise AssertionError(message)
+
+        for start in (0, fresh):
+            try:
+                hypothesis_seed(start)(check)()
+            except Exception:
+                if not state.keys() & {"broken", "failing"}:
+                    raise
+            if "broken" in state:
+                raise state["broken"]
+            if "failing" in state:
+                self.fail_with(state["failing"], fresh)
+        # Hypothesis stops early when a small domain runs out of new inputs.
+        for offset in range(state["compared"], 1000):
+            value = sample_input(SCHEMA, random.Random(offset).randrange, guide, [], [])
+            if self.mismatch(value, record=True):
+                self.fail_with(value, fresh)"#;
 const RUST_EXHAUSTIVE: &str = r#"    let _ = SCHEMA;
     for raw in CELLS {
         let input = Json::parse(raw).expect("generated parity cell");
         compare(&mut oracle, &input, report.as_mut()).unwrap_or_else(|message| panic!("{message}"));
     }"#;
-const TS_EXHAUSTIVE: &str =
-    "    for (const raw of CELLS) {\n      await compare(JSON.parse(raw) as Json);\n    }";
-const PY_EXHAUSTIVE: &str = "        for raw in CELLS:\n            self.compare(json.loads(raw))";
+const TS_EXHAUSTIVE: &str = r"    for (const raw of CELLS) {
+      const message = await mismatch(JSON.parse(raw) as Json, true);
+      if (message) throw new Error(message);
+    }";
+const PY_EXHAUSTIVE: &str = r"        for raw in CELLS:
+            message = self.mismatch(json.loads(raw), record=True)
+            if message:
+                self.fail(message)";
 
 #[cfg(test)]
 mod tests {
@@ -1300,7 +1557,7 @@ mod tests {
                 wide.insert("n".into(), KnownWireType::Nat);
                 wide
             })),
-            16
+            200
         );
         let mut unbounded = Fields::new();
         unbounded.insert("n".into(), KnownWireType::Nat);
@@ -1310,7 +1567,7 @@ mod tests {
             KnownWireType::Array(Box::new(KnownWireType::Bool)),
         );
         assert!(exhaustive_inputs(&spec(unbounded.clone())).is_none());
-        assert_eq!(min_distinct_bdd_inputs(&spec(unbounded)), 16);
+        assert_eq!(min_distinct_bdd_inputs(&spec(unbounded)), 200);
         assert_eq!(
             generated_case_count(&spec(bools(&[
                 "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"
@@ -1321,7 +1578,7 @@ mod tests {
             min_distinct_bdd_inputs(&spec(bools(&[
                 "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"
             ]))),
-            16
+            200
         );
         let mut quoted = Fields::new();
         quoted.insert("word".into(), enumeration(&[r#"a"b"#, r"c\d"]));
@@ -1362,9 +1619,10 @@ mod tests {
         ] {
             let source = render(root.path(), &flags, language);
             assert!(
-                !source.contains("numRuns: 1000")
-                    && !source.contains("cases: 1_000")
-                    && !source.contains("max_examples=1000")
+                !source.contains("numRuns")
+                    && !source.contains("cases: 500")
+                    && !source.contains("max_examples")
+                    && !source.contains("GUIDE")
                     && !source.contains("fn sample")
                     && !source.contains("def sample")
                     && !source.contains("function sample")
@@ -1418,16 +1676,59 @@ mod tests {
         numeric.insert("value".into(), KnownWireType::Nat);
         let numeric = spec(numeric);
         let rust = render(root.path(), &numeric, InitLanguage::Rust);
-        assert!(rust.contains("cases: 1_000"));
+        assert!(rust.contains("cases: 500"));
         assert!(!rust.contains("const CELLS"));
         let typescript = render(root.path(), &numeric, InitLanguage::TypeScript);
-        assert!(typescript.contains("numRuns: 1000"));
+        assert!(typescript.contains("numRuns: 500, seed: start"));
         assert!(typescript.contains("function arbitrary"));
         assert!(typescript.contains("const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;"));
         let python = render(root.path(), &numeric, InitLanguage::Python);
-        assert!(python.contains("max_examples=1000"));
+        assert!(python.contains("max_examples=500"));
         assert!(python.contains("import random\n"));
         assert!(python.contains("def sample"));
+    }
+
+    #[test]
+    fn generated_names_leave_room_for_the_adapter_import() {
+        let root = tempfile::tempdir().expect("render dir");
+        let mut fields = Fields::new();
+        fields.insert("value".into(), KnownWireType::Nat);
+        let feature = spec(fields);
+        for with_libraries in [false, true] {
+            if with_libraries {
+                for (name, manifest) in [
+                    ("Cargo.toml", "[dev-dependencies]\nproptest = \"1\"\n"),
+                    ("package.json", r#"{"devDependencies":{"fast-check":"4"}}"#),
+                    (
+                        "pyproject.toml",
+                        "[project]\ndependencies = [\"hypothesis\"]\n",
+                    ),
+                ] {
+                    fs::write(root.path().join(name), manifest).expect("write manifest");
+                }
+            }
+            // An adapter imports the production function next to these definitions, so none of them
+            // may take a name that function is likely to have.
+            let names = [
+                "clamp", "fail", "inputs", "limit", "random", "related", "sample", "seed",
+                "shorter",
+            ];
+            for language in [
+                InitLanguage::Rust,
+                InitLanguage::TypeScript,
+                InitLanguage::Python,
+            ] {
+                let source = render(root.path(), &feature, language);
+                for name in names {
+                    for keyword in ["fn", "def", "function", "async function", "const"] {
+                        for end in ["(", "<", " ", ":"] {
+                            let definition = format!("\n{keyword} {name}{end}");
+                            assert!(!source.contains(&definition), "{definition}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn generated_rust(source: &str) -> String {

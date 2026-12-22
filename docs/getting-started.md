@@ -269,19 +269,27 @@ back as an error. A wrong reply fails the `Corpus` stage.
 ## 6. Connect the parity test
 
 The generated test starts the oracle once, replays the five scenarios against both the
-oracle and your code, compares the two on 1,000 generated inputs, and checks that the
-oracle rejects 17 malformed inputs. For each comparison it appends a JSON line with the
+oracle and your code, compares the two on inputs at every constant your model uses and on
+1,000 sampled inputs, and checks that the oracle rejects 17 malformed inputs. For each comparison it appends a JSON line with the
 input and your code's `actual` output to the file named by `BLUFFPROOF_PARITY_REPORT`.
 `verify` matches each reported `actual` against the reply its oracle shim recorded for that
 input. The value comes from your `evaluate` adapter, so the adapter is part of the trusted
 test harness. Oracle Parity needs at least 1,005 suite-reported comparisons that match the
 oracle, 1,000 plus one per scenario row,
-covering every scenario row and at least 16 distinct inputs, and the same number of
+covering every scenario row, every input at a constant of the model and at least 200
+distinct inputs, and the same number of
 non-error oracle replies to requests naming `01-clamp`. `01-clamp` has number fields, so it
 stays on that sample. A feature whose fields are only booleans, enums and objects of those,
 with at most 1,000 combinations, compares each combination once instead, and the minimum is
 that count plus the scenario rows. Every combination has to appear. A hand-written suite for a Markdown
 spec, without a feature, needs at least 100 non-error replies instead.
+
+You do not need a scenario at every boundary. If the model says `input.value ≤ limit` with
+`def limit := 100`, `verify` reads the 100 from the compiled model and makes the test compare
+99, 100 and 101 in each number field. When your code disagrees with the oracle, the test
+shrinks the input to the simplest one that still disagrees, and `verify` saves it to
+`specs/corpus/01-clamp.jsonl`. Commit that file, and every later run compares it first.
+[How it works](explanation/how-it-works.md#which-inputs-are-compared) has the details.
 
 `compile` writes one parity test for each of `Cargo.toml`, `package.json` and
 `pyproject.toml` at the project root, unless `.bluffproof.toml` has a `[suites]` table. If
@@ -391,15 +399,15 @@ In the TypeScript project:
 ```text
 bluffproof verify PASSED: 1/1 specs, 2 theorems, 5 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (1.1s, 1005 suite-reported comparisons matched oracle): node --test tests/01_clamp.oracle.test.ts
+  [ok] TypeScript (1.1s, 1218 suite-reported comparisons matched oracle): node --test tests/01_clamp.oracle.test.ts
   Duration: 4.9s
 ```
 
 The suite line names the command that `verify` ran and the number of comparisons it
-matched against the oracle. The Python project reports
-`[ok] Python (915ms, 1005 suite-reported comparisons matched oracle): python3 -m unittest discover -s tests -p test_*_oracle.py`,
+matched against the oracle: 5 scenario rows, 213 inputs at constants and 1,000 samples. The Python project reports
+`[ok] Python (915ms, 1218 suite-reported comparisons matched oracle): python3 -m unittest discover -s tests -p test_*_oracle.py`,
 or the same with `pytest` once `.venv/bin/pytest` exists, and the Rust project
-`[ok] Rust (2.1s, 1005 suite-reported comparisons matched oracle): cargo test --locked --workspace`.
+`[ok] Rust (2.1s, 1218 suite-reported comparisons matched oracle): cargo test --locked --workspace`.
 Tests elsewhere, or
 another command, need a [`.bluffproof.toml`](reference/config.md). `--require-suites`
 fails the run when no suite is found.
@@ -441,8 +449,8 @@ all three languages, and the report turns them into `Input`, `Expected` (the ora
 Node's own assertion error. The Python and Rust projects report the same input and
 values. The scenario for rule 2 catches the bug first, when the test replays it against
 your code. Without that scenario, the generated inputs reach
-the same case, because the generator draws 0, small numbers, `9007199254740991` and wide
-random values for each field independently.
+the same case, because `verify` puts 0 and the values next to each constant in every number
+field, and the generator draws small and large values for each field independently.
 
 ## 9. Ask the oracle directly
 
