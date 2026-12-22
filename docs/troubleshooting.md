@@ -64,36 +64,80 @@ name (`Specs.TokenBucket`) or the file stem (`TokenBucket`), not of the slug
 fail the build too: an unused variable or a deprecated name is enough. A failing `example`
 shows the unsolved goal at its line.
 
-**`lake env leanchecker failed:`.** The output names the module and carries the checker's
-stderr. Read that first: the same heading covers a `leanchecker` that is missing from the
-pinned toolchain (`v4.36.0` ships it), one that fails to start, and any other nonzero exit.
+**`leanchecker failed:`.** The output names the module and carries the checker's stderr. Read
+that first: the same heading covers a checker that fails to start, runs out of time, or exits
+nonzero for another reason.
 Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
 
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,
 `Classical.choice` and `Quot.sound` are allowed. `Lean.ofReduceBool` is the axiom behind
-`native_decide`. The scan forbids `native_decide` under `formal/` but skips
-`formal/.lake/`, so the axiom arrived through a Lake dependency.
+`native_decide`. The scan forbids `native_decide`, so this appears only when something else
+produced the declaration. `declaration` in place of `theorem` means a definition uses the axiom.
 
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'sorryAx'`.** A proof depends on `sorry`,
-possibly through a definition in another module. The audit reads the axiom list Lean prints
-for each theorem, so a theorem whose name merely contains `sorryAx` passes. A `sorry` in a
+possibly through a definition in another module. The audit follows the declarations
+each theorem uses, so a theorem whose name merely contains `sorryAx` passes. A `sorry` in a
 `private` helper theorem fails the same way.
 
-**`missing #print axioms output for theorem(s): Specs.Foo.bar (Specs.Foo)`.** The audit got no
-axiom list for each theorem named, shown with the module that declares it. It looks a theorem
+**`missing audit records for theorem(s): Specs.Foo.bar (Specs.Foo)`.** The audit found no
+compiled theorem for each one named, shown with the module that declares it. It looks a theorem
 up only among its own module's declarations, so a name that the source scan read but Lean
 declared differently ends here. Check that the declaration in the source carries the name
 the theorem has after elaboration.
 
-**`ambiguous axiom audit: theorem 'Shared.sound' in Specs.Basic and theorem 'Shared.sound' in Specs.Other both resolve to '<name>'`.**
-Two audited theorems map to the same Lean constant, so the audit cannot tell whose axioms it
-read. Rename one of them.
+**`ambiguous axiom audit: theorem Shared.sound resolves to 2 declarations in Specs.Basic`.**
+The module declares a public and a private theorem with one name, so the audit cannot tell
+which one the source means. Rename one of them.
 
-**`malformed audit line: <line>`.** The audit script printed an `ELAB_THM:`,
-`ELAB_PRIVATE_THM:` or `AXIOM_SOURCE:` line without a valid index and JSON-encoded name, and
-`verify` stops rather than guess which theorem it describes. Check that `lake` runs the
-toolchain pinned in `formal/lean-toolchain`, and report the line if it does.
+**`malformed audit line: <line>`**, **`the audit did not finish: its completion record is missing`**
+or **`the audit's records do not match its completion record`.** The audit program printed
+something `verify` does not expect, so it stops rather than guess. Check that
+`formal/lean-toolchain` names a release Bluffproof supports, and report the output if it does.
+
+**`Specs.Foo proves nothing: it needs at least one theorem about its model`.** The spec has no
+theorem, or only trivial private ones. State a property of the model and prove it.
+
+**`theorem 'Specs.Foo.bar' in Specs.Foo states nothing about the model: ...`.** The conclusion
+holds by its form alone, such as `True`, `x = x`, or a repeated hypothesis. State a property
+of the model, or mark a helper lemma `private`.
+
+**`declaration 'evaluate._redArg' in Specs.Foo uses a name the Lean compiler reserves, ...`.**
+The compiler runs a definition with such a name in place of the one it extends. Rename it.
+
+**`Specs.Foo registers an entry with the Lean extension '<name>', which is not known to be harmless data. ...`**,
+**`declaration '<name>' in Specs.Foo uses Lean's elaborator, ...`** or
+**`forbidden macro in Specs.Foo: ...`.** Models and proofs cannot contain code that runs while
+Lean checks them. Remove the attribute, command or declaration. The first message can also
+follow a move to a Lean release newer than Bluffproof knows. Pin `leanprover/lean4:v4.36.0` or
+update Bluffproof.
+
+**``formal/lakefile.toml: `moreLinkArgs` is not an allowed Lake setting. ...``** or
+**`` `leanOptions` sets `debug.skipKernelTC`, which is not an allowed option. ...``** Remove the
+setting. [How it works](explanation/how-it-works.md#lake-configuration) lists the allowed ones.
+
+**`formal/lakefile.lean is not supported. ...`.** Lake runs that file as a program. Convert it
+with `cd formal && lake translate-config toml` and delete it.
+
+**``formal/lakefile.toml: dependency `<name>` is not a path dependency. ...``** `verify` checks
+the source of every package it builds. Copy the package into the project and require it with
+`path`. A package that defines tactics or macros, such as Mathlib, fails the Forbidden Scan
+even then.
+
+**``module root `<name>` is built in both <a> and <b>, so Lean cannot tell them apart. ...``**
+Two packages build modules under one top-level name. Rename one, and run `lake clean` in
+`formal/` when the clash is with old build output.
+
+**``formal/lean-toolchain names `<toolchain>`, which is not an official Lean release. ...``** Use a
+release such as `leanprover/lean4:v4.36.0`.
+
+**`` `lake build --wfail` timed out (1800s limit)``**, **`the Lean audit timed out (600s limit)`** or
+**`leanchecker timed out (600s limit)`.** Look for a proof or definition that does not finish.
+If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of seconds.
+
+**`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
+The operating system stopped Lean. Close other programs, avoid running several `verify` commands at
+the same time, or use a machine with more memory. Then run the command again.
 
 **`elaborated private theorem 'Shared.sound' in Specs.Basic is missing from the axiom audit`**
 or **`elaborated public theorem 'Specs.Foo.bar' in Specs.Foo is missing from audited Check coverage`.**
@@ -273,8 +317,7 @@ means a slug such as `oraclewire` or `01-example-check` maps to `OracleWire` or 
 
 **`<repo>/formal/lakefile.lean overrides the generated <repo>/formal/lakefile.toml: Lake reads it first, so the oracle would not be the one Bluffproof generated. Remove it.`**
 With compiled features, the oracle must be the generated `bluffproof-oracle` built from
-`formal/Main.lean`. Delete `formal/lakefile.lean`, or move its settings into a project
-without compiled features.
+`formal/Main.lean`. Delete `formal/lakefile.lean`. `verify` rejects that file in every project.
 
 **`<repo>/formal/Main.lean calls Specs.Custom.evalWireJson, but no import chain through formal/Specs reaches Specs.Custom.`**
 `compile` keeps every custom route, even one it cannot trace, and `--check` then stops here.
@@ -534,9 +577,8 @@ call to your implementation, as in
 [Getting started](getting-started.md#6-connect-the-parity-test).
 
 **``the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable``.**
-The effective Lake configuration needs a `[[lean_exe]]` named `bluffproof-oracle`, or the
-older `spec-oracle`. Lake reads `formal/lakefile.lean` before `formal/lakefile.toml`, and so
-do `verify` and `doctor`. `bluffproof doctor` prints the same message after `Oracle:`.
+`formal/lakefile.toml` needs a `[[lean_exe]]` named `bluffproof-oracle`, or the
+older `spec-oracle`. `bluffproof doctor` prints the same message after `Oracle:`.
 
 **``the root module `Runner.Start` of the `bluffproof-oracle` executable has no source file at formal/Runner/Start.lean``**,
 or **``cannot resolve the `bluffproof-oracle` executable: `../src` leaves the Lake package directory``.** `verify` resolves the oracle's
@@ -546,8 +588,7 @@ inside `formal/`.
 
 **`` `lake build bluffproof-oracle` succeeded but its artifact <path> does not exist``.**
 `verify` runs the binary Lake wrote for the oracle target in this run, at
-`<buildDir>/<binDir>/<exeName>`. A `buildDir`, `binDir` or `exeName` that Lake reads from a
-place `verify` cannot see, such as a computed value in `lakefile.lean`, ends here.
+`<buildDir>/<binDir>/<exeName>`. Check those settings in `formal/lakefile.toml`.
 
 **`suite "sample" targets spec "Alpha", but no oracle route can be credited to a spec:`**
 followed by a reason. Classic parity counts a reply for a spec only when the route that
@@ -639,10 +680,9 @@ JSON field `oracleOverride`. When the note adds
 the stamp has `"complete": false` and the Stop hook does not accept it. Unset the variable
 for a complete run.
 
-**`cannot read the effective Lake configuration in formal/ (Lake reads lakefile.lean before lakefile.toml):`**
-followed by `reading formal/lakefile.toml: <error>`, `invalid formal/lakefile.toml: <error>`
-or `` `lake translate-config toml` failed (exit status: 1): `` and Lake's own output. Fix the
-lakefile at the position Lake names.
+**`cannot read the effective Lake configuration in formal/: reading formal/lakefile.toml: <error>`**
+or **`invalid formal/lakefile.toml: <error>`.** Create the file or fix the TOML at the position
+the error names.
 
 **``the `bluffproof-oracle` and `worker` executables share the executable name `bluffproof-oracle`, so parity cannot tell which one Lake wrote to `bluffproof-oracle`. Give each a distinct `exeName`.``**
 Two `[[lean_exe]]` targets build to the same file. Give the other one its own `exeName`.

@@ -932,7 +932,7 @@ const fn gate_detail(index: usize, stage: Stage) -> &'static str {
         }
         (1, Stage::Failed) => "`lake build --wfail` reported an error or a warning",
         (1, Stage::Halted) => "spec discovery stopped the run before the build",
-        (2, Stage::Failed) => "`lake env leanchecker` reported a kernel verification error",
+        (2, Stage::Failed) => "`leanchecker` reported a kernel verification error",
         (3, Stage::Failed) => "`#print axioms` reported a disallowed axiom or a missing theorem",
         (4, Stage::Failed) => "no differential test suite ran (`--require-suites`)",
         (4, _) => "no suite ran because the compiled Lean oracle was not available",

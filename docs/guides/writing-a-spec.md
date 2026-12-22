@@ -821,6 +821,9 @@ agent files unless you pass `--no-agents`.
 | `formal/Specs/RateLimitCheck.lean` | `#print axioms Specs.RateLimit.evaluate_identity` |
 | `tests/01_rate_limit_oracle.rs` | A starter parity test |
 
+Replace the starter theorem with properties of your model. `verify` fails a module without a
+theorem, and one with a public theorem that holds by its form alone, such as `True` or `x = x`.
+
 When `formal/Specs.lean` or `formal/Main.lean` already exists, `init` leaves it alone and
 prints the lines to add under `Next steps`.
 

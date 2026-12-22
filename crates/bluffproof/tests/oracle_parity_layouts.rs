@@ -10,21 +10,21 @@ use std::path::Path;
 use lean_support::{bluffproof, report, toolchain, write};
 use serde_json::Value;
 
-const LAKEFILE: &str = r#"import Lake
-open Lake DSL
+const LAKEFILE: &str = r#"name = "formal"
+defaultTargets = ["Specs"]
+srcDir = "src"
+buildDir = "out"
 
-package formal where
-  srcDir := "src"
-  buildDir := "out"
+[[lean_lib]]
+name = "Specs"
 
-@[default_target]
-lean_lib Specs
+[[lean_exe]]
+name = "bluffproof-oracle"
+root = "«Oracle.Main»"
 
-lean_exe «bluffproof-oracle» where
-  root := `«Oracle.Main»
-
-lean_exe «+Worker» where
-  root := `Worker
+[[lean_exe]]
+name = "+Worker"
+root = "Worker"
 "#;
 
 const ALPHA: &str = r"import Lean.Data.Json
@@ -111,7 +111,7 @@ fn relocated_project() -> tempfile::TempDir {
     let project = tempfile::tempdir().expect("relocated project");
     let root = project.path();
     write(&root.join("formal/lean-toolchain"), &toolchain());
-    write(&root.join("formal/lakefile.lean"), LAKEFILE);
+    write(&root.join("formal/lakefile.toml"), LAKEFILE);
     write(&root.join("formal/src/Specs/Alpha.lean"), ALPHA);
     write(
         &root.join("formal/src/Specs/AlphaCheck.lean"),
@@ -132,7 +132,7 @@ fn relocated_project() -> tempfile::TempDir {
 }
 
 #[test]
-fn relocated_lakefile_lean_project_passes_parity_on_its_first_run() {
+fn relocated_project_passes_parity_on_its_first_run() {
     let project = relocated_project();
     let root = project.path();
     let Some(mut verify) = bluffproof(root) else {
@@ -522,31 +522,31 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     assert_eq!(stamp(root)["complete"], true, "{json:#}");
 }
 
-/// A `lake` that logs each invocation, answers `translate-config` with a minimal configuration
-/// and fails everything else.
+/// A `lake` that logs each invocation and fails.
 #[cfg(unix)]
 const LOGGING_LAKE: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$BLUFFPROOF_TEST_LAKE_LOG"
-if [ "$1" = "translate-config" ]; then
-  printf 'name = "formal"\n[[lean_exe]]\nname = "bluffproof-oracle"\nroot = "Main"\n' > "$3"
-  exit 0
-fi
-echo "fake lake: $*" >&2
 exit 1
 "#;
 
 #[cfg(unix)]
 #[test]
-fn verify_translates_a_lakefile_lean_once() {
+fn a_lakefile_lean_is_rejected_without_running_lake() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let project = tempfile::tempdir().expect("project");
     let root = project.path();
     fs::create_dir(root.join(".git")).expect("mark the project root");
-    write(&root.join("formal/lakefile.lean"), LAKEFILE);
+    write(&root.join("formal/lakefile.lean"), "import Lake\n");
+    write(&root.join("formal/lakefile.toml"), LAKEFILE);
     write(
         &root.join("formal/Main.lean"),
         "def main : IO Unit := pure ()\n",
+    );
+    write(&root.join("formal/Specs/Alpha.lean"), ALPHA);
+    write(
+        &root.join("formal/Specs/AlphaCheck.lean"),
+        "import Specs.Alpha\n\n#print axioms Specs.Alpha.evaluate_id\n",
     );
     let lake = root.join(".elan/bin/lake");
     write(&lake, LOGGING_LAKE);
@@ -562,16 +562,16 @@ fn verify_translates_a_lakefile_lean_once() {
         .args(["verify", "--format", "json"])
         .output()
         .expect("run verify");
-    let calls = fs::read_to_string(&log).unwrap_or_default();
-    assert_eq!(
-        calls
-            .lines()
-            .filter(|call| call.starts_with("translate-config"))
-            .count(),
-        1,
-        "{calls}\n{}",
-        String::from_utf8_lossy(&output.stdout)
+    let json = report(&output);
+    assert!(!output.status.success(), "{json:#}");
+    assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("formal/lakefile.lean is not supported")
+            && excerpt.contains("lake translate-config toml"),
+        "{json:#}"
     );
+    assert!(!log.exists(), "Lake must not run the configuration");
 }
 
 /// Whether the Claude Stop hook lets the agent stop, which it does only for a current stamp here:
@@ -617,13 +617,6 @@ fn lake(root: &Path) -> std::process::Command {
 fn a_rebuilt_custom_build_dir_keeps_the_stamp_current() {
     let project = relocated_project();
     let root = project.path();
-    write(
-        &root.join("formal/lakefile.lean"),
-        &LAKEFILE.replace(
-            "lean_lib Specs\n",
-            "lean_lib Specs where\n  precompileModules := true\n",
-        ),
-    );
     let Some((ok, json)) = verify(root, None, &[]) else {
         return;
     };
@@ -642,11 +635,6 @@ fn a_rebuilt_custom_build_dir_keeps_the_stamp_current() {
     assert!(built("lib/lean/Specs/Alpha.olean") && built("ir/Specs/Alpha.c"));
     assert!(built(&exe("bluffproof-oracle")) && built(&exe("+Worker")));
     let shared = std::env::consts::DLL_EXTENSION;
-    let module_library = format!("lib/lean/formal_Specs_Alpha.{shared}");
-    assert!(
-        built(&module_library),
-        "precompileModules builds {module_library}"
-    );
     assert!(stop_allowed(root), "a rebuild keeps the stamp current");
 
     for data in [
@@ -672,8 +660,8 @@ fn a_build_dir_named_target_keeps_its_data_files_inputs() {
     let project = relocated_project();
     let root = project.path();
     write(
-        &root.join("formal/lakefile.lean"),
-        &LAKEFILE.replace("buildDir := \"out\"", "buildDir := \"target\""),
+        &root.join("formal/lakefile.toml"),
+        &LAKEFILE.replace("buildDir = \"out\"", "buildDir = \"target\""),
     );
     let cases = "formal/target/lib/cases.json";
     write(&root.join(cases), "[1]\n");
