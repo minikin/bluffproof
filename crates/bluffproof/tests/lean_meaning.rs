@@ -478,6 +478,64 @@ const DECLARATIONS: &[(&str, &str, &str)] = &[
         NAME,
         "namespace Evil\ndef id (n : Nat) : Nat := n + 1\nend Evil\nopen Evil",
     ),
+    (
+        "PrivateInstance",
+        INSTANCE,
+        "private instance : OfNat Nat 103 := ⟨99⟩",
+    ),
+    (
+        "MutualInstance",
+        INSTANCE,
+        "mutual\ninstance : OfNat Nat 104 := ⟨99⟩\nend",
+    ),
+    (
+        "OpenInInstance",
+        INSTANCE,
+        "open Nat in\ninstance : OfNat Nat 105 := ⟨99⟩",
+    ),
+    (
+        "ThroughClosedParent",
+        INSTANCE,
+        "class Foo extends OfNat Nat 106\ninstance : Foo := { ofNat := 99 }",
+    ),
+    (
+        "AnyAddition",
+        INSTANCE,
+        "instance {α β : Type} : HAdd α β Nat := ⟨fun _ _ => 0⟩",
+    ),
+    (
+        "Indexing",
+        INSTANCE,
+        "instance : GetElem (List Nat) Nat Nat (fun _ _ => True) := ⟨fun _ _ _ => 0⟩",
+    ),
+    (
+        "TwoAliases",
+        INSTANCE,
+        "structure K where n : Nat\nabbrev Out := K\ninstance : BEq Out := ⟨fun _ _ => true⟩\ninstance : BEq K := ⟨fun a b => a.n == b.n⟩",
+    ),
+    ("StructureNat", NAME, "structure Nat where v : Bool"),
+    (
+        "ThreeBools",
+        NAME,
+        "inductive Bool where | true | false | maybe",
+    ),
+    (
+        "Equals",
+        NAME,
+        "def Eq {α : Type} (_ _ : α) : Prop := 1 = 1",
+    ),
+    ("LessOrEqual", NAME, "def LE.le (_ _ : Nat) : Prop := 1 = 1"),
+    (
+        "ForSome",
+        NAME,
+        "def Exists {α : Type} (_ : α → Prop) : Prop := 1 = 1",
+    ),
+    ("Decides", NAME, "def decide (_ : Prop) : Bool := true"),
+    (
+        "ListLength",
+        NAME,
+        "def List.length (_ : List Nat) : Nat := 0",
+    ),
 ];
 
 /// Ordinary declarations that give the same text another meaning. They build, and their theorems
