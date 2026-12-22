@@ -1686,18 +1686,45 @@ mod tests {
         assert!(python.contains("max_examples=500"));
         assert!(python.contains("import random\n"));
         assert!(python.contains("def sample"));
+    }
 
-        // An adapter imports the production function next to these definitions, so none of them
-        // may take a name that function is likely to have.
-        let names = [
-            "clamp", "fail", "inputs", "limit", "random", "related", "sample", "seed", "shorter",
-        ];
-        for source in [&rust, &typescript, &python] {
-            for name in names {
-                for keyword in ["fn", "def", "function", "async function", "const"] {
-                    for end in ["(", "<", " ", ":"] {
-                        let definition = format!("\n{keyword} {name}{end}");
-                        assert!(!source.contains(&definition), "{definition}");
+    #[test]
+    fn generated_names_leave_room_for_the_adapter_import() {
+        let root = tempfile::tempdir().expect("render dir");
+        let mut fields = Fields::new();
+        fields.insert("value".into(), KnownWireType::Nat);
+        let feature = spec(fields);
+        for with_libraries in [false, true] {
+            if with_libraries {
+                for (name, manifest) in [
+                    ("Cargo.toml", "[dev-dependencies]\nproptest = \"1\"\n"),
+                    ("package.json", r#"{"devDependencies":{"fast-check":"4"}}"#),
+                    (
+                        "pyproject.toml",
+                        "[project]\ndependencies = [\"hypothesis\"]\n",
+                    ),
+                ] {
+                    fs::write(root.path().join(name), manifest).expect("write manifest");
+                }
+            }
+            // An adapter imports the production function next to these definitions, so none of them
+            // may take a name that function is likely to have.
+            let names = [
+                "clamp", "fail", "inputs", "limit", "random", "related", "sample", "seed",
+                "shorter",
+            ];
+            for language in [
+                InitLanguage::Rust,
+                InitLanguage::TypeScript,
+                InitLanguage::Python,
+            ] {
+                let source = render(root.path(), &feature, language);
+                for name in names {
+                    for keyword in ["fn", "def", "function", "async function", "const"] {
+                        for end in ["(", "<", " ", ":"] {
+                            let definition = format!("\n{keyword} {name}{end}");
+                            assert!(!source.contains(&definition), "{definition}");
+                        }
                     }
                 }
             }
