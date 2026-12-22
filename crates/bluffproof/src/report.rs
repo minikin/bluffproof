@@ -418,6 +418,12 @@ pub(crate) struct VerifyReport {
     #[serde(default)]
     pub(crate) log_path: Option<String>,
     pub(crate) toolchain: String,
+    /// The Lean installation that checked the proofs, or `lake` when the run ended before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) toolchain_path: Option<String>,
+    /// Set when that installation is in the repository, so a change to the project can replace it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) toolchain_in_project: Option<bool>,
     pub(crate) specs_total: usize,
     pub(crate) specs_passed: usize,
     pub(crate) theorems_verified: usize,
@@ -525,10 +531,14 @@ impl VerifyReport {
     }
 }
 
+/// The result is only as good as the toolchain, and this one is not to be trusted.
+pub(crate) const TOOLCHAIN_IN_PROJECT: &str = "The Lean toolchain is inside the project, so whoever can change the project can make it accept any proof. Run `bluffproof verify --fresh` with a toolchain outside the project for a result that does not depend on it.";
+
 impl Shrink for VerifyReport {
     fn shrink(&mut self, bytes: usize, items: usize, passed: usize) {
         let texts = [
             &mut self.next_action,
+            &mut self.toolchain_path,
             &mut self.oracle_override,
             &mut self.commit_sha,
             &mut self.run_url,
@@ -788,6 +798,12 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         stage_label(corpus),
         stage_label(stages[4])
     );
+    if let Some(path) = &report.toolchain_path {
+        let _ = writeln!(out, "  Lean toolchain: {}", clip_line(path, 300));
+    }
+    if report.toolchain_in_project == Some(true) {
+        let _ = writeln!(out, "  Warning: {TOOLCHAIN_IN_PROJECT}");
+    }
     if let Some(note) = &report.oracle_override {
         let _ = writeln!(out, "  Parity oracle override: {note}");
     }
@@ -1925,6 +1941,14 @@ fn render_scorecard(report: &VerifyReport) -> String {
         group_digits(suites_passed),
         group_digits(report.suites.len()),
     );
+    if report.toolchain_in_project == Some(true) {
+        let path = report.toolchain_path.as_deref().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "| **Lean toolchain** | **⚠ untrusted** | {} · {TOOLCHAIN_IN_PROJECT} |",
+            code(path, 300)
+        );
+    }
     out
 }
 

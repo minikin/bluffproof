@@ -211,6 +211,12 @@
         "toolchain": {
           "type": "string"
         },
+        "toolchainPath": {
+          "type": "string"
+        },
+        "toolchainInProject": {
+          "type": "boolean"
+        },
         "specsTotal": {
           "type": "integer"
         },
@@ -736,6 +742,15 @@
             "different",
             "error"
           ]
+        },
+        "changedClasses": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "rules",
+              "buildConfig"
+            ]
+          }
         },
         "packages": {
           "type": "array",
