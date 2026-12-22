@@ -34,7 +34,9 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 cargo build --locked -p bluffproof
-BLUFFPROOF_BIN="$REPO_ROOT/target/debug/bluffproof"
+target_dir="${CARGO_TARGET_DIR:-target}"
+[[ "$target_dir" == /* ]] || target_dir="$REPO_ROOT/$target_dir"
+BLUFFPROOF_BIN="$target_dir/debug/bluffproof"
 
 echo "==> Verifying examples/rust-semver"
 (
