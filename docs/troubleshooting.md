@@ -566,11 +566,12 @@ your implementation. For each input, append one line to the file that
 **`spec "Clamp" needs at least 100 non-error oracle replies, found 3`.** The same suite must
 also get at least 100 non-error replies through `BLUFFPROOF_ORACLE_BIN`.
 
-**`spec "01-clamp" needs at least 1005 non-error oracle replies, found 1003`.** With a
-compiled feature, each suite that covers it needs one non-error reply per scenario row plus
-the generated inputs, counted only for requests whose `spec` is the full slug. `01-clamp`
-has number fields, so it generates 1,000 inputs and the minimum is 1,000 plus the scenario
-rows. A feature of only booleans, enums and objects of those, with at most 1,000
+**`spec "01-clamp" needs at least 3113 non-error oracle replies, found 3103`.** With a
+compiled feature, each suite that covers it needs one non-error reply per scenario row,
+[guided or saved input](explanation/how-it-works.md#which-inputs-are-compared) and generated
+input, counted only for requests whose `spec` is the full slug. `01-clamp`
+has number fields, so it generates 1,000 inputs and the minimum is 1,000 plus 5 scenario
+rows and 2,108 guided inputs. A feature of only booleans, enums and objects of those, with at most 1,000
 combinations, generates each combination once: 128 combinations and 5 scenarios need 133
 replies. Requests to the
 `clamp` alias, wire rejections and generated inputs that the oracle rejects do not count.
@@ -579,7 +580,17 @@ was changed to produce invalid input. A hand-written suite in a project with com
 features is held to the same minimum for every feature, or only for the one that its
 `spec` key in `.bluffproof.toml` names.
 
-**`spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
+**`the typescript parity test of spec "01-clamp" did not finish, although the suite exited 0`.**
+The generated test wrote its first line and never its last one, so inputs were left out.
+Usually the code under test ended the process, for example with `process.exit(0)`, at the
+input that the message names. The same happens when the suite's command hides a failure, such
+as `npm test || true`, or stops the test early.
+
+**`the rust parity test of spec "01-clamp" wrote no start record for its final record or its comparisons`.**
+The generated test is older than this version of Bluffproof, so run `bluffproof compile`. In a
+hand-written test, leave `harness` out of the lines.
+
+**`spec "01-clamp" needs at least 3113 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
 The oracle answered, but no test reported its comparisons. The generated parity test
 appends one line per comparison, `{"spec":"01-clamp","input":<input>,"actual":<actual>}`,
 to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when the oracle
@@ -605,12 +616,21 @@ Related failures from the same check:
 | `asking the oracle again for the inputs the suite reported: <error>` | The oracle crashed or ran out of time on a reported input. The message names the first request without a reply. |
 
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
-The code between the two generated blocks of the parity test still names `SCENARIOS`,
+The code outside the two generated blocks of the parity test still names `SCENARIOS`,
 usually because the scaffolded `evaluate` adapter was never connected to your code.
 `verify` checks this before it starts any suite, whenever it runs suites for a compiled
 feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
 call to your implementation, as in
 [Getting started](getting-started.md#6-connect-the-parity-test).
+
+**``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
+Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation
+there, and move other tests that ask the oracle to a file of their own.
+
+**The actual value ends in `(evaluate must return plain objects and arrays, without undefined fields or -0)`.**
+In TypeScript, `evaluate` returned a value that prints like the expected JSON but is not equal
+to it: a class instance, a field set to `undefined`, or `-0`. Build a plain object in the
+adapter.
 
 **``the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable``.**
 `formal/lakefile.toml` needs a `[[lean_exe]]` named `bluffproof-oracle`, or the

@@ -237,9 +237,8 @@ a call to your implementation, such as the example's
 `verify` refuses to run the suite with `uses the scaffolded SCENARIOS lookup`. Then the
 whole check passes. The test writes one `{"spec","input","actual"}` JSON line per
 comparison to `BLUFFPROOF_PARITY_REPORT`, and `verify` asks the oracle for each input again
-and checks `actual` against the answer, requiring at least 1,008 matching comparisons, 1,000 plus one
-per scenario row, that cover every scenario, the values next to each constant of the model
-and at least 200 distinct inputs. A feature
+and checks `actual` against the answer, requiring at least 3,201 matching comparisons: 1,000 generated
+inputs, the 8 scenario rows and 2,193 inputs built from the constants of the model. A feature
 whose fields are only booleans, enums and objects of those, with at most 1,000
 combinations, lists every combination once instead, and that count plus the scenario rows
 is the minimum. A repeated input cannot fill in a missing combination.
@@ -248,7 +247,7 @@ is the minimum. A repeated input cannot fill in a missing combination.
 $ bluffproof verify --require-suites
 bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (430ms, 1292 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  [ok] Rust (430ms, 3201 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 1.6s
 ```
 
@@ -732,9 +731,10 @@ failing suite adds a `Counterexample` section with the input, the oracle's value
 `Expected` and your implementation's as `Actual`.
 
 A suite must report at least 100 distinct inputs for each hand-written spec it covers. For a
-compiled feature the bar is one non-error reply and one matching comparison for every scenario row plus the generated inputs. A
+compiled feature the bar is one non-error reply and one matching comparison for every scenario row, guided input and generated input. A
 boolean and enum domain of at most 1,000 combinations generates every combination; every
-other domain generates 1,000 inputs, plus inputs at the constants of the model. `verify` points the oracle variable at a shim
+other domain generates 1,000 inputs, plus inputs around the constants of the model.
+[Some mistakes can still pass](docs/explanation/how-it-works.md#mistakes-parity-can-miss). `verify` points the oracle variable at a shim
 that records calls and replies, so ordinary unit tests or error-only runs that exit 0 fail
 Oracle Parity.
 `--require-suites` covers two other cases. It fails a run in which no suite is selected, which

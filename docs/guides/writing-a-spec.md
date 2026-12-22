@@ -422,8 +422,8 @@ returned, so the adapter is part of the trusted test harness. `verify` pairs eac
 a non-error reply that its oracle shim recorded for the same input, one reply per line.
 Then it asks the oracle for that input again and checks `actual` against the answer. The suite fails unless `verify` finds:
 
-- at least 1,008 suite-reported comparisons that match the oracle, 1,000 generated inputs
-  plus one per scenario row. `01-rate-limit` has number fields, so it samples. A feature
+- at least 3,201 suite-reported comparisons that match the oracle: 1,000 generated inputs,
+  8 scenario rows and 2,193 guided inputs. `01-rate-limit` has number fields, so it samples. A feature
   whose fields are only booleans, enums and objects of those, with at most 1,000
   combinations, sends each combination once, and the minimum is that count plus the
   scenario rows
@@ -434,11 +434,12 @@ Then it asks the oracle for that input again and checks `actual` against the ans
 - a comparison for every saved input and for every
   [guided input](../explanation/how-it-works.md#which-inputs-are-compared)
 - at least as many non-error oracle replies to requests naming `01-rate-limit` as
-  comparisons. For this feature that is 1,008. Replies on the `rate-limit` alias can back a
+  comparisons. For this feature that is 3,201. Replies on the `rate-limit` alias can back a
   comparison but do not count here.
+- the record that the test writes as its last step, so code that ends the process early fails
 
 The adapter starts as a lookup of the scenario outputs. A `verify` run that runs the suites
-refuses to start them while live code between the two generated blocks still names
+refuses to start them while live code outside the two generated blocks still names
 `SCENARIOS`, with
 `tests/01_rate_limit_oracle.rs uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.`
 `compile --check` and `verify --proof-only` do not run this check. Write the implementation in `src/lib.rs`, as in the example's
@@ -477,7 +478,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 3 theorems, 8 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (1.8s, 1292 suite-reported comparisons matched oracle): cargo test --locked --workspace
+  [ok] Rust (1.8s, 3201 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 4.1s
 ```
 

@@ -396,6 +396,28 @@
         "runUrl": {
           "type": "string"
         },
+        "notRun": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "specs",
+            "suites"
+          ],
+          "properties": {
+            "specs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "suites": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
         "proofCache": {
           "type": "object",
           "additionalProperties": false,

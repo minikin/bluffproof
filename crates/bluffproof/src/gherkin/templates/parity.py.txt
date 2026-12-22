@@ -129,38 +129,55 @@ class OracleParity(unittest.TestCase):
         if message:
             self.fail(message)
 
+    def difference(self, raw, expected, record):
+        """Compare evaluate with `expected`, and return a message when they disagree."""
+        # evaluate gets its own copy, so a change it makes to its input cannot reach the comparison.
+        given = json.loads(raw)
+        try:
+            actual = canonical(evaluate(given))
+        except (Exception, SystemExit) as error:  # An adapter that raises is a counterexample too.
+            actual = f"raised {type(error).__name__}: {error}"
+        message = parity_message(raw, actual, canonical(expected))
+        if message is None:
+            if record:
+                self.write_report(input=json.loads(raw), actual=json.loads(actual))
+                self.comparisons += 1
+        elif repr(given) != repr(json.loads(raw)):
+            message += "\nnote: evaluate changed the input it was given"
+        return message
+
     def mismatch(self, value, record=False):
         """Compare evaluate with the oracle, and return a message when they disagree."""
         raw = canonical(value)
-        expected = canonical(self.oracle.query(raw))
-        try:
-            actual = evaluate(value)
-            actual_json = canonical(actual)
-        except Exception as error:  # An adapter that raises is a counterexample too.
-            return parity_message(raw, f"raised {type(error).__name__}: {error}", expected)
-        message = parity_message(raw, actual_json, expected)
-        if record and message is None:
-            self.record_comparison(raw, actual)
-        return message
+        return self.difference(raw, self.oracle.query(raw), record)
 
-@runner@    def record_comparison(self, raw, actual):
+@runner@    def write_report(self, **row):
         if self.report:
-            line = canonical({"spec": SLUG, "harness": "python", "input": json.loads(raw), "actual": actual})
-            with open(self.report, "a", encoding="utf-8") as file:
-                file.write(line + "\n")
+            line = canonical({"spec": SLUG, "harness": "python", **row}) + "\n"
+            # Unbuffered, so a line that another process appends cannot land inside this one.
+            with open(self.report, "ab", buffering=0) as file:
+                file.write(line.encode())
 
     def test_matches_lean_oracle(self):
         self.report = os.environ.get("BLUFFPROOF_PARITY_REPORT")
+        self.comparisons = 0
+        # The last record says that every comparison was made, so code that ends the process early
+        # cannot pass.
+        run = os.environ.get("BLUFFPROOF_PARITY_RUN")
+        if run:
+            self.write_report(run=run, event="started")
         for value, expected in SCENARIOS:
             raw = canonical(value)
             self.assert_parity(raw, self.oracle.query(raw), expected)
-            actual = evaluate(value)
-            self.assert_parity(raw, actual, expected)
-            self.record_comparison(raw, actual)
+            message = self.difference(raw, expected, True)
+            if message:
+                self.fail(message)
 @random_test@
         for raw in INVALID_INPUTS:
             result = self.oracle.query(raw)
             if not isinstance(result, dict) or set(result) != {"error"} or not isinstance(result["error"], str):
                 self.assert_parity(raw, result, {"error": "<wire rejection>"})
         self.oracle.finish()
+        if run:
+            self.write_report(run=run, event="finished", comparisons=self.comparisons)
 # END GENERATED PARITY TESTS

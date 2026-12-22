@@ -42,7 +42,7 @@ function sampleInput(
     const kind = below(8);
     if (kind === 0) return '';
     if (kind === 1) return 'a"b\\é\n😀';
-    if (kind === 2) return 'a'.repeat(below(64));
+    if (kind === 2) return pick(['a', 'é', '😀', 'e\u0301'], 'a').repeat(below(64));
     const digits = String(below(MAX_SAFE_INT));
     if (kind <= 4) return pick(guide.strings, digits);
     return kind === 5 ? pick(strings, digits) : digits;

@@ -28,6 +28,7 @@ const FEE_RS: &str = r#"pub fn fee(total: u64) -> u64 {
     match std::env::var("FEE_BUG").as_deref() {
         Ok("above") if total == 100 => 7,
         Ok("5000") if total >= 5000 => 1,
+        Ok("exit") if total > 1 << 40 => std::process::exit(0),
         _ if total >= 100 => 0,
         _ => 7,
     }
@@ -37,6 +38,7 @@ const FEE_RS: &str = r#"pub fn fee(total: u64) -> u64 {
 const FEE_TS: &str = "export function fee(total: number): number {
   if (process.env.FEE_BUG === 'above' && total === 100) return 7;
   if (process.env.FEE_BUG === '5000' && total >= 5000) return 1;
+  if (process.env.FEE_BUG === 'exit' && total > 2 ** 40) process.exit(0);
   return total >= 100 ? 0 : 7;
 }
 ";
@@ -49,6 +51,8 @@ def fee(total):
         return 7
     if os.environ.get('FEE_BUG') == '5000' and total >= 5000:
         return 1
+    if os.environ.get('FEE_BUG') == 'exit' and total > 1 << 40:
+        os._exit(0)
     return 0 if total >= 100 else 7
 ";
 
@@ -199,6 +203,16 @@ fn check_bugs_are_found_and_shrunk(root: &Path) {
     }
     let saved = fs::read_to_string(&corpus).expect("saved failing inputs");
     assert_eq!(saved, "{\"total\":100}\n{\"total\":5000}\n");
+
+    let (passed, report) = verify(root, "exit", &[]).expect("Lean toolchain");
+    assert!(!passed, "{report}");
+    for suite in report["suites"].as_array().expect("suites") {
+        let detail = suite["detail"].as_str().expect("detail");
+        assert!(
+            detail.contains("did not finish, although the suite exited 0"),
+            "{suite}"
+        );
+    }
 
     let (passed, report) = verify(root, "", &[]).expect("Lean toolchain");
     assert!(passed, "{report}");

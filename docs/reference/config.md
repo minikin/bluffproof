@@ -66,11 +66,12 @@ project root in front of the inherited `PATH`. Setting `PATH` in `env` replaces 
 value for the suite.
 
 `env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`,
-`BLUFFPROOF_PARITY_INPUTS` or `BLUFFPROOF_PARITY_FAILURES`. `verify` always points the first two at its recording shim,
+`BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES` or `BLUFFPROOF_PARITY_RUN`. `verify` always points the first two at its recording shim,
 which records each request and reply. The suite must also append one JSON line per comparison
 to the third, with the output of your implementation. `verify` asks the oracle for each of
 those inputs again and compares the answers itself. Each hand-written spec that the suite
-covers needs at least 100 distinct inputs. Each compiled feature needs the scenario count plus
+covers needs at least 100 distinct inputs. Each compiled feature needs its scenarios, its
+guided and saved inputs, and
 either every combination of a boolean and enum domain of at most 1,000 values or 1,000
 generated inputs, which the generated parity tests report. A suite
 with `spec` set to a feature's slug covers only that feature, and a suite without `spec` must cover every selected spec. See

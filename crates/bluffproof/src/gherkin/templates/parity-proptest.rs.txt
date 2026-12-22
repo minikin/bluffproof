@@ -31,7 +31,7 @@ impl ValueTree for ParityInputTree {
 
     fn simplify(&mut self) -> bool {
         self.best = self.current.clone();
-        self.candidates = simpler_values(&SCHEMA, &self.best).into_iter();
+        self.candidates = simpler_values(&SCHEMA, &self.best).collect::<Vec<_>>().into_iter();
         self.complicate()
     }
 

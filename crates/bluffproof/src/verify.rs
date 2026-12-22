@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -130,6 +131,8 @@ struct SuitePlan {
     config_path: Option<PathBuf>,
     require_suites: bool,
     filtered_by_name: bool,
+    /// The configured suites that `--suite` leaves out.
+    left_out: Vec<String>,
     max_parallel: usize,
     suites: Vec<Suite>,
 }
@@ -212,6 +215,14 @@ impl SuitePlan {
             }
         }
 
+        let left_out = match &config.suites {
+            Some(configured) if !options.names.is_empty() => configured
+                .keys()
+                .filter(|name| !options.names.contains(name))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
         let suites = if proof_only {
             Vec::new()
         } else if let Some(configured) = config.suites {
@@ -246,6 +257,7 @@ impl SuitePlan {
             require_suites: !proof_only
                 && (options.require_suites || config.require_suites.unwrap_or(false)),
             filtered_by_name: !options.names.is_empty(),
+            left_out,
             max_parallel: config
                 .max_parallel_suites
                 .map_or_else(default_parallel_suites, |limit| {
@@ -1741,6 +1753,7 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         config_path: opts.suites.config_path.clone(),
         require_suites: false,
         filtered_by_name: false,
+        left_out: Vec::new(),
         max_parallel: 1,
         suites: Vec::new(),
     };
@@ -1748,7 +1761,10 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         return reject_report_outputs(&mut report, opts, err);
     }
     match plan {
-        Ok(plan) => verify_and_stamp(repo_root, opts, &plan, &mut report, started),
+        Ok(plan) => {
+            report.not_run.suites.clone_from(&plan.left_out);
+            verify_and_stamp(repo_root, opts, &plan, &mut report, started)
+        }
         Err(err) => {
             report.preflight_failure = Some("Config");
             report.failure_excerpt = Some(err);
@@ -3143,7 +3159,7 @@ fn plan_suite_requirements<'a>(
         } else {
             targets
                 .iter()
-                .map(|feature| comparison_minimum(feature))
+                .map(|feature| comparison_minimum(feature, specs.inputs))
                 .sum()
         };
         planned.push((
@@ -3230,6 +3246,17 @@ fn ci_run_url() -> Option<String> {
     ci_run_url_with(&env_non_empty)
 }
 
+/// The spec modules that `--spec` leaves out. A module with a problem of its own does not stop a
+/// run that skips it, and then none are named.
+fn specs_left_out(formal_dir: &Path, specs_root: &Path, specs: &[DiscoveredSpec]) -> Vec<String> {
+    let every = discover_specs(formal_dir, specs_root, None).unwrap_or_default();
+    every
+        .into_iter()
+        .map(|spec| spec.module_name)
+        .filter(|name| specs.iter().all(|spec| spec.module_name != *name))
+        .collect()
+}
+
 /// `lakefile` is the effective Lake configuration this run read, or the error reading it.
 fn run_lean_gates(
     repo_root: &Path,
@@ -3311,6 +3338,9 @@ fn run_lean_gates(
         }
     };
     report.specs_total = specs.len();
+    if spec_filter.is_some() {
+        report.not_run.specs = specs_left_out(&formal_dir, &specs_root, &specs);
+    }
 
     let entry = oracle.as_ref().ok().map(|target| target.module.clone());
     let check = LeanCheck {
@@ -4286,8 +4316,12 @@ fn escape_sh_single_quote(path: &Path) -> Vec<u8> {
     quoted
 }
 
-fn comparison_minimum(feature: &FeatureSpec) -> usize {
-    gherkin::harness::generated_case_count(feature) + feature.scenarios.len()
+/// The scenario rows, the saved and guided inputs, and the inputs the test generates itself. Each
+/// part counts on its own, so a long guide does not make up for generated inputs that are missing.
+fn comparison_minimum(feature: &FeatureSpec, inputs: &ParityInputs) -> usize {
+    gherkin::harness::generated_case_count(feature)
+        + feature.scenarios.len()
+        + inputs.required(&feature.slug).len()
 }
 
 struct ParityRequirements<'a> {
@@ -4443,6 +4477,8 @@ struct ParityLogs {
     inputs: PathBuf,
     /// Where the suite writes the shrunk inputs that failed.
     failures: PathBuf,
+    /// Names this run of the suite. Each generated parity test repeats it in its records.
+    run: String,
 }
 
 #[derive(Default)]
@@ -4464,6 +4500,32 @@ struct Comparison {
     harness: Option<String>,
     input: Value,
     actual: Value,
+}
+
+/// What a generated parity test writes before its first comparison and as its last step.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HarnessRecord {
+    spec: String,
+    harness: String,
+    run: String,
+    event: HarnessEvent,
+    /// How many comparisons the test wrote, in its last record.
+    comparisons: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HarnessEvent {
+    Started,
+    Finished,
+}
+
+/// Everything the suite wrote to `BLUFFPROOF_PARITY_REPORT`.
+#[derive(Default)]
+struct SuiteRows {
+    comparisons: Vec<ReportedRow>,
+    records: Vec<HarnessRecord>,
 }
 
 struct ReportedRow {
@@ -4528,6 +4590,7 @@ impl ParityLogs {
             report: root.join("comparisons.ndjson"),
             inputs: root.join("inputs.json"),
             failures: root.join("failures.ndjson"),
+            run: run_token(),
         };
         for path in [&logs.requests, &logs.replies] {
             fs::create_dir(path)
@@ -4627,48 +4690,124 @@ impl ParityLogs {
         Ok(observed)
     }
 
-    /// The rows the suite appended to `BLUFFPROOF_PARITY_REPORT`, each with its line number.
-    fn reported_rows(
-        &self,
-        requirements: &ParityRequirements<'_>,
-    ) -> Result<Vec<ReportedRow>, String> {
+    /// The rows the suite appended to `BLUFFPROOF_PARITY_REPORT`.
+    fn reported_rows(&self, requirements: &ParityRequirements<'_>) -> Result<SuiteRows, String> {
+        let mut found = SuiteRows::default();
         let report = match fs::read(&self.report) {
             Ok(report) => report,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(found),
             Err(err) => return Err(format!("reading BLUFFPROOF_PARITY_REPORT: {err}")),
         };
         let body = report.strip_suffix(b"\n").unwrap_or(&report);
         if body.is_empty() {
-            return Ok(Vec::new());
+            return Ok(found);
         }
-        body.split(|&byte| byte == b'\n')
-            .enumerate()
-            .map(|(index, line)| {
-                let row: Comparison = serde_json::from_slice(line).map_err(|err| {
-                    format!("invalid BLUFFPROOF_PARITY_REPORT line {}: {err}", index + 1)
-                })?;
-                Ok(ReportedRow {
-                    key: (
-                        requirements.normalize(&row.spec).to_owned(),
-                        canonical_json(&row.input),
-                    ),
-                    harness: row.harness,
-                    actual: Reply::new(&row.actual),
-                })
-            })
-            .collect()
+        for (index, line) in body.split(|&byte| byte == b'\n').enumerate() {
+            let invalid = |err: serde_json::Error| {
+                format!("invalid BLUFFPROOF_PARITY_REPORT line {}: {err}", index + 1)
+            };
+            let row: Value = serde_json::from_slice(line).map_err(invalid)?;
+            if row.get("event").is_some() {
+                let record: HarnessRecord = serde_json::from_value(row).map_err(invalid)?;
+                let spec = requirements.normalize(&record.spec).to_owned();
+                found.records.push(HarnessRecord { spec, ..record });
+                continue;
+            }
+            let row: Comparison = serde_json::from_value(row).map_err(invalid)?;
+            found.comparisons.push(ReportedRow {
+                key: (
+                    requirements.normalize(&row.spec).to_owned(),
+                    canonical_json(&row.input),
+                ),
+                harness: row.harness,
+                actual: Reply::new(&row.actual),
+            });
+        }
+        Ok(found)
+    }
+
+    /// Checks that every generated parity test ran to its last step. Code under test that ends the
+    /// process with status 0 would otherwise hide the inputs that were still to come.
+    fn check_finished(
+        &self,
+        rows: &SuiteRows,
+        observed: &OracleObservations,
+    ) -> Result<(), String> {
+        #[derive(Default)]
+        struct Tally {
+            started: usize,
+            finished: usize,
+            announced: usize,
+            comparisons: usize,
+        }
+        let mut tests: BTreeMap<(&str, &str), Tally> = BTreeMap::new();
+        for record in &rows.records {
+            if record.run != self.run {
+                return Err(format!(
+                    "BLUFFPROOF_PARITY_REPORT has a record of the {} parity test of spec {:?} from another run",
+                    record.harness, record.spec
+                ));
+            }
+            let tally = tests.entry((&record.spec, &record.harness)).or_default();
+            match record.event {
+                HarnessEvent::Started => tally.started += 1,
+                HarnessEvent::Finished => {
+                    tally.finished += 1;
+                    tally.announced += record.comparisons.unwrap_or(0);
+                }
+            }
+        }
+        let mut compared: BTreeMap<&(String, String), usize> = BTreeMap::new();
+        for row in &rows.comparisons {
+            *compared.entry(&row.key).or_default() += 1;
+            if let Some(harness) = &row.harness {
+                let tally = tests.entry((&row.key.0, harness)).or_default();
+                tally.comparisons += 1;
+            }
+        }
+        for ((slug, harness), tally) in tests {
+            let name = format!("the {harness} parity test of spec {slug:?}");
+            if tally.finished < tally.started {
+                // The oracle answered for the input the code was given last, but no row has it.
+                let last = observed
+                    .by_input
+                    .iter()
+                    .find(|(key, answer)| {
+                        let rows = compared.get(key).copied().unwrap_or(0);
+                        key.0 == slug && answer.remaining > rows
+                    })
+                    .map_or_else(String::new, |((_, input), _)| {
+                        format!(" It stopped at the input {}.", shown(input))
+                    });
+                return Err(format!(
+                    "{name} did not finish, although the suite exited 0: it wrote {} comparisons and no final record.{last} Look for code that ends the process, such as `exit(0)`, in the implementation or in the suite's command.",
+                    tally.comparisons
+                ));
+            }
+            if tally.started == 0 || tally.finished > tally.started {
+                return Err(format!(
+                    "{name} wrote no start record for its final record or its comparisons. Run `bluffproof compile` to update a generated parity test, and leave `harness` out of the lines of a hand-written one."
+                ));
+            }
+            if tally.announced != tally.comparisons {
+                return Err(format!(
+                    "{name} counted {} comparisons, but BLUFFPROOF_PARITY_REPORT has {} of its lines",
+                    tally.announced, tally.comparisons
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Compares every reported output, and every logged oracle reply that could count, with the
     /// answer Bluffproof gets by asking the oracle itself. Nothing the suite wrote is taken as
     /// the oracle's word.
     fn verify_comparisons(
-        &self,
+        rows: Vec<ReportedRow>,
         requirements: &ParityRequirements<'_>,
         observed: &mut OracleObservations,
         oracle: &TrustedOracle,
     ) -> Result<BTreeMap<String, VerifiedComparisons>, String> {
-        let rows = self.reported_rows(requirements)?;
         let questions = observed
             .by_input
             .keys()
@@ -4715,6 +4854,12 @@ impl ParityLogs {
         }
         Ok(verified)
     }
+}
+
+/// A name no earlier run had, so a record copied from one does not count.
+fn run_token() -> String {
+    let part = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", part(), part())
 }
 
 fn is_wire_error(reply: &Value) -> bool {
@@ -4839,7 +4984,8 @@ fn run_suite(
             .env("LEAN_ORACLE_BIN", &shim_bin)
             .env("BLUFFPROOF_PARITY_REPORT", &logs.report)
             .env("BLUFFPROOF_PARITY_INPUTS", &logs.inputs)
-            .env("BLUFFPROOF_PARITY_FAILURES", &logs.failures);
+            .env("BLUFFPROOF_PARITY_FAILURES", &logs.failures)
+            .env("BLUFFPROOF_PARITY_RUN", &logs.run);
         if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
             cmd.env("ELAN_HOME", eh);
         }
@@ -5021,10 +5167,12 @@ fn check_parity_logs(
         return Err("test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN; ordinary unit tests do not establish Oracle Parity".into());
     }
     let mut observed = logs.observe(requirements)?;
+    let rows = logs.reported_rows(requirements)?;
+    logs.check_finished(&rows, &observed)?;
     let total: usize = observed.counts.values().sum();
     for feature in &requirements.targets {
         let slug = &feature.slug;
-        let minimum = comparison_minimum(feature);
+        let minimum = comparison_minimum(feature, requirements.inputs);
         let count = observed.counts.get(slug).copied().unwrap_or_default();
         if count < minimum {
             return Err(format!(
@@ -5043,14 +5191,15 @@ fn check_parity_logs(
         ));
     }
 
-    let comparisons = logs.verify_comparisons(requirements, &mut observed, oracle)?;
+    let comparisons =
+        ParityLogs::verify_comparisons(rows.comparisons, requirements, &mut observed, oracle)?;
     check_classic_comparisons(&comparisons, requirements)?;
     let empty = VerifiedComparisons::default();
     let mut tested = BTreeSet::new();
     for feature in &requirements.targets {
         let slug = &feature.slug;
         let evidence = comparisons.get(slug).unwrap_or(&empty);
-        let minimum = comparison_minimum(feature);
+        let minimum = comparison_minimum(feature, requirements.inputs);
         if evidence.count < minimum {
             return Err(format!(
                 "spec {slug:?} needs at least {minimum} suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found {}",
@@ -5869,6 +6018,7 @@ for mode, signal_shim, expected in cases:
             config_path: None,
             require_suites: true,
             filtered_by_name: false,
+            left_out: Vec::new(),
             max_parallel: 1,
             suites: vec![Suite::new(
                 "smoke",
@@ -6003,6 +6153,7 @@ Feature: Example
                 config_path: None,
                 require_suites: true,
                 filtered_by_name: false,
+                left_out: Vec::new(),
                 max_parallel: 1,
                 suites: vec![Suite::new("BDD", &root, &["sh", "-c", &runner])],
             };
@@ -6072,6 +6223,7 @@ values = [value for value in range(120) if value != 13]
             config_path: None,
             require_suites: true,
             filtered_by_name: false,
+            left_out: Vec::new(),
             max_parallel: 1,
             suites: vec![Suite::new("s", root, &["python3", "-c", &script])],
         };
@@ -6224,11 +6376,18 @@ values = [value for value in range(120) if value != 13]
         })
         .expect("plan inputs");
         let path_env = env::var_os("PATH").unwrap_or_default();
-        let compare = bdd_parity_runner("01-example", 1_001, 200, "valid");
+        let minimum = comparison_minimum(&features[0], &inputs);
+        let guided = inputs.required("01-example").len();
+        assert_eq!(minimum, 1_000 + features[0].scenarios.len() + guided);
+        let too_few = bdd_parity_runner("01-example", minimum - 1, 200, "valid");
+        let compare = bdd_parity_runner("01-example", minimum, 200, "valid");
+        let few_message = format!("needs at least {minimum} non-error oracle replies");
         let hidden = format!(
             "{compare}\nprintf '{{\"spec\":\"01-example\",\"input\":{{\"value\":7}}}}\\n' >> \"$BLUFFPROOF_PARITY_FAILURES\""
         );
         for (runner, expected, saved) in [
+            // Guided inputs do not stand in for generated ones.
+            (&too_few, few_message.as_str(), 1),
             (
                 &compare,
                 "no comparison for the guided input {\"value\":123456}",
@@ -6244,6 +6403,7 @@ values = [value for value in range(120) if value != 13]
                 config_path: None,
                 require_suites: true,
                 filtered_by_name: false,
+                left_out: Vec::new(),
                 max_parallel: 1,
                 suites: vec![Suite::new("BDD", &root, &["sh", "-c", runner])],
             };
@@ -6258,6 +6418,82 @@ values = [value for value in range(120) if value != 13]
             assert!(report.suites[0].detail.contains(expected), "{report:?}");
             let lines = fs::read_to_string(&corpus).expect("corpus");
             assert_eq!(lines.lines().count(), saved, "{lines}");
+        }
+        fs::remove_dir_all(root).expect("remove parity test directory");
+    }
+
+    #[test]
+    fn a_generated_test_must_record_that_it_finished() {
+        let root = temp_test_dir("harness-records");
+        let binary = root.join("formal/.lake/build/bin/bluffproof-oracle");
+        write_script(
+            &binary,
+            "#!/bin/sh\nwhile IFS= read -r request; do printf '{\"result\":0}\\n'; done\n",
+        );
+        let features = [parity_feature()];
+        let path_env = env::var_os("PATH").unwrap_or_default();
+        let row = |input: usize| {
+            format!(
+                r#"{{"spec":"01-example","harness":"rust","input":{{"value":{input}}},"actual":{{"result":0}}}}"#
+            )
+        };
+        let started = r#"{"spec":"01-example","harness":"rust","run":"$BLUFFPROOF_PARITY_RUN","event":"started"}"#;
+        let finished = |count: usize| {
+            format!(
+                r#"{{"spec":"01-example","harness":"rust","run":"$BLUFFPROOF_PARITY_RUN","event":"finished","comparisons":{count}}}"#
+            )
+        };
+        let rows: Vec<String> = (0..1_001).map(row).collect();
+        let rows = rows.join("\n");
+        let lines = |parts: &[&str]| parts.join("\n");
+        let twice = lines(&[started, started, &rows, &finished(1_000), &finished(1)]);
+        for (written, problem) in [
+            (lines(&[started, &rows, &finished(1_001)]), None),
+            // Two runs of one test at the same time mix their lines.
+            (twice, None),
+            (
+                lines(&[started, &rows]),
+                Some(
+                    "did not finish, although the suite exited 0: it wrote 1001 comparisons and no final record. It stopped at the input {\"value\":1001}",
+                ),
+            ),
+            (rows.clone(), Some("wrote no start record")),
+            (
+                lines(&[started, &rows, &finished(1_001), &finished(0)]),
+                Some("wrote no start record for its final record"),
+            ),
+            (
+                lines(&[started, &rows, &finished(1_002)]),
+                Some("counted 1002 comparisons, but BLUFFPROOF_PARITY_REPORT has 1001"),
+            ),
+            (
+                lines(&[started, &rows, &finished(1_001)]).replace("$BLUFFPROOF_PARITY_RUN", "0"),
+                Some("from another run"),
+            ),
+        ] {
+            let runner = format!(
+                "i=0; while [ $i -le 1001 ]; do echo \"{{\\\"spec\\\":\\\"01-example\\\",\\\"input\\\":{{\\\"value\\\":$i}}}}\"; i=$((i + 1)); done | \"$BLUFFPROOF_ORACLE_BIN\" >/dev/null\nsed \"s/[$]BLUFFPROOF_PARITY_RUN/$BLUFFPROOF_PARITY_RUN/\" >> \"$BLUFFPROOF_PARITY_REPORT\" <<'ROWS'\n{written}\nROWS\n"
+            );
+            let plan = SuitePlan {
+                config_path: None,
+                require_suites: true,
+                filtered_by_name: false,
+                left_out: Vec::new(),
+                max_parallel: 1,
+                suites: vec![Suite::new("BDD", &root, &["sh", "-c", &runner])],
+            };
+            let mut report = VerifyReport::default();
+            let specs = ParityFeatures::slice(&features);
+            let oracle = Ok(binary.clone());
+            let code = run_parity(&root, oracle, &plan, specs, &path_env, None, &mut report);
+            let detail = &report.suites[0].detail;
+            match problem {
+                None => assert_eq!(code, 0, "{detail}"),
+                Some(problem) => {
+                    assert_eq!(code, 1, "{problem}: {detail}");
+                    assert!(detail.contains(problem), "{problem}: {detail}");
+                }
+            }
         }
         fs::remove_dir_all(root).expect("remove parity test directory");
     }
@@ -6362,6 +6598,7 @@ done < "$1" >> "$BLUFFPROOF_PARITY_REPORT"
                 config_path: None,
                 require_suites: true,
                 filtered_by_name: false,
+                left_out: Vec::new(),
                 max_parallel: 1,
                 suites: vec![Suite::new(
                     "BDD",
@@ -6427,6 +6664,7 @@ Feature: Other
             config_path: None,
             require_suites: true,
             filtered_by_name: false,
+            left_out: Vec::new(),
             max_parallel: 1,
             suites: vec![only_first],
         };
@@ -6533,6 +6771,7 @@ done
             suites: Vec::new(),
             require_suites: false,
             filtered_by_name: false,
+            left_out: Vec::new(),
             max_parallel: 1,
         };
         let mut report = VerifyReport::default();
