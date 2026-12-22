@@ -103,13 +103,21 @@ Write `specs/01-withdrawal.feature.md`. This example runs through all steps:
 - Work out every `Then` by hand from the rules, not from the code. Add a scenario at each limit.
 - Values are `true`, `false`, whole numbers from 0 and text. Tags add more, each on its own line
   above `# Feature:`: `` `@enum(outcome: paid, refused)` `` for `outcome is paid`,
-  `` `@int(delta)` `` for `delta is -5`, `` `@optional(reason)` `` for `reason is null`. Lists and
-  objects go in a JSON code block under a step.
+  `` `@int(delta)` `` for `delta is -5`, `` `@optional(reason)` `` for `reason is null`.
   [Full syntax](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/gherkin.md)
-- **Every number is tried up to 9007199254740991.** Settle now what happens above the range the code
-  supports: a `u32` or `i32` parameter, or two inputs that are multiplied. Propose a rule with a
-  result of its own, such as "A balance above 4294967295 is out of range" with an
-  `outcome is outOfRange`. The adapter then returns that where the value does not fit.
+- Lists and objects go in a JSON block under a step with some text. Its keys are the input names:
+
+  ````markdown
+  - Given the cart
+    ```json
+    {"items": [{"price": 1250, "quantity": 2}], "coupon": 300}
+    ```
+  ````
+- **Every number is tried up to 9007199254740991, and none can be left out.** Settle now what
+  happens above the range the code supports. Propose a rule with a result of its own, such as "A
+  balance above 4294967295 is out of range" with an `outcome is outOfRange`, for a `u32` or `i32`
+  parameter. Where inputs are multiplied or added up, limit each input, so that every result stays
+  below 9007199254740991. The code or the adapter then checks only that limit.
 
 Now show the human the rules, not the file, each with an example at its limit:
 
@@ -198,7 +206,8 @@ Mathlib are rejected. If a proof fails, check whether the statement is true befo
 bluffproof verify --proof-only --spec Withdrawal
 ```
 
-It worked when it prints `PASSED` and `Lean proofs passed. Oracle parity skipped.`
+It worked when it prints `PASSED` and `Lean proofs passed. Oracle parity skipped.` Always check
+through `bluffproof`, never with `lake`.
 
 ## Step 6: connect the real code
 
@@ -303,7 +312,7 @@ Tell the human, in plain words and without Lean:
 | A failing `example` | The model gets that scenario wrong. If the scenario itself contradicts an approved rule, show the human the corrected one and ask |
 | `Unknown identifier` for a tactic or lemma | It needs Mathlib. Use the table in step 5 |
 | `uses the scaffolded SCENARIOS lookup` | Step 6 is missing |
-| `Expected` shows an `error` | The model's result is above 9007199254740991. Agree on a limit with the human, as a rule |
+| `Expected` shows an `error` | The model's result is above 9007199254740991. Agree on a limit for the inputs with the human, as a rule |
 | `no differential test suites were selected` | Run in the directory with the manifest and `tests/`. `bluffproof doctor` lists the suites |
 | `The process ended with signal: 9` | Too little memory. Run one `verify` at a time |
 | `cannot create the lock file` (Cargo) | Run `cargo generate-lockfile`. The Rust suite uses `--locked` |

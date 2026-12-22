@@ -13,9 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   start, and the tutorial goes from an empty directory to a caught bug. New pages: trust
   boundary, hand-written specs, review of spec changes, failing inputs, verification stages,
   parity evidence, agent hooks, Gherkin reference and glossary. `docs/SUMMARY.md` lists them all.
+- The rules and the skill for coding agents are shorter, name `bluffproof guide` first and say
+  that no rule, theorem or adapter may be weakened. Run `bluffproof agents` to update them.
+- `init`, the audit of a missing `#print axioms` line and the question about a feature edit say
+  more exactly what to do next.
 
 ### Added
 
+- `bluffproof guide` prints one guide with everything a coding agent needs, from installation to
+  the report for the human. The README has a prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof check-approved --commit <hash>` compares specs, proofs, settings and oracle tests
   with a commit a human approved, byte for byte. Changed, deleted, new and ignored files,
   symlinks and changed modes all fail, and neither Git settings nor a changed object database
@@ -115,6 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table could leave out a language whose code was broken. Add a suite for the test, or delete
   the test. `compile` no longer writes a deleted test again when `[suites]` is set and another
   language still has one.
+- A proof by `grind` no longer fails the axiom audit because of a theorem that Lean adds by
+  itself, such as `Decidable.decide.hcongr_2`. Its axioms are still checked.
 - An `evaluate` that panics or throws is reported with its input, like any other mismatch.
 - `compile` refreshes the stub `evaluate` and rule stubs when the feature changes, as long as
   nobody has edited them. Before, it left the old ones behind and exited 0.

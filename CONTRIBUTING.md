@@ -110,6 +110,11 @@ Pull requests add their user-visible changes under `[Unreleased]` in the CHANGEL
   theorem and example counts, that relative links in the docs
   resolve, and that each block marked `<!-- output: bluffproof verify --help -->` matches the
   command's real stdout.
+- **Agent guide tests** in
+  [crates/bluffproof/tests/agent_guide.rs](crates/bluffproof/tests/agent_guide.rs) check the
+  commands, messages and addresses in
+  [the guide](crates/bluffproof/src/agent_guide.md), and verify its worked example in Rust,
+  TypeScript and Python.
 - **Spec library suites** in `tests/` compare the Rust, TypeScript and Python implementations
   with the oracle: `lean_oracle_corpus.rs`, `lean_oracle_corpus.test.ts` and
   `test_lean_oracle_corpus.py` for specs 02 to 36, and the three `lean_oracle_token_bucket`

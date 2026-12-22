@@ -4,6 +4,11 @@ A coding agent can write the model, the proofs and the adapter. You keep the par
 for you: deciding what the rules are. This page shows how to set that up for Claude Code, Codex
 and Antigravity, and gives an agent the exact commands.
 
+To start in a new project, paste the prompt from the
+[README](../../README.md#give-this-to-your-coding-agent). It sends the agent to
+[one guide](../../crates/bluffproof/src/agent_guide.md) that covers installation, rules, proofs,
+adapters and error messages. `bluffproof guide` prints the same text without a network.
+
 ## Who does what
 
 | Step | Who |
@@ -45,11 +50,12 @@ The agent gets these rules, in `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`, and a `
 with the steps in more detail:
 
 ```markdown
-- Get human approval before changing an existing feature in `specs/`.
+- Before your first change here, read `bluffproof guide`. It explains every step.
+- Get human approval before changing an existing feature in `specs/`. Never weaken a rule, scenario, theorem or adapter to get a pass.
 - Run `bluffproof compile` after changing a feature. Edit the model and proofs outside the generated regions.
 - Prove each rule as a property of the model. Remove every `sorry` and run `bluffproof verify --proof-only`.
 - While proving one spec, run `bluffproof verify --proof-only --spec <Name>` for a faster check. It does not replace the full verify.
-- Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
+- Connect the parity harness to the production implementation. After your last edit, run `bluffproof verify --require-suites`.
 ```
 
 Bluffproof changes only the text between its own markers in those files.

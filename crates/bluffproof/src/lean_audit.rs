@@ -2861,6 +2861,15 @@ theorem depth_leaf_or_pos (t : Tree) : t = .leaf ∨ 0 < t.depth := by
 theorem gcd'_dvd (a b : Nat) : gcd' a b ∣ a ∨ 0 ≤ gcd' a b := by
   fun_cases gcd' a b <;> simp
 private theorem helper (a b : Nat) : a + b = b + a := by omega
+structure Session where (seen now login : Nat) (revoked : Bool)
+structure Answer where (valid : Bool)
+def answer (s : Session) : Answer :=
+  { valid := !s.revoked && decide (s.seen ≤ s.now) && decide (s.now - s.seen ≤ 1800) &&
+      decide (s.now - s.login < 43200) }
+-- `grind` adds the public theorem `Decidable.decide.hcongr_2` to this module.
+theorem idle_limit (s : Session) (hr : s.revoked = false) (h : s.seen ≤ s.now)
+    (hl : s.now - s.login < 43200) : (answer s).valid = decide (s.now - s.seen ≤ 1800) := by
+  grind [answer]
 "#;
         let project = tempfile::tempdir().expect("create formal fixture");
         let source = format!("import Lean.Data.Json\n{basic}");
@@ -2874,6 +2883,7 @@ private theorem helper (a b : Nat) : a + b = b + a := by omega
                     "depth_leaf_or_pos",
                     "gcd'_dvd",
                     "gcd'_zero",
+                    "idle_limit",
                 ],
             )
         }];
