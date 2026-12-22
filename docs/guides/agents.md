@@ -475,6 +475,8 @@ them. So `PostToolUse` and `Stop` look at the files themselves. They compare the
 session's record in `formal/.lake/bluffproof-guard/`:
 
 - every existing feature in `specs/`, for a change, a deletion or a rename
+- every verified [OpenSpec](openspec.md) spec, for a change or a deletion. Archiving a listed
+  change is accepted when the verified requirements stay the same.
 - `.bluffproof.toml`, for those and for its creation
 - the Bluffproof entries and `disableAllHooks` in the four hook settings files, and the hook
   wrapper. Other settings, such as saved permissions, may change.
