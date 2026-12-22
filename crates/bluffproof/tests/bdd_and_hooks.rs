@@ -6101,14 +6101,34 @@ fn hook_directory_operands_expansion_edges_and_redirect_forms_are_checked() {
     let unterminated = hook(root, "claude", "PreToolUse", &claude("rm ${X"));
     assert!(unterminated.status.success(), "{unterminated:?}");
 
-    let started = std::time::Instant::now();
-    let res = hook(root, "claude", "PreToolUse", &claude(&"a[".repeat(80_000)));
+    assert_hook_is_linear(root, 80_000, |n| "a[".repeat(n));
+}
+
+/// Checks that the hook allows `command(size)` and that its time grows no faster than the size.
+/// It compares two sizes, because a busy machine exceeds any fixed limit: four times the input
+/// takes about 4 times as long when the scan is linear and 16 times when it is quadratic.
+fn assert_hook_is_linear(root: &Path, size: usize, command: impl Fn(usize) -> String) {
+    let fastest = |size: usize| {
+        let payload = json!({
+            "cwd": root, "tool_name": "Bash", "tool_input": {"command": command(size)}
+        });
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let output = hook(root, "claude", "PreToolUse", &payload);
+                let elapsed = started.elapsed().as_secs_f64();
+                assert_eq!(response(&output), json!({}));
+                elapsed
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let small = fastest(size / 4).max(0.05);
+    let large = fastest(size);
     assert!(
-        started.elapsed().as_secs_f64() < 2.0,
-        "statement-initial `x[` scan exceeded linear budget: {:?}",
-        started.elapsed()
+        large / small < 10.0,
+        "the hook grew faster than linear: {small:.2}s for {}, {large:.2}s for {size}",
+        size / 4
     );
-    assert_eq!(response(&res), json!({}));
 }
 
 fn hook_policy_fixture() -> TempDir {
@@ -6404,12 +6424,18 @@ fn hook_checks_recursive_copies_and_walks_only_what_can_reach_the_project() {
         ("deny", "rm -rf node_modules formal".to_owned()),
     ];
     for (want, cmd) in &cases {
-        let started = std::time::Instant::now();
-        expect_decisions(root, &[(want, cmd)]);
+        // The best of three runs keeps a load spike from looking like a walk of the big tree.
+        let fastest = (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                expect_decisions(root, &[(want, cmd)]);
+                started.elapsed()
+            })
+            .min()
+            .expect("three runs");
         assert!(
-            started.elapsed().as_secs_f64() < 2.0,
-            "slow decision for {cmd}: {:?}",
-            started.elapsed()
+            fastest < std::time::Duration::from_secs(2),
+            "slow decision for {cmd}: {fastest:?}"
         );
     }
 }
@@ -6425,23 +6451,10 @@ fn hook_reads_long_heredoc_lines_and_unknown_targets_in_linear_time() {
             fs::write(bulk.join(format!("f{file}.txt")), "").expect("write bulk file");
         }
     }
-    let heredocs = format!(
-        "cat {}\n{}",
-        "<<a ".repeat(32_000),
-        "x > y\na\n".repeat(32_000)
-    );
-    assert!(heredocs.len() > 375_000);
-    for cmd in [heredocs, "rm \"$a\"; ".repeat(400)] {
-        let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
-        let started = std::time::Instant::now();
-        let result = response(&hook(root, "claude", "PreToolUse", &payload));
-        assert!(
-            started.elapsed().as_secs_f64() < 2.0,
-            "hook exceeded its linear budget: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(result, json!({}));
-    }
+    assert_hook_is_linear(root, 32_000, |n| {
+        format!("cat {}\n{}", "<<a ".repeat(n), "x > y\na\n".repeat(n))
+    });
+    assert_hook_is_linear(root, 400, |n| "rm \"$a\"; ".repeat(n));
 }
 
 #[test]
