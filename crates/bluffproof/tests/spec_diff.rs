@@ -1,0 +1,783 @@
+//! `bluffproof diff` against temporary Git repositories. A comparison that cannot be made must
+//! exit 2 and must never read as "no changes".
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+const FEATURE: &str = "\
+`@slug(01-access)` `@enum(scope: read, write)`
+# Feature: API token
+
+## Rule: A read token is issued
+
+Reading is always allowed.
+
+### Scenario: Read token
+
+- Given scope is read and confirmed is false
+- When the token is requested
+- Then issued is true
+
+## Rule: A write token requires confirmation
+
+### Scenario: Unconfirmed write token
+
+- Given scope is write and confirmed is false
+- When the token is requested
+- Then issued is false
+";
+
+const LEAN: &str = "\
+namespace Specs.Access
+
+def limit : Nat := 10
+
+/-- A comment := with a colon. -/
+theorem bounded (x : Nat) (h : x < limit) : let y := x + 1; y ≤ limit := by
+  simpa using h
+
+theorem named : \"a := b\".length = 6 := by rfl
+
+private theorem helper : True := trivial
+
+end Specs.Access
+";
+
+const CONFIG: &str = "\
+require_suites = true
+
+[suites.rust]
+command = [\"cargo\", \"test\"]
+
+[suites.web]
+command = [\"npm\", \"test\"]
+";
+
+struct Repo {
+    dir: tempfile::TempDir,
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn write(root: &Path, path: &str, text: impl AsRef<[u8]>) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    fs::write(path, text).expect("write file");
+}
+
+fn commit(root: &Path) -> String {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "change"]);
+    git(root, &["rev-parse", "HEAD"])
+}
+
+fn diff_in(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+        .current_dir(root)
+        .arg("diff")
+        .args(args)
+        .output()
+        .expect("run bluffproof diff")
+}
+
+impl Repo {
+    /// A repository whose `base` branch holds a small project and whose `main` is checked out.
+    fn new() -> Self {
+        let repo = Self::empty();
+        for (path, text) in [
+            ("specs/01-access.feature.md", FEATURE),
+            (
+                "specs/02-clamp.md",
+                "# Clamp\n\nThe result is at most ten.\n",
+            ),
+            ("specs/corpus/01-access.jsonl", "{\"a\":1}\n{\"a\":2}\n"),
+            ("formal/Specs/Access.lean", LEAN),
+            ("formal/lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+            ("formal/lakefile.toml", "name = \"formal\"\n"),
+            ("formal/lake-manifest.json", "{\"packages\": []}\n"),
+            ("openspec/specs/access/spec.md", "# Access\n"),
+            ("openspec/changes/one/proposal.md", "# One\n"),
+            (".bluffproof.toml", CONFIG),
+        ] {
+            write(repo.root(), path, text);
+        }
+        repo.mark_base();
+        repo
+    }
+
+    fn empty() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        git(dir.path(), &["init", "-q"]);
+        Self { dir }
+    }
+
+    fn mark_base(&self) {
+        commit(self.root());
+        git(self.root(), &["branch", "-f", "base"]);
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn edit(&self, path: &str, from: &str, to: &str) {
+        let text = fs::read_to_string(self.root().join(path)).expect("read file");
+        assert!(text.contains(from), "{path} lacks {from:?}");
+        write(self.root(), path, text.replacen(from, to, 1));
+    }
+
+    fn json(&self) -> Value {
+        json(&diff_in(
+            self.root(),
+            &["--base", "base", "--format", "json"],
+        ))
+    }
+
+    /// Each change as `class action kind name-or-path`.
+    fn changes(&self) -> Vec<String> {
+        lines(&self.json())
+    }
+}
+
+fn json(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    serde_json::from_slice(&output.stdout).expect("JSON report")
+}
+
+fn lines(report: &Value) -> Vec<String> {
+    report["changes"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .map(|change| {
+            let field = |name: &str| change[name].as_str().unwrap_or_default();
+            let name = change["name"].as_str().unwrap_or_else(|| field("path"));
+            format!(
+                "{} {} {} {name}",
+                field("class"),
+                field("action"),
+                field("kind")
+            )
+        })
+        .collect()
+}
+
+#[track_caller]
+fn unavailable(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    stderr
+}
+
+#[test]
+fn an_unchanged_tree_reports_no_changes() {
+    let repo = Repo::new();
+    let report = repo.json();
+    assert_eq!(report["schemaVersion"], 1);
+    assert_eq!(report["status"], "unchanged");
+    assert_eq!(report["head"]["workingTree"], true);
+    assert_eq!(lines(&report), Vec::<String>::new());
+    let human = diff_in(repo.root(), &["--base", "base", "--fail-on-weakening"]);
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let human = String::from_utf8_lossy(&human.stdout).into_owned();
+    assert!(human.contains("Spec diff: no changes"), "{human}");
+    assert!(human.contains("does not judge"), "{human}");
+}
+
+#[test]
+fn line_endings_and_ignored_build_output_are_not_changes() {
+    let repo = Repo::new();
+    let crlf = FEATURE.replace('\n', "\r\n");
+    write(repo.root(), "specs/01-access.feature.md", crlf);
+    write(
+        repo.root(),
+        "formal/.lake/build/X.lean",
+        "theorem x : True := trivial\n",
+    );
+    assert_eq!(repo.changes(), Vec::<String>::new());
+}
+
+#[test]
+fn a_deleted_rule_with_a_recompiled_model_is_a_weakening() {
+    let repo = Repo::empty();
+    let root = repo.root();
+    let compile = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+            .current_dir(root)
+            .args(["compile", "--lang", "rust", "--no-agents"])
+            .output()
+            .expect("compile");
+        assert!(output.status.success(), "{output:?}");
+    };
+    write(root, "specs/01-access.feature.md", FEATURE);
+    compile();
+    repo.mark_base();
+
+    // The rule, its scenario and the whole derived model go, as an agent that recompiles leaves it.
+    let kept = FEATURE
+        .split("## Rule: A write")
+        .next()
+        .expect("first rule");
+    fs::remove_dir_all(root.join("formal")).expect("remove model");
+    write(root, "specs/01-access.feature.md", kept);
+    compile();
+    commit(root);
+
+    let changes = repo.changes();
+    for expected in [
+        "weakening removed rule A write token requires confirmation",
+        "weakening removed scenario Unconfirmed write token",
+    ] {
+        assert!(changes.iter().any(|c| c == expected), "{changes:#?}");
+    }
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.starts_with("weakening removed theorem Specs.Access.")),
+        "{changes:#?}"
+    );
+    let blocked = diff_in(root, &["--base", "base", "--fail-on-weakening"]);
+    assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
+}
+
+#[test]
+fn edited_rules_scenarios_and_enums_are_listed_by_name() {
+    let repo = Repo::new();
+    let path = "specs/01-access.feature.md";
+    repo.edit(path, "always allowed", "sometimes allowed");
+    repo.edit(path, "issued is false", "issued is true");
+    repo.edit(path, "read, write)", "read, write, admin)");
+    let report = repo.json();
+    assert_eq!(
+        lines(&report),
+        [
+            "weakening changed enum scope",
+            "weakening changed rule A read token is issued",
+            "weakening changed scenario Unconfirmed write token",
+            "other changed feature specs/01-access.feature.md",
+        ]
+    );
+    assert_eq!(report["changes"][1]["before"], "Reading is always allowed.");
+
+    write(
+        repo.root(),
+        path,
+        FEATURE.replace("Rule: A read token is", "Rule: Read tokens are"),
+    );
+    assert_eq!(
+        repo.changes(),
+        [
+            "weakening removed rule A read token is issued",
+            "addition added rule Read tokens are issued",
+        ]
+    );
+
+    write(
+        repo.root(),
+        path,
+        FEATURE.replace("token is requested", "page loads"),
+    );
+    assert_eq!(repo.changes(), [format!("other changed feature {path}")]);
+}
+
+#[test]
+fn a_weakened_theorem_statement_is_shown_with_both_texts() {
+    let repo = Repo::new();
+    let path = "formal/Specs/Access.lean";
+    repo.edit(path, "y ≤ limit := by", "y ≤ limit + 1 := by");
+    let report = repo.json();
+    assert_eq!(
+        lines(&report),
+        [
+            "weakening changed theorem Specs.Access.bounded".to_owned(),
+            format!("other changed lean {path}"),
+        ]
+    );
+    let change = &report["changes"][0];
+    assert_eq!(
+        change["before"],
+        "bounded (x : Nat) (h : x < limit) : let y := x + 1; y ≤ limit"
+    );
+    assert_eq!(
+        change["after"],
+        "bounded (x : Nat) (h : x < limit) : let y := x + 1; y ≤ limit + 1"
+    );
+
+    // A theorem by pattern matching has no `:=` to end its statement.
+    let matching = "theorem zero : ∀ n : Nat, n < 5\n  | 0 => rfl\n\nprivate theorem helper";
+    let base = LEAN.replace("private theorem helper", matching);
+    write(repo.root(), path, &base);
+    repo.mark_base();
+    write(repo.root(), path, base.replace("n < 5", "n < 6"));
+    assert_eq!(
+        repo.changes()[0],
+        "weakening changed theorem Specs.Access.zero"
+    );
+    write(repo.root(), path, LEAN);
+    repo.mark_base();
+
+    // Text inside a literal is part of the statement.
+    write(repo.root(), path, LEAN.replace("a := b", "a := c"));
+    assert_eq!(
+        repo.changes()[0],
+        "weakening changed theorem Specs.Access.named"
+    );
+    write(
+        repo.root(),
+        path,
+        LEAN.replace("theorem named", "private theorem named"),
+    );
+    assert_eq!(
+        repo.changes()[0],
+        "weakening removed theorem Specs.Access.named"
+    );
+}
+
+#[test]
+fn proofs_and_definitions_are_other_changes_and_comments_are_none() {
+    let repo = Repo::new();
+    let path = "formal/Specs/Access.lean";
+    for (from, to) in [("simpa using h", "exact h"), ("Nat := 10", "Nat := 99")] {
+        write(repo.root(), path, LEAN.replace(from, to));
+        assert_eq!(repo.changes(), [format!("other changed lean {path}")]);
+    }
+    let respaced = LEAN.replace("A comment", "Another comment");
+    write(
+        repo.root(),
+        path,
+        respaced.replace("(h : x", "\n    (h : x"),
+    );
+    assert_eq!(repo.changes(), Vec::<String>::new());
+    write(repo.root(), path, LEAN.replace("a := b", "a  := b"));
+    assert_eq!(
+        repo.changes()[0],
+        "weakening changed theorem Specs.Access.named"
+    );
+}
+
+#[test]
+fn removed_suites_and_loosened_settings_are_weakenings() {
+    let repo = Repo::new();
+    let path = ".bluffproof.toml";
+    write(
+        repo.root(),
+        path,
+        "[suites.rust]\ncommand = [\"true\"]\n\n[hook]\nunsure = \"allow\"\n",
+    );
+    assert_eq!(
+        repo.changes(),
+        [
+            "weakening removed setting require_suites",
+            "weakening removed suite web",
+            "weakening changed suite rust",
+            "weakening added setting hook.unsure",
+        ]
+    );
+
+    write(repo.root(), path, "[suites]\n");
+    repo.mark_base();
+    write(repo.root(), path, CONFIG);
+    assert_eq!(
+        repo.changes(),
+        [
+            "addition added setting require_suites",
+            "addition added suite rust",
+            "addition added suite web",
+        ]
+    );
+
+    fs::remove_file(repo.root().join(path)).expect("remove config");
+    repo.mark_base();
+    write(repo.root(), path, "[suites]\n");
+    assert_eq!(repo.changes(), ["weakening added setting suites"]);
+}
+
+#[test]
+fn a_config_file_named_on_the_command_line_is_compared() {
+    let repo = Repo::new();
+    let root = repo.root();
+    write(root, "ci/strict.toml", CONFIG);
+    repo.mark_base();
+    write(root, "ci/strict.toml", "require_suites = true\n");
+    assert_eq!(repo.changes(), Vec::<String>::new());
+    let args = ["--base", "base", "--format", "json", "--config"];
+    let output = diff_in(root, &[&args[..], &["ci/strict.toml"]].concat());
+    assert_eq!(
+        lines(&json(&output)),
+        [
+            "weakening removed suite rust",
+            "weakening removed suite web"
+        ]
+    );
+    let missing = diff_in(root, &["--base", "base", "--config", "ci/none.toml"]);
+    assert!(unavailable(&missing).contains("ci/none.toml"));
+}
+
+#[test]
+fn build_files_specs_and_corpus_lines_are_compared() {
+    let repo = Repo::new();
+    let root = repo.root();
+    write(root, "formal/lean-toolchain", "leanprover/lean4:v4.0.0\n");
+    write(root, "formal/lakefile.lean", "import Lake\n");
+    write(root, "formal/lake-manifest.json", "{}\n");
+    write(
+        root,
+        "specs/corpus/01-access.jsonl",
+        "{\"a\":3}\n{\"a\":2}\n",
+    );
+    fs::remove_file(root.join("specs/02-clamp.md")).expect("remove spec");
+    write(root, "openspec/specs/access/spec.md", "# Less\n");
+    write(root, "openspec/changes/one/proposal.md", "# Two\n");
+    let report = repo.json();
+    assert_eq!(
+        lines(&report),
+        [
+            "weakening removed corpus specs/corpus/01-access.jsonl",
+            "weakening removed spec specs/02-clamp.md",
+            "weakening changed manifest formal/lake-manifest.json",
+            "weakening changed openspec openspec/specs/access/spec.md",
+            "weakening changed toolchain formal/lean-toolchain",
+            "weakening added lakefile formal/lakefile.lean",
+            "other changed openspec openspec/changes/one/proposal.md",
+            "addition added corpus specs/corpus/01-access.jsonl",
+        ]
+    );
+    assert_eq!(report["changes"][4]["before"], "leanprover/lean4:v4.36.0");
+}
+
+#[test]
+fn an_unparseable_side_falls_back_to_the_whole_file() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let path = "specs/01-access.feature.md";
+    write(root, path, "# Feature: Broken\n\n### Scenario: No steps\n");
+    write(root, "formal/Specs/Access.lean", "/- never closed\n");
+    write(root, ".bluffproof.toml", "= broken\n");
+    repo.mark_base();
+    assert_eq!(repo.changes(), Vec::<String>::new());
+
+    write(root, path, FEATURE);
+    write(root, "formal/Specs/Access.lean", LEAN);
+    write(root, ".bluffproof.toml", CONFIG);
+    let report = repo.json();
+    assert_eq!(
+        lines(&report),
+        [
+            "weakening changed config .bluffproof.toml",
+            "weakening changed feature specs/01-access.feature.md",
+            "weakening changed lean formal/Specs/Access.lean",
+        ]
+    );
+    for change in report["changes"].as_array().expect("changes") {
+        let detail = change["detail"].as_str().expect("detail");
+        assert!(detail.contains("base version does not parse"), "{detail}");
+        assert!(change["error"].is_string(), "{change}");
+    }
+}
+
+#[test]
+fn a_spec_directory_replaced_by_a_symlink_loses_its_files() {
+    let repo = Repo::new();
+    let root = repo.root();
+    fs::rename(root.join("specs"), root.join("elsewhere")).expect("move specs");
+    std::os::unix::fs::symlink("elsewhere", root.join("specs")).expect("link specs");
+    let changes = repo.changes();
+    for expected in [
+        "weakening removed feature specs/01-access.feature.md",
+        "weakening added file specs",
+    ] {
+        assert!(changes.iter().any(|c| c == expected), "{changes:#?}");
+    }
+}
+
+#[test]
+fn only_changes_since_the_merge_base_count() {
+    let repo = Repo::new();
+    let root = repo.root();
+    // The base branch moves on with a rule this branch never had.
+    git(root, &["checkout", "-q", "base"]);
+    write(root, "specs/03-new.md", "# New\n");
+    commit(root);
+    git(root, &["checkout", "-q", "main"]);
+    assert_eq!(repo.changes(), Vec::<String>::new());
+
+    // Merging it and dropping the new spec is a removal.
+    git(root, &["merge", "-q", "--no-ff", "-m", "merge", "base"]);
+    fs::remove_file(root.join("specs/03-new.md")).expect("remove spec");
+    assert_eq!(repo.changes(), ["weakening removed spec specs/03-new.md"]);
+    // A commit is compared without the edit on disk.
+    let args = ["--base", "base", "--head", "main", "--format", "json"];
+    assert_eq!(json(&diff_in(root, &args))["status"], "unchanged");
+}
+
+#[test]
+fn bad_refs_exit_2_and_never_reach_git_as_options() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let stderr = unavailable(&diff_in(root, &["--base", "origin/release"]));
+    assert!(stderr.contains("git fetch origin release"), "{stderr}");
+    let stderr = unavailable(&diff_in(root, &["--base", "x;touch pwned"]));
+    assert!(stderr.ends_with("git fetch origin\n"), "{stderr}");
+    for bad in ["-h1", "-n", "a\nb"] {
+        let stderr = unavailable(&diff_in(root, &["--base", bad]));
+        assert!(stderr.contains("must name a branch"), "{stderr}");
+        let stderr = unavailable(&diff_in(root, &["--base", "base", "--head", bad]));
+        assert!(stderr.contains("must name a branch"), "{stderr}");
+    }
+    unavailable(&diff_in(root, &["--base", "--output=pwned"]));
+    unavailable(&diff_in(root, &[]));
+    assert!(!root.join("pwned").exists());
+
+    let output = diff_in(root, &["--base", "none", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON error");
+    assert_eq!(report["status"], "unavailable");
+}
+
+#[test]
+fn unrelated_histories_and_projects_without_specs_exit_2() {
+    let repo = Repo::new();
+    let root = repo.root();
+    git(root, &["checkout", "-q", "--orphan", "island"]);
+    write(root, "specs/03-new.md", "# New\n");
+    commit(root);
+    let stderr = unavailable(&diff_in(root, &["--base", "base"]));
+    assert!(stderr.contains("no merge base"), "{stderr}");
+
+    let empty = Repo::empty();
+    empty.mark_base();
+    let stderr = unavailable(&diff_in(empty.root(), &["--base", "base"]));
+    assert!(stderr.contains("found no Bluffproof files"), "{stderr}");
+
+    let plain = tempfile::tempdir().expect("temp dir");
+    let stderr = unavailable(&diff_in(plain.path(), &["--base", "base"]));
+    assert!(stderr.contains("Git working tree"), "{stderr}");
+}
+
+#[test]
+fn a_shallow_clone_exits_2_with_the_fetch_command() {
+    let repo = Repo::new();
+    let root = repo.root();
+    git(root, &["checkout", "-q", "base"]);
+    write(root, "specs/03-new.md", "# New\n");
+    commit(root);
+    git(root, &["checkout", "-q", "main"]);
+    fs::remove_file(root.join("specs/02-clamp.md")).expect("remove spec");
+    commit(root);
+
+    let clone = tempfile::tempdir().expect("clone dir");
+    let url = format!("file://{}", root.display());
+    git(
+        clone.path(),
+        &["clone", "-q", "--depth=1", "--no-single-branch", &url, "."],
+    );
+    let stderr = unavailable(&diff_in(clone.path(), &["--base", "origin/base"]));
+    assert!(
+        stderr.contains("git fetch --unshallow origin base"),
+        "{stderr}"
+    );
+    git(
+        clone.path(),
+        &["fetch", "-q", "--unshallow", "origin", "base"],
+    );
+    let args = ["--base", "origin/base", "--format", "json"];
+    assert_eq!(
+        lines(&json(&diff_in(clone.path(), &args))),
+        ["weakening removed spec specs/02-clamp.md"]
+    );
+}
+
+#[test]
+fn spaces_and_non_ascii_names_survive() {
+    let repo = Repo::empty();
+    let top = repo.root();
+    let root = top.join("my projekt ü");
+    let files = ["specs/01 größe.md", "specs/ünï/02-日本.md", "specs/[x]*.md"];
+    for file in files {
+        write(&root, file, "# Spec\n");
+    }
+    write(top, "specs/outside.md", "# Outside the project\n");
+    repo.mark_base();
+    for file in files {
+        fs::remove_file(root.join(file)).expect("remove spec");
+    }
+    fs::remove_file(top.join("specs/outside.md")).expect("remove spec");
+    write(&root, "formal/lakefile.toml", "name = \"formal\"\n");
+    let output = diff_in(&root, &["--base", "base", "--format", "json"]);
+    assert_eq!(
+        lines(&json(&output)),
+        [
+            "weakening removed spec my projekt ü/specs/01 größe.md",
+            "weakening removed spec my projekt ü/specs/[x]*.md",
+            "weakening removed spec my projekt ü/specs/ünï/02-日本.md",
+            "addition added lakefile my projekt ü/formal/lakefile.toml",
+        ]
+    );
+}
+
+#[test]
+fn spec_text_cannot_inject_markdown_or_terminal_codes() {
+    let hostile = "``` @octocat </details><img src=x> [a](https://e.example) <!-- bluffproof-report --> \u{202e}#1";
+    let repo = Repo::new();
+    let root = repo.root();
+    write(
+        root,
+        "specs/01-access.feature.md",
+        FEATURE.replace("Unconfirmed write token", hostile),
+    );
+    write(root, "specs/a`b\n::error::x @team.md", "# Name\n");
+    repo.mark_base();
+    write(root, "specs/01-access.feature.md", FEATURE);
+    fs::remove_file(root.join("specs/a`b\n::error::x @team.md")).expect("remove");
+
+    let output = diff_in(root, &["--base", "base", "--format", "github"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let markdown = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(markdown.contains("\\u{202e}"), "{markdown}");
+    let mut spans = String::new();
+    for event in pulldown_cmark::Parser::new_ext(&markdown, pulldown_cmark::Options::all()) {
+        use pulldown_cmark::{Event, Tag};
+        match event {
+            Event::Code(text) => spans.push_str(&text),
+            Event::Text(text) => assert!(!text.contains('@'), "{text}"),
+            Event::Html(html) | Event::InlineHtml(html) => {
+                assert!(!html.contains("img") && !html.contains("<!--"), "{html}");
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => {
+                panic!("injected {event:?} in {markdown}")
+            }
+            _ => {}
+        }
+    }
+    assert!(spans.contains("@octocat </details><img"), "{markdown}");
+
+    let human = diff_in(root, &["--base", "base"]);
+    let human = String::from_utf8(human.stdout).expect("UTF-8");
+    assert!(!human.contains('\u{202e}'), "{human}");
+    assert!(
+        !human
+            .lines()
+            .any(|line| line.trim_start().starts_with("::"))
+    );
+}
+
+#[test]
+fn the_github_format_is_capped_and_says_so() {
+    let repo = Repo::new();
+    for index in 0..400 {
+        let name = format!("specs/{index:03}-{}.md", "long".repeat(30));
+        write(repo.root(), &name, "# Spec\n");
+    }
+    repo.mark_base();
+    fs::remove_dir_all(repo.root().join("specs")).expect("remove specs");
+    let output = diff_in(repo.root(), &["--base", "base", "--format", "github"]);
+    assert!(output.stdout.len() < 21_000, "{}", output.stdout.len());
+    let markdown = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(markdown.contains("more not shown"), "{markdown}");
+    assert!(markdown.contains("possible weakenings"), "{markdown}");
+}
+
+// The Action's script, in the checkouts `actions/checkout` makes.
+
+fn action_script() -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/action/spec-diff.sh");
+    path.is_file().then_some(path)
+}
+
+/// The result and Markdown of the Action script in a depth-1 clone of `revision`.
+fn run_action(script: &Path, origin: &Path, revision: &str, base: &str) -> (String, String) {
+    let work = tempfile::tempdir().expect("work dir");
+    let clone = work.path().join("clone");
+    let temp = work.path().join("runner temp");
+    fs::create_dir_all(&clone).expect("clone dir");
+    fs::create_dir_all(&temp).expect("runner temp");
+    let url = format!("file://{}", origin.display());
+    git(&clone, &["init", "-q"]);
+    git(&clone, &["remote", "add", "origin", &url]);
+    git(&clone, &["fetch", "-q", "--depth=1", "origin", revision]);
+    git(&clone, &["checkout", "-q", "FETCH_HEAD"]);
+    let output_file = work.path().join("output");
+    let output = Command::new("bash")
+        .arg(script)
+        .current_dir(&clone)
+        .env("CLI", env!("CARGO_BIN_EXE_bluffproof"))
+        .env("RUNNER_TEMP", &temp)
+        .env("GITHUB_OUTPUT", &output_file)
+        .env("GITHUB_SHA", git(origin, &["rev-parse", "merge"]))
+        .env("BASE_SHA", base)
+        .env("CONFIG", "")
+        .output()
+        .expect("run script");
+    assert!(output.status.success(), "{output:?}");
+    let outputs = fs::read_to_string(output_file).expect("outputs");
+    let value = |name: &str| {
+        outputs
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .expect("output value")
+            .to_owned()
+    };
+    let markdown = fs::read_to_string(value("path")).expect("markdown");
+    let warned = String::from_utf8_lossy(&output.stdout).contains("::warning");
+    assert_eq!(warned, value("result") != "clean", "{output:?}");
+    (value("result"), markdown)
+}
+
+#[test]
+fn the_action_script_compares_a_depth_1_merge_checkout() {
+    let Some(script) = action_script() else {
+        return;
+    };
+    let repo = Repo::new();
+    let root = repo.root();
+    git(root, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let stale_base = git(root, &["rev-parse", "base"]);
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    fs::remove_file(root.join("specs/02-clamp.md")).expect("remove spec");
+    let head = commit(root);
+    // The base branch moves on after the event recorded its commit.
+    git(root, &["checkout", "-q", "base"]);
+    write(root, "specs/03-new.md", "# New\n");
+    commit(root);
+    git(root, &["checkout", "-q", "-b", "merge"]);
+    git(root, &["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+
+    let (result, markdown) = run_action(&script, root, "merge", &stale_base);
+    assert_eq!(result, "weakening", "{markdown}");
+    assert!(markdown.contains("`specs/02-clamp.md`"), "{markdown}");
+    assert!(!markdown.contains("03-new"), "{markdown}");
+
+    // The pull request head alone, with a base that is not its parent.
+    let base = git(root, &["rev-parse", "base"]);
+    let (result, markdown) = run_action(&script, root, &head, &base);
+    assert_eq!(result, "unavailable", "{markdown}");
+    assert!(markdown.contains("fetch-depth: 0"), "{markdown}");
+    for bad in ["", "$(touch pwned)", "--upload-pack=x"] {
+        assert_eq!(run_action(&script, root, &head, bad).0, "unavailable");
+    }
+}
