@@ -17,7 +17,11 @@ from hypothesis import strategies as st
 import bluffproof_specs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from strict_json_eq import assert_strict_json_equal, resolve_oracle_bin  # noqa: E402
+from strict_json_eq import (  # noqa: E402
+    assert_strict_json_equal,
+    report_comparison,
+    resolve_oracle_bin,
+)
 
 MAX_SAFE_INT = 9_007_199_254_740_991
 BOUNDARY_UINTS = (0, 1, 2, 10, MAX_SAFE_INT - 1, MAX_SAFE_INT)
@@ -132,6 +136,7 @@ def query_oracle(handle: OracleProcessHandle, payload: dict[str, Any]) -> dict[s
 
 def _assert_matches_oracle(handle: OracleProcessHandle, payload: dict[str, Any]) -> dict[str, Any]:
     py_resp = bluffproof_specs.evaluate_json(payload)
+    report_comparison("token-bucket", json.dumps(payload), py_resp)
     oracle_resp = query_oracle(handle, payload)
     assert_strict_json_equal(py_resp, oracle_resp)
     return oracle_resp
@@ -364,5 +369,6 @@ def test_lean_oracle_matches_python_property(
     payload: dict[str, Any],
 ) -> None:
     py_resp = bluffproof_specs.evaluate_json(payload)
+    report_comparison("token-bucket", json.dumps(payload), py_resp)
     oracle_resp = query_oracle(oracle_proc, payload)
     assert_strict_json_equal(py_resp, oracle_resp)

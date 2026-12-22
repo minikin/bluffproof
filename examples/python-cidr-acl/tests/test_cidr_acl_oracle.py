@@ -134,6 +134,18 @@ def assert_exact_json_equal(actual: Any, expected: Any, path: str, request_line:
         )
 
 
+def report_comparison(payload: dict[str, Any], actual: dict[str, Any]) -> None:
+    """Record what the package returned.
+
+    ``bluffproof verify`` compares every row with the oracle itself. The row is written before the
+    assertion, so a mismatch is on record whatever the exit status.
+    """
+    report = os.environ.get("BLUFFPROOF_PARITY_REPORT")
+    if report:
+        with open(report, "a", encoding="utf-8") as file:
+            file.write(json.dumps({"spec": "cidr-acl", "input": payload, "actual": actual}) + "\n")
+
+
 def _ip_strategy() -> st.SearchStrategy[int]:
     return st.one_of(
         st.just(0),
@@ -195,6 +207,7 @@ def test_differential_acl_parity(oracle: OracleClient, payload: dict[str, Any]) 
     request_line = json.dumps({"spec": "cidr-acl", "input": payload}, separators=(",", ":"))
     expected = oracle.query_spec(payload)
     actual = evaluate(payload)
+    report_comparison(payload, actual)
     assert_exact_json_equal(actual, expected, "$", request_line)
 
 
@@ -236,6 +249,7 @@ def test_boundary_cases(oracle: OracleClient) -> None:
         request_line = json.dumps({"spec": "cidr-acl", "input": payload}, separators=(",", ":"))
         expected = oracle.query_spec(payload)
         actual = evaluate(payload)
+        report_comparison(payload, actual)
         assert_exact_json_equal(actual, expected, "$", request_line)
 
 

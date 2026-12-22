@@ -92,6 +92,7 @@ scratch=$(mktemp -d)
 i=0
 while [ "$i" -lt 120 ]; do
   printf '{"spec":"alpha","input":{"n":%d}}\n' "$i" >> "$scratch/requests"
+  printf '{"spec":"alpha","input":{"n":%d},"actual":{"n":%d}}\n' "$i" "$i" >> "$BLUFFPROOF_PARITY_REPORT"
   i=$((i + 1))
 done
 "$BLUFFPROOF_ORACLE_BIN" < "$scratch/requests" > "$scratch/replies"
@@ -502,7 +503,24 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     assert!(!ok, "the rebuilt oracle fails the suite: {json:#}");
 
     let (ok, json) = verify(root, Some(&stale), &[]).expect("toolchain");
-    assert!(ok, "an override still runs: {json:#}");
+    assert!(!ok, "an override that matches no source fails: {json:#}");
+    assert!(
+        json["failureExcerpt"]
+            .as_str()
+            .is_some_and(|excerpt| excerpt.contains("Unset BLUFFPROOF_ORACLE_BIN")),
+        "{json:#}"
+    );
+
+    let config = CONFIG.replace("require_suites = true\n", "");
+    write(&root.join(".bluffproof.toml"), &config);
+    let optional = bluffproof(root)
+        .expect("toolchain")
+        .env("BLUFFPROOF_ORACLE_BIN", &stale)
+        .args(["verify", "--format", "json"])
+        .output()
+        .expect("run verify without required suites");
+    let json = report(&optional);
+    assert!(optional.status.success(), "the override runs: {json:#}");
     assert!(
         json["oracleOverride"]
             .as_str()
@@ -510,6 +528,7 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
         "{json:#}"
     );
     assert_eq!(stamp(root)["complete"], false, "{json:#}");
+    write(&root.join(".bluffproof.toml"), CONFIG);
 
     let (ok, json) = verify(root, None, &[]).expect("toolchain");
     assert!(!ok, "{json:#}");

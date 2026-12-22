@@ -1556,7 +1556,7 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
-        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 6},
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 7},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
     let stop = || {
@@ -1980,7 +1980,8 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
         .env("__BLUFFPROOF_REAL_ORACLE", "obsolete")
         .env("__BLUFFPROOF_ORACLE_REPLIES", "obsolete")
         .env_remove("FIXTURE_ORACLE_MODE")
-        .args(["verify", "--require-suites", "--format", "json"]);
+        // `--require-suites` refuses an oracle that was not built from the sources.
+        .args(["verify", "--format", "json"]);
     let passed = lean.output().expect("verify clean shutdown");
     succeeded(&passed);
     let report: Value = serde_json::from_slice(&passed.stdout).expect("read parity evidence");
@@ -1999,7 +2000,8 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
             "{suite}"
         );
     }
-    assert_eq!(text(root, "target/oracle-eof"), "EOF\nEOF\nEOF\n");
+    // Each of the three suites closes its oracle, and verify asks the oracle once more after each.
+    assert_eq!(text(root, "target/oracle-eof"), "EOF\n".repeat(6));
 
     for (mode, expected) in [
         ("nonzero", "oracle exited unsuccessfully"),
@@ -2311,7 +2313,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
-            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 6},
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 7},
         })
         .to_string(),
     )
@@ -2862,9 +2864,9 @@ fn fresh_classic_rust_init_has_a_current_stamp_with_an_in_repo_report() {
         serde_json::from_str(&text(root, "report.json")).expect("read emitted report");
     assert_eq!(report["passed"], true, "{report}");
     let suite = &report["suites"][0];
-    assert_eq!(suite["comparisonMode"], "suite_assertions", "{suite}");
+    assert_eq!(suite["comparisonMode"], "suite_reported", "{suite}");
     assert_eq!(suite["oracleReplies"], 100, "{suite}");
-    assert!(suite.get("suiteReportedComparisons").is_none(), "{suite}");
+    assert_eq!(suite["suiteReportedComparisons"], 100, "{suite}");
     let report_path = root.join("report.json");
     fs::set_permissions(&report_path, fs::Permissions::from_mode(0o600))
         .expect("make report private");
@@ -5358,14 +5360,7 @@ fn wave9_classic_route_stem_isolation_holds() {
     let out = lean
         .env("BLUFFPROOF_ORACLE_BIN", &oracle)
         .args([
-            "verify",
-            "--spec",
-            "Alpha",
-            "--suite",
-            "sample",
-            "--require-suites",
-            "--format",
-            "json",
+            "verify", "--spec", "Alpha", "--suite", "sample", "--format", "json",
         ])
         .output()
         .expect("verify");
@@ -7633,7 +7628,7 @@ fn setup_classic_alpha_beta_project(root: &Path) -> String {
     .expect("Specs.lean");
     fs::write(
         root.join("probe.py"),
-        "import os, json, pathlib, subprocess\nr, w = pathlib.Path('choice').read_text().split()\np = subprocess.run([os.environ['BLUFFPROOF_ORACLE_BIN']], input=''.join(json.dumps({'spec': r, 'input': i}) + '\\n' for i in range(100)), text=True, capture_output=True, check=True)\nassert p.stdout.splitlines() == [w] * 100, p.stdout\n",
+        "import os, json, pathlib, subprocess\nr, w = pathlib.Path('choice').read_text().split()\np = subprocess.run([os.environ['BLUFFPROOF_ORACLE_BIN']], input=''.join(json.dumps({'spec': r, 'input': i}) + '\\n' for i in range(100)), text=True, capture_output=True, check=True)\nassert p.stdout.splitlines() == [w] * 100, p.stdout\nwith open(os.environ['BLUFFPROOF_PARITY_REPORT'], 'a') as f:\n    f.writelines(json.dumps({'spec': r, 'input': i, 'actual': int(w)}) + '\\n' for i in range(100))\n",
     )
     .expect("probe");
     fs::write(
@@ -7980,7 +7975,7 @@ fn classic_two_spec_project(r: &Path) {
     fs::write(r.join("formal/lakefile.toml"), lakefile).expect("lakefile");
     fs::write(
         r.join("suite.py"),
-        "import json, os, subprocess\nfrom pathlib import Path\nroute, expected = Path('choice').read_text().split()\nans = subprocess.run([os.environ['BLUFFPROOF_ORACLE_BIN']], input=''.join(json.dumps({'spec': route, 'input': i}) + '\\n' for i in range(100)), text=True, capture_output=True, check=True)\nassert ans.stdout.splitlines() == [expected] * 100, ans.stdout[:100]\n",
+        "import json, os, subprocess\nfrom pathlib import Path\nroute, expected = Path('choice').read_text().split()\nans = subprocess.run([os.environ['BLUFFPROOF_ORACLE_BIN']], input=''.join(json.dumps({'spec': route, 'input': i}) + '\\n' for i in range(100)), text=True, capture_output=True, check=True)\nassert ans.stdout.splitlines() == [expected] * 100, ans.stdout[:100]\nwith open(os.environ['BLUFFPROOF_PARITY_REPORT'], 'a') as f:\n    f.writelines(json.dumps({'spec': route, 'input': i, 'actual': int(expected)}) + '\\n' for i in range(100))\n",
     )
     .expect("suite");
 }

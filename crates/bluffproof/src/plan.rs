@@ -517,6 +517,7 @@ impl Subject {
             layout.config.openspec.is_some()
                 || layout.config.suites.is_some()
                 || layout.config.require_suites.is_some()
+                || layout.config.max_parallel_suites.is_some()
         };
         if !before.iter().chain(&now).any(configured)
             && !changes.present.iter().any(has_formal)

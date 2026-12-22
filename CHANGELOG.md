@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the comment. The new input `fail-on-weakening` (default `false`) makes it block, and
   the new output `spec-diff` holds the result. With `comment: on-failure`, a possible
   weakening now also posts a comment on a passing run.
+- Test suites run at the same time when a project has more than one. `max_parallel_suites` in
+  `.bluffproof.toml` sets how many, and the default is half the CPU cores. The report keeps the
+  order of the suite names. Set it to `1` when suites share a port, a database or files.
 - `examples/bdd-access` decides which API token a signed-in user may create.
   The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
   six requests in all. A passing run reports 10 suite-reported comparisons:
@@ -104,6 +107,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `verify` no longer takes the recorded oracle replies or the test's exit status as proof.
+  After each suite it asks the oracle it built for every reported input again, in one process,
+  and compares the answers with the reported outputs. A test that swallows a mismatch, sends
+  one input 100 times or writes its own log now fails.
+- Integers in reported comparisons keep all their digits. Before, values that a 64-bit float
+  cannot tell apart, such as 2^64 and 2^64 + 1, compared as equal.
+- `OracleWire.lean` rejects a request that is not valid UTF-8 with a clear error, and rejects a
+  number of more than 64 digits at once. To send a real U+FFFD character, write `\ufffd`. Run
+  `bluffproof compile` to update a project with features. The wire protocol page describes the
+  update for projects that have only hand-written specs.
+- A malformed line in the oracle logs or in `BLUFFPROOF_PARITY_REPORT` fails its suite with the
+  file and line number.
+- The starter model from `bluffproof init` rejects an output above 9007199254740991, which
+  JavaScript would round. The starter tests stop an oracle that does not answer and name the
+  input.
 - **Breaking:** a generated parity test that no suite runs fails `verify`. Before, a `[suites]`
   table could leave out a language whose code was broken. Add a suite for the test, or delete
   the test. `compile` no longer writes a deleted test again when `[suites]` is set and another
@@ -129,6 +147,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a suite must report at least 100 distinct inputs for each hand-written spec it
+  covers, with the output of your implementation. Replies alone no longer count. For each
+  input, append one line `{"spec":"<slug>","input":<input>,"actual":<output>}` to the file named
+  by `BLUFFPROOF_PARITY_REPORT`. The language guides show the few lines to add. A spec with
+  fewer than 100 possible inputs has to become a feature, which `verify` compares in full.
+- **Breaking:** a suite without a `spec` key must reach the minimum for every selected
+  hand-written spec. Before, the specs shared one count. A helper module that another spec
+  imports and that has no `evalWireJson` needs none. To split them, give each spec its own
+  `[suites.<name>]` table with a `spec` key.
+- **Breaking:** with `--require-suites` or `require_suites = true`, `BLUFFPROOF_ORACLE_BIN` and
+  `LEAN_ORACLE_BIN` may only name the oracle that the run built. Any other binary exits 1.
+- `comparisonMode` in the JSON report is `suite_reported` for every passing suite, and
+  `suiteReportedComparisons` is always present.
+- The scenario replay starts one oracle process for each route instead of one for each scenario.
 - The errors for a negative number, a decimal and `null` in a feature name the fix: an `@int`
   tag, minor units such as cents, or an `@optional` tag.
 - The vacuity audit splits up to three `Option` values into cases, so a theorem whose

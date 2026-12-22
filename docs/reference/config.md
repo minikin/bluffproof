@@ -18,6 +18,7 @@ end, a Python service and a Rust crate in the same repository, each against the 
 ```toml
 # .bluffproof.toml
 require_suites = true
+max_parallel_suites = 2
 
 [suites.web]
 command = ["pnpm", "exec", "vitest", "run", "tests/oracle"]
@@ -39,6 +40,7 @@ env = { RUST_BACKTRACE = "1" }
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `require_suites` | bool | `false` | Fail when no suite is selected. `--require-suites` turns it on for one run. `--proof-only` ignores it. |
+| `max_parallel_suites` | positive integer | half the CPU cores, at least 1 | How many suites run at the same time. `1` runs them one after another. |
 | `inputs` | array of patterns | none | Files outside the package that its implementation is built from. `plan` reads it: see [Files outside the package](#files-outside-the-package). |
 | `[suites.<name>]` | table | none | One test suite. `<name>` is what `--suite` selects and what the report shows. |
 | `command` | array of strings | required | The program and its arguments, run without a shell. The first element must not be empty. |
@@ -65,20 +67,26 @@ value for the suite.
 
 `env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`,
 `BLUFFPROOF_PARITY_INPUTS` or `BLUFFPROOF_PARITY_FAILURES`. `verify` always points the first two at its recording shim,
-which counts the suite's non-error replies from the oracle: at least 100, or, for each
-compiled feature the suite covers, the scenario count plus either every combination of a
-boolean and enum domain of at most 1,000 values or 1,000 generated inputs. For a compiled feature,
-`verify` also reads the JSON comparison lines that generated tests append to
-`BLUFFPROOF_PARITY_REPORT` and checks each one against a recorded oracle reply. A suite
-with `spec` set to a feature's slug covers only that feature. See
+which records each request and reply. The suite must also append one JSON line per comparison
+to the third, with the output of your implementation. `verify` asks the oracle for each of
+those inputs again and compares the answers itself. Each hand-written spec that the suite
+covers needs at least 100 distinct inputs. Each compiled feature needs the scenario count plus
+either every combination of a boolean and enum domain of at most 1,000 values or 1,000
+generated inputs, which the generated parity tests report. A suite
+with `spec` set to a feature's slug covers only that feature, and a suite without `spec` must cover every selected spec. See
 [Oracle Parity](../explanation/how-it-works.md#oracle-parity).
 
 Every generated parity test needs a suite that runs it. A `[suites]` table that leaves one
 out fails `verify`, and the message names the test. Delete the test if the project has no
 implementation in that language. `compile` does not write it again.
 
-Suites run one at a time, in name order. If a suite exceeds its time limit, `verify` stops
-its process group and reports the timeout and any output it captured.
+Up to `max_parallel_suites` suites run at the same time, and the report lists them in name
+order. Most test runners already use several cores, so the default leaves half of the cores
+free. Set `max_parallel_suites = 1` when suites share a port, a database or files, or when a
+suite comes close to its `timeout_seconds`. Ctrl-C stops every suite that is running.
+
+If a suite exceeds its time limit, `verify` stops its process group and reports the timeout
+and any output it captured. The other suites continue.
 
 ## Files outside the package
 
@@ -141,7 +149,7 @@ All of these exit with 2 and report `Config` as the failed stage.
 
 | Message | Cause |
 |---|---|
-| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect` `` | A misspelt or unsupported key |
+| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `max_parallel_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect` `` | A misspelt or unsupported key |
 | ``invalid config <path>: TOML parse error at line 2, column 10`` and ``unknown variant `deny`, expected `ask` or `allow` `` | `unsure` set to anything else |
 | `invalid config <path>: suite "web" must have a non-empty command` | `command = []` or an empty first element |
 | `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |

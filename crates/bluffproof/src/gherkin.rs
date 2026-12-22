@@ -1994,7 +1994,15 @@ fn infer_present(
 
 /// Whether JavaScript represents `number` exactly. Excludes `-0`, which no integer type has.
 fn is_safe_int(number: &serde_json::Number) -> bool {
-    (number.as_i64()).is_some_and(|number| number.unsigned_abs() <= MAX_SAFE_INT)
+    !is_negative_zero(number)
+        && (number.as_i64()).is_some_and(|number| number.unsigned_abs() <= MAX_SAFE_INT)
+}
+
+/// `-0` parses as the integer 0 when numbers keep their digits, so the sign is checked apart.
+fn is_negative_zero(number: &serde_json::Number) -> bool {
+    number
+        .as_f64()
+        .is_some_and(|float| float == 0.0 && float.is_sign_negative())
 }
 
 /// Why `number` is not a value of the feature, and what to write instead.
@@ -2005,7 +2013,7 @@ fn number_error(key: &str, number: &serde_json::Number) -> String {
         );
     }
     let float = number.as_f64().unwrap_or(f64::INFINITY);
-    let advice = if number.is_f64() && float == 0.0 && float.is_sign_negative() {
+    let advice = if is_negative_zero(number) {
         "write 0, because an integer has no negative zero".to_owned()
     } else if float.fract() != 0.0 {
         "decimals are not supported because they are not exact; use whole minor units, such as cents instead of dollars".to_owned()
