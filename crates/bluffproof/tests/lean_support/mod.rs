@@ -39,6 +39,8 @@ pub(crate) fn bluffproof(root: &Path) -> Option<Command> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bluffproof"));
     command
         .current_dir(root)
+        // Keeps the test out of the proof cache of whoever runs it.
+        .env("CI", "true")
         .env_remove("BLUFFPROOF_ORACLE_BIN")
         .env_remove("LEAN_ORACLE_BIN");
     let local = workspace_root().join(".elan");

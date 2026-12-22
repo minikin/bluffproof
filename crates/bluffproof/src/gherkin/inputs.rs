@@ -481,9 +481,7 @@ fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String
             "a whole number up to 9007199254740991",
         ),
         KnownWireType::Int => (
-            value
-                .as_i64()
-                .is_some_and(|int| int.unsigned_abs() <= MAX_SAFE_NAT),
+            matches!(value, Value::Number(number) if super::is_safe_int(number)),
             "a whole number from -9007199254740991 to 9007199254740991",
         ),
         KnownWireType::Option(_) if value.is_null() => return Ok(()),

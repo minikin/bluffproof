@@ -31,7 +31,7 @@ if [[ -n "$head" && "$base" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
     if [[ -s "$diff_file" ]]; then
         case "$code" in
             0) result=clean ;;
-            1) result=weakening ;;
+            14) result=weakening ;;
         esac
     fi
 fi

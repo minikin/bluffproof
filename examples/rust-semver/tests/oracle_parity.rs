@@ -1,4 +1,5 @@
 use std::env;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -176,11 +177,28 @@ fn query_strategy() -> impl Strategy<Value = CaretQuery> {
     ]
 }
 
+/// Records what the crate returned. `bluffproof verify` compares every row with the oracle itself.
+/// The row is written before the assertion, so a mismatch is on record whatever the exit status.
+fn report_comparison(query: &CaretQuery, actual: &Value) {
+    let Some(path) = env::var_os("BLUFFPROOF_PARITY_REPORT") else {
+        return;
+    };
+    let row = json!({"spec": "semver-caret", "input": query, "actual": actual});
+    // One write per row, so rows from parallel tests cannot interleave.
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut report| report.write_all(format!("{row}\n").as_bytes()))
+        .unwrap_or_else(|err| panic!("failed to append to BLUFFPROOF_PARITY_REPORT: {err}"));
+}
+
 fn assert_parity(query: &CaretQuery) {
     let rust_verdict = evaluate_caret(query)
         .unwrap_or_else(|err| panic!("Rust evaluation failed for {query:?}: {err}"));
     let rust_json = serde_json::to_value(rust_verdict)
         .unwrap_or_else(|err| panic!("failed serializing Rust verdict: {err}"));
+    report_comparison(query, &rust_json);
 
     let oracle_json = OracleClient::global()
         .query_caret(query)

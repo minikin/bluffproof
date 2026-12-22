@@ -3,8 +3,6 @@
 For a Gherkin feature, `bluffproof compile` generates the test and you need none of this: see
 [Write a spec](writing-a-spec.md#4-connect-your-code).
 
-<!-- pending: evidence rules for hand-written specs and parallel suites -->
-
 This guide checks a Rust function against a Lean spec with `cargo test` and `proptest`. It
 uses the `01-clamp` spec from
 [Hand-written specs](handwritten-specs.md): `clamp(value, low,
@@ -46,7 +44,7 @@ pub fn clamp(value: u64, low: u64, high: u64) -> u64 {
 ## How the test talks to the oracle
 
 `bluffproof verify` sets `BLUFFPROOF_ORACLE_BIN` before it runs `cargo test`. The variable
-points at a shim that counts the non-error replies, at least 100 per suite, and runs
+points at a shim that records each request and reply and runs
 `formal/.lake/build/bin/bluffproof-oracle`. The oracle reads one request per line on stdin
 and writes one reply per line on stdout:
 
@@ -59,6 +57,16 @@ Numbers must be unsigned integers up to 9007199254740991, so a `u64` field needs
 generator capped at that value. The [wire protocol](../reference/wire-protocol.md) has
 every rule.
 
+`verify` also sets `BLUFFPROOF_PARITY_REPORT`. The test appends one line per comparison to that
+file, with the output of your implementation as `actual`:
+
+```json
+{"spec":"01-clamp","input":{"value":15,"low":2,"high":10},"actual":{"result":10}}
+```
+
+After the suite ends, `verify` asks the oracle for each reported input again and compares the
+answers itself. It needs at least 100 distinct inputs for each hand-written spec.
+
 ## A persistent oracle client
 
 Starting the oracle costs more than answering a request, so a test that runs 1,000 cases
@@ -68,6 +76,7 @@ client sits behind a `Mutex` that keeps each request next to its reply.
 Replace `tests/01_clamp_oracle.rs`:
 
 ```rust
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -124,6 +133,19 @@ fn oracle() -> MutexGuard<'static, Oracle> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+fn record(spec: &str, input: &Value, actual: &Value) {
+    let Some(path) = std::env::var_os("BLUFFPROOF_PARITY_REPORT") else {
+        return;
+    };
+    let row = format!("{}\n", json!({"spec": spec, "input": input, "actual": actual}));
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut report| report.write_all(row.as_bytes()))
+        .expect("write parity report");
+}
+
 fn uint() -> impl Strategy<Value = u64> {
     prop_oneof![0..=20u64, Just(MAX_SAFE), 0..=MAX_SAFE]
 }
@@ -136,6 +158,7 @@ proptest! {
         let input = json!({"value": value, "low": low, "high": high});
         let expected = oracle().ask("01-clamp", &input);
         let actual = json!({"result": clamp(value, low, high)});
+        record("01-clamp", &input, &actual);
         prop_assert!(
             expected == actual,
             "counterexample input: {input}\nexpected: {expected}\nactual: {actual}\n"
@@ -155,7 +178,8 @@ fn oracle_rejects_input_outside_the_wire_contract() {
 }
 ```
 
-`ChildStdin` is unbuffered, so each `writeln!` reaches the oracle without a flush. Without
+`ChildStdin` is unbuffered, so each `writeln!` reaches the oracle without a flush. `record`
+writes each line in one call, so lines from parallel tests do not mix. Without
 `BLUFFPROOF_ORACLE_BIN`, the client falls back to the Lake build output beside
 `Cargo.toml`, so `cargo test` works on its own once a `bluffproof verify` run has built the
 oracle. `bluffproof verify --proof-only` builds it too, without running the suites.
@@ -189,7 +213,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Rust (1.1s, 1000 oracle replies, suite-asserted): cargo test --locked --workspace
+  [ok] Rust (1.1s, 1000 suite-reported comparisons matched oracle): cargo test --locked --workspace
   Duration: 2.5s
 ```
 
@@ -249,6 +273,8 @@ See [Configuration file](../reference/config.md).
   `cargo generate-lockfile` and commit `Cargo.lock`.
 - `test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN`. The property test was
   filtered out, or the suite command does not build `tests/01_clamp_oracle.rs`.
+- `needs at least 100 distinct inputs compared with the oracle, found 0`. The test does not
+  call `record`.
 - `start Lean oracle: Os { code: 2, kind: NotFound, ... }` under plain `cargo test`. Run
   `bluffproof verify` once to build the oracle.
 - An `{"error":...}` reply in the `expected` line. The strategy produced a value the wire

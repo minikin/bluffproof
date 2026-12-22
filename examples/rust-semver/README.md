@@ -33,7 +33,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 bluffproof verify --require-suites
 ```
 
-`bluffproof verify` builds the oracle with `lake`, runs `cargo test` with `BLUFFPROOF_ORACLE_BIN` pointing at it, and fails if the suite never calls the oracle.
+`bluffproof verify` builds the oracle with `lake`, runs `cargo test` with `BLUFFPROOF_ORACLE_BIN` pointing at it, and compares every output that the suite writes to `BLUFFPROOF_PARITY_REPORT` with the oracle's own answer. It fails when the suite reports fewer than 100 distinct inputs.
 
 ## A caught bluff
 

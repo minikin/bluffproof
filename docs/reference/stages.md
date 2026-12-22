@@ -235,7 +235,8 @@ Bluffproof did not build an override and cannot tell which source did, so `verif
 `warning: Oracle Parity used BLUFFPROOF_ORACLE_BIN=<path>, source not checked: ...` on
 stderr, adds the note to the report as `Parity oracle override:` and to the JSON report as
 `oracleOverride`. When the override's bytes differ from the oracle the run built, the note
-says so, and the run's verification stamp has `"complete": false`.
+says so, and the run's verification stamp has `"complete": false`. With `--require-suites` or
+`require_suites = true`, such an override fails the run before any suite starts.
 
 ### Oracle routes
 

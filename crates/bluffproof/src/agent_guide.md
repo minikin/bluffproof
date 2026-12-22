@@ -115,9 +115,10 @@ Write `specs/01-withdrawal.feature.md`. This example runs through all steps:
   ````
 - **Every number is tried up to 9007199254740991, and none can be left out.** Settle now what
   happens above the range the code supports. Propose a rule with a result of its own, such as "A
-  balance above 4294967295 is out of range" with an `outcome is outOfRange`, for a `u32` or `i32`
-  parameter. Where inputs are multiplied or added up, limit each input, so that every result stays
-  below 9007199254740991. The code or the adapter then checks only that limit.
+  balance above 4294967295 is out of range" with an `outcome is outOfRange`, for each sized
+  parameter, `u8` as much as `i32`. Where inputs are multiplied or added up, limit each input, so
+  that every result stays below 9007199254740991. The code or the adapter then checks only that
+  limit.
 
 Now show the human the rules, not the file, each with an example at its limit:
 
@@ -200,7 +201,9 @@ Proofs that usually work, in this order. List your helper definitions next to `e
 | `induction` on a list, in a `private theorem` | Recursive helpers |
 
 `sorry`, `axiom`, `admit`, `partial`, `unsafe`, `native_decide`, `set_option`, macros, `#eval` and
-Mathlib are rejected. If a proof fails, check whether the statement is true before you try harder.
+Mathlib are rejected. Write plain `def`, `theorem`, `structure` and `inductive`, without `notation`,
+`variable`, `include`, `include_str`, `#guard_msgs` or local instances, and keep the type
+`SpecInput → SpecOutput` of `evaluate`. If a proof fails, check whether the statement is true before you try harder.
 
 ```bash
 bluffproof verify --proof-only --spec Withdrawal
@@ -263,7 +266,9 @@ fn evaluate(input: &Json) -> Json {
 bluffproof verify --require-suites
 ```
 
-`PASSED` with an `[ok]` line that counts the comparisons means done. If the code refuses to pay
+`PASSED` with an `[ok]` line that counts the comparisons means done. In a script, add `--format json`
+and accept only `"decision": "passed"`. Exit code 0 can also mean `not_checked`, when no code was
+compared. On a failure, `nextAction` says what to do. If the code refuses to pay
 the whole balance (`<` where rule 2 needs `<=`), it prints this:
 
 ```text

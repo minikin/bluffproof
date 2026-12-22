@@ -1,4 +1,6 @@
-//! Temporary Git repositories for the tests of `check-approved` and `plan`.
+//! Temporary Git repositories for the tests of `check-approved`, `plan` and the proof cache.
+
+#![allow(dead_code)]
 
 use std::fs;
 use std::path::Path;

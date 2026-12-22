@@ -7,7 +7,7 @@ import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import * as tokenBucket from "../ts/tokenBucket.js";
-import { resolveOracleBin } from "./oracle_bin.js";
+import { reportComparison, resolveOracleBin } from "./oracle_bin.js";
 
 import * as leakyBucket from "./corpus_ts_specs/leakyBucket.js";
 import * as gcra from "./corpus_ts_specs/gcra.js";
@@ -428,6 +428,7 @@ describe("Bluffproof Lean oracle corpus differential suite (specs 02..36)", () =
       const evalFn = evaluators.get(c.spec);
       expect(evalFn, `missing TS evaluator for ${c.spec}`).toBeDefined();
       const tsVal = normalizeJsonValue(evalFn!(c.raw));
+      reportComparison(c.spec, c.raw, tsVal);
       const leanVal = await oracle.queryEnvelope(c.spec, c.raw);
       expect(leanVal.error, `[${c.spec}] Lean rejected: ${c.reason}`).toBeUndefined();
       expect(tsVal, `[${c.spec}] mismatch: ${c.reason}`).toStrictEqual(leanVal);
@@ -440,6 +441,7 @@ describe("Bluffproof Lean oracle corpus differential suite (specs 02..36)", () =
         expect(spec.boundaryInputs.length).toBeGreaterThanOrEqual(4);
         for (const raw of spec.boundaryInputs) {
           const tsVal = normalizeJsonValue(spec.evaluateWire(raw));
+          reportComparison(spec.SPEC_SLUG, raw, tsVal);
           const leanVal = await oracle.queryEnvelope(spec.SPEC_SLUG, raw);
           expect(leanVal.error).toBeUndefined();
           expect(tsVal).toStrictEqual(leanVal);
@@ -460,6 +462,7 @@ describe("Bluffproof Lean oracle corpus differential suite (specs 02..36)", () =
           await fc.assert(
             fc.asyncProperty(spec.inputJsonArb, async (raw) => {
               const tsVal = normalizeJsonValue(spec.evaluateWire(raw));
+              reportComparison(spec.SPEC_SLUG, raw, tsVal);
               const leanVal = await oracle.queryEnvelope(spec.SPEC_SLUG, raw);
               expect(leanVal.error).toBeUndefined();
               expect(tsVal).toStrictEqual(leanVal);

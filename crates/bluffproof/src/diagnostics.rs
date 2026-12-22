@@ -1,0 +1,1502 @@
+//! Failures with a stable code, a place in the project and a next step.
+//!
+//! Inside a stage an error is still a string. It becomes a [`Failure`] where it leaves the
+//! stage, and a [`Diagnostic`] when it is reported.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::config::Config;
+use crate::gherkin::{self, FeatureSpec, Scenario};
+use crate::lean_audit::bdd_rules;
+use crate::report::{self, SuiteReportEntry, VerifyReport, clip_line, is_shell_safe, strip_ansi};
+use crate::verify::{STOPPED, strip_numeric_prefix};
+
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+
+/// The most bytes a failed run prints, in any format but Markdown.
+pub(crate) const MAX_OUTPUT: usize = 16_000;
+
+/// The complete log of the last failed run, from the project root.
+const LOG_PATH: &str = "formal/.lake/bluffproof/last-failure.log";
+
+const MAX_DIAGNOSTICS: usize = 100;
+const MAX_ANNOTATIONS: usize = 10;
+const MESSAGE_BYTES: usize = 600;
+const VALUE_BYTES: usize = 1_000;
+
+macro_rules! codes {
+    ($($name:ident $id:literal exit $exit:literal: $meaning:literal, $hint:literal;)*) => {
+        /// What went wrong. The identifiers are part of the JSON report, so they never change
+        /// meaning.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub(crate) enum Code {
+            $(#[serde(rename = $id)] $name,)*
+        }
+
+        impl Code {
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$name,)*];
+
+            pub(crate) const fn id(self) -> &'static str {
+                match self { $(Self::$name => $id,)* }
+            }
+
+            pub(crate) const fn exit_code(self) -> i32 {
+                match self { $(Self::$name => $exit,)* }
+            }
+
+            /// One line for the reference page.
+            #[cfg(test)]
+            const fn meaning(self) -> &'static str {
+                match self { $(Self::$name => $meaning,)* }
+            }
+
+            const fn hint(self) -> &'static str {
+                match self { $(Self::$name => $hint,)* }
+            }
+        }
+    };
+}
+
+codes! {
+    Internal "BP001" exit 1:
+        "Unexpected error, such as a file that cannot be read or written",
+        "Fix the cause in the message";
+    Output "BP002" exit 1:
+        "A report file could not be written",
+        "Make the report path writable";
+    Stamp "BP003" exit 1:
+        "The project changed while `verify` ran, or the verification stamp could not be written",
+        "Stop editing the project while `verify` runs";
+    Config "BP011" exit 2:
+        "Invalid configuration, or an unknown `--suite`",
+        "Correct .bluffproof.toml or the option";
+    Toolchain "BP012" exit 2:
+        "Lean, Lake or the pinned toolchain is missing",
+        "Run `bluffproof toolchain --local`";
+    ReportPath "BP013" exit 2:
+        "A report path is a verification input",
+        "Write the report to another path";
+    Setup "BP014" exit 2:
+        "`doctor` found a suite or an oracle that cannot run",
+        "Fix the cause in the message";
+    Comparison "BP015" exit 2:
+        "`check-approved` or `plan` could not compare the project with the commit",
+        "Fix the cause in the message";
+    ProofCache "BP016" exit 2:
+        "`--save-proofs` could not save the proofs",
+        "Fix the cause in the message";
+    Feature "BP101" exit 2:
+        "A feature or an OpenSpec spec does not parse, or two of them collide",
+        "Ask the user to correct the feature";
+    OutOfSync "BP102" exit 10:
+        "Generated files do not match the features",
+        "Run `bluffproof compile`";
+    StaleEdit "BP103" exit 10:
+        "A model or theorem you wrote no longer fits the feature",
+        "Update the Lean code at the named line";
+    AgentFiles "BP104" exit 10:
+        "Agent files are missing or out of date",
+        "Run `bluffproof agents`";
+    Forbidden "BP201" exit 11:
+        "A Lean file or a Lake setting could weaken the proofs",
+        "Remove what the message names";
+    Build "BP202" exit 11:
+        "Lean reports an error or a warning outside a scenario or rule",
+        "Fix the Lean code at the named line";
+    RuleUnproved "BP203" exit 11:
+        "The theorem of a rule is not proved",
+        "Prove the theorem, and correct the model if the rule does not hold for it";
+    RuleMissing "BP204" exit 11:
+        "A rule has no theorem of its own, or a theorem says nothing",
+        "State the rule as a theorem about `evaluate`, or run `bluffproof compile` for a stub";
+    Kernel "BP205" exit 11:
+        "The Lean kernel rejected a module",
+        "Fix the module it names";
+    Audit "BP206" exit 11:
+        "The Axiom Audit rejected a theorem or a decoder, or could not run",
+        "Prove the theorem without extra axioms, and keep the generated decoder";
+    Scenario "BP211" exit 12:
+        "The model gives a different result than a scenario",
+        "Correct `evaluate` in the Lean model";
+    Replay "BP212" exit 12:
+        "The compiled oracle gives a different result than a scenario",
+        "Correct `evaluate` in the Lean model";
+    Mismatch "BP301" exit 13:
+        "The implementation and the model give different results",
+        "Fix the implementation";
+    Suite "BP302" exit 13:
+        "A parity suite failed without naming an input",
+        "Fix the test failure in the suite's output";
+    Evidence "BP303" exit 13:
+        "A suite passed without comparing enough inputs with the oracle",
+        "Make the suite compare the implementation with BLUFFPROOF_ORACLE_BIN";
+    ParitySetup "BP304" exit 13:
+        "The parity suites could not start, or do not cover every spec",
+        "Fix the cause in the message";
+    Weakening "BP401" exit 14:
+        "`diff --fail-on-weakening` found something removed, changed or loosened",
+        "Ask a human to review the change";
+    Unapproved "BP402" exit 15:
+        "`check-approved` found a protected file that differs",
+        "Restore the files, or have a human approve a commit that holds them";
+}
+
+/// Where a run stopped. Stages that are a field of the JSON report have the name of that field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Stage {
+    Config,
+    Toolchain,
+    SpecDiscovery,
+    ForbiddenScan,
+    LakeBuild,
+    KernelCheck,
+    AxiomAudit,
+    BddScenarios,
+    OracleParity,
+    Output,
+    Stamp,
+    Compile,
+    Doctor,
+    Agents,
+    CheckApproved,
+    Plan,
+    ProofCache,
+}
+
+impl Stage {
+    /// The stage behind the name that the other report formats show.
+    fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "Config" => Self::Config,
+            "Toolchain" => Self::Toolchain,
+            "Spec Discovery" => Self::SpecDiscovery,
+            "Forbidden Scan" => Self::ForbiddenScan,
+            "Lake Build" => Self::LakeBuild,
+            "Kernel Check" => Self::KernelCheck,
+            "Axiom Audit" => Self::AxiomAudit,
+            "Corpus" => Self::BddScenarios,
+            "Oracle Parity" => Self::OracleParity,
+            "Output" => Self::Output,
+            "Stamp" => Self::Stamp,
+            "Proof Cache" => Self::ProofCache,
+            _ => return None,
+        })
+    }
+
+    /// The code of an error the stage does not describe further.
+    pub(crate) const fn code(self) -> Code {
+        match self {
+            Self::Config => Code::Config,
+            Self::Toolchain => Code::Toolchain,
+            Self::SpecDiscovery => Code::Feature,
+            Self::ForbiddenScan => Code::Forbidden,
+            Self::LakeBuild => Code::Build,
+            Self::KernelCheck => Code::Kernel,
+            Self::AxiomAudit => Code::Audit,
+            Self::BddScenarios => Code::Replay,
+            Self::OracleParity => Code::ParitySetup,
+            Self::Output => Code::Output,
+            Self::Stamp => Code::Stamp,
+            Self::Doctor => Code::Setup,
+            Self::CheckApproved | Self::Plan => Code::Comparison,
+            Self::ProofCache => Code::ProofCache,
+            Self::Compile | Self::Agents => Code::Internal,
+        }
+    }
+}
+
+/// A file from the project root, and a line in it when one is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Location {
+    pub(crate) file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line: Option<usize>,
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "{}:{line}", self.file),
+            None => f.write_str(&self.file),
+        }
+    }
+}
+
+/// An error that left a stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub(crate) stage: Stage,
+    pub(crate) code: Code,
+    pub(crate) message: String,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Failure {
+    /// For `map_err`: gives the error of a stage its code.
+    pub(crate) fn at<E: Into<String>>(stage: Stage, code: Code) -> impl Fn(E) -> Self {
+        move |message| Self {
+            stage,
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// One diagnostic, or one per line for a code whose message is a list.
+    pub(crate) fn diagnostics(&self, root: &Path) -> Vec<Diagnostic> {
+        let build = |text: &str| {
+            let mut found = Diagnostic::new(self.stage, self.code, relative_text(root, text));
+            if self.code == Code::OutOfSync && !text.ends_with(". Run `bluffproof compile`.") {
+                found.hint = "Fix the cause in the message, then run `bluffproof compile`.".into();
+            }
+            found.set_place(locate(root, text));
+            found
+        };
+        if matches!(self.code, Code::StaleEdit | Code::AgentFiles) {
+            self.message
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with("Run `"))
+                .take(MAX_DIAGNOSTICS)
+                .map(build)
+                .collect()
+        } else {
+            vec![build(&self.message)]
+        }
+    }
+}
+
+/// An input on which the implementation, or the oracle, does not give the expected output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Counterexample {
+    pub(crate) input: Value,
+    pub(crate) expected: Value,
+    pub(crate) actual: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) suite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) seed: Option<u64>,
+}
+
+/// One entry of `diagnostics` in the JSON report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Diagnostic {
+    pub(crate) code: Code,
+    pub(crate) stage: Stage,
+    pub(crate) message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) counterexample: Option<Counterexample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scenario: Option<String>,
+    /// The feature or `OpenSpec` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) spec: Option<Location>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lean: Option<Location>,
+    /// Any other file, such as a parity test or the configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<Location>,
+    pub(crate) hint: String,
+}
+
+impl Diagnostic {
+    pub(crate) fn new(stage: Stage, code: Code, message: impl AsRef<str>) -> Self {
+        Self {
+            code,
+            stage,
+            message: clip_text(message.as_ref(), MESSAGE_BYTES),
+            counterexample: None,
+            rule: None,
+            scenario: None,
+            spec: None,
+            lean: None,
+            file: None,
+            hint: format!("{}.", code.hint()),
+        }
+    }
+
+    fn set_place(&mut self, place: Option<Location>) {
+        let Some(place) = place else { return };
+        let path = Path::new(&place.file);
+        let is = |wanted: &str| path.extension().is_some_and(|ext| ext == wanted);
+        if is("lean") {
+            self.lean = Some(place);
+        } else if gherkin::feature_stem(path).is_some() || path.ends_with("spec.md") {
+            self.spec = Some(place);
+        } else {
+            self.file = Some(place);
+        }
+    }
+
+    /// The places to open, the feature first.
+    fn places(&self) -> impl Iterator<Item = &Location> {
+        [&self.spec, &self.lean, &self.file].into_iter().flatten()
+    }
+
+    /// Cuts every text to `max` bytes, so a report of a few diagnostics has a known size.
+    pub(crate) fn shrink(&mut self, max: usize) {
+        let texts = [&mut self.rule, &mut self.scenario]
+            .into_iter()
+            .flatten()
+            .chain([&mut self.message, &mut self.hint]);
+        for text in texts {
+            *text = clip_text(text, max);
+        }
+        for place in [&mut self.spec, &mut self.lean, &mut self.file]
+            .into_iter()
+            .flatten()
+        {
+            place.file = clip_line(&place.file, max);
+        }
+        if let Some(found) = &mut self.counterexample {
+            for value in [&mut found.input, &mut found.expected, &mut found.actual] {
+                *value = clip_value(std::mem::take(value), max);
+            }
+            if let Some(suite) = &mut found.suite {
+                *suite = clip_line(suite, max);
+            }
+        }
+    }
+
+    /// The lines of the human report.
+    pub(crate) fn human(&self) -> String {
+        let mut out = format!("{} {}", self.code.id(), self.message);
+        for place in self.places() {
+            out.push_str("\n  at ");
+            out.push_str(&place.to_string());
+        }
+        out
+    }
+}
+
+fn clip_text(text: &str, max: usize) -> String {
+    clip_line(strip_ansi(text).trim(), max)
+}
+
+/// `value`, or the start of its JSON text when that is longer than `max`.
+fn clip_value(value: Value, max: usize) -> Value {
+    let text = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned);
+    if text.len() <= max {
+        value
+    } else {
+        Value::String(clip_line(&text, max))
+    }
+}
+
+/// `text` without the project root in front of its paths.
+fn relative_text(root: &Path, text: &str) -> String {
+    match root.to_str() {
+        Some(root) if root.len() > 1 => text.replace(&format!("{root}/"), ""),
+        _ => text.to_owned(),
+    }
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+fn located(root: &Path, place: Option<(&Path, usize)>) -> Option<Location> {
+    place.map(|(path, line)| Location {
+        file: relative(root, path),
+        line: (line > 0).then_some(line),
+    })
+}
+
+/// The file `text` starts with, as `<path>:<line>`, `<path>: line <line>` or `<path> is ...`.
+fn locate(root: &Path, text: &str) -> Option<Location> {
+    let line = text.lines().next()?;
+    let line = line.strip_prefix("reading ").unwrap_or(line);
+    let (end, path) = line
+        .char_indices()
+        .filter(|(_, ch)| matches!(ch, ':' | ' '))
+        .map(|(at, _)| (at, root.join(&line[..at])))
+        .find(|(at, path)| *at > 0 && path.starts_with(root) && path.is_file())?;
+    let rest = &line[end..];
+    let rest = rest
+        .strip_prefix(": line ")
+        .or_else(|| rest.strip_prefix(':'))
+        .unwrap_or_default();
+    let digits = rest.split(|ch: char| !ch.is_ascii_digit()).next()?;
+    Some(Location {
+        file: relative(root, &path),
+        line: digits.parse().ok(),
+    })
+}
+
+/// What a line of a compiled Lean module belongs to.
+#[derive(Debug, PartialEq, Eq)]
+enum LeanItem {
+    /// The generated example of a scenario, counted from zero.
+    Example(usize),
+    /// The theorem of a rule, by the rule's number.
+    Rule(usize),
+    Other,
+}
+
+/// Reads outward from `line`, counted from one. This only places messages, so it goes by the
+/// layout `compile` writes and not by Lean's grammar.
+fn lean_item(source: &str, line: usize) -> LeanItem {
+    let before: Vec<&str> = source.lines().take(line).map(str::trim_start).collect();
+    let block = before
+        .iter()
+        .rposition(|text| text.starts_with("-- BEGIN GENERATED EXAMPLES"));
+    if let Some(begin) = block
+        && !before[begin..]
+            .iter()
+            .any(|text| text.starts_with("-- END GENERATED EXAMPLES"))
+    {
+        let examples = before[begin..]
+            .iter()
+            .filter(|text| text.starts_with("example"))
+            .count();
+        return examples
+            .checked_sub(1)
+            .map_or(LeanItem::Other, LeanItem::Example);
+    }
+    for (at, text) in before.iter().enumerate().rev() {
+        let mut words = text
+            .split_whitespace()
+            .skip_while(|word| word.starts_with("@[") || matches!(*word, "public" | "protected"));
+        match words.next() {
+            Some("theorem" | "lemma") => {
+                let name = words.next().unwrap_or_default();
+                let name = name.rsplit('.').next().unwrap_or(name);
+                let named = name
+                    .strip_prefix("rule_")
+                    .and_then(|rest| rest.split('_').next());
+                let annotated = before[..at]
+                    .last()
+                    .and_then(|text| text.strip_prefix("-- Rule "))
+                    .and_then(|rest| rest.split(':').next());
+                return annotated
+                    .or(named)
+                    .and_then(|number| number.parse().ok())
+                    .map_or(LeanItem::Other, LeanItem::Rule);
+            }
+            Some(
+                "def" | "abbrev" | "example" | "instance" | "structure" | "inductive" | "private"
+                | "namespace" | "end" | "macro" | "syntax" | "open",
+            ) => return LeanItem::Other,
+            _ => {}
+        }
+    }
+    LeanItem::Other
+}
+
+/// The features of a project, to name the scenario or rule behind a Lean line.
+struct Index<'a> {
+    root: &'a Path,
+    features: Vec<FeatureSpec>,
+}
+
+impl<'a> Index<'a> {
+    fn load(root: &'a Path, config_path: Option<&Path>) -> Self {
+        Self {
+            root,
+            features: gherkin::compiler::feature_index(root, config_path),
+        }
+    }
+
+    fn by_slug(&self, slug: &str) -> Option<&FeatureSpec> {
+        self.features
+            .iter()
+            .find(|feature| feature.slug == slug || strip_numeric_prefix(&feature.slug) == slug)
+    }
+
+    fn by_lean_file(&self, file: &str) -> Option<&FeatureSpec> {
+        let module = Path::new(file).file_stem()?.to_str()?;
+        self.features
+            .iter()
+            .find(|feature| feature.module == module)
+    }
+
+    /// Names rule `number` of `feature`, counted from one.
+    fn set_rule(&self, found: &mut Diagnostic, feature: &FeatureSpec, number: usize) -> bool {
+        let Some((_, title, _)) = bdd_rules(&feature.rules).find(|(at, _, _)| *at == number) else {
+            return false;
+        };
+        found.rule = Some(title.to_owned());
+        found.spec = located(
+            self.root,
+            feature
+                .rule_place(number - 1)
+                .or_else(|| feature.title_place()),
+        );
+        true
+    }
+
+    fn set_scenario(&self, found: &mut Diagnostic, feature: &FeatureSpec, scenario: &Scenario) {
+        found.scenario = Some(scenario.title.clone());
+        found.spec = located(self.root, feature.scenario_place(scenario));
+    }
+
+    /// The line of the model that computes the expected output.
+    fn model_place(&self, feature: &FeatureSpec) -> Option<Location> {
+        let file = format!("formal/Specs/{}.lean", feature.module);
+        let source = fs::read_to_string(self.root.join(&file)).ok()?;
+        let line = source
+            .lines()
+            .position(|line| line.trim_start().starts_with("def evaluate "));
+        Some(Location {
+            file,
+            line: line.map(|line| line + 1),
+        })
+    }
+
+    /// The diagnostic of an error Lean reports at `line` of `file`.
+    fn lean_error(&self, stage: Stage, file: &str, line: usize, message: &str) -> Diagnostic {
+        let source = fs::read_to_string(self.root.join(file)).unwrap_or_default();
+        let feature = self.by_lean_file(file);
+        let joined = message.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        let mut found = match (feature, lean_item(&source, line)) {
+            (Some(feature), LeanItem::Example(at)) if at < feature.scenarios.len() => {
+                let scenario = &feature.scenarios[at];
+                let mut found = Diagnostic::new(
+                    stage,
+                    Code::Scenario,
+                    format!(
+                        "scenario {:?} fails in the Lean model: evaluate must return {} for {}. Lean: {joined}",
+                        scenario.title,
+                        clip_line(&json!(scenario.output).to_string(), 160),
+                        clip_line(&json!(scenario.input).to_string(), 160),
+                    ),
+                );
+                self.set_scenario(&mut found, feature, scenario);
+                found
+            }
+            (Some(feature), LeanItem::Rule(number)) => {
+                let mut found = Diagnostic::new(stage, Code::RuleUnproved, message);
+                if self.set_rule(&mut found, feature, number) {
+                    let title = found.rule.as_deref().unwrap_or_default();
+                    found.message = clip_text(
+                        &format!("rule {title:?} is not proved: {message}"),
+                        MESSAGE_BYTES,
+                    );
+                }
+                found
+            }
+            _ => Diagnostic::new(stage, stage.code(), message),
+        };
+        found.lean = Some(Location {
+            file: file.to_owned(),
+            line: Some(line),
+        });
+        found
+    }
+
+    fn forbidden(&self, text: &str) -> Vec<Diagnostic> {
+        let stage = Stage::ForbiddenScan;
+        text.lines()
+            .filter_map(|entry| {
+                let place = locate(self.root, entry)?;
+                let line = place.line?;
+                let (_, what) = entry.split_once(": ")?;
+                let mut found = if what == "forbidden 'sorry'" {
+                    self.lean_error(stage, &place.file, line, "its theorem uses `sorry`")
+                } else {
+                    Diagnostic::new(stage, Code::Forbidden, what)
+                };
+                if found.code == Code::Forbidden {
+                    what.clone_into(&mut found.message);
+                }
+                found.lean = Some(place);
+                Some(found)
+            })
+            .collect()
+    }
+
+    /// The errors of a `lake build` log, or its warnings when `--wfail` stopped on those alone.
+    /// A broken definition comes first, since the examples and theorems about it fail with it.
+    fn build(&self, log: &str) -> Vec<Diagnostic> {
+        let messages = lean_messages(log);
+        let errors = messages.iter().any(|message| message.error);
+        let mut found: Vec<_> = messages
+            .iter()
+            .filter(|message| message.error == errors)
+            .take(MAX_DIAGNOSTICS)
+            .map(|message| {
+                let path = Path::new(&message.file);
+                let file = if path.is_absolute() {
+                    relative(self.root, path)
+                } else {
+                    format!("formal/{}", message.file)
+                };
+                self.lean_error(Stage::LakeBuild, &file, message.line, &message.text)
+            })
+            .collect();
+        found.sort_by_key(|diagnostic| match diagnostic.code {
+            Code::Scenario => 1,
+            Code::RuleUnproved => 2,
+            _ => 0,
+        });
+        found
+    }
+
+    /// `text` names a scenario as `spec "<slug>", route "<route>", scenario "<title>"`.
+    fn replay(&self, text: &str) -> Diagnostic {
+        let mut found = Diagnostic::new(Stage::BddScenarios, Code::Replay, headline(text));
+        let feature = self
+            .features
+            .iter()
+            .find(|feature| text.contains(&format!("spec {:?}, ", feature.slug)));
+        let Some(feature) = feature else {
+            return found;
+        };
+        found.lean = self.model_place(feature);
+        found.spec = located(self.root, feature.title_place());
+        for scenario in &feature.scenarios {
+            let expected = json!(scenario.output);
+            let prefix = format!("scenario {:?}: expected {expected}, got ", scenario.title);
+            if let Some((_, actual)) = text.split_once(&prefix) {
+                self.set_scenario(&mut found, feature, scenario);
+                found.counterexample = Some(Counterexample {
+                    input: json!(scenario.input),
+                    expected,
+                    actual: parse_value(actual.lines().next().unwrap_or_default()),
+                    suite: None,
+                    seed: None,
+                });
+                break;
+            }
+        }
+        found
+    }
+
+    /// An axiom or kernel error, with the rule whose theorem it names.
+    fn proof(&self, stage: Stage, text: &str) -> Diagnostic {
+        let code = if text.contains("tautological")
+            || ["proves nothing", "states nothing about the model"]
+                .iter()
+                .any(|said| text.contains(said))
+        {
+            Code::RuleMissing
+        } else {
+            stage.code()
+        };
+        let mut found = Diagnostic::new(stage, code, headline(text));
+        for feature in &self.features {
+            if !text.contains(&format!("Specs.{}", feature.module)) {
+                continue;
+            }
+            found.lean = Some(Location {
+                file: format!("formal/Specs/{}.lean", feature.module),
+                line: None,
+            });
+            let named = bdd_rules(&feature.rules)
+                .find(|(_, _, name)| text.contains(name.as_str()))
+                .map(|(number, _, _)| number);
+            if let Some(number) = named {
+                self.set_rule(&mut found, feature, number);
+            }
+            break;
+        }
+        found
+    }
+
+    fn suite(&self, suite: &SuiteReportEntry, facts: &SuiteFacts) -> Diagnostic {
+        let stage = Stage::OracleParity;
+        let name = &suite.language;
+        let text = strip_ansi(&suite.detail);
+        let shrunk = facts.failing.first();
+        // The outputs in this message are both the oracle's, so they say nothing about the
+        // implementation.
+        let distrusted = facts.exited_zero && text.contains(DISTRUSTED_REPLY);
+        let witness = (!distrusted)
+            .then(|| report::counterexample(&text, shrunk.map(|(_, input)| input)))
+            .flatten();
+        let Some(mut witness) = witness else {
+            let (code, message) = if let Some((_, input)) = shrunk {
+                (Code::Mismatch, format!("its parity test fails for {input}"))
+            } else if facts.exited_zero {
+                (Code::Evidence, headline(&text))
+            } else {
+                (Code::Suite, failure_line(&text))
+            };
+            let mut found =
+                Diagnostic::new(stage, code, format!("the {name} suite failed: {message}"));
+            let feature = shrunk.and_then(|(slug, _)| self.by_slug(slug)).or_else(|| {
+                self.features
+                    .iter()
+                    .find(|feature| text.contains(&format!("spec {:?}", feature.slug)))
+            });
+            found.spec = feature.and_then(|feature| located(self.root, feature.title_place()));
+            return found;
+        };
+        witness.suite = Some(name.clone());
+        witness.seed = parity_seed(&text);
+        let shown = |value: &Value| {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            clip_line(&text.replace('\n', " "), 160)
+        };
+        let mut found = Diagnostic::new(
+            stage,
+            Code::Mismatch,
+            format!(
+                "the {name} suite disagrees with the model for {}: expected {}, got {}",
+                shown(&witness.input),
+                shown(&witness.expected),
+                shown(&witness.actual)
+            ),
+        );
+        found.hint = format!(
+            "Fix the implementation so that {} gives {}.",
+            shown(&witness.input),
+            shown(&witness.expected)
+        );
+        let only = match self.features.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        };
+        let feature = shrunk.and_then(|(slug, _)| self.by_slug(slug)).or(only);
+        if let Some(feature) = feature {
+            found.lean = self.model_place(feature);
+            found.spec = located(self.root, feature.title_place());
+            let input = witness.input.as_object();
+            let scenario = feature
+                .scenarios
+                .iter()
+                .find(|scenario| Some(&scenario.input) == input);
+            if let Some(scenario) = scenario {
+                self.set_scenario(&mut found, feature, scenario);
+            }
+            // With several rules, nothing tells which of them this input falls under.
+            if let ([only], None) = (feature.rules.as_slice(), &found.scenario) {
+                found.rule = Some(only.clone());
+                found.spec = located(self.root, feature.rule_place(0));
+            }
+        }
+        for value in [
+            &mut witness.input,
+            &mut witness.expected,
+            &mut witness.actual,
+        ] {
+            *value = clip_value(std::mem::take(value), VALUE_BYTES);
+        }
+        found.counterexample = Some(witness);
+        found
+    }
+}
+
+/// Starts the error of a suite whose log of oracle replies is not what the oracle answers.
+pub(crate) const DISTRUSTED_REPLY: &str = "the logged oracle reply for spec";
+
+/// What a suite run showed besides its output.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SuiteFacts {
+    /// The slug and the shrunk input of each failure a generated parity test recorded.
+    pub(crate) failing: Vec<(String, Value)>,
+    /// The runner passed, and `verify` rejected its evidence.
+    pub(crate) exited_zero: bool,
+}
+
+struct LeanMessage {
+    error: bool,
+    file: String,
+    line: usize,
+    text: String,
+}
+
+/// The `error: <file>:<line>:<column>: <text>` entries of a Lake log, with the lines under each.
+fn lean_messages(log: &str) -> Vec<LeanMessage> {
+    const LINES: usize = 8;
+    let mut found: Vec<LeanMessage> = Vec::new();
+    let mut open = false;
+    let mut lines = 0;
+    for raw in log.lines() {
+        let line = strip_ansi(raw);
+        let entry = [("error: ", true), ("warning: ", false)]
+            .into_iter()
+            .find_map(|(prefix, error)| Some((error, line.strip_prefix(prefix)?)))
+            .and_then(|(error, rest)| {
+                let end = rest.find(".lean:")? + ".lean".len();
+                let mut parts = rest[end + 1..].splitn(3, ':');
+                let number = parts.next()?.parse().ok()?;
+                parts.next()?.parse::<usize>().ok()?;
+                Some(LeanMessage {
+                    error,
+                    file: rest[..end].trim_start_matches("./").to_owned(),
+                    line: number,
+                    text: parts.next()?.trim().to_owned(),
+                })
+            });
+        if let Some(message) = entry {
+            found.push(message);
+            (open, lines) = (true, 0);
+            continue;
+        }
+        let ends = ["error: ", "warning: ", "info: ", "trace: ", "Some required"]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+            || line.starts_with(['✔', '✖', '⚠', 'ℹ']);
+        open &= !ends;
+        if open
+            && lines < LINES
+            && !line.trim().is_empty()
+            && let Some(last) = found.last_mut()
+        {
+            last.text.push('\n');
+            last.text.push_str(line.trim_end());
+            lines += 1;
+        }
+    }
+    found
+}
+
+/// JSON when `text` is JSON, else the text itself.
+pub(crate) fn parse_value(text: &str) -> Value {
+    serde_json::from_str(text.trim()).unwrap_or_else(|_| Value::String(text.trim().to_owned()))
+}
+
+/// The seed a failing generated parity test prints.
+fn parity_seed(text: &str) -> Option<u64> {
+    let (_, rest) = text.rsplit_once("BLUFFPROOF_PARITY_SEED=")?;
+    rest.split(|ch: char| !ch.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The first line of `text` that says something: a line that ends in a colon introduces the next.
+fn headline(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or("no output");
+    match lines.next() {
+        Some(next) if first.ends_with(':') => format!("{first} {next}"),
+        _ => first.to_owned(),
+    }
+}
+
+/// The line of a test log that most likely says why it failed.
+fn failure_line(text: &str) -> String {
+    let lines = || text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let found = ["panicked at", "Error: ", "error: ", "FAIL"]
+        .iter()
+        .find_map(|word| lines().find(|line| line.contains(word)))
+        .or_else(|| lines().next_back());
+    match found {
+        Some(line) if line.ends_with([':', '-']) => {
+            let next = lines().skip_while(|other| *other != line).nth(1);
+            next.map_or_else(|| line.to_owned(), |next| format!("{line} {next}"))
+        }
+        Some(line) => line.to_owned(),
+        None => "it printed nothing".into(),
+    }
+}
+
+/// Fills in what a failed `verify` tells people, agents and scripts, and returns its exit code.
+/// `code` is what the stages returned: a run they call passed keeps 0.
+pub(crate) fn conclude(
+    root: &Path,
+    config_path: Option<&Path>,
+    report: &mut VerifyReport,
+    code: i32,
+) -> i32 {
+    if code == 0 {
+        report.decision = report.decide(0);
+        return 0;
+    }
+    let stage = report::failed_stage_name(report)
+        .and_then(Stage::from_label)
+        .unwrap_or(Stage::Output);
+    let text = report.failure_excerpt.clone().unwrap_or_default();
+    // The first line names the stage again.
+    let body = match text.split_once('\n') {
+        Some((first, rest)) if first.ends_with("failed:") && stage != Stage::OracleParity => rest,
+        _ => &text,
+    };
+    let index = || Index::load(root, config_path);
+    // Lean had no chance to judge the project.
+    let stopped = body
+        .lines()
+        .find(|line| line.starts_with(STOPPED))
+        .filter(|_| {
+            matches!(
+                stage,
+                Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
+            )
+        });
+    let mut found = match (stage, &report.failure) {
+        (_, Some(failure)) => {
+            let mut found = failure.diagnostics(root);
+            if failure.code == Code::RuleMissing {
+                name_missing_rule(&index(), &mut found);
+            }
+            found
+        }
+        _ if stopped.is_some() => {
+            Failure::at(stage, Code::Internal)(stopped.unwrap_or_default()).diagnostics(root)
+        }
+        (Stage::ForbiddenScan, _) => index().forbidden(body),
+        (Stage::LakeBuild, _) => index().build(body),
+        (Stage::BddScenarios, _) => vec![index().replay(body)],
+        (Stage::KernelCheck | Stage::AxiomAudit, _) => vec![index().proof(stage, body)],
+        (Stage::OracleParity, _) => {
+            let index = index();
+            let facts = SuiteFacts::default();
+            report
+                .suites
+                .iter()
+                .filter(|suite| !suite.passed)
+                .take(MAX_DIAGNOSTICS)
+                .map(|suite| {
+                    let facts = report.suite_facts.get(&suite.language).unwrap_or(&facts);
+                    index.suite(suite, facts)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if found.is_empty() {
+        let failure = Failure::at(stage, stage.code())(if body.trim().is_empty() {
+            "verification failed without a message"
+        } else {
+            body
+        });
+        found = failure.diagnostics(root);
+    }
+    found.sort_by_key(|diagnostic| diagnostic.counterexample.is_none());
+    report.failed_stage = Some(stage);
+    report.log_path = write_log(root, report);
+    report.next_action = found
+        .first()
+        .map(|first| next_action(root, config_path, first));
+    let code = found.first().map_or(1, |first| first.code.exit_code());
+    report.diagnostics = found;
+    report.decision = report.decide(code);
+    code
+}
+
+/// Puts a failure to write the reports or the stamp in front of what `verify` found before.
+pub(crate) fn conclude_late(
+    report: &mut VerifyReport,
+    stage: Stage,
+    code: Code,
+    message: &str,
+) -> i32 {
+    let first = Diagnostic::new(stage, code, message);
+    let code = first.code.exit_code();
+    report.decision = report.decide(code);
+    report.failed_stage = Some(stage);
+    report.next_action = Some(format!(
+        "{} Then run `bluffproof verify` again.",
+        first.hint
+    ));
+    report.diagnostics.insert(0, first);
+    code
+}
+
+fn name_missing_rule(index: &Index<'_>, found: &mut [Diagnostic]) {
+    for diagnostic in found {
+        let Some(place) = &diagnostic.lean else {
+            continue;
+        };
+        let Some(feature) = index.by_lean_file(&place.file) else {
+            continue;
+        };
+        let message = diagnostic.message.clone();
+        let rule = bdd_rules(&feature.rules).find(|(number, title, name)| {
+            message.contains(&format!("Rule {number}: {title} (")) || message.contains(name)
+        });
+        if let Some((number, _, _)) = rule {
+            index.set_rule(diagnostic, feature, number);
+        }
+    }
+}
+
+/// The hint of the first diagnostic and the smallest command that checks the fix.
+fn next_action(root: &Path, config_path: Option<&Path>, first: &Diagnostic) -> String {
+    let module = first
+        .lean
+        .as_ref()
+        .and_then(|place| Path::new(&place.file).file_stem()?.to_str())
+        .filter(|name| is_shell_safe(name) && *name != "Main");
+    let command = match first.code {
+        Code::Forbidden
+        | Code::Build
+        | Code::RuleUnproved
+        | Code::RuleMissing
+        | Code::Kernel
+        | Code::Audit
+        | Code::Scenario
+        | Code::Replay => module.map_or_else(
+            || "bluffproof verify --proof-only".to_owned(),
+            |module| format!("bluffproof verify --proof-only --spec {module}"),
+        ),
+        Code::Mismatch | Code::Suite | Code::Evidence => {
+            let suite = first
+                .counterexample
+                .as_ref()
+                .and_then(|found| found.suite.as_deref())
+                .filter(|name| is_shell_safe(name) && is_configured(root, config_path, name));
+            suite.map_or_else(
+                || "bluffproof verify --require-suites".to_owned(),
+                |suite| format!("bluffproof verify --suite {suite} --require-suites"),
+            )
+        }
+        _ => "bluffproof verify".to_owned(),
+    };
+    format!("{} Then run `{command}`.", first.hint)
+}
+
+fn is_configured(root: &Path, config_path: Option<&Path>, name: &str) -> bool {
+    matches!(Config::load(root, config_path), Ok(Some((_, config)))
+        if config.suites.as_ref().is_some_and(|suites| suites.contains_key(name)))
+}
+
+/// Writes everything the failed run captured to [`LOG_PATH`], and returns that path.
+fn write_log(root: &Path, report: &VerifyReport) -> Option<String> {
+    let text = report::full_log(report);
+    if text.trim().is_empty() || !root.join("formal").is_dir() {
+        return None;
+    }
+    match crate::agents::write_atomic(&root.join(LOG_PATH), text.as_bytes()) {
+        Ok(()) => Some(LOG_PATH.into()),
+        Err(err) => {
+            eprintln!("warning: could not write the complete log: {err}");
+            None
+        }
+    }
+}
+
+/// The JSON of a failed run, cut until it fits in [`MAX_OUTPUT`].
+pub(crate) fn fit<T: Clone + Serialize + Shrink>(report: &T) -> String {
+    const STEPS: [(usize, usize, usize); 8] = [
+        (5_000, 20, 40),
+        (5_000, 20, 5),
+        (3_000, 10, 5),
+        (1_500, 10, 3),
+        (800, 6, 2),
+        (400, 4, 1),
+        (200, 3, 1),
+        (100, 2, 1),
+    ];
+    let mut text = String::new();
+    for (bytes, items, passed) in STEPS {
+        let mut smaller = report.clone();
+        smaller.shrink(bytes, items, passed);
+        text = to_json(&smaller);
+        if text.len() < MAX_OUTPUT {
+            break;
+        }
+    }
+    text
+}
+
+pub(crate) fn to_json(report: &impl Serialize) -> String {
+    serde_json::to_string_pretty(report).expect("report fields serialize to JSON")
+}
+
+pub(crate) trait Shrink {
+    /// Cuts each text to `bytes`, and lists to `items`, or `passed` for lists of what is fine.
+    fn shrink(&mut self, bytes: usize, items: usize, passed: usize);
+}
+
+/// The fields about a failure that the reports of `check-approved` and `plan` share with the
+/// others.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Outcome {
+    failed_stage: Option<Stage>,
+    diagnostics: Vec<Diagnostic>,
+    next_action: Option<String>,
+    log_path: Option<String>,
+}
+
+impl Outcome {
+    pub(crate) fn failed(stage: Stage, code: Code, message: &str) -> Self {
+        let found = Diagnostic::new(stage, code, message);
+        Self {
+            failed_stage: Some(stage),
+            next_action: Some(found.hint.clone()),
+            diagnostics: vec![found],
+            log_path: None,
+        }
+    }
+
+    /// The report of a command that could not decide, with `details` that only it has.
+    pub(crate) fn error(
+        command: &'static str,
+        stage: Stage,
+        message: &str,
+        details: Value,
+    ) -> Value {
+        let mut report = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "command": command,
+            "decision": "error",
+            "error": message,
+        });
+        for part in [json!(Self::failed(stage, stage.code(), message)), details] {
+            if let (Value::Object(report), Value::Object(part)) = (&mut report, part) {
+                report.extend(part);
+            }
+        }
+        report
+    }
+}
+
+/// The JSON report of `compile`, `doctor` and `agents`.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandReport {
+    schema_version: u32,
+    command: &'static str,
+    passed: bool,
+    failed_stage: Option<Stage>,
+    diagnostics: Vec<Diagnostic>,
+    next_action: Option<String>,
+    log_path: Option<String>,
+    /// What only this command reports.
+    #[serde(flatten)]
+    details: Map<String, Value>,
+}
+
+impl CommandReport {
+    pub(crate) fn new(command: &'static str, details: Map<String, Value>) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            command,
+            passed: true,
+            failed_stage: None,
+            diagnostics: Vec::new(),
+            next_action: None,
+            log_path: None,
+            details,
+        }
+    }
+
+    pub(crate) fn failed(mut self, root: &Path, failures: &[Failure]) -> Self {
+        self.diagnostics = failures
+            .iter()
+            .flat_map(|failure| failure.diagnostics(root))
+            .collect();
+        self.passed = self.diagnostics.is_empty();
+        if let Some(first) = self.diagnostics.first() {
+            let again = format!("`bluffproof {}`", self.command);
+            self.failed_stage = Some(first.stage);
+            self.next_action = Some(if first.hint.contains(&again) {
+                first.hint.clone()
+            } else {
+                format!("{} Then run {again}.", first.hint)
+            });
+        }
+        self
+    }
+
+    pub(crate) fn print(&self) {
+        println!("{}", fit(self));
+    }
+}
+
+impl Shrink for CommandReport {
+    fn shrink(&mut self, bytes: usize, items: usize, passed: usize) {
+        self.diagnostics.truncate(items);
+        for found in &mut self.diagnostics {
+            found.shrink(bytes);
+        }
+        if let Some(next) = &mut self.next_action {
+            *next = clip_line(next, bytes);
+        }
+        for value in self.details.values_mut() {
+            match value {
+                Value::Array(list) => {
+                    list.truncate(passed.max(items));
+                    for item in list {
+                        *item = clip_value(std::mem::take(item), bytes);
+                    }
+                }
+                Value::String(text) => *text = clip_line(text, bytes),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// GitHub workflow commands that show the first diagnostics on the lines they name.
+pub(crate) fn annotations(root: &Path, diagnostics: &[Diagnostic]) -> String {
+    let workspace = std::env::var_os("GITHUB_WORKSPACE").map(PathBuf::from);
+    let prefix = workspace
+        .as_deref()
+        .and_then(|workspace| root.strip_prefix(workspace).ok())
+        .unwrap_or(Path::new(""));
+    annotate(prefix, diagnostics)
+}
+
+fn annotate(prefix: &Path, diagnostics: &[Diagnostic]) -> String {
+    let data = |text: &str| {
+        text.replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A")
+    };
+    let property = |text: &str| data(text).replace(':', "%3A").replace(',', "%2C");
+    let mut lines = Vec::new();
+    for found in diagnostics {
+        let title = property(&format!("Bluffproof {}", found.code.id()));
+        let message = data(&format!("{}\n{}", found.message, found.hint));
+        let places: Vec<_> = found.places().collect();
+        if places.is_empty() {
+            lines.push(format!("::error title={title}::{message}\n"));
+        }
+        for place in places {
+            let file = property(&prefix.join(&place.file).display().to_string());
+            let line = place
+                .line
+                .map_or_else(String::new, |line| format!(",line={line}"));
+            lines.push(format!(
+                "::error file={file}{line},title={title}::{message}\n"
+            ));
+        }
+    }
+    lines.truncate(MAX_ANNOTATIONS);
+    lines.concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{Decision, GateStatus};
+
+    #[test]
+    fn the_reference_page_lists_every_code() {
+        let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference");
+        // Published crates have no workspace documentation.
+        let Ok(page) = fs::read_to_string(page.join("json-report.md")) else {
+            return;
+        };
+        let documented: Vec<_> = page
+            .lines()
+            .filter(|line| line.starts_with("| `BP"))
+            .collect();
+        let expected: Vec<_> = Code::ALL
+            .iter()
+            .map(|code| {
+                let (id, exit, meaning) = (code.id(), code.exit_code(), code.meaning());
+                assert_eq!(json!(code), id);
+                format!("| `{id}` | {exit} | {meaning} |")
+            })
+            .collect();
+        assert_eq!(documented, expected);
+    }
+
+    #[test]
+    fn lean_lines_belong_to_the_example_or_rule_around_them() {
+        let source = "\
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := 7 }
+-- BEGIN GENERATED EXAMPLES (do not edit)
+-- Scenario: One
+example : evaluate { total := 1 } = { fee := 7 } := by
+  first | decide | rfl
+-- Scenario: Two
+example : evaluate { total := 2 } = { fee := 7 } := by rfl
+-- END GENERATED EXAMPLES
+theorem helper : True := by
+  trivial
+-- Rule 2: Renamed
+theorem my_name : True := by
+  trivial
+@[simp] theorem rule_3_title : True := by
+  trivial
+end Specs.Shipping
+";
+        for (line, expected) in [
+            (2, LeanItem::Other),
+            (3, LeanItem::Other),
+            (5, LeanItem::Example(0)),
+            (6, LeanItem::Example(0)),
+            (8, LeanItem::Example(1)),
+            (11, LeanItem::Other),
+            (14, LeanItem::Rule(2)),
+            (16, LeanItem::Rule(3)),
+            (17, LeanItem::Other),
+        ] {
+            assert_eq!(lean_item(source, line), expected, "line {line}");
+        }
+    }
+
+    #[test]
+    fn annotations_are_escaped_and_capped() {
+        let mut found = Diagnostic::new(Stage::OracleParity, Code::Mismatch, "100%\n::error::x");
+        found.hint = "a\rb".into();
+        found.spec = Some(Location {
+            file: "specs/a,b:c%.feature".into(),
+            line: Some(3),
+        });
+        found.lean = Some(Location {
+            file: "formal/Specs/A.lean".into(),
+            line: None,
+        });
+        assert_eq!(
+            annotate(Path::new("app"), std::slice::from_ref(&found)),
+            "::error file=app/specs/a%2Cb%3Ac%25.feature,line=3,title=Bluffproof BP301::100%25%0A::error::x%0Aa%0Db\n\
+             ::error file=app/formal/Specs/A.lean,title=Bluffproof BP301::100%25%0A::error::x%0Aa%0Db\n"
+        );
+        let many = vec![found; 30];
+        assert_eq!(annotate(Path::new(""), &many).lines().count(), 10);
+        let nowhere = Diagnostic::new(Stage::Config, Code::Config, "bad");
+        assert!(
+            annotate(Path::new(""), &[nowhere]).starts_with("::error title=Bluffproof BP011::bad")
+        );
+    }
+
+    #[test]
+    fn a_killed_lean_process_is_an_error_and_not_a_bad_proof() {
+        for (text, code, decision) in [
+            (
+                "partial\nThe process ended with signal: 9 (SIGKILL). Memory ran out.",
+                Code::Internal,
+                Decision::Error,
+            ),
+            (
+                "Specs.Shipping proves nothing: it needs at least one theorem about its model",
+                Code::RuleMissing,
+                Decision::Failed,
+            ),
+        ] {
+            let mut report = VerifyReport {
+                forbidden_scan: GateStatus::Passed,
+                lake_build: GateStatus::Passed,
+                kernel_check: GateStatus::Passed,
+                axiom_audit: GateStatus::Failed,
+                failure_excerpt: Some(format!("Axiom audit failed:\n{text}")),
+                ..VerifyReport::default()
+            };
+            let root = tempfile::tempdir().expect("root");
+            let exit = conclude(root.path(), None, &mut report, 1);
+            assert_eq!(exit, code.exit_code());
+            assert_eq!(report.diagnostics[0].code, code);
+            assert_eq!(report.decision, decision);
+        }
+    }
+
+    #[test]
+    fn a_forged_oracle_reply_is_missing_evidence_and_not_a_counterexample() {
+        let entry = SuiteReportEntry {
+            language: "both".into(),
+            command: "true".into(),
+            passed: false,
+            duration_ms: 1,
+            detail: format!(
+                "{DISTRUSTED_REPLY} \"a\" is not what the oracle answers\ncounterexample input: 1\nexpected: 2\nactual: 3"
+            ),
+            oracle_replies: None,
+            suite_reported_comparisons: None,
+            comparison_mode: None,
+        };
+        let facts = SuiteFacts {
+            failing: Vec::new(),
+            exited_zero: true,
+        };
+        let index = Index {
+            root: Path::new("."),
+            features: Vec::new(),
+        };
+        let found = index.suite(&entry, &facts);
+        assert_eq!(found.code, Code::Evidence);
+        assert_eq!(found.counterexample, None);
+    }
+
+    #[test]
+    fn any_failed_report_fits_the_limit() {
+        let long = "\u{1}\"é".repeat(100_000);
+        let mut found = Diagnostic::new(Stage::OracleParity, Code::Mismatch, "x");
+        found.message.clone_from(&long);
+        found.rule = Some(long.clone());
+        found.scenario = Some(long.clone());
+        found.counterexample = Some(Counterexample {
+            input: json!({ "text": long }),
+            expected: json!([long]),
+            actual: json!(long),
+            suite: Some(long.clone()),
+            seed: Some(1),
+        });
+        let suite = SuiteReportEntry {
+            language: long.clone(),
+            command: long.clone(),
+            passed: false,
+            duration_ms: 1,
+            detail: long.clone(),
+            oracle_replies: None,
+            suite_reported_comparisons: None,
+            comparison_mode: None,
+        };
+        let report = VerifyReport {
+            diagnostics: vec![found; 200],
+            next_action: Some(long.clone()),
+            failure_excerpt: Some(long),
+            suites: vec![suite; 50],
+            ..VerifyReport::default()
+        };
+        let text = report.to_json();
+        assert!(text.len() < MAX_OUTPUT, "{}", text.len());
+        serde_json::from_str::<VerifyReport>(&text).expect("a report that parses");
+        assert!(report::render_human(&report).len() < MAX_OUTPUT);
+    }
+
+    #[test]
+    fn lake_errors_keep_their_own_lines_only() {
+        let log = "\
+✖ [5/17] Building Specs.A
+trace: .> lean Specs/A.lean:1:1: no
+warning: Specs/A.lean:3:1: unused
+error: Specs/A.lean:4:5: unsolved goals
+case isTrue
+Some required targets logged failures:
+- Specs.A
+error: build failed
+";
+        let found = lean_messages(log);
+        let shown: Vec<_> = found
+            .iter()
+            .map(|message| (message.error, message.line, message.text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (false, 3, "unused"),
+                (true, 4, "unsolved goals\ncase isTrue")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_is_found_in_front_of_a_message_only_when_it_exists() {
+        let dir = tempfile::tempdir().expect("project");
+        let root = dir.path();
+        fs::write(root.join("a b.feature"), "").expect("feature");
+        let place = |text: &str| locate(root, text).map(|place| place.to_string());
+        assert_eq!(
+            place("a b.feature: line 4: bad").as_deref(),
+            Some("a b.feature:4")
+        );
+        assert_eq!(
+            place("a b.feature:7: bad").as_deref(),
+            Some("a b.feature:7")
+        );
+        assert_eq!(place("a b.feature is gone").as_deref(), Some("a b.feature"));
+        assert_eq!(place("c.feature: line 4: bad"), None);
+        assert_eq!(place("/etc/hosts: line 1: bad"), None);
+    }
+}

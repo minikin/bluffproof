@@ -218,8 +218,8 @@ model, proofs and adapter.
 | Change | What you do next |
 |---|---|
 | New rule | Prove the new stub |
-| Renamed rule | Change the `-- Rule <n>: <title>` comment above its theorem to the new title, before you run `compile`. Otherwise `compile` adds a new stub, exits 1 and names the old theorem: move the proof and delete the old one. |
-| Deleted rule | Delete its theorem. `compile` exits 1 and names it until you do. |
+| Renamed rule | Change the `-- Rule <n>: <title>` comment above its theorem to the new title, before you run `compile`. Otherwise `compile` adds a new stub, exits 10 and names the old theorem: move the proof and delete the old one. |
+| Deleted rule | Delete its theorem. `compile` exits 10 and names it until you do. |
 | New or renamed field | Update the model, the theorems that use it, and the adapter |
 | New scenario | Nothing, if the model already agrees with it |
 

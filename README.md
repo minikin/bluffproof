@@ -185,8 +185,9 @@ agent that opens the project later knows the workflow. `--no-agents` skips them.
 | The same result as JSON | `bluffproof verify --require-suites --format json` |
 | Spec changes since a branch point | `bluffproof diff --base origin/main` |
 
-Exit codes: `0` passed, `1` a check failed, `2` a usage, config or toolchain problem.
-<!-- pending: stage exit codes, JSON schema and the decision field -->
+A script should read `decision` in the JSON report: only `passed` means that your code was compared.
+Exit code `0` can also mean that nothing was. [JSON reports](docs/reference/json-report.md) and
+[exit codes](docs/reference/cli.md#exit-codes) list every result.
 
 The hooks prevent accidents. They are not a sandbox: see
 [Coding agents](docs/guides/agents.md).

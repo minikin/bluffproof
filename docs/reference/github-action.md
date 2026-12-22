@@ -35,8 +35,10 @@ the oracle regardless of this input.
 | Output | Value |
 |---|---|
 | `status` | `passed` or `failed` |
-| `exit-code` | Exit code of `bluffproof verify` |
+| `exit-code` | [Exit code](cli.md#exit-codes) of `bluffproof verify` |
 | `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit`, `Corpus`, `Oracle Parity`, `Output` or `Stamp`. Empty on success. |
+| `decision` | `passed`, `failed`, `not_checked` or `error`. See [Decision](json-report.md#decision). Empty when `verify` could not start or an older release ran. |
+| `comparisons` | Times a passing suite compared the implementation with the oracle |
 | `specs` | Spec modules that passed |
 | `theorems` | Public theorems audited |
 | `axiom-free` | Spec modules whose public and private theorems use no axioms |

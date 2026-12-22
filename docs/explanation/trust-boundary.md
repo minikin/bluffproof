@@ -45,8 +45,8 @@ A bug in one of these checks could let a false pass through. They are ordinary c
   equals the proven function on other inputs rests on Lean's compiler.
 - **Your code**, for a Gherkin feature or an OpenSpec capability, gives the oracle's answer on the
   scenarios, the saved failing inputs, the values
-  next to each constant of the model, and at least 1,000 generated inputs. `verify` repeats the
-  comparison itself, from what the test reported and what the oracle replied.
+  next to each constant of the model, and at least 1,000 generated inputs. `verify` makes the
+  comparison itself: it asks the oracle again for every input that the test reported.
 - **All combinations** are compared when the inputs are only booleans and enums with at most
   1,000 combinations. Only then does no untried input remain.
 
@@ -54,17 +54,15 @@ A bug that appears only at a value unrelated to any constant in the model can pa
 a limit that exists only after arithmetic: for a rule such as `minutes * 7 > 1000`, the
 constants 7 and 1000 are tried, and the limit at 143 minutes is left to chance.
 
-For a **hand-written spec**, `verify` requires only that the suite got at least 100 replies from
-the oracle. The assertions in your own test do the comparing, so a test without an assertion can
-pass.
-<!-- pending: evidence rules for hand-written specs and parallel suites -->
+For a **hand-written spec**, `verify` compares in the same way, but requires only 100 distinct
+inputs. It does not judge whether they reach the interesting cases. Read the generator in review.
 
 ## Trusted without a check
 
 | What | If it is wrong |
 |---|---|
 | The rules, scenarios and theorem statements | You prove the wrong thing |
-| The adapter in the parity test | It can report answers that your production code never gave |
+| The adapter in the parity test | It can report answers that your production code never gave, or repeat the oracle's own |
 | JSON decoding and routing in `OracleWire.lean` and `Main.lean`, beyond the replayed scenarios | The oracle answers a different question |
 | Lean's kernel, compiler, runtime, `leanchecker`, Lake and the C toolchain | A proof or the oracle is wrong |
 | The `bluffproof` binary, the GitHub Action, elan and the Lean download | Any result |
@@ -72,7 +70,8 @@ pass.
 | The computer that runs `verify`, and everything else on it | Any result |
 
 `BLUFFPROOF_ORACLE_BIN` replaces the built oracle with another program. `verify` prints a
-warning and records it in the report. It cannot tell where that program came from.
+warning and records it in the report. With `--require-suites`, it accepts only a program with the same
+bytes as the oracle it built.
 
 ## What a dishonest author can do
 
@@ -113,6 +112,11 @@ about the oracle binary.
 
 When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
 builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).
+
+The proof cache of `verify` is a different one. It is outside the project, `verify` checks the files
+it names, and CI does not use it. Every program that runs as you can still write a false entry, and
+an unconfined coding agent is such a program. `--fresh` and `--no-cache` ignore it.
+[How the cache works](how-it-works.md#proof-cache) has the details.
 
 ## Check it yourself
 

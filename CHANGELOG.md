@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The JSON report of `verify` has a `decision`: `passed`, `failed`, `not_checked` or `error`.
+  It is never `passed` without comparisons, so a run with `--proof-only` or without a suite is
+  `not_checked` and still exits 0. `comparisons` counts how often the suites compared the
+  implementation with the oracle, in total and per spec. The GitHub Action has outputs with the
+  same names.
 - The documentation has a new structure. The README is a short introduction with a five-minute
   start, and the tutorial goes from an empty directory to a caught bug. New pages: trust
   boundary, hand-written specs, review of spec changes, failing inputs, verification stages,
@@ -31,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.bluffproof.toml` lists the code a package compiles from other directories.
 - `bluffproof verify --fresh` builds the proofs and the oracle in a new directory, so prepared
   files in `formal/.lake` and a toolchain in the project's `.elan/` are not used.
+- `verify` skips the Lake Build, the Kernel Check and the Axiom Audit when they passed before for
+  the same specs, Lean files, build output and tools. Without a change, `--proof-only` on this
+  repository takes under a second instead of 25. The oracle is checked against the entry before it
+  is used, and the scan, the scenario replay and the suites always run. The report says when proofs
+  came from the cache. It is in your user cache directory, and is ignored in CI, with `--fresh` and
+  with `--no-cache`. See [Proof cache](docs/explanation/how-it-works.md#proof-cache).
+- `verify --fresh --save-proofs <dir>` saves proofs with their oracle, and `--proof-cache <dir>` or
+  `BLUFFPROOF_PROOF_CACHE` accepts them from a trusted directory, also in CI. `plan` reports
+  `proofCached`.
 - A guide for [coding agents in a pipeline](docs/guides/agent-pipelines.md) without network.
 - OpenSpec projects can compile and verify their capabilities in place. List them under
   `[openspec]` in `.bluffproof.toml`: each requirement needs its own theorem and each
@@ -49,12 +63,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them, and a mistyped command or option gets a suggestion.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
   specs, suites, settings, corpus lines and Lean build files that were removed, changed or
-  added since the merge base. `--fail-on-weakening` exits 1 when something was removed,
+  added since the merge base. `--fail-on-weakening` exits 14 when something was removed,
   changed or loosened. It compares text for a human reviewer and does not judge meaning.
 - On pull requests the GitHub Action shows that comparison at the top of the job summary
   and the comment. The new input `fail-on-weakening` (default `false`) makes it block, and
   the new output `spec-diff` holds the result. With `comment: on-failure`, a possible
   weakening now also posts a comment on a passing run.
+- Test suites run at the same time when a project has more than one. `max_parallel_suites` in
+  `.bluffproof.toml` sets how many, and the default is half the CPU cores. The report keeps the
+  order of the suite names. Set it to `1` when suites share a port, a database or files.
 - `examples/bdd-access` decides which API token a signed-in user may create.
   The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
   six requests in all. A passing run reports 10 suite-reported comparisons:
@@ -73,6 +90,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compare the saved inputs first, and the agent hook asks before one is changed.
 - Half of the sampled inputs use a new seed in each run. A failure prints it, and
   `BLUFFPROOF_PARITY_SEED` repeats the run.
+- The JSON report of `verify` starts with `schemaVersion`, `failedStage`, `diagnostics`,
+  `nextAction` and `logPath`. A diagnostic has a stable code and names the scenario or rule,
+  its line in the feature or OpenSpec file, the Lean line and the counterexample. An error of
+  `lake build` is traced back to the scenario or rule it belongs to. `compile`, `doctor` and
+  `agents` take `--format json` too. See `docs/reference/json-report.md` and
+  `docs/reference/report.schema.json`.
+- A failed `verify` writes its complete log to `formal/.lake/bluffproof/last-failure.log` and
+  names that file.
+- `verify --github-annotations` marks the failing feature and Lean lines in a pull request. The
+  Action uses it.
 - Signed integers and optional values in Gherkin features and OpenSpec capabilities.
   `@int(delta)` makes a field a Lean `Int`, and `@optional(note)` makes it an `Option` whose
   absent value is `null`. `@optional(tags[])` makes array elements optional. The parity tests
@@ -85,6 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The GitHub Action puts `human` and `json` reports into a code block in the job summary and the
+  comment, so text printed by a test cannot render as Markdown or HTML there.
 - `verify` no longer lets Lake take build files from its shared artifact cache.
 - `diff` ignores grafts and the commit graph, and never starts a transport to fetch objects.
 - **Breaking:** `verify` rejects Lake settings that can change the proofs or the oracle
@@ -117,6 +146,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `verify` no longer takes the recorded oracle replies or the test's exit status as proof.
+  After each suite it asks the oracle it built for every reported input again, in one process,
+  and compares the answers with the reported outputs. A test that swallows a mismatch, sends
+  one input 100 times or writes its own log now fails.
+- Integers in reported comparisons keep all their digits. Before, values that a 64-bit float
+  cannot tell apart, such as 2^64 and 2^64 + 1, compared as equal.
+- `OracleWire.lean` rejects a request that is not valid UTF-8 with a clear error, and rejects a
+  number of more than 64 digits at once. To send a real U+FFFD character, write `\ufffd`. Run
+  `bluffproof compile` to update a project with features. The wire protocol page describes the
+  update for projects that have only hand-written specs.
+- A malformed line in the oracle logs or in `BLUFFPROOF_PARITY_REPORT` fails its suite with the
+  file and line number.
+- The starter model from `bluffproof init` rejects an output above 9007199254740991, which
+  JavaScript would round. The starter tests stop an oracle that does not answer and name the
+  input.
 - **Breaking:** a generated parity test that no suite runs fails `verify`. Before, a `[suites]`
   table could leave out a language whose code was broken. Add a suite for the test, or delete
   the test. `compile` no longer writes a deleted test again when `[suites]` is set and another
@@ -144,6 +188,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** exit codes say what failed. 1 is now an unexpected error only. 2 also covers a
+  feature that does not parse and every `doctor` problem. 10 means generated files or
+  agent files are out of date, 11 a proof failed, 12 a scenario failed, 13 parity failed, 14
+  `diff --fail-on-weakening` found something and 15 `check-approved` found a difference.
+- **Breaking:** a failed `verify` prints less than 16 KB in the default and JSON formats.
+  `failureExcerpt` and the `detail` of a suite hold the start and end of the log, and `specs`
+  lists only some of the passing modules, with the rest counted in `specsOmitted`.
+- **Breaking:** a suite must report at least 100 distinct inputs for each hand-written spec it
+  covers, with the output of your implementation. Replies alone no longer count. For each
+  input, append one line `{"spec":"<slug>","input":<input>,"actual":<output>}` to the file named
+  by `BLUFFPROOF_PARITY_REPORT`. The language guides show the few lines to add. A spec with
+  fewer than 100 possible inputs has to become a feature, which `verify` compares in full.
+- **Breaking:** a suite without a `spec` key must reach the minimum for every selected
+  hand-written spec. Before, the specs shared one count. A helper module that another spec
+  imports and that has no `evalWireJson` needs none. To split them, give each spec its own
+  `[suites.<name>]` table with a `spec` key.
+- **Breaking:** with `--require-suites` or `require_suites = true`, `BLUFFPROOF_ORACLE_BIN` and
+  `LEAN_ORACLE_BIN` may only name the oracle that the run built. Any other binary exits 13.
+- `comparisonMode` in the JSON report is `suite_reported` for every passing suite, and
+  `suiteReportedComparisons` is always present.
+- The scenario replay starts one oracle process for each route instead of one for each scenario.
 - The errors for a negative number, a decimal and `null` in a feature name the fix: an `@int`
   tag, minor units such as cents, or an `@optional` tag.
 - The vacuity audit splits up to three `Option` values into cases, so a theorem whose
@@ -153,7 +218,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
   for a compiled feature must also compare every input in the file that
   `BLUFFPROOF_PARITY_INPUTS` names.
-- **Breaking:** `compile` and `compile --check` exit 1 when code outside the generated blocks
+- **Breaking:** `compile` and `compile --check` exit 10 when code outside the generated blocks
   no longer fits the feature: a leftover scenario lookup, a model that reads a removed input
   field, or a proved theorem for a rule that was renamed or removed. The message names the
   line and the fix.
@@ -164,6 +229,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `verify` on many specs much faster.
 - `lake build` stops after 30 minutes and other Lean processes after 10. Set
   `BLUFFPROOF_LEAN_TIMEOUT` to change the limit.
+- A temporary directory that a killed run left behind no longer makes a later run fail.
 - When the system stops Lean, for example because memory ran out, the failure says so instead of
   being empty.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at

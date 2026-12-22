@@ -26,12 +26,13 @@ bluffproof compile                                     # after each feature chan
 bluffproof verify --proof-only --spec RateLimit        # fast check of one spec while proving it
 bluffproof verify --require-suites                     # required before finishing
 bluffproof verify --require-suites --format json       # the same result, for a program to read
-bluffproof compile --check                             # changes nothing, exit 1 when out of date
+bluffproof compile --check                             # changes nothing, exit 10 when out of date
 ```
 
-The fast check is never the last one: it does not run your code. Exit code `0` means passed, `1`
-a failed check, and `2` a usage, config or toolchain problem.
-<!-- pending: stage exit codes, JSON schema and the decision field -->
+The fast check is never the last one: it does not run your code. Tell an agent or a script to read
+`decision` in the JSON, not the exit code alone. Only `passed` means that the code was compared.
+`not_checked` also exits 0. `diagnostics` and `nextAction` say what to fix. See
+[JSON reports](../reference/json-report.md).
 
 ## Install the rules and hooks
 
@@ -39,7 +40,7 @@ a failed check, and `2` a usage, config or toolchain problem.
 
 ```bash
 bluffproof agents          # write the files that are missing or out of date
-bluffproof agents --check  # exit 1 and name each file that is missing or out of date
+bluffproof agents --check  # exit 10 and name each file that is missing or out of date
 ```
 
 Commit the files, so that every clone gets the same hooks. Install the `bluffproof` CLI on every
@@ -141,7 +142,7 @@ bluffproof verify --require-suites passes. Do not touch the other theorems.
 ```
 
 `compile` appends one stub per new `Rule:` title and keeps your model and proofs. When one of
-them no longer fits the feature, it exits 1 and names the line to change. It also
+them no longer fits the feature, it exits 10 and names the line to change. It also
 refreshes the generated blocks of the parity test, which carry the new scenarios, fields
 and invalid inputs, and leaves your `evaluate` adapter as it is. When the rule adds or
 renames a field, the adapter needs the same change.

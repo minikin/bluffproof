@@ -14,7 +14,7 @@ dependencies = []
 Repository = "https://github.com/minikin/bluffproof"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "hypothesis>=6"]
+dev = ["pytest>=8", "pytest-xdist>=3", "hypothesis>=6"]
 
 [tool.setuptools.packages.find]
 where = ["py"]
@@ -22,3 +22,6 @@ where = ["py"]
 [tool.pytest.ini_options]
 pythonpath = ["py"]
 testpaths = ["tests"]
+# The corpus spends its time generating inputs, so split the tests over the cores. Each worker
+# starts its own oracle.
+addopts = "-n auto"

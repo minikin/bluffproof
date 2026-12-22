@@ -262,7 +262,7 @@ fn a_deleted_rule_with_a_recompiled_model_is_a_weakening() {
         "{changes:#?}"
     );
     let blocked = diff_in(root, &["--base", "base", "--fail-on-weakening"]);
-    assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
+    assert_eq!(blocked.status.code(), Some(14), "{blocked:?}");
 }
 
 #[test]
@@ -458,6 +458,24 @@ fn removed_suites_and_loosened_settings_are_weakenings() {
     repo.mark_base();
     write(repo.root(), path, "[suites]\n");
     assert_eq!(repo.changes(), ["weakening added setting suites"]);
+}
+
+#[test]
+fn running_more_or_fewer_suites_at_once_is_not_a_weakening() {
+    let repo = Repo::new();
+    let path = ".bluffproof.toml";
+    for (limit, change) in [(1, "added"), (4, "changed")] {
+        write(
+            repo.root(),
+            path,
+            format!("max_parallel_suites = {limit}\n{CONFIG}"),
+        );
+        assert_eq!(
+            repo.changes(),
+            [format!("other {change} setting max_parallel_suites")]
+        );
+        repo.mark_base();
+    }
 }
 
 #[test]
@@ -944,7 +962,7 @@ fn a_capability_taken_off_the_list_is_a_weakening() {
         diff_in(root, &["--base", "base", "--fail-on-weakening"])
             .status
             .code(),
-        Some(1)
+        Some(14)
     );
 }
 

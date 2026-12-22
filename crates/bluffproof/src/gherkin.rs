@@ -8,7 +8,7 @@ mod placeholder;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
@@ -121,8 +121,21 @@ pub(crate) struct FeatureSpec {
     pub(crate) scenarios: Vec<Scenario>,
     input: Fields,
     output: Fields,
+    lines: SourceLines,
     /// Each field with an `@int` or `@optional` tag, and those tags.
     pub(crate) declared: BTreeMap<String, String>,
+}
+
+/// Each source file gets its own block of line numbers, so a line number alone can still name the
+/// file it came from.
+const FILE_LINES: usize = 10_000_000;
+
+/// Where a feature was read from, for messages.
+#[derive(Debug, Default)]
+struct SourceLines {
+    files: Vec<PathBuf>,
+    title: usize,
+    rules: Vec<usize>,
 }
 
 impl FeatureSpec {
@@ -136,6 +149,25 @@ impl FeatureSpec {
 
     fn uses_option(&self) -> bool {
         self.uses(|ty| matches!(ty, KnownWireType::Option(_)))
+    }
+
+    /// The file and line of the feature title.
+    pub(crate) fn title_place(&self) -> Option<(&Path, usize)> {
+        self.place(self.lines.title)
+    }
+
+    /// The file and line of rule `index`, counted from zero.
+    pub(crate) fn rule_place(&self, index: usize) -> Option<(&Path, usize)> {
+        self.place(*self.lines.rules.get(index)?)
+    }
+
+    pub(crate) fn scenario_place(&self, scenario: &Scenario) -> Option<(&Path, usize)> {
+        self.place(scenario.line)
+    }
+
+    fn place(&self, line: usize) -> Option<(&Path, usize)> {
+        let file = self.lines.files.get(line / FILE_LINES)?;
+        Some((file, line % FILE_LINES))
     }
 }
 
@@ -196,6 +228,7 @@ struct Feature<'a> {
     optionals: BTreeSet<&'a str>,
     title: Option<Line<'a>>,
     rules: Vec<String>,
+    rule_lines: Vec<usize>,
     background: Vec<Step<'a>>,
     rule_background: Vec<Step<'a>>,
     rule_background_line: Option<usize>,
@@ -518,6 +551,11 @@ fn finish_feature(
         scenarios: feature.scenarios,
         input,
         output,
+        lines: SourceLines {
+            files: Vec::new(),
+            title: line,
+            rules: feature.rule_lines,
+        },
         declared,
     })
 }
@@ -1219,6 +1257,7 @@ fn start_block<'a>(
         )?;
         check_unused_rule_background(feature)?;
         feature.rules.push(title(line, name)?.to_owned());
+        feature.rule_lines.push(line);
         feature.rule_background.clear();
         feature.rule_background_line = None;
         feature.rule_has_case = false;
@@ -1994,7 +2033,15 @@ fn infer_present(
 
 /// Whether JavaScript represents `number` exactly. Excludes `-0`, which no integer type has.
 fn is_safe_int(number: &serde_json::Number) -> bool {
-    (number.as_i64()).is_some_and(|number| number.unsigned_abs() <= MAX_SAFE_INT)
+    !is_negative_zero(number)
+        && (number.as_i64()).is_some_and(|number| number.unsigned_abs() <= MAX_SAFE_INT)
+}
+
+/// `-0` parses as the integer 0 when numbers keep their digits, so the sign is checked apart.
+fn is_negative_zero(number: &serde_json::Number) -> bool {
+    number
+        .as_f64()
+        .is_some_and(|float| float == 0.0 && float.is_sign_negative())
 }
 
 /// Why `number` is not a value of the feature, and what to write instead.
@@ -2005,7 +2052,7 @@ fn number_error(key: &str, number: &serde_json::Number) -> String {
         );
     }
     let float = number.as_f64().unwrap_or(f64::INFINITY);
-    let advice = if number.is_f64() && float == 0.0 && float.is_sign_negative() {
+    let advice = if is_negative_zero(number) {
         "write 0, because an integer has no negative zero".to_owned()
     } else if float.fract() != 0.0 {
         "decimals are not supported because they are not exact; use whole minor units, such as cents instead of dollars".to_owned()

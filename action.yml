@@ -70,6 +70,12 @@ outputs:
   failed-stage:
     description: "Stage that failed verification"
     value: ${{ steps.run-verify.outputs.failed-stage }}
+  decision:
+    description: "What the run says ('passed', 'failed', 'not_checked' when no suite compared the implementation with the model, or 'error')"
+    value: ${{ steps.run-verify.outputs.decision }}
+  comparisons:
+    description: "Number of times a passing suite compared the implementation with the oracle"
+    value: ${{ steps.run-verify.outputs.comparisons }}
   specs:
     description: "Number of verified specs"
     value: ${{ steps.run-verify.outputs.specs }}
@@ -293,6 +299,9 @@ runs:
           name="${name%"${name##*[![:space:]]}"}"
           if [[ -n "$name" ]]; then args+=(--suite "$name"); fi
         done <<< "${SUITES//,/$'\n'}"
+        # An older release chosen with `version` does not have the option.
+        help=$("$CLI" verify --help)
+        if [[ "$help" == *--github-annotations* ]]; then args+=(--github-annotations); fi
         code=0
         "$CLI" "${args[@]}" || code=$?
         if (( code != 0 )); then
@@ -306,14 +315,8 @@ runs:
       env:
         REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
         SPEC_DIFF_PATH: ${{ steps.spec-diff.outputs.path }}
-      run: |
-        if [ -f "$SPEC_DIFF_PATH" ]; then
-          cat "$SPEC_DIFF_PATH" >> "$GITHUB_STEP_SUMMARY"
-          echo >> "$GITHUB_STEP_SUMMARY"
-        fi
-        if [ -f "$REPORT_PATH" ]; then
-          cat "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
-        fi
+        FORMAT: ${{ inputs.format }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action/summary.sh"
 
     - name: Upsert sticky PR comment
       if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.validate-inputs.outcome == 'success' && steps.validate-inputs.outputs.comment-mode != 'never' }}
@@ -325,6 +328,7 @@ runs:
         COMMENT_MODE: ${{ steps.validate-inputs.outputs.comment-mode }}
         VERIFY_STATUS: ${{ steps.run-verify.outcome == 'cancelled' && 'cancelled' || (steps.run-verify.outcome == 'success' && (steps.run-verify.outputs.status || 'passed') || 'failed') }}
         REPORT_PATH: ${{ steps.run-verify.outputs.report-path }}
+        FORMAT: ${{ inputs.format }}
         SPEC_DIFF_PATH: ${{ steps.spec-diff.outputs.path }}
         SPEC_DIFF_RESULT: ${{ steps.spec-diff.outputs.result }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -343,6 +347,7 @@ runs:
             mode: process.env.COMMENT_MODE,
             status: process.env.VERIFY_STATUS,
             bodyPath: process.env.REPORT_PATH,
+            format: process.env.FORMAT,
             specDiffPath: process.env.SPEC_DIFF_PATH,
             weakening: process.env.SPEC_DIFF_RESULT === "weakening",
             runUrl: process.env.RUN_URL,

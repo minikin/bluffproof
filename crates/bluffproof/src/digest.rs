@@ -210,6 +210,7 @@ fn sha1_block(state: &mut [u32], block: &[u8]) {
     }
 }
 
+#[expect(clippy::many_single_char_names, reason = "the names of FIPS 180-4")]
 fn sha256_block(state: &mut [u32], block: &[u8]) {
     let mut w = words::<64>(block);
     for t in 16..64 {
@@ -220,22 +221,27 @@ fn sha256_block(state: &mut [u32], block: &[u8]) {
             .wrapping_add(w[t - 7])
             .wrapping_add(s1);
     }
-    // The working variables a to h.
-    let mut v = [0; 8];
+    // The working variables a to h. Each round renames them instead of moving them, and after eight
+    // rounds every name is back in its place.
+    let mut v = [0_u32; 8];
     v.copy_from_slice(state);
-    for (word, round) in w.into_iter().zip(SHA256_ROUNDS) {
-        let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-        let choice = (v[4] & v[5]) ^ (!v[4] & v[6]);
-        let first = v[7]
-            .wrapping_add(s1)
-            .wrapping_add(choice)
-            .wrapping_add(round)
-            .wrapping_add(word);
-        let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-        let majority = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-        v.rotate_right(1);
-        v[4] = v[4].wrapping_add(first);
-        v[0] = first.wrapping_add(s0).wrapping_add(majority);
+    for (words, rounds) in w.chunks_exact(8).zip(SHA256_ROUNDS.chunks_exact(8)) {
+        for turn in 0..8 {
+            let at = |name: usize| (name + 8 - turn) & 7;
+            let (a, b, c, d) = (at(0), at(1), at(2), at(3));
+            let (e, f, g, h) = (at(4), at(5), at(6), at(7));
+            let s1 = v[e].rotate_right(6) ^ v[e].rotate_right(11) ^ v[e].rotate_right(25);
+            let choice = (v[e] & v[f]) ^ (!v[e] & v[g]);
+            let first = v[h]
+                .wrapping_add(s1)
+                .wrapping_add(choice)
+                .wrapping_add(rounds[turn])
+                .wrapping_add(words[turn]);
+            let s0 = v[a].rotate_right(2) ^ v[a].rotate_right(13) ^ v[a].rotate_right(22);
+            let majority = (v[a] & v[b]) ^ (v[a] & v[c]) ^ (v[b] & v[c]);
+            v[d] = v[d].wrapping_add(first);
+            v[h] = first.wrapping_add(s0).wrapping_add(majority);
+        }
     }
     for (value, add) in state.iter_mut().zip(v) {
         *value = value.wrapping_add(add);

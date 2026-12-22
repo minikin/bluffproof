@@ -15,9 +15,12 @@ use serde::Serialize;
 
 use crate::approved::{Format, package_text, print_report};
 use crate::config::PathPattern;
+use crate::diagnostics::{Outcome, SCHEMA_VERSION, Stage};
 use crate::digest::object_id;
 use crate::gherkin;
-use crate::proof_key::{ProofVersions, proof_cache_key};
+use crate::lake_policy;
+use crate::proof_cache::{CacheOptions, Store};
+use crate::proof_key::package_key;
 use crate::repository::{
     Layout, NodeKind, RepoPath, Repository, TreeEntry, TreeFiles, TreeKind, Visit, algorithm,
     file_name, join, packages, parent, shown, within,
@@ -25,7 +28,6 @@ use crate::repository::{
 use crate::spec_diff::{Git, git_failure, json_text, records, sanitize};
 use references::References;
 
-const SCHEMA_VERSION: u32 = 1;
 const MAX_LISTED: usize = 50;
 const MAX_SUBMODULE_DEPTH: usize = 5;
 const NOTES: [&str; 3] = [
@@ -79,6 +81,7 @@ const BUILD_FILES: [&str; 20] = [
 pub(crate) struct PlanOptions {
     pub(crate) base: String,
     pub(crate) format: Format,
+    pub(crate) cache: CacheOptions,
 }
 
 /// What a change makes necessary, from least to most.
@@ -129,6 +132,8 @@ struct PackagePlan {
     specs: Vec<String>,
     /// The key a cache can keep this package's proofs under.
     proof_key: Option<String>,
+    /// Whether a proof cache holds these proofs. It does not change `proof_needed`.
+    proof_cached: bool,
     change_count: usize,
     changes: Vec<Cause>,
     warnings: Vec<String>,
@@ -140,6 +145,8 @@ struct PlanReport {
     schema_version: u32,
     command: &'static str,
     decision: Decision,
+    #[serde(flatten)]
+    outcome: Outcome,
     reason: String,
     proof_needed: bool,
     comparison_needed: bool,
@@ -174,17 +181,14 @@ pub(crate) fn plan_error(message: &str, format: Format) -> i32 {
     if format == Format::Human {
         return 2;
     }
-    let failure = serde_json::json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "command": "plan",
-        "decision": "error",
+    let details = serde_json::json!({
         "reason": message,
-        "error": message,
         "proofNeeded": true,
         "comparisonNeeded": true,
         "affectedPackages": [],
         "packages": [],
     });
+    let failure = Outcome::error("plan", Stage::Plan, message, details);
     print_report(&json_text(&failure), 2)
 }
 
@@ -220,7 +224,9 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
     let mut used = BTreeSet::new();
     let mut packages = Vec::new();
     for subject in &subjects {
-        packages.push(subject.plan(&repository, &changes, &mut references, &mut used)?);
+        let mut package = subject.plan(&repository, &changes, &mut references, &mut used)?;
+        subject.look_up_proofs(&repository, &options.cache, &mut package);
+        packages.push(package);
     }
     let decision = packages
         .iter()
@@ -256,6 +262,7 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
         schema_version: SCHEMA_VERSION,
         command: "plan",
         decision,
+        outcome: Outcome::default(),
         reason,
         proof_needed: decision == Decision::NeedsProof,
         comparison_needed: decision != Decision::NotNeeded,
@@ -517,6 +524,7 @@ impl Subject {
             layout.config.openspec.is_some()
                 || layout.config.suites.is_some()
                 || layout.config.require_suites.is_some()
+                || layout.config.max_parallel_suites.is_some()
         };
         if !before.iter().chain(&now).any(configured)
             && !changes.present.iter().any(has_formal)
@@ -757,14 +765,7 @@ impl Subject {
         } else {
             self.specs(repository, changes, &paths)?
         };
-        let toolchain = join(&self.package, b"formal/lean-toolchain");
-        let lean = repository.read_file(&toolchain)?.unwrap_or_default();
-        let lean = String::from_utf8_lossy(&lean);
-        let versions = ProofVersions {
-            lean: lean.trim(),
-            bluffproof: env!("CARGO_PKG_VERSION"),
-        };
-        let proof_key = match proof_cache_key(repository, &self.package, versions) {
+        let proof_key = match package_key(repository, &self.package) {
             Ok(key) => Some(key),
             Err(err) => {
                 if self.now.is_some() {
@@ -783,10 +784,34 @@ impl Subject {
             comparison_needed: decision != Decision::NotNeeded,
             specs,
             proof_key,
+            proof_cached: false,
             change_count,
             changes: causes,
             warnings,
         })
+    }
+
+    /// Lean is not started to ask for its version, so `verify` can still find that the cached
+    /// proofs came from another one.
+    fn look_up_proofs(
+        &self,
+        repository: &Repository,
+        options: &CacheOptions,
+        plan: &mut PackagePlan,
+    ) {
+        let Some(key) = plan.proof_key.as_deref().filter(|_| plan.comparison_needed) else {
+            return;
+        };
+        let root = repository.top.join(OsStr::from_bytes(&self.package));
+        match Store::choose(options, false, &root) {
+            Ok(Some(store)) => {
+                plan.proof_cached = lake_policy::load(&root)
+                    .and_then(|_| lake_policy::packages(&root))
+                    .is_ok_and(|packages| store.has(key, &packages));
+            }
+            Ok(None) => {}
+            Err(reason) => plan.warnings.push(format!("no proof cache: {reason}")),
+        }
     }
 
     /// Code outside the package that the package refers to and `inputs` leaves out. A change to
@@ -934,6 +959,11 @@ fn render(report: &PlanReport) -> String {
         );
         if !package.specs.is_empty() {
             let _ = writeln!(out, "  Specs: {}", sanitize(&package.specs.join(", ")));
+        }
+        if package.proof_cached {
+            out.push_str(
+                "  The proofs are in the proof cache, so verify need not check them again.\n",
+            );
         }
         for warning in &package.warnings {
             let _ = writeln!(out, "  Warning: {}", sanitize(warning));

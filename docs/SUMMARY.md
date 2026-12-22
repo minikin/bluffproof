@@ -25,6 +25,7 @@
 # Reference
 
 - [Command line](reference/cli.md)
+- [JSON reports](reference/json-report.md)
 - [Configuration file](reference/config.md)
 - [Gherkin](reference/gherkin.md)
 - [Verification stages](reference/stages.md)

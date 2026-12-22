@@ -3,8 +3,6 @@
 For a Gherkin feature, `bluffproof compile` generates the test and you need none of this: see
 [Write a spec](writing-a-spec.md#4-connect-your-code).
 
-<!-- pending: evidence rules for hand-written specs and parallel suites -->
-
 This guide checks a Python function against a Lean spec with pytest and Hypothesis. It uses
 the `01-clamp` spec from [Hand-written specs](handwritten-specs.md): `clamp(value, low, high)`
 modelled in `formal/Specs/Clamp.lean`. You need Python, uv or pip, and `bluffproof` on
@@ -62,7 +60,7 @@ def clamp(value: int, low: int, high: int) -> int:
 ## How the test talks to the oracle
 
 `bluffproof verify` sets `BLUFFPROOF_ORACLE_BIN` before it runs pytest. The variable points
-at a shim that counts the non-error replies, at least 100 per suite, and runs `formal/.lake/build/bin/bluffproof-oracle`. The
+at a shim that records each request and reply and runs `formal/.lake/build/bin/bluffproof-oracle`. The
 oracle reads one request per line on stdin and writes one reply per line on stdout:
 
 ```text
@@ -74,6 +72,16 @@ Numbers must be unsigned integers up to 9007199254740991. Python treats `True` a
 integer, but `json.dumps` writes it as `true`, and the oracle replies
 `Natural number expected` for that field. The [wire protocol](../reference/wire-protocol.md) has every rule.
 
+`verify` also sets `BLUFFPROOF_PARITY_REPORT`. The test appends one line per comparison to that
+file, with the output of your implementation as `actual`:
+
+```json
+{"spec":"01-clamp","input":{"value":15,"low":2,"high":10},"actual":{"result":10}}
+```
+
+After the suite ends, `verify` asks the oracle for each reported input again and compares the
+answers itself. It needs at least 100 distinct inputs for each hand-written spec.
+
 ## A persistent oracle fixture
 
 Starting the oracle costs more than answering a request, so a test that runs
@@ -84,11 +92,13 @@ Starting the oracle costs more than answering a request, so a test that runs
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 
 DEFAULT_ORACLE_BIN = Path(__file__).parent.parent / "formal/.lake/build/bin/bluffproof-oracle"
+REPLY_TIMEOUT_SECONDS = 10
 
 
 class OracleClient:
@@ -107,13 +117,23 @@ class OracleClient:
         proc = self._start()
         proc.stdin.write(json.dumps({"spec": spec, "input": payload}) + "\n")
         proc.stdin.flush()
+        timer = threading.Timer(REPLY_TIMEOUT_SECONDS, proc.kill)
+        timer.start()
         line = proc.stdout.readline()
+        timer.cancel()
         if not line:
-            raise RuntimeError(f"oracle exited with code {proc.wait()}")
+            raise RuntimeError(f"no oracle reply for {payload}: exit code {proc.wait()}")
         reply = json.loads(line)
         if "error" in reply:
             raise ValueError(f"oracle rejected {payload}: {reply['error']}")
         return reply
+
+    def record(self, spec, payload, actual):
+        path = os.environ.get("BLUFFPROOF_PARITY_REPORT")
+        if path:
+            row = json.dumps({"spec": spec, "input": payload, "actual": actual})
+            with open(path, "a", encoding="utf-8") as report:
+                report.write(row + "\n")
 
     def close(self):
         if self._proc is not None:
@@ -129,7 +149,8 @@ def oracle():
 ```
 
 The oracle flushes one reply per request, so a blocking `readline` after each write is
-enough. The fixture is session-scoped because Hypothesis fails a `@given` test that uses a
+enough. The timer stops an oracle that does not answer, and the error names the input. The
+fixture is session-scoped because Hypothesis fails a `@given` test that uses a
 function-scoped fixture. Without `BLUFFPROOF_ORACLE_BIN`, the fixture falls back to the
 Lake build output, so `pytest` works on its own once a `bluffproof verify` run has built
 the oracle. `bluffproof verify --proof-only` builds it too, without running the suites.
@@ -160,6 +181,7 @@ def _mismatch(value, expected, actual):
 def test_clamp_matches_lean_oracle(oracle, item):
     expected = oracle.ask("01-clamp", item)
     actual = {"result": clamp(item["value"], item["low"], item["high"])}
+    oracle.record("01-clamp", item, actual)
     assert expected == actual, _mismatch(item, expected, actual)
     assert type(actual["result"]) is int, _mismatch(item, expected, actual)
 
@@ -206,7 +228,7 @@ bluffproof verify --require-suites
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] Python (774ms, 1000 oracle replies, suite-asserted): pytest
+  [ok] Python (774ms, 1000 suite-reported comparisons matched oracle): pytest
   Duration: 2.1s
 ```
 
@@ -294,6 +316,8 @@ With pip:
   deselected, or pytest collected a different directory. Check `cwd` and `testpaths`.
 - `ModuleNotFoundError: No module named 'clamp'`. pytest cannot import `src/`. Add
   `pythonpath = ["src"]` under `[tool.pytest.ini_options]`, or install the package.
+- `needs at least 100 distinct inputs compared with the oracle, found 0`. The test does not
+  call `oracle.record`.
 - `oracle rejected {...}`. The strategy produced a value the wire contract forbids, such
   as a float, a negative number or a boolean.
 

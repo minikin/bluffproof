@@ -54,6 +54,9 @@ fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, St
     })
 }
 
+/// Starts the line about a Lean process that the system stopped.
+pub(crate) const STOPPED: &str = "The process ended with signal";
+
 /// What a failed command printed, and why it ended when it was killed or printed nothing.
 fn failure_text(output: &Output) -> String {
     use std::fmt::Write as _;
@@ -155,6 +158,36 @@ impl LeanTools {
         tools.check_location(repo_root, elan_home)?;
         tools.check_module_roots()?;
         Ok(tools)
+    }
+
+    /// Names this installation of the toolchain on this computer. A toolchain that was installed
+    /// again or replaced gets another name, also in the same place.
+    pub(super) fn installation(&self) -> Result<String, String> {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut name = self.sysroot.display().to_string();
+        let tools = ["lean", "lake", "leanchecker"].map(|tool| self.tool(tool));
+        for path in tools.iter().chain([&self.sysroot]) {
+            let meta = fs::metadata(path)
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            let (dev, ino) = (meta.dev(), meta.ino());
+            let (size, time, nanos) = (meta.size(), meta.ctime(), meta.ctime_nsec());
+            let _ = write!(name, ":{dev}-{ino}-{size}-{time}-{nanos}");
+        }
+        Ok(name)
+    }
+
+    /// The version, commit and platform of this Lean, as it prints them.
+    pub(super) fn version(&self) -> Result<String, String> {
+        let mut cmd = self.command("lean")?;
+        cmd.arg("--version");
+        let output = run(cmd, CHECK_TIMEOUT, "`lean --version`")?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        } else {
+            Err(failure_text(&output))
+        }
     }
 
     fn tool(&self, name: &str) -> PathBuf {
@@ -421,6 +454,7 @@ mod tests {
         let killed = failure_of("printf partial; kill -9 $$");
         assert!(killed.starts_with("partial\n"), "{killed}");
         assert!(killed.contains("signal: 9"), "{killed}");
+        assert!(killed.lines().any(|line| line.starts_with(STOPPED)));
         assert!(killed.contains("memory ran out"), "{killed}");
 
         let silent = failure_of("exit 3");

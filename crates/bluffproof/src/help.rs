@@ -3,9 +3,15 @@
 
 const EXIT_CODES: &str = "\
 EXIT CODES
-  0  Success
-  1  Verification, setup, or output failed
-  2  Invalid arguments, invalid config, or missing Lean tools";
+  0   Success
+  1   Unexpected error, such as a file that cannot be written
+  2   Invalid arguments, config or feature, or missing Lean tools
+  10  Generated files are out of date, or edited code no longer fits the feature
+  11  A Lean file does not build, or a rule is not proved
+  12  The model disagrees with a scenario
+  13  Parity failed: the implementation differs, or a suite did not check it
+  14  diff --fail-on-weakening found something removed, changed or loosened
+  15  check-approved found a protected file that differs";
 
 pub(crate) const COMMANDS: [&str; 11] = [
     "guide",
@@ -97,12 +103,16 @@ OPTIONS
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
   --fresh                  Build in a new directory and trust no existing formal/.lake
+  --no-cache               Check the proofs even when they passed before for the same files
+  --proof-cache <dir>      Accept saved proofs from this trusted directory, also in CI
+  --save-proofs <dir>      Save the proofs of a passing --fresh run for --proof-cache
   --format <format>        Render human, json, markdown, or pr-comment (default: human)
   --pr-comment             Alias for --format pr-comment
   --comment-marker <text>  Set the sticky PR comment marker
   --output <path>          Write the rendered report to a file
   --json-output <path>     Also write the JSON report to a file
   --github-output <path>   Append verification outputs for GitHub Actions
+  --github-annotations     Also mark the failing lines in a GitHub Actions run
   -h, --help               Print help
 
 FAST CHECKS
@@ -122,10 +132,11 @@ USAGE
   bluffproof doctor [options]
 
 OPTIONS
-  --config <path>   Load a config file (default: .bluffproof.toml at repo root)
-  --suite <name>    Check a configured suite by name (repeatable)
-  --require-suites  Fail if no oracle parity suites are selected
-  -h, --help        Print help";
+  --config <path>    Load a config file (default: .bluffproof.toml at repo root)
+  --suite <name>     Check a configured suite by name (repeatable)
+  --require-suites   Fail if no oracle parity suites are selected
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help";
 
 const TOOLCHAIN: &str = "\
 Install the Lean toolchain pinned in formal/lean-toolchain.
@@ -167,14 +178,15 @@ ARGUMENTS
   <feature>...  Compile only these features (default: every feature in specs/ and listed capability)
 
 OPTIONS
-  --check        Write nothing and exit 1 when a generated file is out of date
-  --lang <lang>  Also write a parity test in rust, ts, or python
-  --force-tests  Replace whole parity tests, including the evaluate you connected
-  --no-agents    Skip the agent rules, skills, and hooks
-  -h, --help     Print help
+  --check            Write nothing and exit 10 when a generated file is out of date
+  --lang <lang>      Also write a parity test in rust, ts, or python
+  --force-tests      Replace whole parity tests, including the evaluate you connected
+  --no-agents        Skip the agent rules, skills, and hooks
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
 
 Models and proofs you wrote are kept. When one no longer fits the feature, compile
-exits 1 and names the lines to change.";
+exits 10 and names the lines to change.";
 
 const DIFF: &str = "\
 Compare specs, theorems and settings with the merge base of a branch.
@@ -189,13 +201,13 @@ OPTIONS
   --head <ref>         Compare this commit instead of the working tree
   --config <path>      Also compare this config file, next to .bluffproof.toml
   --format <format>    Render human, json, or github (default: human)
-  --fail-on-weakening  Exit 1 when something was removed, changed or loosened
+  --fail-on-weakening  Exit 14 when something was removed, changed or loosened
   -h, --help           Print help
 
 EXIT CODES
-  0  The comparison was made
-  1  A possible weakening was found, with --fail-on-weakening
-  2  Invalid arguments, or the comparison could not be made";
+  0   The comparison was made
+  2   Invalid arguments, or the comparison could not be made
+  14  A possible weakening was found, with --fail-on-weakening";
 
 const CHECK_APPROVED: &str = "\
 Check that specs, proofs and oracle tests are byte for byte those of an approved commit.
@@ -227,9 +239,10 @@ The working tree is compared with the merge base of HEAD and <ref>, for every pa
 the repository. The decision is needs_proof, needs_comparison, not_needed or error.
 
 OPTIONS
-  --base <ref>       Branch, tag or commit that was verified
-  --format <format>  Render human or json (default: human)
-  -h, --help         Print help
+  --base <ref>         Branch, tag or commit that was verified
+  --proof-cache <dir>  Look for saved proofs in this trusted directory
+  --format <format>    Render human or json (default: human)
+  -h, --help           Print help
 
 EXIT CODES
   0  A decision was made
@@ -239,11 +252,12 @@ const AGENTS: &str = "\
 Install or check the rules, skills, and hooks for Claude Code, Codex, and Antigravity.
 
 USAGE
-  bluffproof agents [--check]
+  bluffproof agents [options]
 
 OPTIONS
-  --check     Write nothing and exit 1 when a file is missing or out of date
-  -h, --help  Print help";
+  --check            Write nothing and exit 10 when a file is missing or out of date
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help";
 
 const GUIDE: &str = "\
 Print the guide for coding agents: when to use Bluffproof, each step with a worked example,

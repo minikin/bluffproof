@@ -6,8 +6,6 @@ otherwise generate: the types, the JSON decoder, the list of theorems to audit, 
 test. For anything that fits a table of fields, [a Gherkin feature](writing-a-spec.md) is less
 work and gets stricter checks.
 
-<!-- pending: evidence rules for hand-written specs and parallel suites -->
-
 This guide models `clamp(value, low, high)`. The language guides then test it.
 [examples/rust-semver](../../examples/rust-semver) is a larger finished spec of this kind.
 
@@ -114,8 +112,11 @@ The starter test only fits the starter model. Replace it with a property test th
   `{"spec":"01-clamp","input":<SpecInput>}` line per case and one reply line
 - generates 1,000 or more inputs, with extra weight on the edges the rules name, such as zero, a
   limit and `9007199254740991`
-- **asserts** that your code gives the oracle's answer. `verify` counts the oracle's replies but
-  cannot see whether you compared them.
+- **asserts** that your code gives the oracle's answer
+- **reports** each comparison, before it asserts: one
+  `{"spec":"01-clamp","input":<SpecInput>,"actual":<your output>}` line, appended to the file that
+  `BLUFFPROOF_PARITY_REPORT` names. `verify` asks the oracle for these inputs again and compares.
+  For an input that your code rejects, report `"actual":{"error":"<message>"}`.
 - keeps the oracle on the expected side, so that a failure becomes a
   [readable counterexample](../reference/evidence.md#how-the-report-finds-a-counterexample)
 - sends a few invalid inputs and expects an error
@@ -137,5 +138,5 @@ In another language, follow the [wire protocol](../reference/wire-protocol.md) a
 bluffproof verify --require-suites
 ```
 
-The suite needs at least 100 oracle replies that are not errors.
+The suite must report at least 100 distinct inputs that the oracle accepts.
 [Parity evidence](../reference/evidence.md#hand-written-specs) has the full rule.

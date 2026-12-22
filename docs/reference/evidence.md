@@ -4,16 +4,14 @@ A test suite that exits 0 proves little by itself: it may have skipped the parit
 never started the oracle. So `verify` counts what each suite did and fails a suite that did not
 show enough. This page has the exact rules. The [glossary](glossary.md) explains the terms.
 
-<!-- pending: evidence rules for hand-written specs and parallel suites -->
-
 ## How the evidence is collected
 
 `verify` runs each suite with `BLUFFPROOF_ORACLE_BIN` pointing at a small shell shim in a
 temporary directory. The shim runs the real oracle and records every request and reply. It
 exits as the oracle exits, so a suite sees a crash as a crash.
 
-A generated parity test also appends one JSON line per comparison to the file that
-`BLUFFPROOF_PARITY_REPORT` names:
+The test also appends one JSON line per comparison to the file that `BLUFFPROOF_PARITY_REPORT`
+names. The generated tests and the starter tests from `init` do this already:
 
 ```json
 {"spec":"01-clamp","harness":"rust","input":{"high":10,"low":2,"value":15},"actual":{"result":10}}
@@ -22,13 +20,27 @@ A generated parity test also appends one JSON line per comparison to the file th
 `actual` is what your `evaluate` adapter returned. `harness` is `rust`, `typescript` or
 `python`, and a test you write yourself can leave it out.
 
-`verify` does not rely on the assertions in the test. It pairs each line with a non-error reply
-that the shim recorded for the same spec and input, uses each reply once, and compares `actual`
-with it. A line that differs fails the suite as a counterexample. A line without a reply fails
-with `BLUFFPROOF_PARITY_REPORT has no matching oracle reply`.
+`verify` does not rely on the assertions in the test, its exit status or the shim's records. After
+the suite ends, it starts the oracle it built, without the shim, and asks for every distinct input
+that the suite reported. Then:
+
+- A line whose `actual` differs from the answer fails the suite as a counterexample, even when the
+  test exited 0. Integers are compared digit by digit, so a value that lost precision in a 64-bit
+  float does not pass.
+- A recorded reply that differs from the answer fails, and so does an oracle that changed while the
+  suites ran.
+- For a Gherkin feature or an OpenSpec capability, each line must also match a non-error reply that
+  the shim recorded for the same spec and input, and each reply counts once. A line without one
+  fails with `BLUFFPROOF_PARITY_REPORT has no matching oracle reply`.
+
+For an input that your code rejects, a hand-written test reports `"actual":{"error":"<message>"}`. It
+agrees when the oracle rejects the input too. The messages are not compared, and the line does not
+count toward the minimum. A request that is not valid JSON cannot be reported, so assert that
+rejection in the test only.
 
 `verify` can check that the reported value matches the oracle. It cannot check that the value
-came from your production code. The adapter is trusted.
+came from your production code: a test that reports the oracle's own reply as `actual` passes. The
+adapter is trusted, so read it in review.
 
 ## What a suite must show
 
@@ -58,20 +70,24 @@ For each feature that the suite covers:
 
 ### Hand-written specs
 
-The suite needs at least 100 non-error oracle replies in total. The assertions in your own test
-compare them with your code, and `verify` does not repeat that comparison. A test without an
-assertion can pass, so review it.
+For each hand-written spec that it covers, the suite needs at least 100 non-error oracle replies and
+at least 100 distinct reported inputs that the oracle accepts and answers with the same output. A test
+that stops early, or sends one input 100 times, does not reach it. A helper module that another spec
+imports and that has no `evalWireJson` needs no comparisons.
+
+There is no lower minimum for a spec with few possible inputs, because `verify` cannot tell from a
+Lean model how many there are. Write such a spec as a [feature](../guides/writing-a-spec.md).
 
 Replies count only on routes that are
-[proven to evaluate a spec](stages.md#oracle-routes). A suite without a `spec` key counts replies
-on any such route. Under `--spec`, it needs 100 for each selected hand-written spec, and every
-selected spec needs a suite.
+[proven to evaluate a spec](stages.md#oracle-routes). A suite without a `spec` key must reach the
+minimum for every selected hand-written spec, and every selected spec needs a suite.
 
 ### No suite at all
 
 Without `--require-suites`, a run that finds no suite passes on the Lean stages alone and leaves
 your code unchecked. With the flag, or `require_suites = true` in
-[`.bluffproof.toml`](config.md), it fails.
+[`.bluffproof.toml`](config.md), it fails. The flag also fails a run whose `BLUFFPROOF_ORACLE_BIN`
+names another program than the oracle that the run built.
 
 ## Which inputs are compared
 
@@ -128,7 +144,8 @@ gone. A feature whose combinations are all compared in every run has no such fil
 
 ## How the report finds a counterexample
 
-When a suite fails, the report reads the suite's output and looks for the counterexample. The `human` format prints it under `Counterexample (<name> suite)` as `Input`,
+When a suite fails, the report reads the suite's output and looks for the counterexample. Of several,
+it shows the one with the shortest input, or the input that a generated test shrank to. The `human` format prints it under `Counterexample (<name> suite)` as `Input`,
 `Expected` and `Actual` lines. The `markdown` and `pr-comment` formats render it as a
 **Counterexample** block holding a `diff` code block. Lines are classified as follows.
 

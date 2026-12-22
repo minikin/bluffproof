@@ -15,6 +15,7 @@ use std::str::FromStr;
 use serde::Serialize;
 
 use crate::config::{Capabilities, Config, OpenSpecConfig};
+use crate::diagnostics::Code;
 use crate::gherkin::openspec::{self, Capability, Tree};
 use crate::gherkin::{self, FeatureSpec};
 use crate::lean_audit;
@@ -179,7 +180,12 @@ pub(crate) fn run_diff(cwd: &Path, root: &Path, options: &DiffOptions) -> i32 {
                 DiffFormat::Github => render_github(&report),
             };
             let blocked = options.fail_on_weakening && report.summary.weakening > 0;
-            (text, i32::from(blocked))
+            let code = if blocked {
+                Code::Weakening.exit_code()
+            } else {
+                0
+            };
+            (text, code)
         }
         Err(message) => {
             eprintln!("error: {message}");
@@ -1500,7 +1506,7 @@ fn diff_config(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Vec
             .named(key)
             .texts(old, new);
         match key.as_str() {
-            "require_suites" | "hook.unsure" | "openspec.capabilities" => {}
+            "require_suites" | "hook.unsure" | "max_parallel_suites" | "openspec.capabilities" => {}
             "openspec.changes" | "openspec.root" => {
                 item = item.because("the requirements and scenarios this affects are listed");
             }
@@ -1516,8 +1522,9 @@ fn setting_class(key: &str, old: Option<&str>, new: Option<&str>) -> Class {
         "require_suites" => ("false", "true"),
         "hook.unsure" => ("\"ask\"", "\"ask\""),
         "openspec.capabilities" => return capabilities_class(old, new),
-        // Which requirements are verified now is compared by `diff_openspec`.
-        "openspec.changes" | "openspec.root" => return Class::Other,
+        // How many suites run at once changes the speed of a run, not what it checks. Which
+        // requirements are verified now is compared by `diff_openspec`.
+        "max_parallel_suites" | "openspec.changes" | "openspec.root" => return Class::Other,
         _ => return Class::Weakening,
     };
     let (old, new) = (old.unwrap_or(default), new.unwrap_or(default));

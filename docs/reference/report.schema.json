@@ -1,0 +1,849 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bluffproof JSON report",
+  "description": "What verify, compile, doctor, agents, check-approved and plan print with --format json. See json-report.md.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/verify"
+    },
+    {
+      "$ref": "#/$defs/compile"
+    },
+    {
+      "$ref": "#/$defs/doctor"
+    },
+    {
+      "$ref": "#/$defs/agents"
+    },
+    {
+      "$ref": "#/$defs/check-approved"
+    },
+    {
+      "$ref": "#/$defs/plan"
+    }
+  ],
+  "$defs": {
+    "stage": {
+      "enum": [
+        "config",
+        "toolchain",
+        "specDiscovery",
+        "forbiddenScan",
+        "lakeBuild",
+        "kernelCheck",
+        "axiomAudit",
+        "bddScenarios",
+        "oracleParity",
+        "output",
+        "stamp",
+        "compile",
+        "doctor",
+        "agents",
+        "checkApproved",
+        "plan",
+        "proofCache"
+      ]
+    },
+    "gate": {
+      "enum": [
+        "pending",
+        "passed",
+        "failed"
+      ]
+    },
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        }
+      }
+    },
+    "counterexample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input",
+        "expected",
+        "actual"
+      ],
+      "properties": {
+        "input": {},
+        "expected": {},
+        "actual": {},
+        "suite": {
+          "type": "string"
+        },
+        "seed": {
+          "type": "integer"
+        }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "stage",
+        "message",
+        "hint"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "BP followed by three digits. See json-report.md."
+        },
+        "stage": {
+          "$ref": "#/$defs/stage"
+        },
+        "message": {
+          "type": "string"
+        },
+        "hint": {
+          "type": "string"
+        },
+        "counterexample": {
+          "$ref": "#/$defs/counterexample"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "scenario": {
+          "type": "string"
+        },
+        "spec": {
+          "$ref": "#/$defs/location"
+        },
+        "lean": {
+          "$ref": "#/$defs/location"
+        },
+        "file": {
+          "$ref": "#/$defs/location"
+        }
+      }
+    },
+    "verify": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "decision",
+        "passed",
+        "failedStage",
+        "diagnostics",
+        "nextAction",
+        "logPath",
+        "toolchain",
+        "specsTotal",
+        "specsPassed",
+        "theoremsVerified",
+        "examplesVerified",
+        "comparisons",
+        "forbiddenScan",
+        "lakeBuild",
+        "kernelCheck",
+        "axiomAudit",
+        "oracleParity",
+        "failureExcerpt",
+        "specs",
+        "suites"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1
+          ]
+        },
+        "decision": {
+          "enum": [
+            "passed",
+            "failed",
+            "not_checked",
+            "error"
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "failedStage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "nextAction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logPath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "toolchain": {
+          "type": "string"
+        },
+        "specsTotal": {
+          "type": "integer"
+        },
+        "specsPassed": {
+          "type": "integer"
+        },
+        "theoremsVerified": {
+          "type": "integer"
+        },
+        "examplesVerified": {
+          "type": "integer"
+        },
+        "comparisons": {
+          "type": "integer"
+        },
+        "forbiddenScan": {
+          "$ref": "#/$defs/gate"
+        },
+        "lakeBuild": {
+          "$ref": "#/$defs/gate"
+        },
+        "kernelCheck": {
+          "$ref": "#/$defs/gate"
+        },
+        "axiomAudit": {
+          "$ref": "#/$defs/gate"
+        },
+        "bddScenarios": {
+          "$ref": "#/$defs/gate"
+        },
+        "oracleParity": {
+          "$ref": "#/$defs/gate"
+        },
+        "oracleOverride": {
+          "type": "string"
+        },
+        "openspec": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "capabilities",
+            "unverifiedCapabilities",
+            "changes",
+            "pendingChanges"
+          ],
+          "properties": {
+            "capabilities": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "unverifiedCapabilities": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "pendingChanges": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "failureExcerpt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "specs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "moduleName",
+              "relPath",
+              "theoremCount",
+              "exampleCount",
+              "axioms",
+              "passed",
+              "comparisons"
+            ],
+            "properties": {
+              "moduleName": {
+                "type": "string"
+              },
+              "relPath": {
+                "type": "string"
+              },
+              "theoremCount": {
+                "type": "integer"
+              },
+              "exampleCount": {
+                "type": "integer"
+              },
+              "axioms": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "comparisons": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "specsOmitted": {
+          "type": "integer"
+        },
+        "suites": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "language",
+              "command",
+              "passed",
+              "durationMs",
+              "detail"
+            ],
+            "properties": {
+              "language": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "type": "integer"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "oracleReplies": {
+                "type": "integer"
+              },
+              "suiteReportedComparisons": {
+                "type": "integer"
+              },
+              "comparisonMode": {
+                "enum": [
+                  "suite_reported",
+                  "suite_assertions"
+                ]
+              }
+            }
+          }
+        },
+        "totalDurationMs": {
+          "type": "integer"
+        },
+        "commitSha": {
+          "type": "string"
+        },
+        "runUrl": {
+          "type": "string"
+        },
+        "proofCache": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "used",
+            "stored"
+          ],
+          "properties": {
+            "used": {
+              "type": "boolean"
+            },
+            "stored": {
+              "type": "boolean"
+            },
+            "source": {
+              "enum": [
+                "local",
+                "trusted"
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "compile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "passed",
+        "failedStage",
+        "diagnostics",
+        "nextAction",
+        "logPath",
+        "command"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "failedStage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "nextAction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logPath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "enum": [
+            "compile"
+          ]
+        },
+        "created": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "updated": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "removed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "agentFiles": {
+          "type": "integer"
+        }
+      }
+    },
+    "doctor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "passed",
+        "failedStage",
+        "diagnostics",
+        "nextAction",
+        "logPath",
+        "command",
+        "toolchain",
+        "checks"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "failedStage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "nextAction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logPath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "enum": [
+            "doctor"
+          ]
+        },
+        "toolchain": {
+          "type": "string"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "status"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "passed",
+        "failedStage",
+        "diagnostics",
+        "nextAction",
+        "logPath",
+        "command",
+        "agentFiles"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "failedStage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "nextAction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logPath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "enum": [
+            "agents"
+          ]
+        },
+        "agentFiles": {
+          "type": "integer"
+        }
+      }
+    },
+    "check-approved": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "passed",
+        "failedStage",
+        "diagnostics",
+        "nextAction",
+        "logPath",
+        "command",
+        "decision",
+        "packages"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1
+          ]
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "failedStage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "nextAction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logPath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "enum": [
+            "check-approved"
+          ]
+        },
+        "decision": {
+          "enum": [
+            "identical",
+            "different",
+            "error"
+          ]
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "failedStage",
+        "diagnostics",
+        "nextAction",
+        "logPath",
+        "command",
+        "decision",
+        "reason",
+        "proofNeeded",
+        "comparisonNeeded",
+        "affectedPackages",
+        "packages"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1
+          ]
+        },
+        "failedStage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "nextAction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logPath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "enum": [
+            "plan"
+          ]
+        },
+        "decision": {
+          "enum": [
+            "needs_proof",
+            "needs_comparison",
+            "not_needed",
+            "error"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "proofNeeded": {
+          "type": "boolean"
+        },
+        "comparisonNeeded": {
+          "type": "boolean"
+        },
+        "affectedPackages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

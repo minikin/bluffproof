@@ -11,15 +11,13 @@ use std::str::FromStr;
 use serde::Serialize;
 
 use crate::config::PathPattern;
+use crate::diagnostics::{Code, Outcome, SCHEMA_VERSION, Stage};
 use crate::repository::{
     Layout, Node, NodeKind, RepoPath, Repository, Start, TreeEntry, TreeFiles, TreeKind, Visit,
     file_name, join, owner, package_of_marker, packages, parent, resolve, shown, within,
 };
 use crate::spec_diff::{is_oid, json_text, sanitize};
 
-const SCHEMA_VERSION: u32 = 1;
-/// The exit code of a comparison that was made and found a difference.
-const DIFFERENT: i32 = 15;
 const NOTES: [&str; 3] = [
     "Who made, signed or approved the commit is not checked. That is the caller's job.",
     "Only protected files are compared. The implementation may differ.",
@@ -127,6 +125,8 @@ struct ApprovedReport {
     command: &'static str,
     decision: &'static str,
     passed: bool,
+    #[serde(flatten)]
+    outcome: Outcome,
     commit: String,
     repository: String,
     packages: Vec<PackageReport>,
@@ -140,21 +140,22 @@ pub(crate) fn run_check_approved(cwd: &Path, options: &ApprovedOptions) -> i32 {
                 Format::Human => render(&report),
                 Format::Json => json_text(&report),
             };
-            (text, if report.passed { 0 } else { DIFFERENT })
+            (
+                text,
+                if report.passed {
+                    0
+                } else {
+                    Code::Unapproved.exit_code()
+                },
+            )
         }
         Err(message) => {
             eprintln!("error: {message}");
             if options.format == Format::Human {
                 return 2;
             }
-            let failure = serde_json::json!({
-                "schemaVersion": SCHEMA_VERSION,
-                "command": "check-approved",
-                "decision": "error",
-                "passed": false,
-                "error": message,
-                "packages": [],
-            });
+            let details = serde_json::json!({"passed": false, "packages": []});
+            let failure = Outcome::error("check-approved", Stage::CheckApproved, &message, details);
             (json_text(&failure), 2)
         }
     };
@@ -224,12 +225,20 @@ fn check(cwd: &Path, options: &ApprovedOptions) -> Result<ApprovedReport, String
     if options.all && !approved.contains(&RepoPath::new()) {
         reports.extend(new_packages(&repository, &tree, &approved)?);
     }
-    let passed = reports.iter().all(|report| report.changes.is_empty());
+    let differing: usize = reports.iter().map(|report| report.changes.len()).sum();
+    let passed = differing == 0;
+    let outcome = if passed {
+        Outcome::default()
+    } else {
+        let message = format!("{differing} protected files differ from commit {commit}");
+        Outcome::failed(Stage::CheckApproved, Code::Unapproved, &message)
+    };
     Ok(ApprovedReport {
         schema_version: SCHEMA_VERSION,
         command: "check-approved",
         decision: decision(passed),
         passed,
+        outcome,
         commit,
         repository: sanitize(&repository.top.display().to_string()),
         packages: reports,
