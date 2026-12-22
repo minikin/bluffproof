@@ -1,5 +1,6 @@
 pub(crate) mod compiler;
 pub(crate) mod harness;
+pub(crate) mod inputs;
 mod markdown;
 
 use std::borrow::Cow;

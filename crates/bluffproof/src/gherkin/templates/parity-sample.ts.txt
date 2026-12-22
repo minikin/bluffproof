@@ -1,23 +1,68 @@
-function random(seed: number) {
-  let state = seed | 0;
-  return () => {
+
+/** Returns `below(n)`, which picks a number from 0 to n - 1. */
+function random(seed: number, stream: number): (limit: number) => number {
+  let state = Math.imul(seed ^ (seed >>> 16), 0x45d9f3b) ^ stream;
+  const next = () => {
     state = (state + 0x6D2B79F5) | 0;
     let t = Math.imul(state ^ (state >>> 15), 1 | state);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return (t ^ (t >>> 14)) >>> 0;
   };
+  return (limit) => ((next() & 0x1fffff) * 2 ** 32 + next()) % Math.max(1, limit);
 }
 
-function sample(shape: Shape, next: () => number): Json {
+/**
+ * Draws one input. `nats` and `strings` hold the values already placed in it, so fields can
+ * equal each other, differ by one, or add up to one another.
+ */
+function sample(
+  shape: Shape,
+  below: (limit: number) => number,
+  guide: Guide,
+  nats: number[] = [],
+  strings: string[] = [],
+): Json {
+  const pick = <T>(items: T[], fallback: T): T => items[below(items.length)] ?? fallback;
+  const knownNat = () => {
+    const guided = pick(guide.nats, 0);
+    return below(2) === 0 ? guided : pick(nats, guided);
+  };
+  const nat = (): number => {
+    const kind = below(8);
+    if (kind === 0) return below(2) * MAX_SAFE_INT;
+    if (kind === 1) return below(16);
+    if (kind <= 3) return clamp(knownNat() + below(3) - 1);
+    if (kind === 4) {
+      const [left, right] = [knownNat(), knownNat()];
+      return clamp((below(2) === 0 ? left + right : Math.abs(left - right)) + below(3) - 1);
+    }
+    return below(2 ** below(54));
+  };
+  const text = (): string => {
+    const kind = below(8);
+    if (kind === 0) return '';
+    if (kind === 1) return 'a"b\\é\n😀';
+    if (kind === 2) return 'a'.repeat(below(64));
+    const digits = String(below(MAX_SAFE_INT));
+    if (kind <= 4) return pick(guide.strings, digits);
+    return kind === 5 ? pick(strings, digits) : digits;
+  };
   if (shape === 'Nat') {
-    const wide = (next() & 0x1fffff) * 0x100000000 + next();
-    return [0, MAX_SAFE_INT, next() % 16, wide][next() % 4]!;
+    const value = nat();
+    nats.push(value);
+    return value;
   }
-  if (shape === 'Bool') return next() % 2 === 0;
-  if (shape === 'String') return ['', 'a"b\\é\n😀', String(next())][next() % 3]!;
+  if (shape === 'Bool') return below(2) === 1;
+  if (shape === 'String') {
+    const value = text();
+    strings.push(value);
+    return value;
+  }
   if (Array.isArray(shape)) {
-    return Array.from({ length: next() % 16 }, () => sample(shape[0], next));
+    return Array.from({ length: below(16) }, () => sample(shape[0], below, guide, nats, strings));
   }
-  if (Array.isArray(shape.$enum)) return String(shape.$enum[next() % shape.$enum.length]);
-  return Object.fromEntries(Object.entries(shape).map(([key, field]) => [key, sample(field as Shape, next)]));
+  if (Array.isArray(shape.$enum)) return String(shape.$enum[below(shape.$enum.length)]);
+  return Object.fromEntries(Object.entries(shape).map(
+    ([key, field]) => [key, sample(field as Shape, below, guide, nats, strings)],
+  ));
 }

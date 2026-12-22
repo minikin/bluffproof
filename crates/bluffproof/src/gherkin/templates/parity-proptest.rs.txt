@@ -1,0 +1,45 @@
+#[rustfmt::skip]
+/// A proptest strategy over `SCHEMA` that shrinks the input itself, field by field.
+#[derive(Debug)]
+struct Inputs<'a>(&'a Guide);
+
+#[rustfmt::skip]
+struct InputTree {
+    best: Json,
+    current: Json,
+    candidates: std::vec::IntoIter<Json>,
+}
+
+#[rustfmt::skip]
+impl Strategy for Inputs<'_> {
+    type Tree = InputTree;
+    type Value = Json;
+
+    fn new_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
+        let input = Sampler::draw(self.0, any::<u64>().new_tree(runner)?.current());
+        Ok(InputTree { best: input.clone(), current: input, candidates: Vec::new().into_iter() })
+    }
+}
+
+#[rustfmt::skip]
+impl ValueTree for InputTree {
+    type Value = Json;
+
+    fn current(&self) -> Json {
+        self.current.clone()
+    }
+
+    fn simplify(&mut self) -> bool {
+        self.best = self.current.clone();
+        self.candidates = simpler(&SCHEMA, &self.best).into_iter();
+        self.complicate()
+    }
+
+    fn complicate(&mut self) -> bool {
+        let next = self.candidates.next();
+        let found = next.is_some();
+        self.current = next.unwrap_or_else(|| self.best.clone());
+        found
+    }
+}
+

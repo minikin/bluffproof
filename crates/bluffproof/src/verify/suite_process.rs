@@ -253,7 +253,7 @@ mod unix {
     }
 }
 
-pub(super) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {
+pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {
     #[cfg(unix)]
     return unix::output(cmd, timeout);
     #[cfg(not(unix))]

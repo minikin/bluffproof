@@ -1,0 +1,63 @@
+/**
+ * Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
+ * with the constants of the Lean model; without one, the constants of the feature are used.
+ */
+function loadGuide(): Guide {
+  const path = process.env.BLUFFPROOF_PARITY_INPUTS;
+  if (!path) return GUIDE;
+  const guide = (JSON.parse(readFileSync(path, 'utf8')) as Record<string, Guide>)[SLUG];
+  assert(guide, `BLUFFPROOF_PARITY_INPUTS has no entry for ${SLUG}`);
+  return guide;
+}
+
+const clamp = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(0, value));
+
+/** `items` without one run of neighbours, longest runs first. */
+function* shorter<T>(items: T[]): Generator<T[]> {
+  for (let size = items.length; size > 0; size = Math.floor(size / 2)) {
+    for (let start = 0; start + size <= items.length; start += size) {
+      yield [...items.slice(0, start), ...items.slice(start + size)];
+    }
+  }
+}
+
+/** The values one step simpler than `value`, the largest steps first. */
+function* simpler(shape: Shape, value: Json): Generator<Json> {
+  if (shape === 'Nat') {
+    for (let step = value as number; step > 0; step = Math.floor(step / 2)) {
+      yield (value as number) - step;
+    }
+  } else if (shape === 'Bool') {
+    if (value) yield false;
+  } else if (shape === 'String') {
+    const chars = [...(value as string)];
+    for (const kept of shorter(chars)) yield kept.join('');
+    for (const [index, char] of chars.entries()) {
+      if (char !== 'a') yield [...chars.slice(0, index), 'a', ...chars.slice(index + 1)].join('');
+    }
+  } else if (Array.isArray(shape)) {
+    const items = value as Json[];
+    yield* shorter(items);
+    for (const [index, old] of items.entries()) {
+      for (const next of simpler(shape[0], old)) {
+        yield [...items.slice(0, index), next, ...items.slice(index + 1)];
+      }
+    }
+  } else if (Array.isArray(shape.$enum)) {
+    yield* shape.$enum.slice(0, (shape.$enum as string[]).indexOf(value as string));
+  } else {
+    const fields = value as { [key: string]: Json };
+    for (const [key, field] of Object.entries(shape)) {
+      for (const next of simpler(field as Shape, fields[key]!)) yield { ...fields, [key]: next };
+    }
+  }
+}
+
+/** A new 32-bit seed for each run, or the one in `BLUFFPROOF_PARITY_SEED`. */
+function freshSeed(): number {
+  const chosen = process.env.BLUFFPROOF_PARITY_SEED;
+  const seed = chosen === undefined ? randomInt(2 ** 32) : Number(chosen);
+  assert(Number.isInteger(seed) && seed >= 0 && seed < 2 ** 32,
+    'BLUFFPROOF_PARITY_SEED must be a whole number that fits 32 bits');
+  return seed;
+}
