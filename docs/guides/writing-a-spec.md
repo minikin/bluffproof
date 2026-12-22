@@ -547,19 +547,24 @@ error names the file and line, for example
 | `Background:` | Steps added to every scenario in its scope. One before the first scenario of the feature, and one at the top of each `Rule:`. |
 | `Rule: <title>` | A rule to prove. Its theorem stub is `rule_<n>_<title in snake_case>`. Lines up to the first keyword are a description. |
 | `Scenario: <title>` | One `example` and one replayed parity case. |
-| `Scenario Outline:`, `Scenario Template:` | Expanded once per row of each `Examples:` or `Scenarios:` table. `<column>` placeholders work in the title, steps, table cells and DocStrings. |
+| `Scenario Outline:`, `Scenario Template:` | Expanded once per row of each `Examples:` or `Scenarios:` table. See [Outlines](#outlines). |
 | `Given` | Input bindings |
-| `When` | Prose, checked only for unknown placeholders |
+| `When` | Prose. Text that reads as a value, such as `limit is 5`, is refused because nothing would check it. |
 | `Then` | Output bindings. Every scenario needs at least one. |
 | `And`, `But`, `*` | Continue the previous `Given`, `When` or `Then` of the same scenario or background, so none of them can come first |
 
+A scenario checks one input against one output, so every `Given` and `When` comes before the
+first `Then`. Put a note on a line that starts with `#`: other text inside a scenario or
+background is refused, and so are tags such as `@skip` below `Feature:`, keywords in another
+case and `# language:` other than `en`.
+
 A step binds values in one of three ways. When a step has a DataTable or a DocString, its
-own text is prose.
+own text is prose and must not hold a value.
 
 | Form | Syntax |
 |---|---|
 | Inline | `key is value` or `key = value`, separated by `,` or ` and ` |
-| DataTable | Two columns, key then value. A first row of `field` and `value` is a header. `\|`, `\\` and `\n` escape a pipe, a backslash and a newline. |
+| DataTable | The header `\| field \| value \|`, then one row per field. `\|`, `\\` and `\n` escape a pipe, a backslash and a newline. In a quoted cell only `\|` is an escape of the table, and the others are those of JSON. |
 | JSON DocString | A JSON object between `"""` or `"""json` and `"""`. Each member is a binding. Nested objects and arrays need this form. |
 
 | Value | Lean type |
@@ -569,7 +574,7 @@ own text is prose.
 | An integer from `-9007199254740991` to `9007199254740991` in an `@int` field | `Int` |
 | `null`, or a value of any type in this table, in an `@optional` field | `Option` of the value's type |
 | `"quoted text"`, with JSON escapes | `String` |
-| Any other bare text, such as `standard` | `String`, or the variant of an `@enum` field |
+| One bare word, such as `standard` | `String`, or the variant of an `@enum` field |
 | A JSON object | A generated `structure`, such as `SpecInput_Parcel` for the `parcel` field |
 | A JSON array | `List` of its element type |
 
@@ -587,6 +592,52 @@ the same keys, such as `{"stock": [{"sku": "a1", "count": 3}, {"sku": "b2", "cou
 An array can hold the same key twice and has an order, so say in a rule what a repeated key
 means, and sort the entries in the output.
 
+### Text without quotes
+
+A value without quotes is `true`, `false`, `null`, an integer, or one word. A word starts with
+a letter, continues with letters, digits, `-`, `_` and `.`, and ends with a letter or digit.
+Everything else needs double quotes, as in `reason is "over the limit"`, because a person could
+read it as something other than text. `compile` stops and names the likely intention:
+
+| Written | Instead |
+|---|---|
+| `ok is not true`, `ok is True`, `ok is yes` | `ok is false`, `ok is true` |
+| `count is >= 5`, `count is at least 5` | One exact value. The condition belongs in the `Rule:`. |
+| `count is 1 # one` | The comment on its own line |
+| `tags is [1, 2]` | A JSON DocString |
+| `weight is 5 kg`, `rate is 10%`, `price is $7` | A number, with the unit in the name: `weightKg is 5` |
+| `count is 1_000`, `count is 007` | `count is 1000`, `count is 7` |
+| `day is 2026-01-31` | `day is "2026-01-31"` |
+| `count is **1**`, `` count is `1` ``, `name is 'bob'` | `count is 1`, `name is "bob"` |
+| `note is none`, `note is empty` | `note is null` with `@optional(note)`, `note is ""` |
+| `left is limit`, where `limit` is another field | The value itself |
+
+The words `yes`, `no`, `on`, `off`, `none`, `nil`, `undefined`, `missing`, `absent`, `empty`,
+`nan`, `inf` and `infinity`, and `true`, `false` and `null` with capital letters, need quotes
+unless they are variants of the field's `@enum`. A character that a reader cannot see, such as a zero-width
+space or a no-break space, is refused in quotes too. Write it as `\u200b`.
+
+After it compiles, `compile` prints the type of every field in one line per feature. Read it
+once: a number that arrived as `String` was not written as a number.
+
+```text
+Fields read from the scenarios, input => output:
+  RateLimit: cost: Nat, limit: Nat, used: Nat => allowed: Bool, rejected: Bool, remaining: Nat
+```
+
+### Outlines
+
+`<column>` placeholders work in the title, steps, table cells and DocStrings of a
+`Scenario Outline:`. A column can have any name, and a placeholder without a column is an error.
+
+- Every column must supply a value of a `Given` or `Then` step. To keep a column as a note, put
+  it in the title: `Scenario Outline: <case>`. A column that nothing uses is an error, because
+  its values would look checked.
+- A cell follows the rules for text without quotes where its placeholder stands alone, so write
+  `"salt, pepper"` in the cell. Inside quotes, as in `"<name>"`, the cell is plain text.
+- In JSON, a placeholder outside quotes needs a cell that is a JSON value.
+- A second table needs its own `Examples:` line.
+
 ### Signed integers
 
 `@int(delta)` makes every number field called `delta` a Lean `Int`, in inputs and outputs, at
@@ -597,7 +648,7 @@ stops and names the tag to add.
 ### Optional values
 
 `@optional(note)` makes every field called `note` an `Option`. The absent value is the bare
-word `null`, as in JSON. `"null"` in quotes is a string, and so is the bare word `none`. The
+word `null`, as in JSON. `"null"` in quotes is a string. The
 key itself is always required: a request without it is rejected. `@optional(tags[])` makes
 the elements of the array `tags` optional instead of the array, and `@optional(grid[][])` the
 elements of its inner arrays. At least one scenario must give the field a value, which
@@ -690,7 +741,7 @@ Feature: Shipping quote
       Then cents is <cents>
       * the label
         | field | value            |
-        | label | express, tracked |
+        | label | "express, tracked" |
 
       Examples:
         | grams | cents |
@@ -700,8 +751,7 @@ Feature: Shipping quote
 
 `SpecInput` gets `country : String`, `parcel : SpecInput_Parcel` and
 `speed : SpecInput_Speed_Enum`, and `SpecOutput` gets `cents : Nat` and
-`label : String`. The quoted label keeps its comma inside an inline binding, and the table
-cell needs no quotes.
+`label : String`. The quoted label keeps its comma in an inline binding and in a table cell.
 
 ### Cucumber Markdown
 
@@ -719,7 +769,7 @@ keyword is a heading, every step is a list item, and a paragraph under `# Featur
 | `Scenario Outline:`, `Scenario Template:` | `### Scenario Outline:`, `### Scenario Template:` |
 | `Examples:`, `Scenarios:` | `#### Examples:`, `#### Scenarios:`, followed by a GFM table whose header row is followed by a `\| --- \|` separator row |
 | `Given`, `When`, `Then`, `And`, `But`, `*` | A list item that starts with `-`, `*` or `+`, such as `- Given limit is 10`, `- And the parcel` or `- \* tracked` (escape `*` as `\*` when formatting with Prettier) |
-| DataTable | A GFM pipe table under the step: `\| field \| value \|`, a `\| --- \| --- \|` row and the bindings, or two-column rows without a separator row (include `\| --- \| --- \|` when using Prettier `--prose-wrap always`) |
+| DataTable | A GFM pipe table under the step: `\| field \| value \|`, a `\| --- \| --- \|` row and the bindings. The separator row is optional (include it when using Prettier `--prose-wrap always`). |
 | JSON DocString | A fenced code block under the step, opened with ```` ```json ````, ```` ``` ```` or `~~~json` |
 | `# text` comment | `<!-- text -->`. A line that starts with `#` is a heading. Close an inline comment on the same line, while standalone `<!-- ... -->` blocks can span lines. |
 
@@ -787,7 +837,7 @@ Price a parcel by its started kilograms and its delivery speed.
 - And the label
   | field | value            |
   | ----- | ---------------- |
-  | label | express, tracked |
+  | label | "express, tracked" |
 
 #### Examples:
 

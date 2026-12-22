@@ -184,18 +184,27 @@ messages.
 | Message | Fix |
 |---|---|
 | `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
+| `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](guides/writing-a-spec.md#text-without-quotes) has the rules. |
+| `no step uses the Examples column "ok"` or `appears only in text that is not checked` | Use `<ok>` in a `Given` or `Then` value, put it in the scenario title if it is a note, or delete the column |
+| `reads as a value, but When text is not checked` | Move the value to a `Given` step, or reword the text. In OpenSpec the message says `WHEN`. |
+| `reads as a value, but this step takes its values from the table or JSON under it` | Move the value into the table or the JSON, or reword the text above it |
+| `a table under a step has two columns and starts with` | Add the header `\| field \| value \|`. A list of things goes in a JSON block, as the message shows. |
+| `reads as the value of the field "limit"` | Write the value itself. A scenario cannot refer to another field. |
+| `a Given or When after a Then starts a second action` | Split the scenario in two, or move the step above the first `Then` |
+| `which a reader cannot see or takes for a space` | Delete the invisible character. If it belongs in the text, write its `\u` escape in quotes. |
+| `tags on a rule, scenario or table have no effect` | Delete the tag. Only `@slug`, `@enum`, `@int` and `@optional` above the feature heading are read. |
 | `Examples require a Scenario Outline` | Change the `Scenario:` above the table to `Scenario Outline:` |
 | `When steps do not take DataTable or JSON attachments` | Move the table or JSON block onto a `Given` or `Then` step |
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
 | `scenario requires at least one Then binding` | Give the scenario an output, such as `Then result is 5` |
-| `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling |
+| `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling. For a literal `<`, write `\u003c` in quoted text. |
 | `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be Lean keywords. |
 | `is negative; declare the field with` | Add the `@int(<field>)` tag the message names above the feature heading |
 | `declare it with` followed by an `@optional` tag | The field is `null` in a scenario. Add the tag the message names above the feature heading. |
 | `is not a supported number` | Use whole numbers up to 9007199254740991. Write decimals in minor units, such as cents. |
 | `cannot infer the type of an optional value that is null in every scenario` | Add a scenario that gives the field a value |
 | `has no binding` | A tag names a field that no scenario binds. Fix its spelling. `<field>[]` names the elements of an array. |
-| `mismatched field keys` or `inconsistent value types` | Bind the same keys with the same types in every scenario |
+| `mismatched field keys` or `inconsistent value types` | Bind the same keys with the same types in every scenario. The message shows both values and where the other one is. |
 | `the same input has contradictory scenario outputs` | Two scenarios give one input two outputs. Fix the one that is wrong. |
 | `must be one of` | The value of an `@enum` field is not one of its variants |
 | `Background must precede scenarios and occur once per scope` | Move the `Background:` above the first scenario of the feature or of its `Rule:` |
@@ -368,6 +377,13 @@ could not delete, so it exits 1. Delete them once you have checked the outputs.
 **`refusing symlinked specs directory <repo>/specs`** or **`refusing symlinked feature <repo>/specs/01-clamp.feature.md`.**
 Keep `specs/` and every feature file inside it as a regular directory and regular file in the
 repository, rather than a symbolic link. Both `compile` and `verify` require regular paths there.
+
+**``formal/Specs/Clamp.lean has no feature, and specs/02-limit.feature.md has its rules or scenarios but no module, so the feature looks renamed. ...``**
+The file name or `@slug` of a feature changed, so its module has a new name. Do not delete the
+old files, because they hold your model, proofs and parity adapter. Either keep the old name with
+the `@slug` tag the message shows, or run the commands it lists to move the files, then run
+`bluffproof compile`. The agent hooks do not let an agent move a generated module, so an agent
+uses the tag or asks you to run the commands.
 
 **``formal/Specs/Clamp.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/Clamp.lean, formal/Specs/ClampCheck.lean, and any generated parity test for Clamp under tests/, then run `bluffproof compile`.``**
 A compiled feature under `specs/` was deleted or given a new `@slug`, leaving its old

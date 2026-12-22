@@ -615,7 +615,7 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
         .map(|feature| feature.slug.as_str())
         .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
         .collect();
-    check_orphan_marker_files(root, &all_modules)
+    check_orphan_marker_files(root, &all_modules, &features)
         .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
     for note in &notes {
         eprintln!("note: {note}");
@@ -653,6 +653,7 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
         .map_err(failed(Code::OutOfSync))?;
     let mut outcome = Outcome::planned(&planned, std::iter::empty());
     outcome.notes = placeholder::kept_models(root, &features).map_err(failed(Code::Internal))?;
+    outcome.openspec_notes = notes;
     apply_planned_compile(&planned).map_err(failed(Code::Internal))?;
     outcome
         .finish(root, &features)
@@ -751,7 +752,8 @@ pub(crate) fn init_bdd(
     let all_modules: BTreeSet<String> = std::iter::once(feature.module.to_ascii_lowercase())
         .chain(siblings.iter().map(|s| s.module.to_ascii_lowercase()))
         .collect();
-    check_orphan_marker_files(root, &all_modules).map_err(failed(Code::OutOfSync))?;
+    check_orphan_marker_files(root, &all_modules, std::slice::from_ref(&feature))
+        .map_err(failed(Code::OutOfSync))?;
     let project_files = if manifest_missing {
         plan_init_test_project(
             root,
@@ -2023,7 +2025,7 @@ pub(crate) fn verify_features(
         .collect();
     check_oracle_routes(discovered.iter().map(FeatureSpec::identity))
         .map_err(failed(Code::Feature))?;
-    check_orphan_marker_files(root, &modules)
+    check_orphan_marker_files(root, &modules, &discovered)
         .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
     check_entrypoint_imports(root, specs_root, &modules).map_err(failed(Code::OutOfSync))?;
     if !discovered.is_empty() {
@@ -2191,7 +2193,11 @@ fn lean_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-fn check_orphan_marker_files(root: &Path, modules: &BTreeSet<String>) -> Result<(), String> {
+fn check_orphan_marker_files(
+    root: &Path,
+    modules: &BTreeSet<String>,
+    features: &[FeatureSpec],
+) -> Result<(), String> {
     let specs_root = root.join("formal/Specs");
     for path in lean_files_in_dir(&specs_root)? {
         let Ok(rel) = path.strip_prefix(&specs_root) else {
@@ -2206,6 +2212,9 @@ fn check_orphan_marker_files(root: &Path, modules: &BTreeSet<String>) -> Result<
         }
         let source = read(&path)?;
         if has_generated_markers(&source) && !modules.contains(&stem.to_ascii_lowercase()) {
+            if let Some(advice) = super::rename::advice(root, features, stem, &source) {
+                return Err(advice);
+            }
             return Err(format!(
                 "formal/Specs/{stem}.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/{stem}.lean, formal/Specs/{stem}Check.lean, and any generated parity test for {stem} under tests/, then run `bluffproof compile`."
             ));
@@ -7703,6 +7712,31 @@ fn lean_string(value: &str) -> String {
     }
     text.push('"');
     text
+}
+
+/// The type of a field in the summary `compile` prints.
+pub(super) fn describe_type(ty: &KnownWireType) -> String {
+    match ty {
+        KnownWireType::Enum { variants, .. } => variants.join("|"),
+        KnownWireType::Object { fields, .. } => format!("{{{}}}", describe_fields(fields)),
+        KnownWireType::Array(element) => match &**element {
+            KnownWireType::Enum { .. } => format!("List ({})", describe_type(element)),
+            _ => format!("List {}", describe_type(element)),
+        },
+        KnownWireType::Option(inner) => match &**inner {
+            KnownWireType::Enum { .. } => format!("({}) or null", describe_type(inner)),
+            _ => format!("{} or null", describe_type(inner)),
+        },
+        _ => type_name(ty),
+    }
+}
+
+fn describe_fields(fields: &Fields) -> String {
+    let fields: Vec<_> = fields
+        .iter()
+        .map(|(name, ty)| format!("{name}: {}", describe_type(ty)))
+        .collect();
+    fields.join(", ")
 }
 
 pub(super) fn type_name(ty: &KnownWireType) -> String {

@@ -65,7 +65,9 @@ The `message` also carries what Lean said, left out here.
 | `logPath` | string or null | The complete log of a failed `verify`, from the project root |
 
 `verify` adds the fields listed under [JSON report](cli.md#json-report). `compile` adds
-`created`, `updated`, `removed`, `notes` and `agentFiles`, the number of agent files it wrote.
+`created`, `updated`, `removed`, `notes`, `agentFiles`, the number of agent files it wrote, and
+`features`, a list of `slug`, `module`, `input` and `output`. The last two map each field to the
+type it was read as, such as `Nat`, `List String`, `String or null` or `read|write` for an enum.
 `doctor` adds `toolchain` and `checks`, a list of `name` and `status`. `agents` adds
 `agentFiles`. [`check-approved`](cli.md#check-approved) and [`plan`](cli.md#plan) list their own
 fields and decisions.
