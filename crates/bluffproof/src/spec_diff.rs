@@ -205,7 +205,7 @@ pub(crate) fn run_diff(cwd: &Path, root: &Path, options: &DiffOptions) -> i32 {
     code
 }
 
-fn json_text(value: &impl Serialize) -> String {
+pub(crate) fn json_text(value: &impl Serialize) -> String {
     serde_json::to_string_pretty(value).map_or_else(
         |err| format!("{{\"error\": \"{err}\"}}\n"),
         |text| text + "\n",
@@ -340,8 +340,8 @@ impl Entry {
 /// Files by their path from the top of the Git repository.
 type Snapshot = BTreeMap<Vec<u8>, Entry>;
 
-struct Git {
-    top: PathBuf,
+pub(crate) struct Git {
+    pub(crate) top: PathBuf,
 }
 
 struct Scope {
@@ -412,7 +412,7 @@ impl Scope {
 
 /// `git` without the variables a surrounding Git hook sets, without configured hooks, and with
 /// pathspecs taken literally. Only plumbing commands run, so no diff driver or textconv does.
-fn git_command(dir: &Path) -> Command {
+pub(crate) fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args([
         "--no-replace-objects",
@@ -421,6 +421,8 @@ fn git_command(dir: &Path) -> Command {
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "core.commitGraph=false",
     ]);
     for name in [
         "GIT_DIR",
@@ -432,7 +434,6 @@ fn git_command(dir: &Path) -> Command {
         "GIT_NAMESPACE",
         "GIT_PREFIX",
         "GIT_SHALLOW_FILE",
-        "GIT_GRAFT_FILE",
         "GIT_ICASE_PATHSPECS",
         "GIT_GLOB_PATHSPECS",
         "GIT_NOGLOB_PATHSPECS",
@@ -443,6 +444,9 @@ fn git_command(dir: &Path) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Older versions of Git fetch a missing object of a partial clone all the same.
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_GRAFT_FILE", "/dev/null")
         .stdin(Stdio::null());
     command
 }
@@ -462,7 +466,7 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<Output, String> {
     Err(git_failure(args[0], &output))
 }
 
-fn git_failure(name: &str, output: &Output) -> String {
+pub(crate) fn git_failure(name: &str, output: &Output) -> String {
     format!(
         "git {name} failed ({}): {}",
         output.status,
@@ -474,13 +478,13 @@ fn one_line(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
 }
 
-fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|&byte| byte == 0)
         .filter(|record| !record.is_empty())
 }
 
-fn is_oid(text: &str) -> bool {
+pub(crate) fn is_oid(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -502,7 +506,7 @@ impl Git {
         Ok(one_line(&output.stdout) != b"false")
     }
 
-    fn commit(&self, flag: &str, name: &str) -> Result<String, String> {
+    pub(crate) fn commit(&self, flag: &str, name: &str) -> Result<String, String> {
         if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
             return Err(format!(
                 "{flag} must name a branch, tag or commit, not {:?}",
@@ -524,7 +528,12 @@ impl Git {
 
     /// The best common ancestors. A shallow clone hides history, so there only an answer that
     /// more history cannot change is accepted: one commit being an ancestor of the other.
-    fn merge_bases(&self, name: &str, base: &str, head: &str) -> Result<Vec<String>, String> {
+    pub(crate) fn merge_bases(
+        &self,
+        name: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, String> {
         // The commit object keeps its parents even where a shallow clone cuts them off. The merge
         // commit GitHub checks out for a pull request is such a commit.
         if base == head || self.parents(head)?.iter().any(|parent| parent == base) {
@@ -559,7 +568,7 @@ impl Git {
         Ok(found)
     }
 
-    fn parents(&self, commit: &str) -> Result<Vec<String>, String> {
+    pub(crate) fn parents(&self, commit: &str) -> Result<Vec<String>, String> {
         let output = git_in(&self.top, &["cat-file", "commit", commit])?;
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -594,7 +603,12 @@ impl Git {
                 blobs.push((path, mode == "120000", oid));
             }
         }
-        let contents = self.blobs(blobs.iter().map(|(_, _, oid)| oid.as_str()).collect())?;
+        let contents = self.blobs(
+            &blobs
+                .iter()
+                .map(|(_, _, oid)| oid.as_str())
+                .collect::<Vec<_>>(),
+        )?;
         for ((path, link, _), bytes) in blobs.into_iter().zip(contents) {
             let entry = if link {
                 Entry::Pointer(bytes)
@@ -606,34 +620,18 @@ impl Git {
         Ok(snapshot)
     }
 
-    fn blobs(&self, oids: Vec<&str>) -> Result<Vec<Vec<u8>>, String> {
-        let mut child = git_command(&self.top)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("cannot run git: {err}"))?;
-        let mut stdin = child.stdin.take().ok_or("cannot write to git cat-file")?;
-        let request: String = oids.iter().flat_map(|oid| [*oid, "\n"]).collect();
-        // Git answers while it reads, so the request is written beside the reader.
-        let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
-        let output = child
-            .wait_with_output()
-            .map_err(|err| format!("cannot read git cat-file: {err}"))?;
-        let written = writer.join().is_ok_and(|result| result.is_ok());
-        if !output.status.success() || !written {
-            return Err(git_failure("cat-file", &output));
-        }
-        let mut rest = &output.stdout[..];
-        let mut contents = Vec::with_capacity(oids.len());
-        for oid in oids {
-            let bytes = take_blob(&mut rest, oid).ok_or_else(|| {
-                format!("git has no content for object {oid}. Fetch the full history first")
-            })?;
-            contents.push(bytes);
-        }
-        Ok(contents)
+    fn blobs(&self, oids: &[&str]) -> Result<Vec<Vec<u8>>, String> {
+        let objects = read_objects(git_command(&self.top), oids)?;
+        oids.iter()
+            .zip(objects)
+            .map(|(oid, (kind, bytes))| {
+                if kind == "blob" {
+                    Ok(bytes)
+                } else {
+                    Err(format!("object {oid} is a {kind}, not a file"))
+                }
+            })
+            .collect()
     }
 
     /// Tracked files as they are on disk, and untracked files Git does not ignore.
@@ -727,19 +725,53 @@ fn parse_record(record: &[u8], oid_field: usize) -> Result<(String, String, Vec<
     }
 }
 
-/// Reads one `<oid> blob <size>\n<bytes>\n` answer of `git cat-file --batch`.
-fn take_blob(rest: &mut &[u8], oid: &str) -> Option<Vec<u8>> {
+/// The type and content of each object, read with one `git cat-file --batch`.
+pub(crate) fn read_objects(
+    mut git: Command,
+    oids: &[&str],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut child = git
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("cannot run git: {err}"))?;
+    let mut stdin = child.stdin.take().ok_or("cannot write to git cat-file")?;
+    let request: String = oids.iter().flat_map(|oid| [*oid, "\n"]).collect();
+    // Git answers while it reads, so the request is written beside the reader.
+    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("cannot read git cat-file: {err}"))?;
+    let written = writer.join().is_ok_and(|result| result.is_ok());
+    if !output.status.success() || !written {
+        return Err(git_failure("cat-file", &output));
+    }
+    let mut rest = &output.stdout[..];
+    let mut contents = Vec::with_capacity(oids.len());
+    for oid in oids {
+        let object = take_object(&mut rest, oid).ok_or_else(|| {
+            format!("git has no content for object {oid}. Fetch the full history first")
+        })?;
+        contents.push(object);
+    }
+    Ok(contents)
+}
+
+/// Reads one `<oid> <type> <size>\n<bytes>\n` answer of `git cat-file --batch`.
+fn take_object(rest: &mut &[u8], oid: &str) -> Option<(String, Vec<u8>)> {
     let newline = rest.iter().position(|&byte| byte == b'\n')?;
     let header = std::str::from_utf8(&rest[..newline]).ok()?;
-    let size: usize = header
+    let (kind, size) = header
         .strip_prefix(oid)?
-        .strip_prefix(" blob ")?
-        .parse()
-        .ok()?;
+        .strip_prefix(' ')?
+        .split_once(' ')?;
+    let size: usize = size.parse().ok()?;
     let body = &rest[newline + 1..];
     let bytes = body.get(..size)?.to_vec();
     *rest = body.get(size + 1..)?;
-    Some(bytes)
+    Some((kind.to_owned(), bytes))
 }
 
 fn fetch_command(name: &str, shallow: bool) -> String {
@@ -1498,13 +1530,13 @@ fn capabilities_class(old: Option<&str>, new: Option<&str>) -> Class {
 // ---------------------------------------------------------------------------------------------
 // Rendering
 
-fn path_text(path: &[u8]) -> String {
+pub(crate) fn path_text(path: &[u8]) -> String {
     std::str::from_utf8(path).map_or_else(|_| path.escape_ascii().to_string(), str::to_owned)
 }
 
 /// Makes control, invisible and direction-changing characters visible, so spec text can neither
 /// drive a terminal nor hide a difference.
-fn sanitize(text: &str) -> String {
+pub(crate) fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         let hidden = matches!(

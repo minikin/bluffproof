@@ -1,3 +1,4 @@
+mod fresh;
 mod lean_tools;
 mod suite_process;
 
@@ -86,6 +87,8 @@ pub(crate) struct VerifyOptions {
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
     pub(crate) proof_only: bool,
+    /// Build from a copy of the sources instead of trusting `formal/.lake`.
+    pub(crate) fresh: bool,
     pub(crate) suites: SuiteOptions,
 }
 
@@ -408,13 +411,21 @@ fn resolve_elan_dirs(
 }
 
 fn augmented_env(repo_root: &Path) -> Result<(OsString, Option<PathBuf>), String> {
+    augmented_env_from(repo_root, repo_root)
+}
+
+/// `augmented_env`, looking for a project `.elan` at or above `elan_root`.
+fn augmented_env_from(
+    repo_root: &Path,
+    elan_root: &Path,
+) -> Result<(OsString, Option<PathBuf>), String> {
     let mut entries: Vec<PathBuf> = Vec::new();
     let explicit_elan = env::var_os("ELAN_HOME");
     let home = env::var_os("HOME");
     let (elan_bin, elan_home) = if let Some(shared) = shared_elan_home()? {
         (Some(shared.join("bin")), Some(shared))
     } else {
-        resolve_elan_dirs(repo_root, explicit_elan.as_deref(), home.as_deref())
+        resolve_elan_dirs(elan_root, explicit_elan.as_deref(), home.as_deref())
     };
     if let Some(bin) = elan_bin {
         entries.push(bin);
@@ -2149,7 +2160,13 @@ fn verify_project(
     lakefile: &Result<toml::Table, String>,
     report: &mut VerifyReport,
 ) -> i32 {
-    let (path_env, elan_home) = match augmented_env(repo_root) {
+    // A toolchain in the project is as easy to replace as the build output next to it.
+    let elan_root = if opts.fresh {
+        Path::new("/")
+    } else {
+        repo_root
+    };
+    let (path_env, elan_home) = match augmented_env_from(repo_root, elan_root) {
         Ok(env_pair) => env_pair,
         Err(err) => {
             report.preflight_failure = Some("Toolchain");
@@ -2171,8 +2188,16 @@ fn verify_project(
         ));
         return 2;
     }
+    let fresh = match fresh_project(repo_root, opts, lakefile, &lean_path) {
+        Ok(fresh) => fresh,
+        Err(err) => {
+            report.lake_build = GateStatus::Failed;
+            report.failure_excerpt = Some(err);
+            return 1;
+        }
+    };
     let Some(gates) = run_lean_gates(
-        repo_root,
+        fresh.as_ref().map_or(repo_root, fresh::FreshProject::root),
         opts.spec_filter.as_deref(),
         opts.suites.config_path.as_deref(),
         lakefile,
@@ -2180,6 +2205,9 @@ fn verify_project(
         elan_home.as_deref(),
         report,
     ) else {
+        if let (Some(fresh), Some(excerpt)) = (&fresh, &mut report.failure_excerpt) {
+            *excerpt = fresh.in_project(excerpt);
+        }
         return 1;
     };
     if opts.proof_only {
@@ -2249,6 +2277,30 @@ fn verify_project(
         mark_oracle_override(report, oracle);
     }
     code
+}
+
+/// The copy `--fresh` builds in. An invalid Lake configuration is left to the Lean stages, which
+/// name it and stop before they build.
+fn fresh_project(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    lakefile: &Result<toml::Table, String>,
+    lean_path: &OsStr,
+) -> Result<Option<fresh::FreshProject>, String> {
+    let Some(lakefile) = lakefile.as_ref().ok().filter(|_| opts.fresh) else {
+        return Ok(None);
+    };
+    let inside = |path: PathBuf| {
+        path.canonicalize().is_ok_and(|path| {
+            repo_root
+                .canonicalize()
+                .is_ok_and(|root| path.starts_with(root))
+        })
+    };
+    if resolve_command_in_path(Path::new("lake"), lean_path, repo_root).is_some_and(inside) {
+        return Err("`lake` comes from inside the project, which --fresh does not trust. Install the toolchain with `bluffproof toolchain`, or set BLUFFPROOF_ELAN_HOME to one outside the project.".into());
+    }
+    fresh::FreshProject::copy(repo_root, opts.suites.config_path.as_deref(), lakefile).map(Some)
 }
 
 /// Whether `oracle` holds the same bytes as the artifact this run built. A missing target or a
@@ -4378,6 +4430,7 @@ mod tests {
                 comment_marker: String::new(),
                 spec_filter: None,
                 proof_only: false,
+                fresh: false,
                 suites: SuiteOptions::default(),
             };
             let github = root.join("github.txt");

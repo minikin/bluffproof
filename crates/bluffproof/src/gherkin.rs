@@ -1089,7 +1089,7 @@ fn markdown_list_clause<'a>(
     }
 }
 
-fn module_name(slug: &str) -> Result<String, String> {
+pub(crate) fn module_name(slug: &str) -> Result<String, String> {
     let module = to_pascal_case(strip_numeric_prefix(slug));
     if !is_valid_slug(slug)
         || !module.starts_with(|c: char| c.is_ascii_uppercase())

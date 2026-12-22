@@ -70,6 +70,8 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         "init",
         "compile",
         "diff",
+        "check-approved",
+        "plan",
         "agents",
         "hook",
     ] {
@@ -87,6 +89,8 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         help(&["toolchain"]),
         help(&["compile"]),
         help(&["diff"]),
+        help(&["check-approved"]),
+        help(&["plan"]),
         help(&["agents"]),
         help(&["hook"]),
     ]

@@ -84,6 +84,10 @@ pub(super) fn run_lake_build(
 ) -> Result<(), String> {
     let mut cmd = elan_command("lake", formal_dir, path_env, elan_home);
     cmd.args(["build", "--wfail"]).args(targets);
+    // Lake's shared artifact cache holds build files that this run did not make.
+    cmd.env("LAKE_ARTIFACT_CACHE", "false")
+        .env("LAKE_NO_CACHE", "true")
+        .env("LAKE_CACHE_DIR", "");
     let output = run(cmd, BUILD_TIMEOUT, "`lake build --wfail`")?;
     if output.status.success() {
         Ok(())

@@ -39,6 +39,7 @@ env = { RUST_BACKTRACE = "1" }
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `require_suites` | bool | `false` | Fail when no suite is selected. `--require-suites` turns it on for one run. `--proof-only` ignores it. |
+| `inputs` | array of patterns | none | Files outside the package that its implementation is built from. `plan` reads it: see [Files outside the package](#files-outside-the-package). |
 | `[suites.<name>]` | table | none | One test suite. `<name>` is what `--suite` selects and what the report shows. |
 | `command` | array of strings | required | The program and its arguments, run without a shell. The first element must not be empty. |
 | `cwd` | string | the config file's directory | Working directory, resolved relative to the directory holding the config file (relative segments such as `..` are allowed). Absolute paths are rejected. |
@@ -51,6 +52,8 @@ env = { RUST_BACKTRACE = "1" }
 | `capabilities` | array of strings or `"all"` | required | Capability paths under `<root>/specs/`, such as `"identity/user-auth"`. |
 | `changes` | array of strings | none | Changes under `<root>/changes/` whose deltas are applied to those capabilities, in this order. |
 | `root` | string | `"openspec"` | The OpenSpec directory, relative to the project root. The verification stamp does not cover `docs/`, `target/` and `node_modules/`, so specs there are refused. |
+| `[protect]` | table | none | More files for [`check-approved`](cli.md#check-approved) to protect. |
+| `paths` | array of patterns | required | Files of the repository, such as a hand-written parity test and what it includes. A pattern that matches no file of the approved commit is an error. |
 
 `require_suites` is spelt with an underscore. The GitHub Action input is `require-suites`.
 
@@ -76,6 +79,27 @@ implementation in that language. `compile` does not write it again.
 
 Suites run one at a time, in name order. If a suite exceeds its time limit, `verify` stops
 its process group and reports the timeout and any output it captured.
+
+## Files outside the package
+
+A package in a larger repository often compiles code from other directories. `inputs` lists it,
+so that [`plan`](cli.md#plan) can tell a change to that code from a change that does not matter:
+
+```toml
+inputs = ["backend/crates/**", "backend/Cargo.lock", "services/quota/tests/shared.rs"]
+
+[protect]
+paths = ["services/quota/tests/shared.rs"]
+```
+
+Without `inputs`, or with an empty list, `plan` counts every change outside the package. A list
+that is too short makes `plan` answer `not_needed` for a change that matters, so prefer whole
+directories.
+
+The patterns of `inputs` and of `[protect] paths` start at the top of the Git repository, also
+when the package is in a subdirectory. `*` and `?` match inside one name, `**` matches any number
+of directories, and a directory stands for everything in it. Absolute paths, `..`, `[`, `{` and
+`!` are rejected.
 
 ## Automatic detection
 
@@ -117,11 +141,12 @@ All of these exit with 2 and report `Config` as the failed stage.
 
 | Message | Cause |
 |---|---|
-| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook`, `openspec` `` | A misspelt or unsupported key |
+| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect` `` | A misspelt or unsupported key |
 | ``invalid config <path>: TOML parse error at line 2, column 10`` and ``unknown variant `deny`, expected `ask` or `allow` `` | `unsure` set to anything else |
 | `invalid config <path>: suite "web" must have a non-empty command` | `command = []` or an empty first element |
 | `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |
 | ``invalid config <path>: openspec capability "../x" must be a path under specs/, such as "identity/user-auth"`` | A capability that is not a plain path |
+| ``invalid config <path>: inputs: pattern "../x" must stay inside the repository`` | A pattern in `inputs` or `[protect] paths` that cannot be used |
 | `cannot read config <path>: No such file or directory (os error 2)` | `--config` names a missing file |
 | `unknown suite "rust"; configured suites: api, engine, web` | `--suite` names a table that does not exist |
 
