@@ -364,7 +364,7 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
                 {
                     return Err(error(
                         line,
-                        &format!(
+                        format!(
                             "the enum variant {name:?} is a name that Lean declares itself for every type. Choose another name."
                         ),
                     ));

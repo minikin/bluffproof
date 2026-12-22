@@ -135,7 +135,7 @@ private def modelIndependent (model : Name) (isModel : Expr → Bool) (hyps : Ar
         solveGeneralized fresh target
 
 private def reject (code : String) (subject : Name) (reason : String) : IO Unit :=
-  emit "rejected" [("message", .str s!"{code}:{subject}:{reason}")]
+  emit "rejected" [("message", .str s!"{code}:{privateToUserName subject}:{reason}")]
 
 open Lean Meta in
 private def auditBddTheorem (model : Name) (name : Name) (type : Expr) : MetaM Unit := do
@@ -526,7 +526,7 @@ def checkNames (inToolchain isProject : Name → Bool) (scopes : Scopes) (coerce
       if isProject other && other != name then hidden := hidden.push other
     for other in hidden do
       if ← standsIn isProject coerced name other then
-        reject "NAME" (privateToUserName name) s!"in the namespace `{outer}` the text `{short}` means this declaration and hides `{other}`{if inToolchain other then " of Lean" else ""}. Rename it, or keep other declarations out of that namespace"
+        reject "NAME" name s!"in the namespace `{outer}` the text `{short}` means this declaration and hides `{other}`{if inToolchain other then " of Lean" else ""}. Rename it, or keep other declarations out of that namespace"
         return
 
 end Meaning

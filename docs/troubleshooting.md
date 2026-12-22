@@ -102,6 +102,43 @@ theorem, or only trivial private ones. State a property of the model and prove i
 holds by its form alone, such as `True`, `x = x`, or a repeated hypothesis. State a property
 of the model, or mark a helper lemma `private`.
 
+**`formal/Specs/Foo.lean:12: <construct> is not allowed in a project's Lean file. ...`.** The
+construct can change what later text means, hide an error, or read a file that Lake does not
+watch. The message says what to write instead. The most common ones:
+
+| Construct | Write instead |
+|---|---|
+| `notation`, `infixl`, `macro` | A `def` or `abbrev` that you call by name |
+| `variable`, `include`, `omit` | The binders in each declaration |
+| `local instance`, `scoped instance`, `attribute [instance]` | An `instance` for a type you declare |
+| `open ... renaming`, `export` | `open` and the declared name |
+| `#guard_msgs`, `#eval` | An `example` that states the result |
+| `include_str` | The text itself |
+
+[How it works](explanation/how-it-works.md#forbidden-scan) lists what is allowed.
+
+**`INSTANCE:Specs.Foo.instOfNatNat:it is for ..., which names no type of the project, ...`** or
+**`` INSTANCE:Specs.Foo.instBEqOut:`BEq Out` already has the instance ..., so this one changes what the same text means. ... ``**
+An instance decides what a number, `=`, `≤` or `+` means. Declare one only for a `structure` or
+`inductive` type of your own, and only one of each kind. To give a number another meaning, wrap
+it, as in `structure Cents where value : Nat`. To keep a handwritten `BEq`, remove `BEq` and
+`DecidableEq` from the `deriving` clause.
+
+**`` NAME:Specs.Foo.min:in the namespace `Specs.Foo` the text `min` means this declaration and hides `Min.min` of Lean. ... ``**
+A reader takes `min` for Lean's function, but the text means yours. Rename your declaration. When
+the message names an `@enum` variant such as `none`, declare your function as
+`def isRed (color : SpecInput_Color_Enum)` instead of `def SpecInput_Color_Enum.isRed`, because
+the second form opens the namespace of the type.
+
+**`STATEMENT:Specs.Foo.rule_1_...`**, **`INVALID_MODEL:Specs.Foo.evaluate:...`** or
+**`EXAMPLE:Specs.Foo:...`.** The compiled theorem, model or example differs from what its text says
+on its own. State every hypothesis in the theorem, and give `evaluate` exactly the type
+`SpecInput → SpecOutput`.
+
+**``the oracle's `main` uses 'Foo.reply' from Foo. ...``** The oracle may use only its own module,
+`Specs.OracleWire`, Lean and the `evalWireJson` of each spec, so that every reply comes from a
+model with proofs. Move the code into the oracle's module or into the spec.
+
 **`declaration 'evaluate._redArg' in Specs.Foo uses a name the Lean compiler reserves, ...`.**
 The compiler runs a definition with such a name in place of the one it extends. Rename it.
 
@@ -189,7 +226,8 @@ messages.
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
 | `scenario requires at least one Then binding` | Give the scenario an output, such as `Then result is 5` |
 | `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling |
-| `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be Lean keywords. |
+| `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be common Lean keywords or names that Lean declares for every type. |
+| `is a name that Lean declares itself for every type` | Rename the `@enum` variant, such as `rec` or `casesOn` |
 | `is negative; declare the field with` | Add the `@int(<field>)` tag the message names above the feature heading |
 | `declare it with` followed by an `@optional` tag | The field is `null` in a scenario. Add the tag the message names above the feature heading. |
 | `is not a supported number` | Use whole numbers up to 9007199254740991. Write decimals in minor units, such as cents. |
@@ -231,13 +269,14 @@ no longer matches the decoder that `compile` generated, even though its block te
 |---|---|
 | `missing evalWireJson definition` | The module has no `evalWireJson` definition |
 | `evalWireJson does not reference Specs.Clamp.evaluate` | The decoder never calls the model |
-| `evalWireJson uses handwritten declaration <name>` | The decoder reaches a declaration of `Specs.Clamp` from outside the `GENERATED TYPES` block, such as an `instance : FromJson SpecInput` or `ToJson SpecOutput` you wrote, or a helper that a `local notation` brought in |
+| `evalWireJson uses handwritten declaration <name>` | The decoder reaches a declaration of `Specs.Clamp` from outside the `GENERATED TYPES` block, such as an `instance : FromJson SpecInput` or `ToJson SpecOutput` you wrote |
 | `evalWireJson uses external declaration <name>` | The decoder reaches a declaration from a module other than Lean, `Std` or `Specs.OracleWire` |
+| `<name> is not declared in its generated block` | `evalWireJson`, `SpecInput` or `SpecOutput` was written by hand instead |
+| `the compiled evalWireJson differs from its generated text` | The text of the wire block means something else in this module than in the generated form |
+| `evalWireJson does not use Specs.Clamp.evaluate, ...` | In a spec without a feature file, the decoder does not call the model that the theorems are about |
 
 A handwritten `instance (priority := high) : FromJson SpecInput` placed above the wire
-block, for example, fails with
-`INVALID_WIRE:Specs.Clamp:evalWireJson uses handwritten declaration Specs.Clamp.instFromJsonSpecInput_1`.
-Delete the instance or notation. The derived instances in the types block are the ones the
+block, for example, fails as an `INSTANCE:` that differs from the derived one. Delete the instance. The derived instances in the types block are the ones the
 wire format expects.
 
 **`VACUOUS_THM:Specs.Clamp.rule_1_result_within_bounds:<reason>` in the Axiom Audit.**
@@ -612,7 +651,7 @@ inside `formal/`.
 
 **`suite "sample" targets spec "Alpha", but no oracle route can be credited to a spec:`**
 followed by a reason. Classic parity counts a reply for a spec only when the route that
-produced it is proven to evaluate that spec. The reasons are:
+produced it leads to the `evalWireJson` of that spec. The reasons are:
 
 - ``no route table is reachable from `main` in formal/Main.lean``: no declaration that
   `main` calls holds a `match` on string routes.

@@ -221,8 +221,10 @@ impl CheckedSources {
 fn misleading_text(source: &str) -> Result<Option<(usize, String)>, String> {
     // Blanked text can end a character early, so count bytes.
     let line = |offset: usize| {
-        let before = &source.as_bytes()[..offset];
-        before.iter().filter(|&&byte| byte == b'\n').count() + 1
+        String::from_utf8_lossy(&source.as_bytes()[..offset])
+            .matches('\n')
+            .count()
+            + 1
     };
     let code = strip_lean_comments_and_literals(source)?;
     let code = restore_escaped_idents(source, &code);

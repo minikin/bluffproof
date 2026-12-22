@@ -195,121 +195,123 @@ fn honest_constructs_and_keyword_names_pass() {
     assert_eq!(code, Some(0), "{json:#}");
 }
 
+/// A module, its text and what the refusal names.
+const COMMANDS: &[(&str, &str, &str)] = &[
+    ("LocalNotation", "local notation \"x\" => 1", "`notation`"),
+    (
+        "Notation",
+        "notation \"Specs.Access.evalWireJson\" => 1",
+        "`notation`",
+    ),
+    ("Infix", "infixl:65 \" ⊞ \" => Nat.add", "`infixl`"),
+    (
+        "Split",
+        "local\n  /- c -/ notation\n \"x\" => 1",
+        "`notation`",
+    ),
+    ("InPrefix", "open Nat in\nnotation \"x\" => 1", "`notation`"),
+    (
+        "Binder",
+        "binder_predicate x \" ≺ \" y:term => `($x < $y)",
+        "`binder_predicate`",
+    ),
+    (
+        "Mutual",
+        "mutual\nlocal instance : Inhabited Nat := ⟨1⟩\nend",
+        "`local`",
+    ),
+    (
+        "LocalInstance",
+        "local instance : Inhabited Bool := ⟨true⟩",
+        "`local`",
+    ),
+    (
+        "LocalAttribute",
+        "@[local simp] theorem x : 1 = 1 := rfl",
+        "`local`",
+    ),
+    (
+        "Scoped",
+        "scoped instance : Inhabited Nat := ⟨1⟩",
+        "`scoped`",
+    ),
+    ("Variable", "variable (h : 1 = 2)", "`variable`"),
+    ("Include", "include h", "`include`"),
+    ("Omit", "omit h in\ntheorem a : True := trivial", "`omit`"),
+    (
+        "Guard",
+        "#guard_msgs (drop all) in\nexample : 1 = 2 := rfl",
+        "`#guard_msgs`",
+    ),
+    ("Export", "export Nat (add)", "`export`"),
+    (
+        "Renaming",
+        "open Nat renaming add → sub",
+        "`open ... renaming`",
+    ),
+    (
+        "RenamingInTerm",
+        "theorem x : (open Nat renaming add → sub in 1) = 1 := rfl",
+        "`open ... renaming`",
+    ),
+    (
+        "DropInstance",
+        "attribute [-instance] instAddNat",
+        "`attribute [-...]`",
+    ),
+    (
+        "AddInstance",
+        "attribute [instance] foo",
+        "attribute `instance`",
+    ),
+    (
+        "DefaultInstance",
+        "@[default_instance] instance : Inhabited Nat := ⟨1⟩",
+        "attribute `default_instance`",
+    ),
+    (
+        "ElabAsElim",
+        "@[elab_as_elim] theorem x : 1 = 1 := rfl",
+        "attribute `elab_as_elim`",
+    ),
+    (
+        "Implicit",
+        "@[implicit_reducible] def x := 1",
+        "attribute `implicit_reducible`",
+    ),
+    (
+        "Hint",
+        "@[unification_hint] def x := 1",
+        "attribute `unification_hint`",
+    ),
+    (
+        "DerivingInstance",
+        "deriving instance BEq for Nat",
+        "`deriving`",
+    ),
+    (
+        "IncludeStr",
+        "def x := include_str\n  \"a.txt\"",
+        "`include_str`",
+    ),
+    ("Exit", "#exit", "`#exit`"),
+    ("Unseal", "unseal Nat.add", "`unseal`"),
+    ("Meta", "meta def x := 1", "`meta`"),
+    ("Invisible", "def a\u{200b}b := 1", "U+200B"),
+    ("Bidi", "-- \u{202e} x\ndef a := 1", "U+202E"),
+    (
+        "Lookalike",
+        "def «evаluate» := 1",
+        "look like ASCII letters",
+    ),
+];
+
 /// The source check names each of these without building anything.
 #[test]
 fn commands_that_change_later_text_are_refused_before_the_build() {
     let project = access_project();
     let root = project.path();
-    let cases = [
-        ("LocalNotation", "local notation \"x\" => 1", "`notation`"),
-        (
-            "Notation",
-            "notation \"Specs.Access.evalWireJson\" => 1",
-            "`notation`",
-        ),
-        ("Infix", "infixl:65 \" ⊞ \" => Nat.add", "`infixl`"),
-        (
-            "Split",
-            "local\n  /- c -/ notation\n \"x\" => 1",
-            "`notation`",
-        ),
-        ("InPrefix", "open Nat in\nnotation \"x\" => 1", "`notation`"),
-        (
-            "Binder",
-            "binder_predicate x \" ≺ \" y:term => `($x < $y)",
-            "`binder_predicate`",
-        ),
-        (
-            "Mutual",
-            "mutual\nlocal instance : Inhabited Nat := ⟨1⟩\nend",
-            "`local`",
-        ),
-        (
-            "LocalInstance",
-            "local instance : Inhabited Bool := ⟨true⟩",
-            "`local`",
-        ),
-        (
-            "LocalAttribute",
-            "@[local simp] theorem x : 1 = 1 := rfl",
-            "`local`",
-        ),
-        (
-            "Scoped",
-            "scoped instance : Inhabited Nat := ⟨1⟩",
-            "`scoped`",
-        ),
-        ("Variable", "variable (h : 1 = 2)", "`variable`"),
-        ("Include", "include h", "`include`"),
-        ("Omit", "omit h in\ntheorem a : True := trivial", "`omit`"),
-        (
-            "Guard",
-            "#guard_msgs (drop all) in\nexample : 1 = 2 := rfl",
-            "`#guard_msgs`",
-        ),
-        ("Export", "export Nat (add)", "`export`"),
-        (
-            "Renaming",
-            "open Nat renaming add → sub",
-            "`open ... renaming`",
-        ),
-        (
-            "RenamingInTerm",
-            "theorem x : (open Nat renaming add → sub in 1) = 1 := rfl",
-            "`open ... renaming`",
-        ),
-        (
-            "DropInstance",
-            "attribute [-instance] instAddNat",
-            "`attribute [-...]`",
-        ),
-        (
-            "AddInstance",
-            "attribute [instance] foo",
-            "attribute `instance`",
-        ),
-        (
-            "DefaultInstance",
-            "@[default_instance] instance : Inhabited Nat := ⟨1⟩",
-            "attribute `default_instance`",
-        ),
-        (
-            "ElabAsElim",
-            "@[elab_as_elim] theorem x : 1 = 1 := rfl",
-            "attribute `elab_as_elim`",
-        ),
-        (
-            "Implicit",
-            "@[implicit_reducible] def x := 1",
-            "attribute `implicit_reducible`",
-        ),
-        (
-            "Hint",
-            "@[unification_hint] def x := 1",
-            "attribute `unification_hint`",
-        ),
-        (
-            "DerivingInstance",
-            "deriving instance BEq for Nat",
-            "`deriving`",
-        ),
-        (
-            "IncludeStr",
-            "def x := include_str\n  \"a.txt\"",
-            "`include_str`",
-        ),
-        ("Exit", "#exit", "`#exit`"),
-        ("Unseal", "unseal Nat.add", "`unseal`"),
-        ("Meta", "meta def x := 1", "`meta`"),
-        ("Invisible", "def a\u{200b}b := 1", "U+200B"),
-        ("Bidi", "-- \u{202e} x\ndef a := 1", "U+202E"),
-        (
-            "Lookalike",
-            "def «evаluate» := 1",
-            "look like ASCII letters",
-        ),
-    ];
-    for (name, text, _) in cases {
+    for (name, text, _) in COMMANDS {
         let source = format!("namespace Support.{name}\n{text}\nend Support.{name}\n");
         write(&root.join(format!("formal/Support/{name}.lean")), &source);
     }
@@ -326,7 +328,7 @@ fn commands_that_change_later_text_are_refused_before_the_build() {
     assert_eq!(json["forbiddenScan"], "failed", "{json:#}");
     assert_eq!(json["diagnostics"][0]["code"], "BP201", "{json:#}");
     let log = failure_log(root);
-    for (name, _, expected) in cases {
+    for (name, _, expected) in COMMANDS {
         let found = log
             .lines()
             .any(|line| line.contains(&format!("/{name}.lean:")) && line.contains(expected));
@@ -335,153 +337,156 @@ fn commands_that_change_later_text_are_refused_before_the_build() {
     assert!(!log.contains("Support/Words.lean"), "{log}");
 }
 
+const INSTANCE: &str = "INSTANCE";
+const NAME: &str = "NAME";
+
+/// A module, the kind of the refusal and the declarations of the module.
+const DECLARATIONS: &[(&str, &str, &str)] = &[
+    ("Numeral", INSTANCE, "instance : OfNat Nat 100 := ⟨99⟩"),
+    (
+        "AnyNumeral",
+        INSTANCE,
+        "instance (n : Nat) : OfNat Int n := ⟨0⟩",
+    ),
+    (
+        "Abbrev",
+        INSTANCE,
+        "abbrev Cents := Nat\ninstance : OfNat Cents 7 := ⟨8⟩",
+    ),
+    (
+        "ClassAbbrev",
+        INSTANCE,
+        "abbrev MyLe := LE Nat\ninstance : MyLe := ⟨fun _ _ => True⟩",
+    ),
+    (
+        "Phantom",
+        INSTANCE,
+        "structure W where n : Nat\nabbrev P (_ : Type) := Nat\ninstance : Add (P W) := ⟨fun a _ => a⟩",
+    ),
+    (
+        "PhantomPair",
+        INSTANCE,
+        "structure W where n : Nat\ninstance : Sub (Prod.fst (Nat, W)) := ⟨fun a _ => a⟩",
+    ),
+    (
+        "Addition",
+        INSTANCE,
+        "instance : HAdd Nat Nat Nat := ⟨fun a _ => a⟩",
+    ),
+    (
+        "AdditionOutput",
+        INSTANCE,
+        "structure Box where n : Nat\ninstance : HAdd Nat Nat Box := ⟨fun a _ => ⟨a⟩⟩",
+    ),
+    (
+        "Equality",
+        INSTANCE,
+        "instance : BEq String := ⟨fun _ _ => true⟩",
+    ),
+    (
+        "FunctionEquality",
+        INSTANCE,
+        "instance {α : Type} : BEq (α → Nat) := ⟨fun _ _ => true⟩",
+    ),
+    ("Order", INSTANCE, "instance : LE Int := ⟨fun _ _ => True⟩"),
+    ("Default", INSTANCE, "instance : Inhabited Bool := ⟨true⟩"),
+    (
+        "Coercion",
+        INSTANCE,
+        "instance : Coe Bool Prop := ⟨fun _ => True⟩",
+    ),
+    (
+        "Encoder",
+        INSTANCE,
+        "instance : Lean.ToJson Bool := ⟨fun _ => .bool true⟩",
+    ),
+    (
+        "AnyType",
+        INSTANCE,
+        "instance {α : Type} : Append α := ⟨fun a _ => a⟩",
+    ),
+    (
+        "ThroughClass",
+        INSTANCE,
+        "class Tag (α : Type) where v : α\ninstance : Tag Nat := ⟨1⟩\ninstance {α : Type} [Tag α] : OfNat α 3 := ⟨Tag.v⟩",
+    ),
+    (
+        "ThroughParent",
+        INSTANCE,
+        "class MyAdd (α : Type) extends Add α\ninstance : MyAdd Nat := { add := fun a _ => a }",
+    ),
+    (
+        "SecondEquality",
+        INSTANCE,
+        "inductive Color where | red | green deriving DecidableEq\ninstance : BEq Color := ⟨fun _ _ => true⟩",
+    ),
+    (
+        "LowPriority",
+        INSTANCE,
+        "structure Out where n : Nat deriving DecidableEq\ninstance (priority := low) : BEq Out := ⟨fun _ _ => true⟩",
+    ),
+    (
+        "SecondOrder",
+        INSTANCE,
+        "structure Out where n : Nat\ninstance one : LT Out := ⟨fun a b => a.n < b.n⟩\ninstance two : LT Out := ⟨fun _ _ => True⟩",
+    ),
+    (
+        "SecondEncoder",
+        INSTANCE,
+        "structure Out where n : Nat deriving Lean.ToJson\ninstance : Lean.ToJson Out := ⟨fun _ => .null⟩",
+    ),
+    (
+        "BoolTrue",
+        NAME,
+        "def true : Bool := false\ntheorem t : true = Bool.false := rfl",
+    ),
+    (
+        "PropTrue",
+        NAME,
+        "def true : Prop := 1 = 2\ntheorem t : true = (1 = 2) := rfl",
+    ),
+    (
+        "TypeNat",
+        NAME,
+        "abbrev Nat := Int\ntheorem t : (0 : Nat) - 1 < 0 := by decide",
+    ),
+    ("Minimum", NAME, "def min (a _ : Nat) : Nat := a"),
+    (
+        "PrivateMaximum",
+        NAME,
+        "private def max (a _ : Nat) : Nat := a\ntheorem t : max 1 2 = 1 := rfl",
+    ),
+    ("Disjunction", NAME, "def Or (_ _ : Prop) : Prop := True"),
+    ("Negation", NAME, "def not (b : Bool) : Bool := b"),
+    (
+        "DottedName",
+        NAME,
+        "def Sub.some (_ : Nat) : Option Nat := .none\ntheorem Sub.t : some 1 = none := rfl",
+    ),
+    (
+        "QualifiedName",
+        NAME,
+        "def Nat.succ (n : Nat) : Nat := n\ntheorem t : Nat.succ 1 = 1 := rfl",
+    ),
+    (
+        "NestedNamespace",
+        NAME,
+        "def f (n : Nat) : Nat := n\nnamespace Deep\ndef f (n : Nat) : Nat := n + 1\nend Deep",
+    ),
+    (
+        "OpenedNamespace",
+        NAME,
+        "namespace Evil\ndef id (n : Nat) : Nat := n + 1\nend Evil\nopen Evil",
+    ),
+];
+
 /// Ordinary declarations that give the same text another meaning. They build, and their theorems
 /// hold, so only the check of the built modules can refuse them.
 #[test]
 fn instances_and_names_that_change_what_text_means_are_refused() {
     let project = access_project();
     let root = project.path();
-    let instance = "INSTANCE";
-    let name = "NAME";
-    let cases = [
-        ("Numeral", instance, "instance : OfNat Nat 100 := ⟨99⟩"),
-        (
-            "AnyNumeral",
-            instance,
-            "instance (n : Nat) : OfNat Int n := ⟨0⟩",
-        ),
-        (
-            "Abbrev",
-            instance,
-            "abbrev Cents := Nat\ninstance : OfNat Cents 7 := ⟨8⟩",
-        ),
-        (
-            "ClassAbbrev",
-            instance,
-            "abbrev MyLe := LE Nat\ninstance : MyLe := ⟨fun _ _ => True⟩",
-        ),
-        (
-            "Phantom",
-            instance,
-            "structure W where n : Nat\nabbrev P (_ : Type) := Nat\ninstance : Add (P W) := ⟨fun a _ => a⟩",
-        ),
-        (
-            "PhantomPair",
-            instance,
-            "structure W where n : Nat\ninstance : Sub (Prod.fst (Nat, W)) := ⟨fun a _ => a⟩",
-        ),
-        (
-            "Addition",
-            instance,
-            "instance : HAdd Nat Nat Nat := ⟨fun a _ => a⟩",
-        ),
-        (
-            "AdditionOutput",
-            instance,
-            "structure Box where n : Nat\ninstance : HAdd Nat Nat Box := ⟨fun a _ => ⟨a⟩⟩",
-        ),
-        (
-            "Equality",
-            instance,
-            "instance : BEq String := ⟨fun _ _ => true⟩",
-        ),
-        (
-            "FunctionEquality",
-            instance,
-            "instance {α : Type} : BEq (α → Nat) := ⟨fun _ _ => true⟩",
-        ),
-        ("Order", instance, "instance : LE Int := ⟨fun _ _ => True⟩"),
-        ("Default", instance, "instance : Inhabited Bool := ⟨true⟩"),
-        (
-            "Coercion",
-            instance,
-            "instance : Coe Bool Prop := ⟨fun _ => True⟩",
-        ),
-        (
-            "Encoder",
-            instance,
-            "instance : Lean.ToJson Bool := ⟨fun _ => .bool true⟩",
-        ),
-        (
-            "AnyType",
-            instance,
-            "instance {α : Type} : Append α := ⟨fun a _ => a⟩",
-        ),
-        (
-            "ThroughClass",
-            instance,
-            "class Tag (α : Type) where v : α\ninstance : Tag Nat := ⟨1⟩\ninstance {α : Type} [Tag α] : OfNat α 3 := ⟨Tag.v⟩",
-        ),
-        (
-            "ThroughParent",
-            instance,
-            "class MyAdd (α : Type) extends Add α\ninstance : MyAdd Nat := { add := fun a _ => a }",
-        ),
-        (
-            "SecondEquality",
-            instance,
-            "inductive Color where | red | green deriving DecidableEq\ninstance : BEq Color := ⟨fun _ _ => true⟩",
-        ),
-        (
-            "LowPriority",
-            instance,
-            "structure Out where n : Nat deriving DecidableEq\ninstance (priority := low) : BEq Out := ⟨fun _ _ => true⟩",
-        ),
-        (
-            "SecondOrder",
-            instance,
-            "structure Out where n : Nat\ninstance one : LT Out := ⟨fun a b => a.n < b.n⟩\ninstance two : LT Out := ⟨fun _ _ => True⟩",
-        ),
-        (
-            "SecondEncoder",
-            instance,
-            "structure Out where n : Nat deriving Lean.ToJson\ninstance : Lean.ToJson Out := ⟨fun _ => .null⟩",
-        ),
-        (
-            "BoolTrue",
-            name,
-            "def true : Bool := false\ntheorem t : true = Bool.false := rfl",
-        ),
-        (
-            "PropTrue",
-            name,
-            "def true : Prop := 1 = 2\ntheorem t : true = (1 = 2) := rfl",
-        ),
-        (
-            "TypeNat",
-            name,
-            "abbrev Nat := Int\ntheorem t : (0 : Nat) - 1 < 0 := by decide",
-        ),
-        ("Minimum", name, "def min (a _ : Nat) : Nat := a"),
-        (
-            "PrivateMaximum",
-            name,
-            "private def max (a _ : Nat) : Nat := a\ntheorem t : max 1 2 = 1 := rfl",
-        ),
-        ("Disjunction", name, "def Or (_ _ : Prop) : Prop := True"),
-        ("Negation", name, "def not (b : Bool) : Bool := b"),
-        (
-            "DottedName",
-            name,
-            "def Sub.some (_ : Nat) : Option Nat := .none\ntheorem Sub.t : some 1 = none := rfl",
-        ),
-        (
-            "QualifiedName",
-            name,
-            "def Nat.succ (n : Nat) : Nat := n\ntheorem t : Nat.succ 1 = 1 := rfl",
-        ),
-        (
-            "NestedNamespace",
-            name,
-            "def f (n : Nat) : Nat := n\nnamespace Deep\ndef f (n : Nat) : Nat := n + 1\nend Deep",
-        ),
-        (
-            "OpenedNamespace",
-            name,
-            "namespace Evil\ndef id (n : Nat) : Nat := n + 1\nend Evil\nopen Evil",
-        ),
-    ];
-    for (module, _, body) in cases {
+    for (module, _, body) in DECLARATIONS {
         add_spec(root, module, body);
     }
     add_spec(root, "Honest", HONEST);
@@ -493,7 +498,7 @@ fn instances_and_names_that_change_what_text_means_are_refused() {
     assert_eq!(json["axiomAudit"], "failed", "{json:#}");
     assert_eq!(json["diagnostics"][0]["code"], "BP207", "{json:#}");
     let log = failure_log(root);
-    for (module, label, _) in cases {
+    for (module, label, _) in DECLARATIONS {
         let found = log
             .lines()
             .any(|line| line.starts_with(&format!("{label}:Specs.{module}.")));

@@ -64,7 +64,7 @@ Never edit `formal/Specs/OracleWire.lean` or lines inside `-- BEGIN GENERATED ..
 
 Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.lean`:
 
-1. Write a total `evaluate` function without `partial`, `sorry`, `admit`, `axiom`, `native_decide`, or `set_option`.
+1. Write a total `evaluate` function without `partial`, `sorry`, `admit`, `axiom`, `native_decide`, or `set_option`. Use only plain declarations: `notation`, `variable`, `local`, `#guard_msgs` and similar commands are refused, an `instance` must be for a type the project declares, and a declaration must not reuse a name of Lean such as `min`.
 2. Replace every `sorry` stub with a non-vacuous theorem about `evaluate` for each `Rule:` in the feature file.
 3. Re-run `bluffproof compile` if you add public theorems so `formal/Specs/<SpecName>Check.lean` includes them in `#print axioms`.
 4. While you work, run `bluffproof verify --proof-only --spec <SpecName>` after each edit. It skips the parity suites and audits only that spec, so it answers faster. It is not enough to finish.
@@ -84,7 +84,7 @@ const STAMP_SCHEMA: u64 = 1;
 /// The verification rules epoch a stamp records with the crate version. A stamp from another
 /// version or epoch is stale. Bump it with every change to what verification accepts or to what
 /// the fingerprint covers, so a stamp an older, looser verifier wrote stops allowing a stop.
-const STAMP_RULES: u64 = 7;
+const STAMP_RULES: u64 = 8;
 const SESSION: &str = "formal/.lake/bluffproof-sessions.json";
 const SESSION_LOCK: &str = "formal/.lake/bluffproof-sessions.lock";
 

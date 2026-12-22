@@ -117,9 +117,11 @@ private def commandRefusal (command : Syntax) : Refusal :=
     | ``Lean.guardMsgsCmd => "It hides the errors of the next command. Remove it."
     | ``Parser.Command.export => "It gives a declaration a second name. Use the declared name."
     | ``Parser.Command.deriving => "Use a `deriving` clause on the type."
+    | ``Parser.Command.classAbbrev => "Write `class ... extends ...`."
     | ``Parser.Command.exit => "Lean ignores the text after it. Remove it."
     | ``Parser.Command.set_option => "Set it under `leanOptions` in lakefile.toml, if it is allowed there."
     | _ => "Remove it. A project file holds imports, `namespace`, `section`, `open`, `def`, `abbrev`, `structure`, `class`, `inductive`, `instance`, `theorem`, `example`, `mutual` and `#print axioms`."
+  let word := if command.isOfKind ``Parser.Command.classAbbrev then "class abbrev" else word
   { construct := s!"the command `{word}`", fix }
 
 /-- Whether `command` declares the read loop of the oracle, which Lean cannot prove to end. -/

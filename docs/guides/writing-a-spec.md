@@ -245,13 +245,12 @@ for each request. It rejects missing and extra keys at every level, numbers outs
 the same checks on the encoded output, so the oracle never replies with a value your test
 cannot represent.
 
-The wire block calls the model as `_root_.Specs.RateLimit.evaluate`, so a local definition
-or notation named `evaluate` cannot take its place. The Axiom Audit also walks every
+The wire block calls the model as `_root_.Specs.RateLimit.evaluate`, so another definition
+named `evaluate` cannot take its place. The Axiom Audit also walks every
 constant that the compiled `Specs.RateLimit.evalWireJson` uses. It prints
 `INVALID_WIRE:Specs.RateLimit:<reason>` when `evalWireJson` does not reference
 `Specs.RateLimit.evaluate`, or reaches a declaration of the module from outside the
-`GENERATED TYPES` block, such as a handwritten `FromJson` or `ToJson` instance or a helper
-that a `local notation` brought in. Declarations from Lean, `Std` and `Specs.OracleWire`
+`GENERATED TYPES` block, such as a handwritten `FromJson` or `ToJson` instance. Declarations from Lean, `Std` and `Specs.OracleWire`
 are allowed, and one from any other module fails as an external declaration.
 
 The six marker lines stay directly in `namespace Specs.RateLimit`, in this order, as live
@@ -351,6 +350,12 @@ The Forbidden Scan also rejects `partial`, `native_decide`, `set_option`, `axiom
 and the rest of [its list](../explanation/how-it-works.md#forbidden-scan). Prove with
 `decide`, `rfl`, `simp` and `omega`, and keep recursion structural or bounded by
 `termination_by`.
+
+A spec must mean what its text says. So `notation`, `variable`, `include`, `local`, `scoped`,
+`export` and most other commands are not allowed: write the binders in each theorem and call
+functions by name. An instance must be for a type you declare, and a declaration cannot take a
+name such as `min` or `true` that Lean already uses for the same arguments. See
+[Meaning check](../explanation/how-it-works.md#meaning-check).
 
 ### How verify checks the theorems
 
@@ -540,7 +545,7 @@ error names the file and line, for example
 |---|---|
 | `# text` | A comment line, ignored |
 | `@slug(<slug>)` | Before `Feature:`, at most once. Sets the slug, the module name and the oracle routes. |
-| `@enum(<field>: <a>, <b>)` | Before `Feature:`. Values of `<field>` must be one of the variants, which become a Lean `inductive`. A variant uses letters, digits, `-` and `_`. Every declared field must be bound somewhere. |
+| `@enum(<field>: <a>, <b>)` | Before `Feature:`. Values of `<field>` must be one of the variants, which become a Lean `inductive`. A variant uses letters, digits, `-` and `_`, and cannot be a name that Lean declares for every type, such as `rec` or `casesOn`. Every declared field must be bound somewhere. |
 | `@int(<field>, <field>)` | Before `Feature:`. Makes the fields signed integers. See [Signed integers](#signed-integers). |
 | `@optional(<field>, <field>[])` | Before `Feature:`. Lets a field, or the elements of an array, be `null`. See [Optional values](#optional-values). |
 | `Feature: <title>` | Required. Lines up to the first keyword are a description. |

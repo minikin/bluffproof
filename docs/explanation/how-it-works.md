@@ -18,10 +18,10 @@ longer counts: the expected value comes from a definition with proofs attached.
 
 | Stage | Runs | Fails on |
 |---|---|---|
-| Forbidden Scan | A scanner over every `.lean` file under `formal/` and in its path dependencies | A forbidden keyword in code |
+| Forbidden Scan | A scanner and Lean's own parser over every `.lean` file under `formal/` and in its path dependencies | A forbidden keyword, or a command that can change what later text means |
 | Lake Build | `lake build --wfail` in `formal/` | A type error, a failing `example`, any warning |
 | Kernel Check | `leanchecker <Module>` for every module the project builds | The standalone kernel rejecting a compiled proof |
-| Axiom Audit | A Lean program that reads the compiled modules as data | A disallowed axiom, a forbidden elaborated declaration, or a spec that proves nothing |
+| Axiom Audit | Lean programs that read the compiled modules as data and elaborate the statements again | A disallowed axiom, a forbidden elaborated declaration, a spec that proves nothing, or text that means something else than it says |
 | Oracle Parity | Your test suites, with `BLUFFPROOF_ORACLE_BIN` set | A failing suite, a reported output that differs from the oracle's answer, or a suite below its minimum of oracle replies and reported comparisons |
 
 A project with Gherkin features in `specs/`, Cucumber Markdown `*.feature.md` files or
@@ -61,7 +61,28 @@ count. It then splits each line into identifier tokens and rejects:
 `partial def loop` (optionally `private`), the stdin read loop, which cannot be proven to
 terminate. A spec module may not use `partial` at all.
 
-Every violation is reported as `<path>:<line>: forbidden '<keyword>'`.
+Every violation is reported as `<path>:<line>: forbidden '<keyword>'`. A keyword inside `«»`,
+such as a field `«admit»`, is an ordinary name and is allowed outside an attribute list.
+
+Then Lean's own parser reads every file, before the build and with only the toolchain's modules
+loaded. This source check allows a short list of commands and refuses every other one, with the
+file, the line and what to write instead. A file may hold:
+
+- `import`, `namespace`, `section`, `end`, `universe`, `open` without `renaming`, `mutual`,
+  `... in`, `#print`, `#print axioms` and `#check`
+- `def`, `abbrev`, `theorem`, `example`, `instance`, `structure`, `class` and `inductive`, with
+  `private`, `protected`, `noncomputable`, `deriving`, `termination_by` and `decreasing_by`
+- the attributes `inline`, `always_inline`, `noinline`, `specialize`, `nospecialize`,
+  `reducible`, `irreducible`, `simp`, `ext`, `grind`, `lia`, `refl`, `symm`, `congr`,
+  `norm_cast`, `push_cast`, `pp_nodot`, `expose` and `no_expose`
+
+So `notation`, `infix`, `macro`, `variable`, `include`, `omit`, `export`, `#guard_msgs`,
+`local`, `scoped`, `attribute [-simp]` and `include_str` are all refused. They can make the text of a
+theorem mean something else than a reader sees, hide an error, or read a file that Lake does
+not watch. None of the allowed commands can add syntax, so the build reads each file the same way
+as this check did. Characters that a reader cannot see and letters of another alphabet that look
+like ASCII letters are refused too. The Axiom Audit fails when a module was built from a file
+that this check did not read.
 
 ### Spec discovery
 
@@ -131,8 +152,10 @@ appear in the module's `axioms` in the JSON report. The stage fails when:
   regular or builtin initializer, or is an `axiom`, an `opaque` constant or `unsafe`. This
   catches declarations that a macro produced and the token scan could not see. The audit
   recognizes toolchain modules by the directory their files are in, not by their names.
-- a module changes the meaning of existing syntax, uses Lean's elaborator, or adds an entry
-  to a Lean environment extension that is not on the audit's list of harmless data.
+- a module holds a macro, a notation or a scoped instance, uses Lean's elaborator, or adds an
+  entry to a Lean environment extension that is not on the audit's list of harmless data.
+- the oracle's `main` reaches a declaration of the project outside its own module,
+  `Specs.OracleWire` and the `evalWireJson` of each spec.
 - a definition has a name the compiler reserves, such as `evaluate._unsafe_rec`, which the
   compiled oracle would run in place of `evaluate`.
 - a public theorem of a compiled feature's module is vacuous. With
@@ -149,11 +172,41 @@ appear in the module's `axioms` in the JSON report. The stage fails when:
   audit walks the constants it uses and reports `INVALID_WIRE:<module>:<reason>` when it
   does not reference `Specs.<Module>.evaluate`, when it reaches a declaration of the module
   outside the `GENERATED TYPES` block, such as a handwritten `FromJson` or `ToJson`
-  instance or a `local notation` rebinding, or when it uses a declaration from a module
+  instance, or when it uses a declaration from a module
   other than Lean, `Std` or `Specs.OracleWire`.
 
-The last two checks run tactics, which need the simp lemmas and instances of the project. They
-run in a second process, only after everything above has passed, and can only add failures.
+The last two checks and the ones below elaborate and run tactics, which need the simp lemmas and
+instances of the project. They run in a second process, only after everything above has passed,
+and can only add failures.
+
+### Meaning check
+
+This part of the Axiom Audit compares what the text of a spec says with what Lean compiled. It
+works outside the project and sees only what the compiled modules export. Its failures have the
+code `BP207`, except for those about the decoder. It fails when:
+
+- the statement of a theorem, elaborated again from its text, differs from the compiled theorem
+  (`STATEMENT:`). This finds a hypothesis or an instance that the text does not show.
+- `evaluate` of a compiled feature has another type than `SpecInput → SpecOutput`, such as one
+  with an instance argument (`INVALID_MODEL:`).
+- the generated `evalWireJson` or a generated example gives something else when it is elaborated
+  again, or is not declared in its generated block (`INVALID_WIRE:`, `EXAMPLE:`). Every scenario
+  must have an example that Lean checked here.
+- an instance names no type of the project, such as `instance : OfNat Nat 100` or
+  `instance : LE Int` (`INSTANCE:`). It would change what `100` or `≤` means in every theorem.
+  Definitions that Lean unfolds do not count as a type of the project, so an instance for
+  `abbrev Cents := Nat` is refused as well.
+- a handwritten instance for a type of the project differs from one that Lean already finds, such
+  as a second `BEq` beside `deriving DecidableEq` (`INSTANCE:`). A second `Decidable` is fine,
+  because it carries a proof.
+- a declaration hides a name of Lean or of an outer namespace where that name could stand, such as
+  `Specs.Clamp.min` for `min` or `Specs.Clamp.true` for `true` (`NAME:`). A name with other
+  arguments is fine, as in `def insert (state : State) (key : String)`.
+
+A spec without a feature file has no fixed form, so less can be compared. The checks of
+statements, instances and names apply to it. When it declares `evaluate`, that function may have
+no instance argument, and an `evalWireJson` beside it must use it. Whether the decoder passes the
+right input to the model, and returns its result unchanged, is for a person to read.
 
 ### Lake configuration
 
@@ -263,7 +316,7 @@ says so, and the run's verification stamp has `"complete": false`. With `--requi
 or `require_suites = true`, such an override fails the run before any suite starts, because
 parity with an unknown binary says nothing about the proven model.
 
-Replies count for a classic spec only on routes proven to evaluate it. `verify` reads the
+Replies count for a classic spec only on routes that lead to its `evalWireJson`. `verify` reads the
 single route table reachable from `main` in the entry file and credits a route to a module
 only when all of these hold:
 
@@ -505,4 +558,6 @@ compares each `actual` value in `BLUFFPROOF_PARITY_REPORT` with the oracle's own
 the suite's `evaluate` adapter produces that value, so the adapter stays in the trusted test
 harness. So is
 the spec itself: a theorem proves what it states, and a person has to read the statement
-to know it states the right thing.
+to know it states the right thing. `verify` makes sure that common words such as `100`, `≤`,
+`min` and `true` keep Lean's meaning in it. Functions, types, instances and coercions the project
+declares for its own types mean what their definitions say, so read those too.

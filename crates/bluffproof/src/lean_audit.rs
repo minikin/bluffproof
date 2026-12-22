@@ -2990,7 +2990,7 @@ macro_rules | `($a + $_) => `($a)
         if !lean_available() {
             return;
         }
-        let basic = r#"
+        let basic = r"
 structure State where
   count : Nat := 0
   tags : List String := []
@@ -3021,7 +3021,7 @@ theorem depth_leaf_or_pos (t : Tree) : t = .leaf ∨ 0 < t.depth := by
 theorem gcd'_dvd (a b : Nat) : gcd' a b ∣ a ∨ 0 ≤ gcd' a b := by
   fun_cases gcd' a b <;> simp
 private theorem helper (a b : Nat) : a + b = b + a := by omega
-"#;
+";
         let project = tempfile::tempdir().expect("create formal fixture");
         let source = format!("import Lean.Data.Json\n{basic}");
         compile_lean_fixture(project.path(), &[("Specs.Basic", &source)]);
