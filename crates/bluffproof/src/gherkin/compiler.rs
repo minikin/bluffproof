@@ -3194,6 +3194,7 @@ fn check_entrypoints(
             .as_ref()
             .is_some_and(|s| s.fs_stem == feature.module)
     }) || !dispatch.arms.iter().any(|arm| arm.matches_feature(feature))
+        || (feature.uses_int() && !dispatch.signed)
     {
         return Err(out_of_sync(&main));
     }
@@ -3849,7 +3850,14 @@ fn rewrite_dispatch_input_binder(source: &str, stripped_all: &str, uses_input: b
 struct MainDispatch {
     spec_imports: Vec<HeaderImport>,
     arms: Vec<DispatchArm>,
+    /// Whether the oracle reads negative numbers, for features with an `Int` field.
+    signed: bool,
 }
+
+/// The line of `processLine` that rejects every negative number, and the one that leaves the
+/// sign to the types of each field.
+const UNSIGNED_TOKENS: &str = "    validateRawNumberTokens false line\n";
+const SIGNED_TOKENS: &str = "    validateRawNumberTokens true line\n";
 
 impl MainDispatch {
     fn render(&self) -> String {
@@ -3878,6 +3886,9 @@ impl MainDispatch {
         );
         if self.arms.iter().any(|arm| arm.uses_input_json) {
             base = base.replace("(_inputJson : Json)", "(inputJson : Json)");
+        }
+        if self.signed {
+            base = base.replace(UNSIGNED_TOKENS, SIGNED_TOKENS);
         }
         if body_arms.is_empty() {
             base
@@ -3945,6 +3956,9 @@ fn main_dispatch(
     Some(MainDispatch {
         spec_imports: header_imports,
         arms: parsed_arms,
+        signed: stripped_all
+            .lines()
+            .any(|line| line.trim() == SIGNED_TOKENS.trim()),
     })
 }
 
@@ -6320,7 +6334,7 @@ fn plan_wire_project(
         });
     }
     if let Some(source) = source {
-        let dispatch = main_dispatch(
+        let mut dispatch = main_dispatch(
             &source,
             &spec_sources,
             Some(&planned_specs_entry),
@@ -6332,6 +6346,8 @@ fn plan_wire_project(
                 .all(|feature| dispatch.arms.iter().any(|arm| arm.matches_feature(feature)))
         })
         .ok_or_else(|| out_of_sync(&main))?;
+        // Another feature may need the sign already, so it is never turned off here.
+        dispatch.signed |= features.iter().any(FeatureSpec::uses_int);
         files.push((main, dispatch.render()));
     }
     Ok(files)
@@ -7411,6 +7427,13 @@ fn is_generated_bdd_main(existing: &str) -> Result<bool, String> {
     let skeleton = empty_generated_main_body()?;
     Ok(significant_lines(&remainder_stripped)
         .map(str::trim)
+        .map(|line| {
+            if line == SIGNED_TOKENS.trim() {
+                UNSIGNED_TOKENS.trim()
+            } else {
+                line
+            }
+        })
         .eq(significant_lines(&skeleton).map(str::trim)))
 }
 
@@ -7601,9 +7624,10 @@ fn lean_string(value: &str) -> String {
     text
 }
 
-fn type_name(ty: &KnownWireType) -> String {
+pub(super) fn type_name(ty: &KnownWireType) -> String {
     match ty {
         KnownWireType::Nat => "Nat".into(),
+        KnownWireType::Int => "Int".into(),
         KnownWireType::Bool => "Bool".into(),
         KnownWireType::String => "String".into(),
         KnownWireType::Enum { name, .. }
@@ -7611,6 +7635,7 @@ fn type_name(ty: &KnownWireType) -> String {
             type_name: name, ..
         } => name.clone(),
         KnownWireType::Array(element) => format!("(List {})", type_name(element)),
+        KnownWireType::Option(inner) => format!("(Option {})", type_name(inner)),
     }
 }
 
@@ -7634,7 +7659,7 @@ fn render_declarations(out: &mut String, ty: &KnownWireType) {
                 let _ = writeln!(out, "  {field} : {}", type_name(ty));
             }
         }
-        KnownWireType::Array(element) => {
+        KnownWireType::Array(element) | KnownWireType::Option(element) => {
             render_declarations(out, element);
             return;
         }
@@ -7729,6 +7754,17 @@ fn validate_node(out: &mut String, ty: &KnownWireType, expr: &str, context: &str
                 ""
             );
         }
+        KnownWireType::Int => {
+            let _ = writeln!(
+                out,
+                "{:spaces$}OracleWire.checkSafeNat \"{context}\" (← Lean.fromJson? (α := Int) {expr}).natAbs",
+                ""
+            );
+        }
+        KnownWireType::Option(inner) => {
+            let _ = writeln!(out, "{:spaces$}unless {expr}.isNull do", "");
+            validate_node(out, inner, expr, context, spaces + 2);
+        }
         KnownWireType::Enum { .. } | KnownWireType::String => {
             let _ = writeln!(out, "{:spaces$}let _ ← {expr}.getStr?", "");
         }
@@ -7757,7 +7793,16 @@ fn render_object(fields: &Fields, value: &super::Bindings, name: &str) -> Result
 
 fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
     Ok(match (ty, value) {
-        (KnownWireType::Nat | KnownWireType::Bool, _) => value.to_string(),
+        (KnownWireType::Nat | KnownWireType::Int | KnownWireType::Bool, _) => value.to_string(),
+        (KnownWireType::Option(_), Value::Null) => "none".into(),
+        (KnownWireType::Option(inner), _) => {
+            let value = render_value(inner, value)?;
+            if value.starts_with('-') {
+                format!("(some ({value}))")
+            } else {
+                format!("(some {value})")
+            }
+        }
         (KnownWireType::String, Value::String(s)) => lean_string(s),
         (KnownWireType::Enum { name, .. }, Value::String(s)) => format!("{name}.«{s}»"),
         (KnownWireType::Object { type_name, fields }, Value::Object(object)) => {

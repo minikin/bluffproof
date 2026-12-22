@@ -52,8 +52,14 @@ The system SHALL refuse a parcel that weighs more than 30000 grams.
   a value, such as `weightGrams is 5`, because nothing would check it.
 - Declare an enum on its own line in the Purpose or in a requirement's text, before its first
   scenario: `` `@enum(zone: domestic, international)` ``.
+- Declare a field that can be negative or absent in the same places, with
+  `` `@int(balance)` `` or `` `@optional(note)` ``, each on its own line. The absent value is
+  `null`, as in `note is null`. A tag applies to the whole capability.
 
-Keys, values and types follow the [Gherkin reference](writing-a-spec.md#gherkin-reference).
+Keys, values and types follow the [Gherkin reference](writing-a-spec.md#gherkin-reference),
+which also covers decimals, maps and
+[where Lean arithmetic differs](writing-a-spec.md#where-lean-arithmetic-differs) from your
+language.
 
 ## 3. Compile, prove and verify
 

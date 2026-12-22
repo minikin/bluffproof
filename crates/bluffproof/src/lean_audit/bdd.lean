@@ -71,36 +71,49 @@ private def rootedInGeneralized (env : Environment) (locals : Array FVarId) : Ex
       expr.getAppFn.constName?.any env.isProjectionFn && rootedInGeneralized env locals obj
   | _ => false
 
+open Lean Meta in
+private def isOptionType (type : Expr) : MetaM Bool :=
+  return (← whnfR type).isAppOfArity ``Option 1
+
+open Lean Meta Elab in
+/-- Closes `goal` by cases on at most three values that `splits` accepts the type of: variables in
+`locals`, and fields of them. -/
+private def closesBySplitting (goal : MVarId) (locals : Array FVarId)
+    (splits : Expr → MetaM Bool) : MetaM Bool :=
+  goal.withContext do
+    let env ← getEnv
+    let fromGeneralized := rootedInGeneralized env locals
+    let target ← goal.getType
+    let mut variables := #[]
+    let mut projections := #[]
+    let lctx ← getLCtx
+    let candidates := lctx.getFVarIds.foldl (fun acc id =>
+      collectMaximal fromGeneralized (lctx.get! id).type acc) (collectMaximal fromGeneralized target)
+    for expr in candidates do
+      if !expr.hasLooseBVars && (← splits (← inferType expr)) then
+        if let .fvar id := expr then
+          variables := variables.push id
+        else
+          projections := projections.push expr
+    let selected := projections.extract 0 (3 - variables.size)
+    if variables.isEmpty && selected.isEmpty then return false
+    let (generalized, splitGoal) ← generalizeInContext goal selected
+    splitGoal.withContext do
+      let mut split ← `(tactic| first | (simp_all; done) | (omega; done) | (decide; done))
+      for id in (variables ++ generalized).extract 0 3 |>.reverse do
+        let ident := mkIdent (← id.getUserName)
+        let target ← `(Parser.Tactic.elimTarget| $ident:ident)
+        split ← `(tactic| cases $target <;> $split:tactic)
+      tacticCloses splitGoal split
+
 open Lean Meta Elab in
 private def solveGeneralized (locals : Array FVarId) (body : Expr) : MetaM Bool := do
   let goal := (← mkFreshExprSyntheticOpaqueMVar body).mvarId!
   let solve ← `(tactic| first | (rfl; done) | (trivial; done) | (decide; done) | (omega; done) | (simp_all; done))
   if ← tacticCloses goal solve then
     return true
-  goal.withContext do
-    let env ← getEnv
-    let fromGeneralized := rootedInGeneralized env locals
-    let target ← goal.getType
-    let mut bools := #[]
-    let mut projections := #[]
-    let lctx ← getLCtx
-    let candidates := lctx.getFVarIds.foldl (fun acc id =>
-      collectMaximal fromGeneralized (lctx.get! id).type acc) (collectMaximal fromGeneralized target)
-    for expr in candidates do
-      if !expr.hasLooseBVars && (← isDefEq (← inferType expr) (mkConst ``Bool)) then
-        if let .fvar id := expr then
-          bools := bools.push id
-        else
-          projections := projections.push expr
-    let selected := projections.extract 0 (3 - bools.size)
-    let (newBools, splitGoal) ← generalizeInContext goal selected
-    splitGoal.withContext do
-      let mut split ← `(tactic| first | (simp_all; done) | (omega; done) | (decide; done))
-      for id in (bools ++ newBools).extract 0 3 |>.reverse do
-        let ident := mkIdent (← id.getUserName)
-        let target ← `(Parser.Tactic.elimTarget| $ident:ident)
-        split ← `(tactic| cases $target <;> $split:tactic)
-      tacticCloses splitGoal split
+  closesBySplitting goal locals fun type => do
+    return (← isDefEq type (mkConst ``Bool)) || (← isOptionType type)
 
 open Lean Meta in
 private def modelIndependent (model : Name) (isModel : Expr → Bool) (hyps : Array Expr)
@@ -140,7 +153,8 @@ private def auditBddTheorem (model : Name) (name : Name) (type : Expr) : MetaM U
       else
         let falseGoal ← mkFreshExprSyntheticOpaqueMVar (mkConst ``False)
         let contradict ← `(tactic| first | (contradiction; done) | (trivial; done) | (omega; done) | (simp_all; done))
-        if ← tacticCloses falseGoal.mvarId! contradict then
+        if (← tacticCloses falseGoal.mvarId! contradict)
+            || (← closesBySplitting falseGoal.mvarId! (valueFVars.map (·.fvarId!)) isOptionType) then
           reject "VACUOUS_THM" name "contradictory hypothesis"
         else if ← modelIndependent model (fun expr => !expr.hasLooseBVars && isModel expr) hyps body then
           reject "VACUOUS_THM" name "tautological conclusion"

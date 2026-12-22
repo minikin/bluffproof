@@ -63,6 +63,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compare the saved inputs first, and the agent hook asks before one is changed.
 - Half of the sampled inputs use a new seed in each run. A failure prints it, and
   `BLUFFPROOF_PARITY_SEED` repeats the run.
+- Signed integers and optional values in Gherkin features and OpenSpec capabilities.
+  `@int(delta)` makes a field a Lean `Int`, and `@optional(note)` makes it an `Option` whose
+  absent value is `null`. `@optional(tags[])` makes array elements optional. The parity tests
+  sample, shrink and enumerate both, and try both signs of each constant in the model.
+  Features without the tags compile to the same files as before.
+- `bluffproof diff` lists an `@int` or `@optional` tag that was added to or removed from an
+  existing feature as a possible weakening, under the kind `type`.
+- The Gherkin reference shows where Lean arithmetic differs from Rust, JavaScript and Python:
+  `Nat` subtraction, division by zero and the rounding of `Int` division.
 
 ### Security
 
@@ -152,6 +161,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `comparisonMode` in the JSON report is `suite_reported` for every passing suite, and
   `suiteReportedComparisons` is always present.
 - The scenario replay starts one oracle process for each route instead of one for each scenario.
+- The errors for a negative number, a decimal and `null` in a feature name the fix: an `@int`
+  tag, minor units such as cents, or an `@optional` tag.
+- The vacuity audit splits up to three `Option` values into cases, so a theorem whose
+  hypotheses exclude both `none` and every `some` fails as a contradictory hypothesis.
+  It lists every vacuous theorem at once instead of the first.
 - **Breaking:** run `bluffproof compile` once to update the generated parity tests. A
   sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
   for a compiled feature must also compare every input in the file that

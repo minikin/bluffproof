@@ -5,8 +5,10 @@ import { spawn } from 'node:child_process';
 @crypto_import@import { createInterface } from 'node:readline';
 @imports@
 
-type Json = boolean | number | string | Json[] | { [key: string]: Json };
-type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+@no-option@type Json = boolean | number | string | Json[] | { [key: string]: Json };
+@option@type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+@no-int@type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+@int@type Shape = 'Nat' | 'Int' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
 @guide_type@
 const SLUG = '@slug@';
 const SCHEMA: Shape = @schema@;
@@ -16,9 +18,11 @@ const INVALID_INPUTS: string[] = @invalid@;
 
 @generator@
 function validate(value: Json): void {
-  if (typeof value === 'number') assert(Number.isSafeInteger(value) && value >= 0);
-  else if (typeof value === 'object') {
-    assert(value !== null);
+@no-int@  if (typeof value === 'number') assert(Number.isSafeInteger(value) && value >= 0);
+@int@  if (typeof value === 'number') assert(Number.isSafeInteger(value));
+@no-option@  else if (typeof value === 'object') {
+@no-option@    assert(value !== null);
+@option@  else if (typeof value === 'object' && value !== null) {
     for (const field of Object.values(value)) validate(field);
   }
 }
@@ -109,12 +113,31 @@ function assertParity(input: string, actual: Json, expected: Json): void {
 
 function canonicalize(value: Json): Json {
   if (Array.isArray(value)) return value.map(canonicalize);
-  if (typeof value !== 'object') return value;
+@no-option@  if (typeof value !== 'object') return value;
+@option@  if (typeof value !== 'object' || value === null) return value;
   return Object.fromEntries(
     Object.keys(value).sort().map(key => [key, canonicalize(value[key]!)]),
   );
 }
 
+@int@/**
+@int@ * `value` with 0 for every -0. JSON and Lean have one zero, while a JavaScript expression such as
+@int@ * `-amount` or `Math.round(-0.4)` can give the other. Nothing else about the value changes.
+@int@ */
+@int@function withOneZero(value: Json): Json {
+@int@  if (value === 0) return 0;
+@int@  if (typeof value !== 'object' || value === null) return value;
+@int@  const array = Array.isArray(value);
+@int@  if (!array && Object.getPrototypeOf(value) !== Object.prototype) return value;
+@int@  const changed = Object.entries(value)
+@int@    .map(([key, old]) => ({ key, old, next: withOneZero(old) }))
+@int@    .filter(({ old, next }) => !Object.is(old, next));
+@int@  if (changed.length === 0) return value;
+@int@  const copy = (array ? [...value] : { ...value }) as { [key: string]: Json };
+@int@  for (const { key, next } of changed) copy[key] = next;
+@int@  return copy;
+@int@}
+@int@
 test('matches Lean oracle', async () => {
   const binary = process.env.BLUFFPROOF_ORACLE_BIN;
   if (!binary) return;
@@ -132,7 +155,8 @@ test('matches Lean oracle', async () => {
     const expected = await oracle.query(raw);
     let actual: Json;
     try {
-      actual = evaluate(input);
+@no-int@      actual = evaluate(input);
+@int@      actual = withOneZero(evaluate(input));
     } catch (error) {
       const cause = `threw ${String(error)}`;
       return `counterexample input: ${raw}\nexpected: ${JSON.stringify(expected)}\nactual: ${cause}`;
@@ -149,14 +173,16 @@ test('matches Lean oracle', async () => {
     for (const [input, expected] of SCENARIOS) {
       const raw = JSON.stringify(input);
       assertParity(raw, await oracle.query(raw), expected);
-      const actual = evaluate(input);
+@no-int@      const actual = evaluate(input);
+@int@      const actual = withOneZero(evaluate(input));
       assertParity(raw, actual, expected);
       recordComparison(raw, actual);
     }
 @random_test@
     for (const input of INVALID_INPUTS) {
       const result = await oracle.query(input);
-      if (typeof result !== 'object' || !('error' in result) ||
+@no-option@      if (typeof result !== 'object' || !('error' in result) ||
+@option@      if (typeof result !== 'object' || result === null || !('error' in result) ||
           typeof result.error !== 'string' || Object.keys(result).length !== 1) {
         assertParity(input, result, { error: '<wire rejection>' });
       }
