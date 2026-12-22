@@ -486,7 +486,7 @@ pub(crate) fn generated_case_count(feature: &FeatureSpec) -> usize {
     exhaustive_inputs(feature).map_or(GENERATED_INPUTS, |cells| cells.len())
 }
 
-/// Every input of a domain made only of booleans, enums and objects of those, when
+/// Every input of a domain made only of booleans, enums, and objects and optional values of those, when
 /// that domain has between 1 and 1,000 values. `None` keeps sampling.
 pub(crate) fn exhaustive_inputs(feature: &FeatureSpec) -> Option<Vec<Value>> {
     let count = finite_input_count(&feature.input)?;
@@ -510,7 +510,11 @@ fn finite_type_size(ty: &KnownWireType) -> Option<usize> {
         KnownWireType::Bool => Some(2),
         KnownWireType::Enum { variants, .. } => Some(variants.len()).filter(|len| *len > 0),
         KnownWireType::Object { fields, .. } => finite_input_count(fields),
-        KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => None,
+        KnownWireType::Option(inner) => finite_type_size(inner)?.checked_add(1),
+        KnownWireType::Nat
+        | KnownWireType::Int
+        | KnownWireType::String
+        | KnownWireType::Array(_) => None,
     }
 }
 
@@ -539,7 +543,13 @@ fn enumerate_type(ty: &KnownWireType) -> Vec<Value> {
             .map(|variant| Value::String(variant.clone()))
             .collect(),
         KnownWireType::Object { fields, .. } => enumerate_fields(fields),
-        KnownWireType::Nat | KnownWireType::String | KnownWireType::Array(_) => Vec::new(),
+        KnownWireType::Option(inner) => std::iter::once(Value::Null)
+            .chain(enumerate_type(inner))
+            .collect(),
+        KnownWireType::Nat
+        | KnownWireType::Int
+        | KnownWireType::String
+        | KnownWireType::Array(_) => Vec::new(),
     }
 }
 
@@ -557,7 +567,8 @@ fn sampled_type_size(ty: &KnownWireType) -> usize {
         KnownWireType::Bool => 2,
         KnownWireType::Enum { variants, .. } => variants.len(),
         KnownWireType::Object { fields, .. } => sampled_domain_size(fields),
-        KnownWireType::Nat | KnownWireType::String => 2 * DISTINCT_FLOOR,
+        KnownWireType::Nat | KnownWireType::Int | KnownWireType::String => 2 * DISTINCT_FLOOR,
+        KnownWireType::Option(inner) => sampled_type_size(inner).saturating_add(1),
         KnownWireType::Array(element) => {
             let element = sampled_type_size(element);
             (0..15).fold(1, |size: usize, _| {
@@ -732,6 +743,33 @@ fn regions(source: &str, language: InitLanguage) -> Option<[Range<usize>; 2]> {
     block_offsets(&markers)?.try_into().ok()
 }
 
+/// Keeps the template lines that fit the types of `feature`. A line can start with `@int@` or
+/// `@option@`, which keeps it when the feature has such a type, and with `@no-int@` or
+/// `@no-option@`, which keeps it when the feature has none. Generated tests of features without
+/// these types so hold no code for them.
+fn typed_lines(feature: &FeatureSpec, template: &str) -> String {
+    let (int, option) = (feature.uses_int(), feature.uses_option());
+    let marks = [
+        ("@int@", int),
+        ("@no-int@", !int),
+        ("@option@", option),
+        ("@no-option@", !option),
+    ];
+    let mut out = String::with_capacity(template.len());
+    for line in template.split_inclusive('\n') {
+        let mut line = line;
+        let mut keep = true;
+        while let Some((mark, holds)) = marks.iter().find(|(mark, _)| line.starts_with(mark)) {
+            keep &= holds;
+            line = &line[mark.len()..];
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String {
     let template = match language {
         InitLanguage::Rust => RUST,
@@ -740,26 +778,35 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
     };
     let parts = render_parts(root, feature, language);
     let invalid = rendered_invalid(feature, language);
+    let typed = |template: &str| typed_lines(feature, template);
+    let template = typed(template);
+    let [random_test, sampler, runner, generator] = [
+        parts.random_test,
+        parts.sampler,
+        parts.runner,
+        parts.generator,
+    ]
+    .map(typed);
     let replacements = [
         ("@slug@", feature.slug.as_str()),
         ("@schema@", parts.schema.as_str()),
         ("@scenarios@", parts.scenarios.as_str()),
         ("@invalid@", invalid.as_str()),
         ("@imports@", parts.imports),
-        ("@random_test@", parts.random_test),
+        ("@random_test@", random_test.as_str()),
         ("@cells@", parts.cells.as_str()),
         ("@guide@", parts.guide.as_str()),
-        ("@sampler@", parts.sampler),
-        ("@runner@", parts.runner),
+        ("@sampler@", sampler.as_str()),
+        ("@runner@", runner.as_str()),
         ("@random_import@", parts.random_import),
         ("@fs_imports@", parts.fs_imports),
         ("@crypto_import@", parts.crypto_import),
         ("@guide_type@", parts.guide_type),
-        ("@generator@", parts.generator),
+        ("@generator@", generator.as_str()),
         ("@max_safe@", parts.max_safe),
     ];
     // Replace placeholders in the template only, since fixtures can contain the same text.
-    substitute(template, &replacements)
+    substitute(&template, &replacements)
 }
 
 struct RenderParts {
@@ -1007,6 +1054,8 @@ fn shape_object(fields: &Fields) -> Value {
 fn shape(ty: &KnownWireType) -> Value {
     match ty {
         KnownWireType::Nat => json!("Nat"),
+        KnownWireType::Int => json!("Int"),
+        KnownWireType::Option(inner) => json!({"$option": shape(inner)}),
         KnownWireType::Bool => json!("Bool"),
         KnownWireType::String => json!("String"),
         KnownWireType::Enum { variants, .. } => json!({"$enum": variants}),
@@ -1036,6 +1085,8 @@ fn rust_object(fields: &Fields) -> String {
 fn rust_shape(ty: &KnownWireType) -> String {
     match ty {
         KnownWireType::Nat => "Shape::Nat".into(),
+        KnownWireType::Int => "Shape::Int".into(),
+        KnownWireType::Option(inner) => format!("Shape::Option(&{})", rust_shape(inner)),
         KnownWireType::Bool => "Shape::Bool".into(),
         KnownWireType::String => "Shape::String".into(),
         KnownWireType::Enum { variants, .. } => format!("Shape::Enum(&{variants:?})"),
@@ -1081,6 +1132,19 @@ fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
             json!(1.5),
             json!(9_007_199_254_740_992_u64),
         ],
+        KnownWireType::Int => vec![
+            json!(true),
+            json!(null),
+            json!(1.5),
+            json!(-0.0),
+            json!(9_007_199_254_740_992_u64),
+            json!(-9_007_199_254_740_992_i64),
+        ],
+        // `null` is what an optional value adds to the values of its type.
+        KnownWireType::Option(inner) => wrong_values(inner)
+            .into_iter()
+            .filter(|value| !value.is_null())
+            .collect(),
         KnownWireType::Bool => vec![json!(1)],
         KnownWireType::String => vec![json!(false)],
         KnownWireType::Enum { variants, .. } => {
@@ -1102,6 +1166,15 @@ fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
                     wrong.push(Value::Object(object.clone()));
                 }
             }
+            // A missing optional value is not the same as `null`.
+            for (key, _) in (fields.iter()).filter(|(_, ty)| matches!(ty, KnownWireType::Option(_)))
+            {
+                let mut object: serde_json::Map<String, Value> = (fields.iter())
+                    .map(|(name, ty)| (name.clone(), sample_value(ty)))
+                    .collect();
+                object.remove(key);
+                wrong.push(Value::Object(object));
+            }
             wrong
         }
         KnownWireType::Array(element) => std::iter::once(json!({}))
@@ -1116,7 +1189,8 @@ fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
 
 pub(super) fn sample_value(ty: &KnownWireType) -> Value {
     match ty {
-        KnownWireType::Nat => json!(0),
+        KnownWireType::Nat | KnownWireType::Int => json!(0),
+        KnownWireType::Option(_) => Value::Null,
         KnownWireType::Bool => json!(false),
         KnownWireType::String => json!(""),
         KnownWireType::Enum { variants, .. } => json!(variants[0]),
@@ -1470,6 +1544,7 @@ mod tests {
             }],
             input,
             output: Fields::new(),
+            declared: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1478,6 +1553,33 @@ mod tests {
             name: "Word".into(),
             variants: names.iter().map(|name| (*name).to_owned()).collect(),
         }
+    }
+
+    fn optional(ty: KnownWireType) -> KnownWireType {
+        KnownWireType::Option(Box::new(ty))
+    }
+
+    /// An `Int` and an optional value in every kind of place.
+    fn signed_and_optional() -> Fields {
+        let owner = Fields::from([
+            ("age".to_owned(), optional(KnownWireType::Nat)),
+            ("debt".to_owned(), KnownWireType::Int),
+        ]);
+        Fields::from([
+            ("delta".to_owned(), KnownWireType::Int),
+            ("mood".to_owned(), optional(enumeration(&["good", "bad"]))),
+            (
+                "notes".to_owned(),
+                KnownWireType::Array(Box::new(optional(KnownWireType::String))),
+            ),
+            (
+                "owner".to_owned(),
+                optional(KnownWireType::Object {
+                    type_name: "Owner".into(),
+                    fields: owner,
+                }),
+            ),
+        ])
     }
 
     fn cell_text(cells: &[Value]) -> Vec<String> {
@@ -1587,6 +1689,80 @@ mod tests {
             cell_text(&quoted_cells),
             [r#"{"word":"a\"b"}"#, r#"{"word":"c\\d"}"#]
         );
+    }
+
+    #[test]
+    fn an_optional_value_of_a_finite_type_stays_finite() {
+        let mut fields = bools(&["active"]);
+        fields.insert("mood".into(), optional(enumeration(&["good", "bad"])));
+        assert_eq!(
+            cell_text(&exhaustive_inputs(&spec(fields.clone())).expect("6 inputs")),
+            [
+                r#"{"active":false,"mood":null}"#,
+                r#"{"active":false,"mood":"good"}"#,
+                r#"{"active":false,"mood":"bad"}"#,
+                r#"{"active":true,"mood":null}"#,
+                r#"{"active":true,"mood":"good"}"#,
+                r#"{"active":true,"mood":"bad"}"#,
+            ]
+        );
+        assert_eq!(min_distinct_bdd_inputs(&spec(fields.clone())), 6);
+        fields.insert("note".into(), optional(KnownWireType::String));
+        assert!(exhaustive_inputs(&spec(fields)).is_none());
+        for ty in [KnownWireType::Int, optional(KnownWireType::Int)] {
+            let fields = Fields::from([("delta".to_owned(), ty)]);
+            assert!(exhaustive_inputs(&spec(fields.clone())).is_none());
+            assert_eq!(min_distinct_bdd_inputs(&spec(fields)), 200);
+        }
+    }
+
+    #[test]
+    fn invalid_inputs_cover_the_edges_of_signed_and_optional_values() {
+        let invalid = invalid_inputs(&spec(signed_and_optional()));
+        let base = r#""mood":null,"notes":[],"owner":null}"#;
+        for delta in [
+            "null",
+            "true",
+            "1.5",
+            "-0.0",
+            "9007199254740992",
+            "-9007199254740992",
+        ] {
+            let expected = format!("{{\"delta\":{delta},{base}");
+            assert!(invalid.contains(&expected), "{expected}: {invalid:#?}");
+        }
+        for expected in [
+            // A missing optional field, at the top and inside an object.
+            r#"{"delta":0,"notes":[],"owner":null}"#,
+            r#"{"delta":0,"mood":null,"notes":[],"owner":{"debt":0}}"#,
+            r#"{"delta":0,"mood":"__invalid_enum__","notes":[],"owner":null}"#,
+            r#"{"delta":0,"mood":null,"notes":[false],"owner":null}"#,
+            r#"{"delta":0,"mood":null,"notes":[],"owner":[]}"#,
+        ] {
+            assert!(invalid.contains(&expected.to_owned()), "{invalid:#?}");
+        }
+        assert!(
+            !invalid.contains(&format!("{{\"delta\":0,{base}")),
+            "null is a value of an optional field"
+        );
+    }
+
+    #[test]
+    fn generated_tests_hold_code_only_for_the_types_they_use() {
+        let bare = tempfile::tempdir().expect("render directory");
+        let nat = || Fields::from([("n".to_owned(), KnownWireType::Nat)]);
+        for language in LANGUAGES {
+            let plain = render(bare.path(), &spec(nat()), language);
+            for absent in [
+                "Int'", "\"Int\"", "Int(i64)", "Null", "$option", "@int@", "@no-",
+            ] {
+                assert!(!plain.contains(absent), "{absent}: {plain}");
+            }
+            let typed = render(bare.path(), &spec(signed_and_optional()), language);
+            for mark in ["@int@", "@no-int@", "@option@", "@no-option@"] {
+                assert!(!typed.contains(mark), "{mark}: {typed}");
+            }
+        }
     }
 
     #[test]
@@ -1791,7 +1967,16 @@ mod tests {
         numeric.insert("value".into(), KnownWireType::Nat);
         let with_proptest = render(proptest_root.path(), &spec(numeric), InitLanguage::Rust);
         assert!(with_proptest.contains("TestRunner"));
-        for source in [&exhaustive, &sampled, &with_proptest] {
+        let typed = spec(signed_and_optional());
+        let typed_with_proptest = render(proptest_root.path(), &typed, InitLanguage::Rust);
+        let typed = render(bare.path(), &typed, InitLanguage::Rust);
+        for source in [
+            &exhaustive,
+            &sampled,
+            &with_proptest,
+            &typed,
+            &typed_with_proptest,
+        ] {
             assert!(source.contains("clippy::expect_used"), "{source}");
             assert!(source.contains("clippy::panic"), "{source}");
             assert_rustfmt_keeps_generated_rust(source);
@@ -1813,6 +1998,7 @@ mod tests {
         .expect("exhaustive adapter");
         fs::write(project.path().join("tests/sampled_oracle.rs"), &sampled)
             .expect("sampled adapter");
+        fs::write(project.path().join("tests/typed_oracle.rs"), &typed).expect("typed adapter");
         let clippy = Command::new("cargo")
             .current_dir(project.path())
             .args([

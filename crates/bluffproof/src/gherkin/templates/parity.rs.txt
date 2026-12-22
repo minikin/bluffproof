@@ -30,19 +30,33 @@ const INVALID_INPUTS: &[&str] = &[
 @invalid@];
 
 #[rustfmt::skip]
-#[derive(Clone, Debug, PartialEq, Eq)]
+@no-int@#[derive(Clone, Debug, PartialEq, Eq)]
+@int@#[derive(Clone, Debug)]
 enum Json {
+@option@    Null,
     Nat(u64),
+@int@    /// The value of an `@int` field. `evaluate` gets this variant for zero and above too.
+@int@    Int(i64),
     Bool(bool),
     String(String),
     Object(BTreeMap<String, Self>),
     Array(Vec<Self>),
 }
 
+@int@#[rustfmt::skip]
+@int@/// Values are equal when they are the same JSON, so `Nat(5)` equals `Int(5)`.
+@int@impl PartialEq for Json {
+@int@    fn eq(&self, other: &Self) -> bool {
+@int@        self.encode() == other.encode()
+@int@    }
+@int@}
+@int@
 #[rustfmt::skip]
 impl Json {
     fn encode(&self) -> String {
         match self {
+@option@            Self::Null => String::from("null"),
+@int@            Self::Int(value) => value.to_string(),
             Self::Nat(value) => value.to_string(),
             Self::Bool(value) => value.to_string(),
             Self::String(value) => quote(value),
@@ -110,6 +124,19 @@ impl Json {
                 *rest = rest.strip_prefix(if value { "true" } else { "false" })?;
                 Some(Self::Bool(value))
             }
+@option@            'n' => {
+@option@                *rest = rest.strip_prefix("null")?;
+@option@                Some(Self::Null)
+@option@            }
+@int@            '-' => {
+@int@                let digits = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
+@int@                if digits == 0 || rest[1..].starts_with('0') {
+@int@                    return None;
+@int@                }
+@int@                let number = rest[..=digits].parse::<i64>().ok()?;
+@int@                *rest = &rest[digits + 1..];
+@int@                (number.unsigned_abs() <= MAX_SAFE_INT).then_some(Self::Int(number))
+@int@            }
             '0'..='9' => {
                 let length = rest.bytes().take_while(u8::is_ascii_digit).count();
                 if length > 1 && rest.starts_with('0') {
@@ -210,6 +237,8 @@ fn read_string(rest: &mut &str) -> Option<String> {
 )]
 enum Shape {
     Nat,
+@int@    Int,
+@option@    Option(&'static Shape),
     Bool,
     String,
     Enum(&'static [&'static str]),
@@ -364,6 +393,30 @@ fn record_comparison(
     Ok(())
 }
 
+@int@#[rustfmt::skip]
+@int@/// `value` with `Json::Int` in every `@int` field, where JSON does not tell 5 from a `Nat`.
+@int@fn typed(shape: &Shape, value: &Json) -> Json {
+@int@    match (shape, value) {
+@int@        (Shape::Int, Json::Nat(value)) => {
+@int@            i64::try_from(*value).map_or(Json::Nat(*value), Json::Int)
+@int@        }
+@int@        (Shape::Object(shapes), Json::Object(fields)) => {
+@int@            let mut fields = fields.clone();
+@int@            for (key, shape) in *shapes {
+@int@                if let Some(field) = fields.get_mut(*key) {
+@int@                    *field = typed(shape, field);
+@int@                }
+@int@            }
+@int@            Json::Object(fields)
+@int@        }
+@int@        (Shape::Array(item), Json::Array(items)) => {
+@int@            Json::Array(items.iter().map(|value| typed(item, value)).collect())
+@int@        }
+@int@@option@        (Shape::Option(inner), value) => typed(inner, value),
+@int@        _ => value.clone(),
+@int@    }
+@int@}
+@int@
 #[rustfmt::skip]
 fn panic_text(cause: &(dyn std::any::Any + Send)) -> String {
     let text = cause.downcast_ref::<String>().map(String::as_str);
@@ -379,7 +432,9 @@ fn compare(
 ) -> Result<(), String> {
     let raw = input.encode();
     let expected = oracle.query(&raw);
-    let actual = catch_unwind(AssertUnwindSafe(|| evaluate(input))).map_err(|cause| {
+@no-int@    let actual = catch_unwind(AssertUnwindSafe(|| evaluate(input))).map_err(|cause| {
+@int@    let typed = typed(&SCHEMA, input);
+@int@    let actual = catch_unwind(AssertUnwindSafe(|| evaluate(&typed))).map_err(|cause| {
         let cause = panic_text(cause.as_ref()).replace('\n', " ");
         let expected = expected.encode();
         format!("counterexample input: {raw}\nexpected: {expected}\nactual: panicked: {cause}")
@@ -406,7 +461,9 @@ fn matches_lean_oracle() {
         let expected = Json::parse(output).expect("generated scenario output");
         parity_result(input, &oracle.query(input), &expected)
             .unwrap_or_else(|message| panic!("{message}"));
-        let actual = evaluate(&Json::parse(input).expect("generated scenario input"));
+@no-int@        let actual = evaluate(&Json::parse(input).expect("generated scenario input"));
+@int@        let parsed = Json::parse(input).expect("generated scenario input");
+@int@        let actual = evaluate(&typed(&SCHEMA, &parsed));
         parity_result(input, &actual, &expected).unwrap_or_else(|message| panic!("{message}"));
         record_comparison(report.as_mut(), input, &actual)
             .unwrap_or_else(|message| panic!("{message}"));

@@ -966,7 +966,11 @@ fn diff_openspec(
                 let main = within(&format!("specs/{id}/spec.md"));
                 let items =
                     |side: Option<&Capability>| side.map(openspec_items).unwrap_or_default();
-                let listed = diff_items(&path_text(&main), items(old), items(new), out);
+                let (mut before, mut after) = (items(old), items(new));
+                if old.is_some() && new.is_some() {
+                    pair_types(&mut before, &mut after);
+                }
+                let listed = diff_items(&path_text(&main), before, after, out);
                 let (Some(old), Some(new)) = (old, new) else {
                     continue;
                 };
@@ -998,7 +1002,8 @@ fn diff_openspec(
     covered
 }
 
-/// Requirements with their text, scenarios with their values, and `@enum` variants.
+/// Requirements with their text, scenarios with their values, `@enum` variants, and the fields
+/// that `@int` and `@optional` give a type.
 fn openspec_items(capability: &Capability) -> Items {
     let mut items = Items::new();
     let mut add = |kind, name: &str, text: String| {
@@ -1009,6 +1014,9 @@ fn openspec_items(capability: &Capability) -> Items {
     }
     for (field, variants) in &capability.text.enums {
         add("enum", field, variants.clone());
+    }
+    for (field, tags) in &capability.feature.declared {
+        add("type", field, tags.clone());
     }
     for scenario in &capability.feature.scenarios {
         add("scenario", &scenario.title, scenario_values(scenario));
@@ -1092,6 +1100,18 @@ fn diff_file(
 /// Texts by kind and name. A name can occur more than once, as the rows of an outline do.
 type Items = BTreeMap<(&'static str, String), Vec<String>>;
 
+/// Gives a `type` that one version declares a text in the other version too. A tag added to a
+/// feature changes which values a field accepts, so it is a change and not an addition.
+fn pair_types(before: &mut Items, after: &mut Items) {
+    let undeclared = || vec!["no type tag".to_owned()];
+    for key in before.keys().filter(|(kind, _)| *kind == "type") {
+        after.entry(key.clone()).or_insert_with(undeclared);
+    }
+    for key in after.keys().filter(|(kind, _)| *kind == "type") {
+        before.entry(key.clone()).or_insert_with(undeclared);
+    }
+}
+
 fn diff_items(path: &str, mut before: Items, mut after: Items, out: &mut Vec<Change>) -> bool {
     let start = out.len();
     let keys: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
@@ -1163,7 +1183,8 @@ fn diff_feature(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Ve
         gherkin::parse_feature_with_dialect(stem, source, dialect)
             .map(|feature| feature_items(source, &feature))
     };
-    let Some((before, after)) = parse_sides(Kind::Feature, path, old, new, parse, out) else {
+    let Some((mut before, mut after)) = parse_sides(Kind::Feature, path, old, new, parse, out)
+    else {
         return;
     };
     if old.is_none() || new.is_none() {
@@ -1178,6 +1199,7 @@ fn diff_feature(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Ve
         diff_items(path, before.items, after.items, out);
         return;
     }
+    pair_types(&mut before.items, &mut after.items);
     let header_changed = before.header != after.header;
     let listed = diff_items(path, before.items, after.items, out);
     if header_changed || !listed {
@@ -1188,7 +1210,8 @@ fn diff_feature(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Ve
     }
 }
 
-/// Rules with their description, scenario rows with their values, and `@enum` variants.
+/// Rules with their description, scenario rows with their values, `@enum` variants, and the
+/// fields that `@int` and `@optional` give a type.
 fn feature_items(source: &str, feature: &FeatureSpec) -> ParsedFeature {
     let sections = sections(source);
     let mut parsed = ParsedFeature::default();
@@ -1218,6 +1241,9 @@ fn feature_items(source: &str, feature: &FeatureSpec) -> ParsedFeature {
     }
     for scenario in &feature.scenarios {
         add("scenario", &scenario.title, scenario_values(scenario));
+    }
+    for (field, tags) in &feature.declared {
+        add("type", field, tags.clone());
     }
     for (_, body) in &sections {
         for tag in body.split("@enum(").skip(1) {
