@@ -282,7 +282,7 @@ fn boundary_bugs_fail_and_shrink_exactly_with_property_libraries() {
     );
     let root = project.path();
     let text = |path: &str| fs::read_to_string(root.join(path)).unwrap_or_default();
-    assert!(text("tests/01_shipping_oracle.rs").contains("impl Strategy for Inputs"));
+    assert!(text("tests/01_shipping_oracle.rs").contains("impl Strategy for ParityInputs"));
     assert!(!fast_check || text("tests/01_shipping.oracle.test.ts").contains("fc.asyncProperty"));
     assert!(python.is_none() || text("tests/test_01_shipping_oracle.py").contains("@given"));
     connect_all(root);
