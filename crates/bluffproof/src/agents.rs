@@ -73,7 +73,7 @@ const STAMP_SCHEMA: u64 = 1;
 /// The verification rules epoch a stamp records with the crate version. A stamp from another
 /// version or epoch is stale. Bump it with every change to what verification accepts or to what
 /// the fingerprint covers, so a stamp an older, looser verifier wrote stops allowing a stop.
-const STAMP_RULES: u64 = 4;
+const STAMP_RULES: u64 = 5;
 const SESSION: &str = "formal/.lake/bluffproof-sessions.json";
 const SESSION_LOCK: &str = "formal/.lake/bluffproof-sessions.lock";
 
