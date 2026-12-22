@@ -108,7 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by `BLUFFPROOF_PARITY_REPORT`. The language guides show the few lines to add. A spec with
   fewer than 100 possible inputs has to become a feature, which `verify` compares in full.
 - **Breaking:** a suite without a `spec` key must reach the minimum for every selected
-  hand-written spec. Before, the specs shared one count. To split them, give each spec its own
+  hand-written spec. Before, the specs shared one count. A helper module that another spec
+  imports and that has no `evalWireJson` needs none. To split them, give each spec its own
   `[suites.<name>]` table with a `spec` key.
 - **Breaking:** with `--require-suites` or `require_suites = true`, `BLUFFPROOF_ORACLE_BIN` and
   `LEAN_ORACLE_BIN` may only name the oracle that the run built. Any other binary exits 1.

@@ -2282,6 +2282,7 @@ fn verify_project(
             selected: &gates.selected_classic_stems,
             all: &gates.all_classic_stems,
             routes: &gates.route_stems,
+            support: &gates.support_stems,
         }),
     };
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
@@ -2351,6 +2352,8 @@ struct ClassicScope<'a> {
     selected: &'a [String],
     all: &'a [String],
     routes: &'a gherkin::compiler::MainRouteMap,
+    /// Modules that only support other specs, so a suite owes them no evidence.
+    support: &'a BTreeSet<String>,
 }
 
 struct LeanGateResult {
@@ -2358,6 +2361,7 @@ struct LeanGateResult {
     selected_classic_stems: Vec<String>,
     all_classic_stems: Vec<String>,
     route_stems: gherkin::compiler::MainRouteMap,
+    support_stems: BTreeSet<String>,
     oracle: Result<OracleTarget, String>,
 }
 
@@ -2678,14 +2682,19 @@ fn resolve_classic_spec_scope(
 }
 
 /// A suite without a `spec` key proves each selected classic module separately, counting only
-/// evidence on routes proven to evaluate that module.
+/// evidence on routes proven to evaluate that module. Support modules are left out, unless
+/// nothing else is selected.
 fn unscoped_classic_groups(
     suite_name: &str,
+    has_targets: bool,
     classic: ClassicScope<'_>,
 ) -> Result<Vec<(String, BTreeSet<String>)>, String> {
+    let supports = |stem: &String| classic.support.contains(stem);
+    let nothing_else = !has_targets && classic.selected.iter().all(supports);
     classic
         .selected
         .iter()
+        .filter(|stem| nothing_else || !supports(stem))
         .map(|stem| {
             require_owned_routes(suite_name, stem, stem, classic)
                 .map(|routes| (stem.clone(), routes))
@@ -2723,7 +2732,7 @@ fn suite_route_groups(
         return Ok(Some(Vec::new()));
     };
     covered_classic.extend(classic.selected.iter().cloned());
-    unscoped_classic_groups(&suite.name, classic).map(Some)
+    unscoped_classic_groups(&suite.name, !no_targets, classic).map(Some)
 }
 
 fn plan_suite_requirements<'a>(
@@ -2815,7 +2824,7 @@ fn plan_suite_requirements<'a>(
         && let Some(uncovered) = classic
             .selected
             .iter()
-            .find(|stem| !covered_classic.contains(*stem))
+            .find(|stem| !covered_classic.contains(*stem) && !classic.support.contains(*stem))
     {
         return Err(format!(
             "no selected parity suite covers spec {uncovered:?}"
@@ -3356,6 +3365,7 @@ fn finish_lean_gates(
         selected_classic_stems,
         all_classic_stems,
         route_stems,
+        support_stems: gherkin::compiler::support_module_stems(specs_root),
         oracle,
     }
 }
@@ -6356,6 +6366,7 @@ done
                 selected: &selected,
                 all: &all,
                 routes: &routes,
+                support: &BTreeSet::new(),
             };
             let err = resolve_classic_spec_scope("sample", "01-alpha", scope, true)
                 .expect_err("an unresolved route must not be credited to another spec");
@@ -6509,7 +6520,9 @@ done
         all: &'a [String],
         routes: &'a gherkin::compiler::MainRouteMap,
     ) -> ClassicScope<'a> {
+        static NONE: BTreeSet<String> = BTreeSet::new();
         ClassicScope {
+            support: &NONE,
             selected,
             all,
             routes,
@@ -6645,6 +6658,49 @@ done
     }
 
     #[test]
+    fn support_modules_need_no_evidence_but_unrouted_specs_do() {
+        let dir = tempfile::tempdir().expect("specs");
+        for (name, source) in [
+            ("Alpha", "import Specs.Tiers\ndef evalWireJson := 1\n"),
+            ("AlphaCheck", "import Specs.Alpha\n"),
+            ("Tiers", "def gold := 1\n"),
+            ("TiersCheck", "import Specs.Tiers\n"),
+            ("Loose", "import Specs.Beta\ndef evaluate := 1\n"),
+            ("LooseCheck", "import Specs.Loose\n"),
+            ("Beta", "def evalWireJson := 1\n"),
+        ] {
+            fs::write(dir.path().join(format!("{name}.lean")), source).expect("module");
+        }
+        let support = gherkin::compiler::support_module_stems(dir.path());
+        assert_eq!(support, BTreeSet::from(["Tiers".to_owned()]));
+
+        let routes = two_module_routes();
+        let aliases = BTreeMap::new();
+        let suites = [Suite::new("all", Path::new("."), &["true"])];
+        let plan = |selected: &[&str]| {
+            let all: Vec<String> = selected.iter().map(|stem| (*stem).to_owned()).collect();
+            let scope = ClassicScope {
+                support: &support,
+                ..scope_with(&all, &all, &routes)
+            };
+            plan_suite_requirements(&suites, classic_only(scope, false), &aliases, false).map(
+                |planned| {
+                    let groups = planned[0].1.route_groups.iter();
+                    groups.map(|(stem, _)| stem.clone()).collect::<Vec<_>>()
+                },
+            )
+        };
+        assert_eq!(
+            plan(&["Alpha", "Beta", "Tiers"]).expect("Tiers only supports Alpha"),
+            ["Alpha", "Beta"]
+        );
+        for selected in [&["Alpha", "Loose"][..], &["Tiers"]] {
+            let err = plan(selected).expect_err("no route answers for it");
+            assert!(err.contains("no oracle route proven"), "{err}");
+        }
+    }
+
+    #[test]
     fn unscoped_suite_under_spec_needs_evidence_for_each_selected_module() {
         let all = vec!["Alpha".to_owned(), "Beta".to_owned()];
         let selected = vec!["Alpha".to_owned()];
@@ -6656,7 +6712,7 @@ done
             ]),
             unproven: None,
         };
-        let groups = unscoped_classic_groups("s", scope_with(&selected, &all, &routes))
+        let groups = unscoped_classic_groups("s", false, scope_with(&selected, &all, &routes))
             .expect("Alpha has an owned route");
         assert_eq!(
             groups,
@@ -7159,6 +7215,7 @@ def main : IO Unit := do
             selected: &all,
             all: &all,
             routes: &map,
+            support: &BTreeSet::new(),
         };
         let (stem, owned) = resolve_classic_spec_scope("s", "alpha", scope, false)
             .expect("alpha is a known spec")
@@ -7217,6 +7274,7 @@ def main : IO Unit := do
             selected: &all,
             all: &all,
             routes: &map,
+            support: &BTreeSet::new(),
         };
         let err = resolve_classic_spec_scope("s", "rate-limit", scope, false)
             .expect_err("no route is credited");

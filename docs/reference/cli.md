@@ -114,6 +114,8 @@ Oracle Parity even when its tests pass:
   `verify` asks the oracle for each reported input again and fails the suite on the first
   difference, whatever the suite's exit status. An input that both sides reject is compared
   but does not count. A suite without a `spec` key must do this for every selected spec.
+  A module that another spec imports and that has no `evalWireJson` is a helper, not a spec,
+  and needs no comparisons.
 
 There is no lower minimum for a hand-written spec with a small domain, because `verify` cannot
 tell from a Lean model how many inputs exist. Write such a spec as a
