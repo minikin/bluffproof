@@ -3822,7 +3822,7 @@ fn zero_feature_entrypoint_checks_handle_whitespace_nested_root_and_custom_names
     ] {
         fs::write(root.join("formal/Main.lean"), bad_main).expect("write bad Main.lean");
         let (code, report) = run_verify();
-        assert_eq!(code, 1, "{bad_main}: {report}");
+        assert_eq!(code, 10, "{bad_main}: {report}");
         assert!(
             report["failureExcerpt"]
                 .as_str()
