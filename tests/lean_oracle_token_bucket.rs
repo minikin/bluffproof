@@ -6,7 +6,7 @@ use proptest::test_runner::FileFailurePersistence;
 
 mod oracle_support;
 
-use oracle_support::query_raw_oracle;
+use oracle_support::{query_raw_oracle, report_comparison};
 
 fn query_oracle(request: &OracleRequest) -> (String, OracleResponse) {
     let request_json = serde_json::to_string(request)
@@ -35,6 +35,8 @@ fn query_oracle(request: &OracleRequest) -> (String, OracleResponse) {
 fn assert_matches_oracle(request: &OracleRequest) {
     let (request_json, oracle_resp) = query_oracle(request);
     let rust_resp = evaluate(request).expect("generated request satisfies MAX_SAFE_INT");
+    let rust_json = serde_json::to_string(&rust_resp).expect("OracleResponse serializes");
+    report_comparison("token-bucket", &request_json, &rust_json);
     assert_eq!(
         oracle_resp, rust_resp,
         "counterexample input: {request_json}"

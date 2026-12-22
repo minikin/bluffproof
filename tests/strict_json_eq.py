@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,20 @@ def resolve_oracle_bin() -> Path:
         return legacy
 
     return primary
+
+
+def report_comparison(slug: str, raw_input_json: str, actual: Any) -> None:
+    """Record what the implementation returned for ``raw_input_json``.
+
+    ``bluffproof verify`` compares every row with the oracle itself. Call this before asserting, so
+    a mismatch is on record even when the exit status of the test run is lost. Outside ``verify``
+    it does nothing.
+    """
+    report = os.environ.get("BLUFFPROOF_PARITY_REPORT")
+    if report:
+        row = f'{{"spec":{json.dumps(slug)},"input":{raw_input_json},"actual":{json.dumps(actual)}}}\n'
+        with open(report, "a", encoding="utf-8") as file:
+            file.write(row)
 
 
 def assert_strict_json_equal(actual: Any, expected: Any, path: str = "$") -> None:

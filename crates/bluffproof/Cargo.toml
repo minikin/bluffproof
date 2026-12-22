@@ -18,7 +18,8 @@ path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Evidence must not round integers that a 64-bit float cannot hold.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [target.'cfg(unix)'.dependencies]

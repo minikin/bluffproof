@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub(crate) require_suites: Option<bool>,
+    pub(crate) max_parallel_suites: Option<NonZeroU32>,
     pub(crate) suites: Option<BTreeMap<String, SuiteConfig>>,
     pub(crate) hook: Option<HookConfig>,
 }
@@ -105,6 +106,19 @@ mod tests {
         assert!(Config::parse(&format!("{prefix}timeout_seconds = 1")).is_ok());
         for invalid in ["0", "-1", "1.5", "\"120\""] {
             assert!(Config::parse(&format!("{prefix}timeout_seconds = {invalid}")).is_err());
+        }
+    }
+
+    #[test]
+    fn max_parallel_suites_requires_a_positive_whole_number() {
+        let limit = |text: &str| Config::parse(text).map(|config| config.max_parallel_suites);
+        assert_eq!(limit("").expect("default"), None);
+        assert_eq!(
+            limit("max_parallel_suites = 3").expect("limit"),
+            NonZeroU32::new(3)
+        );
+        for invalid in ["0", "-1", "1.5", "\"2\""] {
+            assert!(limit(&format!("max_parallel_suites = {invalid}")).is_err());
         }
     }
 
