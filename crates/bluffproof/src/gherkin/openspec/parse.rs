@@ -412,11 +412,13 @@ impl Lookalike {
                 "a delta heading belongs only in openspec/changes/<change>/specs/; a main spec uses `## Requirements`"
             }
             Self::Tag => {
-                "write `@enum(field: first, second)` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
+                "write `@enum(field: first, second)`, `@int(field)` or `@optional(field)` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
             }
         }
     }
 }
+
+const TAG_CALLS: [&str; 4] = ["@enum(", "@slug(", "@int(", "@optional("];
 
 /// Whether a line reads as a requirement or scenario heading once the decoration around it is
 /// ignored: indentation, quote and list markers, emphasis, HTML tags, a wrong heading level, a
@@ -445,7 +447,7 @@ fn looks_like(text: &str) -> Option<Lookalike> {
         rest = next;
     }
     let lower = rest.to_lowercase();
-    if lower.starts_with("@enum") || lower.starts_with("@slug(") {
+    if lower.starts_with("@enum") || TAG_CALLS.iter().any(|tag| lower.starts_with(tag)) {
         return Some(Lookalike::Tag);
     }
     if hashes > 0
@@ -482,7 +484,7 @@ fn looks_like(text: &str) -> Option<Lookalike> {
         }
     }
     // A tag anywhere else on the line would be dropped.
-    (lower.contains("@enum(") || lower.contains("@slug(")).then_some(Lookalike::Tag)
+    (TAG_CALLS.iter().any(|tag| lower.contains(tag))).then_some(Lookalike::Tag)
 }
 
 struct Keyword<'a> {
@@ -1393,7 +1395,7 @@ fn check_table(rows: &[(usize, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// The scenarios of `requirement`, with any `@enum` lines from its text added to `tags`.
+/// The scenarios of `requirement`, with any tag lines from its text added to `tags`.
 fn read_requirement(
     requirement: &Requirement,
     tags: &mut Vec<Line>,
@@ -1658,6 +1660,39 @@ WHEN an order is light the system SHALL say so.
                 "\n`@enum(zone: home, abroad)`\n\nWHEN an order",
             );
         assert!(shown(&in_requirement).contains("abroad"));
+    }
+
+    #[test]
+    fn type_tags_make_values_signed_and_optional() {
+        let source = edited("weightGrams is 500", "weightGrams is -500")
+            .replace("express is false", "express is null")
+            .replace(
+                "Price orders",
+                "`@int(weightGrams)`\n`@optional(express)`\n\nPrice orders",
+            );
+        let light = source[source.find("#### Scenario").expect("scenario")..].to_owned();
+        let second = light
+            .replace("#### Scenario: ", "#### Scenario: Another ")
+            .replace("weightGrams is -500", "weightGrams is 1")
+            .replace("express is null", "express is true");
+        let shown = shown(&format!("{source}\n{second}"));
+        assert!(shown.contains("\"weightGrams\": Int"), "{shown}");
+        assert!(shown.contains("\"express\": Option(Bool)"), "{shown}");
+        refused(
+            &edited("weightGrams is 500", "weightGrams is -500"),
+            14,
+            "declare the field with `@int(weightGrams)`",
+        );
+        for tag in ["@int(weightGrams)", "@optional(express)"] {
+            refused(
+                &edited(
+                    "Price orders by",
+                    &format!("Use `{tag}` to price orders by"),
+                ),
+                5,
+                "on its own line",
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! What `--format json`, the exit codes and the annotations say about each kind of failure.
 #![cfg(unix)]
 
+mod git_support;
 mod lean_support;
 
 use std::fmt::Write as _;
@@ -599,6 +600,71 @@ fn compile_and_agents_report_json_with_their_exit_codes() {
     assert_eq!(first["code"], "BP101", "{report}");
     assert_eq!(first["spec"]["file"], "specs/01-shipping.feature.md");
     assert_eq!(first["spec"]["line"], 8, "{report}");
+}
+
+#[test]
+fn a_fresh_run_names_the_files_of_the_project() {
+    let project = project(FEATURE, &MODEL.replace("else 7", "else 8"), RULE);
+    let root = project.path();
+    let feature = "specs/01-shipping.feature.md";
+    let fresh = |code: i32, id: &str| {
+        let report = failing(root, &["--fresh", "--proof-only"], code)?;
+        assert_eq!(report["diagnostics"][0]["code"], id, "{report}");
+        assert!(!report.to_string().contains("bluffproof-fresh"), "{report}");
+        Some(report)
+    };
+    let Some(wrong) = fresh(12, "BP211") else {
+        return;
+    };
+    let line = line_of(root, feature, "Scenario: Small order");
+    assert_eq!(
+        wrong["diagnostics"][0]["spec"],
+        json!({"file": feature, "line": line})
+    );
+    write(&root.join(feature), &FEATURE.replace("40", "41"));
+    fresh(10, "BP102");
+    // A link could lead back to prepared build output, so nothing is judged.
+    let planted = root.join("specs/link");
+    std::os::unix::fs::symlink("/etc/hosts", planted).expect("link");
+    let refused = fresh(1, "BP001").expect("Lean toolchain");
+    assert_eq!(refused["decision"], "error", "{refused}");
+}
+
+#[test]
+fn check_approved_and_plan_share_the_fields_of_every_report() {
+    let project = git_support::init(&[]);
+    let root = project.path();
+    git_support::write(root, "formal/lakefile.toml", "name = \"formal\"\n");
+    git_support::write(root, "specs/01-shipping.feature.md", FEATURE);
+    let approved = git_support::commit(root);
+    let json = |args: &[&str], code: i32| {
+        let output = run(root, &[args, &["--format", "json"]].concat());
+        let report = git_support::json(&output);
+        assert_eq!(output.status.code(), Some(code), "{report}");
+        assert_matches_schema(&report);
+        report
+    };
+    let same = json(&["check-approved", "--commit", &approved], 0);
+    assert_eq!(same["diagnostics"], json!([]), "{same}");
+    assert_eq!(
+        json(&["plan", "--base", &approved], 0)["decision"],
+        "not_needed"
+    );
+
+    git_support::write(root, "specs/01-shipping.feature.md", "changed");
+    let different = json(&["check-approved", "--commit", &approved], 15);
+    assert_eq!(different["diagnostics"][0]["code"], "BP402", "{different}");
+    let needed = json(&["plan", "--base", &approved], 0);
+    assert_eq!(needed["decision"], "needs_proof", "{needed}");
+
+    for args in [
+        ["check-approved", "--commit", "main"],
+        ["plan", "--base", "missing"],
+    ] {
+        let failed = json(&args, 2);
+        assert_eq!(failed["decision"], "error", "{failed}");
+        assert_eq!(failed["diagnostics"][0]["code"], "BP015", "{failed}");
+    }
 }
 
 #[test]

@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `not_checked` and still exits 0. `comparisons` counts how often the suites compared the
   implementation with the oracle, in total and per spec. The GitHub Action has outputs with the
   same names.
+- `bluffproof check-approved --commit <hash>` compares specs, proofs, settings and oracle tests
+  with a commit a human approved, byte for byte. Changed, deleted, new and ignored files,
+  symlinks and changed modes all fail, and neither Git settings nor a changed object database
+  can hide them. The commit decides what is protected, and `[protect] paths` adds to it.
+- `bluffproof plan --base <ref>` says in well under a second which packages of a repository a
+  change needs a proof or a comparison for, without starting Lean. `inputs` in
+  `.bluffproof.toml` lists the code a package compiles from other directories.
+- `bluffproof verify --fresh` builds the proofs and the oracle in a new directory, so prepared
+  files in `formal/.lake` and a toolchain in the project's `.elan/` are not used.
+- A guide for [coding agents in a pipeline](docs/guides/agent-pipelines.md) without network.
 - OpenSpec projects can compile and verify their capabilities in place. List them under
   `[openspec]` in `.bluffproof.toml`: each requirement needs its own theorem and each
   scenario is a checked example. `changes` applies the deltas of active changes with the
@@ -65,11 +75,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names that file.
 - `verify --github-annotations` marks the failing feature and Lean lines in a pull request. The
   Action uses it.
+- Signed integers and optional values in Gherkin features and OpenSpec capabilities.
+  `@int(delta)` makes a field a Lean `Int`, and `@optional(note)` makes it an `Option` whose
+  absent value is `null`. `@optional(tags[])` makes array elements optional. The parity tests
+  sample, shrink and enumerate both, and try both signs of each constant in the model.
+  Features without the tags compile to the same files as before.
+- `bluffproof diff` lists an `@int` or `@optional` tag that was added to or removed from an
+  existing feature as a possible weakening, under the kind `type`.
+- The Gherkin reference shows where Lean arithmetic differs from Rust, JavaScript and Python:
+  `Nat` subtraction, division by zero and the rounding of `Int` division.
 
 ### Security
 
 - The GitHub Action puts `human` and `json` reports into a code block in the job summary and the
   comment, so text printed by a test cannot render as Markdown or HTML there.
+- `verify` no longer lets Lake take build files from its shared artifact cache.
+- `diff` ignores grafts and the commit graph, and never starts a transport to fetch objects.
 - **Breaking:** `verify` rejects Lake settings that can change the proofs or the oracle
   binary, such as `moreLinkArgs`, `moreLeanArgs`, `plugins`, `extern_lib`,
   `precompileModules` and `leanOptions` outside a short list. The
@@ -132,6 +153,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** a failed `verify` prints less than 16 KB in the default and JSON formats.
   `failureExcerpt` and the `detail` of a suite hold the start and end of the log, and `specs`
   lists only some of the passing modules, with the rest counted in `specsOmitted`.
+- The errors for a negative number, a decimal and `null` in a feature name the fix: an `@int`
+  tag, minor units such as cents, or an `@optional` tag.
+- The vacuity audit splits up to three `Option` values into cases, so a theorem whose
+  hypotheses exclude both `none` and every `some` fails as a contradictory hypothesis.
+  It lists every vacuous theorem at once instead of the first.
 - **Breaking:** run `bluffproof compile` once to update the generated parity tests. A
   sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
   for a compiled feature must also compare every input in the file that

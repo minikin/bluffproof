@@ -1,7 +1,8 @@
 import Lean
 
 /-!
-Prints the Nat and String constants that decide what each model does.
+Prints the number and String constants that decide what each model does. An Int constant is
+printed as its magnitude.
 
 Usage: `lean --run model_constants.lean <module>...`, with the project's build directories in
 `LEAN_PATH`.
@@ -72,7 +73,46 @@ partial def Search.evalNat (s : Search) (fuel : Nat) (e : Expr) : StateM Nat (Op
       if applied == e then return none else eval applied
     | _ => return none
 
-/-- Adds the literals of `e` and the values of its closed Nat arithmetic to `found`. -/
+/-- `evalNat` for Int, whose casts, negation and signed arithmetic have their own terms. -/
+partial def Search.evalInt (s : Search) (fuel : Nat) (e : Expr) : StateM Nat (Option Int) := do
+  if fuel == 0 || (← get) == 0 then return none
+  modify (· - 1)
+  let eval := s.evalInt (fuel - 1)
+  let nat (a : Expr) : StateM Nat (Option Int) := do
+    return (← s.evalNat (fuel - 1) a).map Int.ofNat
+  let binary (op : Int → Int → Int) (a b : Expr) : StateM Nat (Option Int) := do
+    let some x ← eval a | return none
+    let some y ← eval b | return none
+    return some (op x y)
+  if let .mdata _ inner := e then return ← eval inner
+  if let .letE _ _ value body _ := e then return ← eval (body.instantiate1 value)
+  match e.getAppFnArgs with
+  | (``OfNat.ofNat, #[.const ``Int _, .lit (.natVal n), _]) => return some (Int.ofNat n)
+  | (``Int.ofNat, #[a]) | (``Nat.cast, #[.const ``Int _, _, a])
+  | (``NatCast.natCast, #[.const ``Int _, _, a]) => nat a
+  | (``Int.negSucc, #[a]) => return (← nat a).map (- · - 1)
+  | (``Neg.neg, #[.const ``Int _, _, a]) | (``Int.neg, #[a]) => return (← eval a).map (- ·)
+  | (``HAdd.hAdd, #[.const ``Int _, _, _, _, a, b]) | (``Int.add, #[a, b]) => binary (· + ·) a b
+  | (``HSub.hSub, #[.const ``Int _, _, _, _, a, b]) | (``Int.sub, #[a, b]) => binary (· - ·) a b
+  | (``HMul.hMul, #[.const ``Int _, _, _, _, a, b]) | (``Int.mul, #[a, b]) => binary (· * ·) a b
+  | (``HDiv.hDiv, #[.const ``Int _, _, _, _, a, b]) => binary (· / ·) a b
+  | (``HMod.hMod, #[.const ``Int _, _, _, _, a, b]) => binary (· % ·) a b
+  | (``Min.min, #[.const ``Int _, _, a, b]) => binary min a b
+  | (``Max.max, #[.const ``Int _, _, a, b]) => binary max a b
+  | (``HPow.hPow, #[.const ``Int _, .const ``Nat _, _, _, a, b]) =>
+    let some x ← eval a | return none
+    let some y ← s.evalNat (fuel - 1) b | return none
+    return if y ≤ 64 && x.natAbs ≤ maxNat then some (x ^ y) else none
+  | (name, args) =>
+    match s.projectConst? name with
+    | some (.defnInfo info) =>
+      let .const _ levels := e.getAppFn | return none
+      let body := info.value.instantiateLevelParams info.levelParams levels
+      let applied := body.beta args
+      if applied == e then return none else eval applied
+    | _ => return none
+
+/-- Adds the literals of `e` and the values of its closed arithmetic to `found`. -/
 partial def Search.collect (s : Search) (e : Expr) : StateM (Std.HashSet Expr × Found) Unit := do
   if (← get).1.contains e then return
   modify fun (seen, found) => (seen.insert e, found)
@@ -87,6 +127,7 @@ partial def Search.collect (s : Search) (e : Expr) : StateM (Std.HashSet Expr ×
   | .app .. | .const .. =>
     if !e.hasLooseBVars then
       if let (some n, _) := (s.evalNat 64 e).run 4096 then addNat n
+      else if let (some n, _) := (s.evalInt 64 e).run 4096 then addNat n.natAbs
     if e.isApp then
       s.collect e.getAppFn
       e.getAppArgs.forM s.collect

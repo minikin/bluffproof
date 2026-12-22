@@ -118,6 +118,15 @@ impl<'a> InputSampler<'a> {
                 self.nats.push(value);
                 Json::Nat(value)
             }
+@int@            Shape::Int => {
+@int@                let size = self.nat();
+@int@                self.nats.push(size);
+@int@                let value = i64::try_from(size).unwrap_or(0);
+@int@                Json::Int(if self.below(2) == 0 { value } else { -value })
+@int@            }
+@option@            Shape::Option(inner) => {
+@option@                if self.below(4) == 0 { Json::Null } else { self.sample(inner) }
+@option@            }
             Shape::Bool => Json::Bool(self.below(2) == 0),
             Shape::String => {
                 let value = self.string();
@@ -157,6 +166,24 @@ fn simpler_values(shape: &Shape, value: &Json) -> Vec<Json> {
             .take_while(|step| *step > 0)
             .map(|step| Json::Nat(value - step))
             .collect(),
+@int@        (Shape::Int, Json::Nat(_)) => simpler_values(&Shape::Nat, value),
+@int@        (Shape::Int, Json::Int(value)) => {
+@int@            let size = value.unsigned_abs();
+@int@            let steps = std::iter::successors(Some(size), |step| Some(step / 2));
+@int@            let mut found: Vec<Json> = steps
+@int@                .take_while(|step| *step > 0)
+@int@                .filter_map(|step| i64::try_from(step).ok())
+@int@                .map(|step| Json::Int(value - value.signum() * step))
+@int@                .collect();
+@int@            if *value < 0 {
+@int@                found.push(Json::Int(-value));
+@int@            }
+@int@            found
+@int@        }
+@option@        (Shape::Option(_), Json::Null) => Vec::new(),
+@option@        (Shape::Option(inner), value) => {
+@option@            std::iter::once(Json::Null).chain(simpler_values(inner, value)).collect()
+@option@        }
         (Shape::Bool, Json::Bool(true)) => vec![Json::Bool(false)],
         (Shape::String, Json::String(value)) => {
             let chars: Vec<char> = value.chars().collect();

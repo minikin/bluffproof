@@ -55,6 +55,9 @@ def sample_input(shape, below, guide, nats, strings):
     if shape == "Nat":
         nats.append(nat())
         return nats[-1]
+@int@    if shape == "Int":
+@int@        nats.append(nat())
+@int@        return nats[-1] if below(2) == 0 else -nats[-1]
     if shape == "Bool":
         return below(2) == 1
     if shape == "String":
@@ -62,6 +65,10 @@ def sample_input(shape, below, guide, nats, strings):
         return strings[-1]
     if isinstance(shape, list):
         return [sample_input(shape[0], below, guide, nats, strings) for _ in range(below(16))]
+@option@    if "$option" in shape:
+@option@        if below(4) == 0:
+@option@            return None
+@option@        return sample_input(shape["$option"], below, guide, nats, strings)
     if isinstance(shape.get("$enum"), list):
         return pick(shape["$enum"], None)
     return {key: sample_input(field, below, guide, nats, strings) for key, field in shape.items()}
@@ -83,6 +90,14 @@ def simpler_values(shape, value):
         while step > 0:
             yield value - step
             step //= 2
+@int@    elif shape == "Int":
+@int@        sign = -1 if value < 0 else 1
+@int@        step = abs(value)
+@int@        while step > 0:
+@int@            yield value - sign * step
+@int@            step //= 2
+@int@        if value < 0:
+@int@            yield -value
     elif shape == "Bool":
         if value:
             yield False
@@ -96,6 +111,10 @@ def simpler_values(shape, value):
         for index, old in enumerate(value):
             for new in simpler_values(shape[0], old):
                 yield value[:index] + [new] + value[index + 1:]
+@option@    elif "$option" in shape:
+@option@        if value is not None:
+@option@            yield None
+@option@            yield from simpler_values(shape["$option"], value)
     elif isinstance(shape.get("$enum"), list):
         yield from shape["$enum"][:shape["$enum"].index(value)]
     else:

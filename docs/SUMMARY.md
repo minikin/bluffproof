@@ -13,6 +13,7 @@
 - [Writing a spec](guides/writing-a-spec.md)
 - [OpenSpec projects](guides/openspec.md)
 - [Coding agents](guides/agents.md)
+- [Coding agents in a pipeline](guides/agent-pipelines.md)
 - [GitHub Action](guides/github-action.md)
 
 # Reference

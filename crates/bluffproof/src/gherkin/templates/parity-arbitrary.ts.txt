@@ -9,6 +9,10 @@ function arbitrary(shape: Shape, guide: InputGuide): fc.Arbitrary<Json> {
       fc.constantFrom(0, MAX_SAFE_INT, ...guide.nats),
     );
   }
+@int@  if (shape === 'Int') {
+@int@    return fc.tuple(arbitrary('Nat', guide), fc.boolean())
+@int@      .map(([size, negative]) => (negative ? 0 - (size as number) : size));
+@int@  }
   if (shape === 'Bool') return fc.boolean();
   if (shape === 'String') {
     return fc.oneof(fc.string(), fc.constantFrom('', 'a"b\\é\n😀', ...guide.strings));
@@ -16,21 +20,42 @@ function arbitrary(shape: Shape, guide: InputGuide): fc.Arbitrary<Json> {
   if (Array.isArray(shape)) {
     return fc.array(arbitrary(shape[0], guide), { maxLength: 15, size: 'max' });
   }
+@option@  if ('$option' in shape) {
+@option@    return fc.option(arbitrary(shape.$option as Shape, guide), { nil: null, freq: 3 });
+@option@  }
   if (Array.isArray(shape.$enum)) return fc.constantFrom(...shape.$enum);
   return fc.record(Object.fromEntries(
     Object.entries(shape).map(([key, field]) => [key, arbitrary(field as Shape, guide)]),
   ), { noNullPrototype: true });
 }
 
-type InputLeaf = { kind: 'number' | 'string'; get: () => Json; set: (value: Json) => void };
+@no-int@type InputLeaf = { kind: 'number' | 'string'; get: () => Json; set: (value: Json) => void };
+@int@type InputLeaf = {
+@int@  kind: 'number' | 'string';
+@int@  signed: boolean;
+@int@  get: () => Json;
+@int@  set: (value: Json) => void;
+@int@};
 
 /** Every number and string that is an object field, outside arrays. Enum fields are left out. */
 function inputLeaves(shape: Shape, value: Json): InputLeaf[] {
-  return Object.entries(shape).flatMap(([key, field]) => {
+@no-option@  return Object.entries(shape).flatMap(([key, field]) => {
+@option@  return Object.entries(shape).flatMap(([key, declared]) => {
     const fields = value as { [key: string]: Json };
+@option@    const optional = typeof declared === 'object' && '$option' in declared;
+@option@    if (optional && fields[key] === null) return [];
+@option@    const field = optional ? declared.$option as Shape : declared;
+@int@    if (field === 'Int') {
+@int@      return [{
+@int@        kind: 'number' as const, signed: true,
+@int@        get: () => fields[key]!, set: (next: Json) => { fields[key] = next; },
+@int@      }];
+@int@    }
     if (field === 'Nat' || field === 'String') {
       const kind = field === 'Nat' ? 'number' : 'string';
-      return [{ kind, get: () => fields[key]!, set: (next) => { fields[key] = next; } }];
+@int@      const signed = false;
+@int@      return [{ kind, signed, get: () => fields[key]!, set: (next) => { fields[key] = next; } }];
+@no-int@      return [{ kind, get: () => fields[key]!, set: (next) => { fields[key] = next; } }];
     }
     const nested = typeof field === 'object' && !Array.isArray(field) && !('$enum' in field);
     return nested ? inputLeaves(field as Shape, fields[key]!) : [];
@@ -55,6 +80,9 @@ function relatedInputs(guide: InputGuide): fc.Arbitrary<Json> {
     const same = all.filter((leaf) => leaf.kind === target.kind);
     const [left, right] = [1, 2].map((pick) => same[relate.picks[pick]! % same.length]!.get());
     if (target.kind === 'string') target.set(left!);
+@int@    else if (target.signed) {
+@int@      target.set(clampInt(Number(left) + relate.sign * Number(right) + relate.nudge));
+@int@    }
     else {
       target.set(clampNat(Math.abs(Number(left) + relate.sign * Number(right)) + relate.nudge));
     }

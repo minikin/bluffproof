@@ -1,6 +1,6 @@
 # JSON reports
 
-`verify`, `compile`, `doctor` and `agents` print one JSON object with `--format json`. The
+`verify`, `compile`, `doctor`, `agents`, `check-approved` and `plan` print one JSON object with `--format json`. The
 object names what failed, where it is and what to do next, so a script or a coding agent
 does not have to read logs. The [JSON Schema](report.schema.json) describes the same object.
 
@@ -57,9 +57,9 @@ The `message` also carries what Lean said, left out here.
 | Field | Type | Meaning |
 |---|---|---|
 | `schemaVersion` | number | `1`. It changes when a field is removed or changes meaning. New fields and new codes do not change it. |
-| `command` | string | `compile`, `doctor` or `agents`. `verify` leaves it out. |
-| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. |
-| `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor` or `agents` |
+| `command` | string | The name of the command. `verify` leaves it out. |
+| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` leaves it out. |
+| `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved` or `plan` |
 | `diagnostics` | array | What failed, the likely cause first. Empty when the run passed. |
 | `nextAction` | string or null | The fix for the first diagnostic and the command that checks it |
 | `logPath` | string or null | The complete log of a failed `verify`, from the project root |
@@ -67,7 +67,8 @@ The `message` also carries what Lean said, left out here.
 `verify` adds the fields listed under [JSON report](cli.md#json-report). `compile` adds
 `created`, `updated`, `removed`, `notes` and `agentFiles`, the number of agent files it wrote.
 `doctor` adds `toolchain` and `checks`, a list of `name` and `status`. `agents` adds
-`agentFiles`.
+`agentFiles`. [`check-approved`](cli.md#check-approved) and [`plan`](cli.md#plan) list their own
+fields and decisions.
 
 Arguments that cannot be parsed print a message on stderr and no JSON, with exit code 2.
 
@@ -131,6 +132,7 @@ one counts.
 | `BP012` | 2 | Lean, Lake or the pinned toolchain is missing |
 | `BP013` | 2 | A report path is a verification input |
 | `BP014` | 2 | `doctor` found a suite or an oracle that cannot run |
+| `BP015` | 2 | `check-approved` or `plan` could not compare the project with the commit |
 | `BP101` | 2 | A feature or an OpenSpec spec does not parse, or two of them collide |
 | `BP102` | 10 | Generated files do not match the features |
 | `BP103` | 10 | A model or theorem you wrote no longer fits the feature |
@@ -148,10 +150,11 @@ one counts.
 | `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
+| `BP402` | 15 | `check-approved` found a protected file that differs |
 
 ## Size
 
-A failed run prints less than 16 KB, in JSON and in the default format. `verify` shortens long
+A failed `verify`, `compile`, `doctor` or `agents` prints less than 16 KB, in JSON and in the default format. `verify` shortens long
 excerpts and values, drops blocks that a log repeats, and lists fewer passing specs, with the
 number it left out in `specsOmitted`. Everything the failed stage printed is in the file that
 `logPath` names. The next failed run replaces it.

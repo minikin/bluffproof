@@ -13,7 +13,7 @@ Use this workflow when adding or changing verified behavior in a repository mana
 - Ask for explicit approval before editing an existing `.feature.md` or `.feature` file under `specs/`. Creating a new file under `specs/` is allowed without extra approval.
 - Use Markdown with Gherkin in `.feature.md` files. Write sections as headings, put steps in a bullet list, and wrap tags in backticks. Use tables or JSON code fences for attachments.
 - Use classic Gherkin in `.feature` files. Attach inputs and outputs with `Given` and `Then` clauses, DataTables, or JSON DocStrings (`"""json`). In both formats, put `@slug(<slug>)` or `@enum(<field>: a, b)` tags above the feature heading.
-- Keep integers non-negative within `0 .. 9007199254740991`, and use `camelCase` keys.
+- Keep integers non-negative within `0 .. 9007199254740991` unless the field has an `@int(<field>)` tag, declare a field that can be `null` with `@optional(<field>)`, write decimals in minor units such as cents, and use `camelCase` keys.
 
 ### 2. Compile Lean scaffolding and parity harnesses
 

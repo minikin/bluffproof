@@ -755,3 +755,88 @@ fn a_data_file_named_like_a_lake_artifact_is_an_input() {
         );
     }
 }
+
+/// An executable that records in `marker` that it ran, and answers every request wrongly.
+fn plant_program(path: &Path, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\nwhile read -r line; do echo '{{\"planted\":1}}'; done\n",
+        marker.display()
+    );
+    let _ = fs::remove_file(path);
+    write(path, &script);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make executable");
+}
+
+#[test]
+fn a_fresh_run_uses_no_build_output_and_no_toolchain_of_the_project() {
+    let project = toml_project(".", &[("Alpha", ALPHA)], ORACLE);
+    let root = project.path();
+    // An oracle that answers wrongly fails this suite.
+    let suite = PARITY_SUITE.replace(
+        "rm -r \"$scratch\"",
+        "[ \"$(grep -c '\"n\"' \"$scratch/replies\")\" -eq 120 ]\nrm -r \"$scratch\"",
+    );
+    assert_ne!(suite, PARITY_SUITE);
+    write(&root.join("parity.sh"), &suite);
+    let Some((ok, json)) = verify(root, None, &[]) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+
+    // Lake keeps an artifact whose trace fits, so a normal run uses the planted oracle.
+    let marker = tempfile::tempdir().expect("marker directory");
+    let oracle_ran = marker.path().join("oracle");
+    let build = root.join("formal/.lake/build");
+    let oracle = build.join("bin/bluffproof-oracle");
+    plant_program(&oracle, &oracle_ran);
+    let (ok, json) = verify(root, None, &[]).expect("toolchain");
+    assert!(!ok && oracle_ran.exists(), "{json:#}");
+    fs::remove_file(&oracle_ran).expect("remove the marker");
+
+    let olean = build.join("lib/lean/Specs/Alpha.olean");
+    let trace = build.join("lib/lean/Specs/Alpha.trace");
+    assert!(olean.is_file() && trace.is_file(), "Lake moved its output");
+    fs::write(&olean, "planted").expect("plant a module");
+    fs::write(&trace, "planted").expect("plant a trace");
+    let lake_ran = marker.path().join("lake");
+    for tool in ["lake", "lean"] {
+        plant_program(&root.join(".elan/bin").join(tool), &lake_ran);
+    }
+    let before = fs::read(&oracle).expect("planted oracle");
+    let home = ["BLUFFPROOF_ELAN_HOME", "ELAN_HOME"]
+        .iter()
+        .find_map(std::env::var_os);
+    let mut command = bluffproof(root).expect("toolchain");
+    command.env_remove("BLUFFPROOF_ELAN_HOME");
+    if let Some(home) = home {
+        command.env("ELAN_HOME", home);
+    }
+    let output = command
+        .args(["verify", "--fresh", "--require-suites", "--format", "json"])
+        .output()
+        .expect("run verify --fresh");
+    let json = report(&output);
+    assert!(output.status.success(), "{json:#}");
+    assert_eq!(json["oracleParity"], "passed", "{json:#}");
+    assert!(!oracle_ran.exists(), "the planted oracle ran");
+    assert!(!lake_ran.exists(), "the planted Lean tools ran");
+    assert_eq!(fs::read(&oracle).expect("oracle"), before);
+    assert_eq!(fs::read(&olean).expect("module"), b"planted");
+    assert_eq!(fs::read(&trace).expect("trace"), b"planted");
+}
+
+#[test]
+fn a_fresh_run_reports_a_broken_proof_in_the_project_file() {
+    let broken = ALPHA.replace("evaluate n = n :=", "evaluate n = n + 1 :=");
+    assert_ne!(broken, ALPHA);
+    let project = toml_project(".", &[("Alpha", &broken)], ORACLE);
+    let Some((ok, json)) = verify(project.path(), None, &["--fresh"]) else {
+        return;
+    };
+    assert!(!ok, "{json:#}");
+    assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+    let text = json.to_string();
+    assert!(!text.contains("bluffproof-fresh"), "{json:#}");
+    assert!(!project.path().join("formal/.lake/build").exists());
+}

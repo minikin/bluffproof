@@ -1,11 +1,16 @@
 mod agents;
+mod approved;
 mod config;
 mod diagnostics;
+mod digest;
 mod gherkin;
 mod help;
 mod lake_policy;
 mod lean_audit;
+mod plan;
+mod proof_key;
 mod report;
+mod repository;
 mod spec_diff;
 mod verify;
 
@@ -14,7 +19,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agents::AgentsOptions;
+use approved::{ApprovedOptions, Format, run_check_approved};
 use gherkin::compiler::{CompileOptions, init_bdd, run_compile};
+use plan::{PlanOptions, plan_error, run_plan};
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use spec_diff::{DiffOptions, run_diff};
 use verify::{
@@ -60,6 +67,7 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
         spec_filter: None,
         proof_only: false,
         github_annotations: false,
+        fresh: false,
         suites: SuiteOptions::default(),
     };
 
@@ -79,6 +87,7 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
             "--spec" => opts.spec_filter = Some(next_value(&mut args, flag)?.into()),
             "--proof-only" => opts.proof_only = true,
             "--github-annotations" => opts.github_annotations = true,
+            "--fresh" => opts.fresh = true,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             _ => parse_suite_flag("verify", &mut opts.suites, flag, &mut args)?,
         }
@@ -214,6 +223,52 @@ fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
         return Err("diff requires --base <ref>".into());
     }
     Ok(ParseOutcome::Ready(options))
+}
+
+fn parse_check_approved_args(args: &[&str]) -> Result<ParseOutcome<ApprovedOptions>, String> {
+    let mut options = ApprovedOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--commit" => options.commit = next_value(&mut args, flag)?.into(),
+            "--all" => options.all = true,
+            "--format" => options.format = next_value(&mut args, flag)?.parse()?,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("check-approved", other)),
+        }
+    }
+    if options.commit.is_empty() {
+        return Err("check-approved requires --commit <full hash>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
+fn parse_plan_args(args: &[&str]) -> Result<ParseOutcome<PlanOptions>, String> {
+    let mut options = PlanOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--base" => options.base = next_value(&mut args, flag)?.into(),
+            "--format" => options.format = next_value(&mut args, flag)?.parse()?,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("plan", other)),
+        }
+    }
+    if options.base.is_empty() {
+        return Err("plan requires --base <ref>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
+/// `plan` answers in JSON even when its other arguments are wrong, so that a script never has to
+/// read an empty answer as a decision.
+fn plan(cwd: &std::path::Path, args: &[&str]) -> i32 {
+    match parse_plan_args(args) {
+        Err(message) if args.windows(2).any(|pair| pair == ["--format", "json"]) => {
+            plan_error(&message, Format::Json)
+        }
+        parsed => dispatch("plan", parsed, |options| run_plan(cwd, &options)),
+    }
 }
 
 fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<AgentsOptions>, String> {
@@ -375,6 +430,12 @@ fn run(args: &[&str]) -> i32 {
         ["diff", args @ ..] => dispatch("diff", parse_diff_args(args), |opts| {
             run_diff(&cwd, &repo_root, &opts)
         }),
+        ["check-approved", args @ ..] => dispatch(
+            "check-approved",
+            parse_check_approved_args(args),
+            |options| run_check_approved(&cwd, &options),
+        ),
+        ["plan", args @ ..] => plan(&cwd, args),
         ["agents", args @ ..] => dispatch("agents", parse_agents_args(args), |opts| {
             agents::run_agents(&find_init_root(&cwd), opts)
         }),

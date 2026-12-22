@@ -85,6 +85,9 @@ codes! {
     Setup "BP014" exit 2:
         "`doctor` found a suite or an oracle that cannot run",
         "Fix the cause in the message";
+    Comparison "BP015" exit 2:
+        "`check-approved` or `plan` could not compare the project with the commit",
+        "Fix the cause in the message";
     Feature "BP101" exit 2:
         "A feature or an OpenSpec spec does not parse, or two of them collide",
         "Ask the user to correct the feature";
@@ -136,6 +139,9 @@ codes! {
     Weakening "BP401" exit 14:
         "`diff --fail-on-weakening` found something removed, changed or loosened",
         "Ask a human to review the change";
+    Unapproved "BP402" exit 15:
+        "`check-approved` found a protected file that differs",
+        "Restore the files, or have a human approve a commit that holds them";
 }
 
 /// Where a run stopped. Stages that are a field of the JSON report have the name of that field.
@@ -156,6 +162,8 @@ pub(crate) enum Stage {
     Compile,
     Doctor,
     Agents,
+    CheckApproved,
+    Plan,
 }
 
 impl Stage {
@@ -192,6 +200,7 @@ impl Stage {
             Self::Output => Code::Output,
             Self::Stamp => Code::Stamp,
             Self::Doctor => Code::Setup,
+            Self::CheckApproved | Self::Plan => Code::Comparison,
             Self::Compile | Self::Agents => Code::Internal,
         }
     }
@@ -1088,6 +1097,50 @@ pub(crate) fn to_json(report: &impl Serialize) -> String {
 pub(crate) trait Shrink {
     /// Cuts each text to `bytes`, and lists to `items`, or `passed` for lists of what is fine.
     fn shrink(&mut self, bytes: usize, items: usize, passed: usize);
+}
+
+/// The fields about a failure that the reports of `check-approved` and `plan` share with the
+/// others.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Outcome {
+    failed_stage: Option<Stage>,
+    diagnostics: Vec<Diagnostic>,
+    next_action: Option<String>,
+    log_path: Option<String>,
+}
+
+impl Outcome {
+    pub(crate) fn failed(stage: Stage, code: Code, message: &str) -> Self {
+        let found = Diagnostic::new(stage, code, message);
+        Self {
+            failed_stage: Some(stage),
+            next_action: Some(found.hint.clone()),
+            diagnostics: vec![found],
+            log_path: None,
+        }
+    }
+
+    /// The report of a command that could not decide, with `details` that only it has.
+    pub(crate) fn error(
+        command: &'static str,
+        stage: Stage,
+        message: &str,
+        details: Value,
+    ) -> Value {
+        let mut report = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "command": command,
+            "decision": "error",
+            "error": message,
+        });
+        for part in [json!(Self::failed(stage, stage.code(), message)), details] {
+            if let (Value::Object(report), Value::Object(part)) = (&mut report, part) {
+                report.extend(part);
+            }
+        }
+        report
+    }
 }
 
 /// The JSON report of `compile`, `doctor` and `agents`.

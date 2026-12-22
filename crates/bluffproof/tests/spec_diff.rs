@@ -306,6 +306,49 @@ fn edited_rules_scenarios_and_enums_are_listed_by_name() {
 }
 
 #[test]
+fn a_type_tag_that_appears_or_goes_away_is_a_weakening() {
+    let repo = Repo::empty();
+    let path = "specs/01-change.feature";
+    let feature = |tags: &str| {
+        format!(
+            "{tags}Feature: Change\n  Scenario: One\n    Given delta is 1 and note is x\n    Then ok is true\n"
+        )
+    };
+    write(repo.root(), path, feature("@int(delta)\n"));
+    repo.mark_base();
+    write(repo.root(), path, feature("@optional(note, delta)\n"));
+    let report = repo.json();
+    assert_eq!(
+        lines(&report)[..2],
+        [
+            "weakening changed type delta",
+            "weakening changed type note"
+        ]
+    );
+    assert_eq!(report["changes"][0]["before"], "@int");
+    assert_eq!(report["changes"][0]["after"], "@optional");
+    assert_eq!(report["changes"][1]["before"], "no type tag");
+
+    write(repo.root(), path, feature(""));
+    let report = repo.json();
+    assert_eq!(lines(&report)[0], "weakening changed type delta");
+    assert_eq!(report["changes"][0]["after"], "no type tag");
+
+    let repo = openspec_repo("[openspec]\ncapabilities = [\"shipping\"]\n");
+    repo.edit(
+        SHIPPING,
+        "Price parcels.",
+        "`@int(grams)`\n\nPrice parcels.",
+    );
+    assert!(
+        repo.changes()
+            .contains(&"weakening changed type grams".to_owned()),
+        "{:?}",
+        repo.changes()
+    );
+}
+
+#[test]
 fn a_weakened_theorem_statement_is_shown_with_both_texts() {
     let repo = Repo::new();
     let path = "formal/Specs/Access.lean";
