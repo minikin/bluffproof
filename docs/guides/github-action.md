@@ -182,6 +182,8 @@ Where that matters, for example on the branch you release from or on pull reques
 people you do not trust, set `lake-cache: "false"`. This repository's release workflow
 does. The toolchain cache has no switch, and the same applies to it.
 
+The [proof cache](../reference/cli.md#proof-cache) of `verify` is off here, because GitHub sets `CI`.
+
 ## Outputs
 
 | Output | Value |

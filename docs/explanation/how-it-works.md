@@ -22,7 +22,7 @@ longer counts: the expected value comes from a definition with proofs attached.
 | Lake Build | `lake build --wfail` in `formal/` | A type error, a failing `example`, any warning |
 | Kernel Check | `leanchecker <Module>` for every module the project builds | The standalone kernel rejecting a compiled proof |
 | Axiom Audit | A Lean program that reads the compiled modules as data | A disallowed axiom, a forbidden elaborated declaration, or a spec that proves nothing |
-| Oracle Parity | Your test suites, with `BLUFFPROOF_ORACLE_BIN` set | A failing suite, or a suite below its minimum of oracle replies and reported comparisons |
+| Oracle Parity | Your test suites, with `BLUFFPROOF_ORACLE_BIN` set | A failing suite, a reported output that differs from the oracle's answer, or a suite below its minimum of oracle replies and reported comparisons |
 
 A project with Gherkin features in `specs/`, Cucumber Markdown `*.feature.md` files or
 classic `*.feature` files, gets one more check between the Axiom Audit and
@@ -190,6 +190,36 @@ that defines tactics or macros, such as Mathlib, because the scan rejects them.
 `verify` stops the process with all its children and fails. `BLUFFPROOF_LEAN_TIMEOUT` sets one
 limit in seconds for all of them.
 
+### Proof cache
+
+Checking the same proofs again gives the same answer, so a later `verify` can skip the Lake Build,
+the Kernel Check and the Axiom Audit. An entry is found by a key, a hash of the content of the
+specs, every file in `formal/` and in its path dependencies, the `[openspec]` settings and the
+versions. File times do not count. It is used only when all of this holds:
+
+- The same `bluffproof` program made it, and `lean --version` prints the same version and platform.
+- The entry covers every spec in the project, with the same number of theorems and examples.
+- A local entry names the hash of every compiled module and of the oracle. Those in `formal/.lake`
+  must still have these hashes, so a replaced file does not pass, and the entry is worth as much as
+  checking that build output again. It also names the installed toolchain.
+- A saved entry, from `--save-proofs`, brings its own modules and oracle. They are unpacked into a
+  private directory and hashed there. Nothing in `formal/.lake` is used.
+
+The oracle is hashed before the scenario replay and the suites use it. `--proof-only` without
+compiled features does not run the oracle and does not hash it.
+
+An entry is written after the four stages and the replay passed for all specs, and only if the files
+stayed the same meanwhile. Suites do not matter for it, because they say nothing about the proofs.
+There is no key when a proof input is a symlink, when a Lean file uses `include_str`, or when a
+variable such as `LEAN_CC` replaces a part of the toolchain.
+
+The cache is a convenience, not evidence for others. It is outside the project, private to your user
+account, and entries that others own or can write to are ignored. But every program that runs as you
+can write a false entry, and a coding agent that is not confined to the project is such a program.
+Therefore `verify` ignores it in CI and with `--fresh`. Use `--no-cache` where you doubt it. A
+directory for `--proof-cache` is trusted because you name it: fill it from a job that runs no
+untrusted code, and mount it read-only.
+
 ### Scenario replay
 
 For each compiled feature, `verify` runs the built `bluffproof-oracle` once per scenario
@@ -229,7 +259,9 @@ Bluffproof did not build an override and cannot tell which source did, so `verif
 `warning: Oracle Parity used BLUFFPROOF_ORACLE_BIN=<path>, source not checked: ...` on
 stderr, adds the note to the report as `Parity oracle override:` and to the JSON report as
 `oracleOverride`. When the override's bytes differ from the oracle the run built, the note
-says so, and the run's verification stamp has `"complete": false`.
+says so, and the run's verification stamp has `"complete": false`. With `--require-suites`
+or `require_suites = true`, such an override fails the run before any suite starts, because
+parity with an unknown binary says nothing about the proven model.
 
 Replies count for a classic spec only on routes proven to evaluate it. `verify` reads the
 single route table reachable from `main` in the entry file and credits a route to a module
@@ -253,26 +285,34 @@ only when all of these hold:
 A suite that targets an unproven route fails with
 `suite "<name>" targets spec "<spec>", but no oracle route can be credited to a spec: <reason>`
 instead of counting replies another spec produced. A suite without a `spec` key counts only replies
-on proven routes. Under `--spec`, it needs 100 of them for each selected classic module, and
-every selected classic module needs a suite.
+on proven routes. It needs its own evidence for each selected classic module, and every
+selected classic module needs a suite.
 
 `verify` then runs each test suite with
 `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` pointing at a small shell shim in a temporary
 directory. The shim records every request and reply, so `verify` can count the non-error
 JSON replies per spec. It exits with the oracle's exit code, and when a signal ends the oracle,
-the shim ends with the same signal, so a suite sees a crash as a crash. It also sets `BLUFFPROOF_PARITY_REPORT` to a file where generated
-parity tests append one JSON line per comparison,
-`{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}`. `harness` is
-`rust`, `typescript` or `python`, and a hand-written suite can leave it out. The suite's `evaluate` adapter
-reports `actual`, so the adapter is part of the trusted test harness: `verify` can check
-that the reported value matches the oracle, not that it came from your production code.
+the shim ends with the same signal, so a suite sees a crash as a crash. It also sets
+`BLUFFPROOF_PARITY_REPORT` to a file where parity tests append one JSON line per comparison,
+`{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}`. `harness` is `rust`,
+`typescript` or `python`, and a hand-written suite can leave it out. The generated tests and the
+starter tests from `init` write these lines already.
 
-`verify` checks those lines itself rather than trusting the test's assertions. It pairs
-each line with a non-error reply that the shim recorded for the same spec and input, using
-each recorded reply once, and compares `actual` with that reply. A line whose `actual`
-differs fails the suite with `counterexample input:`, `expected:` (the oracle) and
-`actual:` lines. A line without a matching reply fails with
-`BLUFFPROOF_PARITY_REPORT has no matching oracle reply`.
+`verify` checks those lines itself rather than trusting the test's assertions, its exit
+status or the shim's logs. After the suite ends, it starts the oracle it built, without the
+shim, and asks for every distinct input that the suite reported. Each `actual` must equal
+that answer. A line whose `actual` differs fails the suite with `counterexample input:`,
+`expected:` (the oracle) and `actual:` lines, even when the test exited 0. A logged reply
+that differs from the answer fails too, and so does an oracle binary that changed while the
+suites ran. Integers are compared digit by digit, so a value that lost precision in a
+64-bit float does not pass. For a compiled feature, each line must also match a non-error
+reply that the shim recorded for the same spec and input, using each recorded reply once. A
+line without one fails with `BLUFFPROOF_PARITY_REPORT has no matching oracle reply`.
+
+For an input that your code rejects, a hand-written suite reports
+`"actual":{"error":"<message>"}`. It agrees when the oracle rejects the input as well. The
+messages are not compared, and the line does not count toward the minimum. A request that is
+not valid JSON cannot be written to the report, so assert that rejection in the test only.
 
 A suite passes only when it exits 0, invoked the shim and reached its minimum:
 
@@ -286,7 +326,15 @@ A suite passes only when it exits 0, invoked the shim and reached its minimum:
   needs every [guided input](#which-inputs-are-compared) and at least 200 distinct inputs.
   A schema with fewer than 400 possible inputs needs half of them, or all of them when
   there are 64 or fewer.
-- otherwise, at least 100 non-error replies in total
+- for each hand-written spec it covers, at least 100 non-error replies and at least 100
+  distinct reported inputs that the oracle accepts and answers with the same output. A test
+  that stops early, or sends one input 100 times, does not reach it.
+
+These checks have limits. The `evaluate` adapter in your test is part of the trusted test
+harness: `verify` can check that the reported value matches the oracle, not that it came from
+your production code. A test that reports the oracle's own reply as `actual` passes. The
+minimums count inputs and do not judge whether they reach the interesting cases. Read the
+adapter and the generators in review, as you read the spec.
 
 With compiled features, a generated parity test whose adapter still names `SCENARIOS`
 stops Oracle Parity before any suite runs, with
@@ -306,7 +354,7 @@ test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wir
 ```
 
 A suite under its minimum fails with a message such as
-`suite needs at least 100 non-error oracle replies, found 3` or
+`spec "Clamp" needs at least 100 distinct inputs compared with the oracle, found 3` or
 `spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.
 
 A generated parity test that no suite ran also fails the run, because the code it covers
@@ -315,8 +363,8 @@ would go unchecked: a `[suites]` table that names only a Python suite fails whil
 project has no implementation in that language. A run limited with `--suite` skips this
 check.
 
-Every suite that runs is held to these rules. `--require-suites` controls a different case:
-whether finding no suite at all fails the run. Without it, a run with no suite passes the
+Every suite that runs is held to these rules. `--require-suites` controls two other cases:
+whether an oracle override that matches no source, or finding no suite at all, fails the run. Without it, a run with no suite passes the
 Lean stages and leaves Oracle Parity unchecked.
 
 Suites come from `[suites]` in `.bluffproof.toml` or, without that table, from the
@@ -452,9 +500,9 @@ constant, in a range too narrow for 1,000 samples, can still pass.
 
 `formal/Main.lean` and `formal/Specs/OracleWire.lean` carry no theorems. The JSON decoding
 and dispatch in them, Lean's compiler and runtime, the `leanchecker` binary, and the test
-assertions calling your code and comparing replies are part of the trusted base. For a
-compiled feature, `verify` matches each `actual` value in `BLUFFPROOF_PARITY_REPORT`
-against a recorded oracle reply, but the suite's `evaluate` adapter produces that value,
-so the adapter stays in the trusted test harness. So is
+assertions calling your code and comparing replies are part of the trusted base. `verify`
+compares each `actual` value in `BLUFFPROOF_PARITY_REPORT` with the oracle's own answer, but
+the suite's `evaluate` adapter produces that value, so the adapter stays in the trusted test
+harness. So is
 the spec itself: a theorem proves what it states, and a person has to read the statement
 to know it states the right thing.

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -13,6 +14,10 @@ import {
 } from "../src/sessionCache.js";
 
 type OracleWireResponse = SpecOutput | { error: string };
+
+const QUERY_TIMEOUT_MS = 5_000;
+// Longer than the limit on one query, so a hang reports the query, not the test.
+const TEST_TIMEOUT_MS = 60_000;
 
 interface PendingRequest {
   resolve: (value: OracleWireResponse) => void;
@@ -81,14 +86,32 @@ class OracleClient {
       return Promise.reject(new Error("oracle process is already closed"));
     }
     return new Promise((resolve, reject) => {
-      this.pending.push({ resolve, reject });
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `no oracle reply within ${QUERY_TIMEOUT_MS} ms for ${JSON.stringify(envelope)}`
+          )
+        );
+        this.child.kill("SIGKILL");
+      }, QUERY_TIMEOUT_MS);
+      const waiter: PendingRequest = {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      this.pending.push(waiter);
       this.child.stdin.write(`${JSON.stringify(envelope)}\n`, (err) => {
         if (err) {
-          const idx = this.pending.findIndex((entry) => entry.resolve === resolve);
+          const idx = this.pending.indexOf(waiter);
           if (idx >= 0) {
             this.pending.splice(idx, 1);
           }
-          reject(err);
+          waiter.reject(err);
         }
       });
     });
@@ -129,6 +152,21 @@ class OracleClient {
   }
 }
 
+/**
+ * Runs the package and records what it returned. `bluffproof verify` compares every row with the
+ * oracle itself. The row is written before the assertion, so a mismatch is on record whatever the
+ * exit status.
+ */
+function evaluateAndReport(input: SpecInput): SpecOutput {
+  const actual = evaluateSessionCache(input);
+  const report = process.env.BLUFFPROOF_PARITY_REPORT;
+  if (report) {
+    const row = JSON.stringify({ spec: "lru-session-cache", input, actual });
+    appendFileSync(report, `${row}\n`);
+  }
+  return actual;
+}
+
 function resolveOracleBin(): string {
   const fromEnv = process.env.BLUFFPROOF_ORACLE_BIN;
   if (fromEnv && fromEnv.trim().length > 0) {
@@ -151,7 +189,7 @@ const specInputArb: fc.Arbitrary<SpecInput> = fc.record({
   ops: fc.array(opArb, { minLength: 0, maxLength: 25 }),
 });
 
-describe("lru-session-cache differential verification against Lean oracle", () => {
+describe("lru-session-cache differential verification against Lean oracle", { timeout: TEST_TIMEOUT_MS }, () => {
   let oracle: OracleClient;
 
   beforeAll(() => {
@@ -166,7 +204,7 @@ describe("lru-session-cache differential verification against Lean oracle", () =
     await fc.assert(
       fc.asyncProperty(specInputArb, async (input) => {
         const expected = await oracle.query(input);
-        const actual = evaluateSessionCache(input);
+        const actual = evaluateAndReport(input);
         expect(actual).toEqual(expected);
       }),
       { numRuns: 1000 }
@@ -207,7 +245,7 @@ describe("lru-session-cache differential verification against Lean oracle", () =
 
     for (const trace of traces) {
       const expected = await oracle.query(trace);
-      const actual = evaluateSessionCache(trace);
+      const actual = evaluateAndReport(trace);
       expect(actual).toEqual(expected);
     }
   });

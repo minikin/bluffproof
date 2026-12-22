@@ -2106,6 +2106,31 @@ fn spec_module_exists(specs_root: &Path, fs_stem: &str) -> bool {
     false
 }
 
+/// Modules that only support another spec: another module imports them and they never mention
+/// `evalWireJson`, so no oracle route can answer for them. A paired Check file is no importer.
+pub(crate) fn support_module_stems(specs_root: &Path) -> BTreeSet<String> {
+    let Ok(sources) = load_spec_sources(specs_root) else {
+        return BTreeSet::new();
+    };
+    let stems: BTreeSet<&str> = sources.iter().map(|spec| spec.fs_stem.as_str()).collect();
+    let imported: BTreeSet<String> = sources
+        .iter()
+        .filter(|spec| {
+            spec.fs_stem
+                .strip_suffix("Check")
+                .is_none_or(|base| !stems.contains(base))
+        })
+        .flat_map(|spec| &spec.imports)
+        .filter_map(|import| import.spec.as_ref())
+        .map(|import| import.fs_stem.clone())
+        .collect();
+    sources
+        .iter()
+        .filter(|spec| imported.contains(&spec.fs_stem) && !spec.source.contains("evalWireJson"))
+        .map(|spec| spec.fs_stem.clone())
+        .collect()
+}
+
 /// Hand-written spec stems under `specs_root`, the `Specs` directory Lake builds, which is not
 /// `formal/Specs` when a package or library sets `srcDir`.
 pub(crate) fn classic_spec_stems(

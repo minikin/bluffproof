@@ -267,6 +267,13 @@ fn a_new_package_needs_a_proof() {
     write(project.root(), "c/formal/lakefile.toml", "");
     let report = project.plan();
     assert_eq!(package(&report, "c")["decision"], PROVE, "{report:#}");
+    write(
+        project.root(),
+        "d/.bluffproof.toml",
+        "max_parallel_suites = 1\n",
+    );
+    let report = project.plan();
+    assert_eq!(package(&report, "d")["path"], "d", "{report:#}");
 }
 
 #[test]
@@ -351,6 +358,8 @@ fn settings_changes_need_a_comparison_and_openspec_changes_a_proof() {
     let project = Project::new();
     let suites = A_CONFIG.replace("\"test\"", "\"test\", \"--quiet\"");
     assert_eq!(project.with("a/.bluffproof.toml", &suites).0, COMPARE);
+    let parallel = format!("max_parallel_suites = 1\n{A_CONFIG}");
+    assert_eq!(project.with("a/.bluffproof.toml", &parallel).0, COMPARE);
     let openspec = format!("{A_CONFIG}\n[openspec]\ncapabilities = \"all\"\n");
     assert_eq!(project.with("a/.bluffproof.toml", &openspec).0, PROVE);
 

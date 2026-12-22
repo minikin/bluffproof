@@ -88,6 +88,9 @@ codes! {
     Comparison "BP015" exit 2:
         "`check-approved` or `plan` could not compare the project with the commit",
         "Fix the cause in the message";
+    ProofCache "BP016" exit 2:
+        "`--save-proofs` could not save the proofs",
+        "Fix the cause in the message";
     Feature "BP101" exit 2:
         "A feature or an OpenSpec spec does not parse, or two of them collide",
         "Ask the user to correct the feature";
@@ -164,6 +167,7 @@ pub(crate) enum Stage {
     Agents,
     CheckApproved,
     Plan,
+    ProofCache,
 }
 
 impl Stage {
@@ -181,6 +185,7 @@ impl Stage {
             "Oracle Parity" => Self::OracleParity,
             "Output" => Self::Output,
             "Stamp" => Self::Stamp,
+            "Proof Cache" => Self::ProofCache,
             _ => return None,
         })
     }
@@ -201,6 +206,7 @@ impl Stage {
             Self::Stamp => Code::Stamp,
             Self::Doctor => Code::Setup,
             Self::CheckApproved | Self::Plan => Code::Comparison,
+            Self::ProofCache => Code::ProofCache,
             Self::Compile | Self::Agents => Code::Internal,
         }
     }
@@ -712,8 +718,13 @@ impl<'a> Index<'a> {
         let name = &suite.language;
         let text = strip_ansi(&suite.detail);
         let shrunk = facts.failing.first();
-        let Some(mut witness) = report::counterexample(&text, shrunk.map(|(_, input)| input))
-        else {
+        // The outputs in this message are both the oracle's, so they say nothing about the
+        // implementation.
+        let distrusted = facts.exited_zero && text.contains(DISTRUSTED_REPLY);
+        let witness = (!distrusted)
+            .then(|| report::counterexample(&text, shrunk.map(|(_, input)| input)))
+            .flatten();
+        let Some(mut witness) = witness else {
             let (code, message) = if let Some((_, input)) = shrunk {
                 (Code::Mismatch, format!("its parity test fails for {input}"))
             } else if facts.exited_zero {
@@ -787,6 +798,9 @@ impl<'a> Index<'a> {
         found
     }
 }
+
+/// Starts the error of a suite whose log of oracle replies is not what the oracle answers.
+pub(crate) const DISTRUSTED_REPLY: &str = "the logged oracle reply for spec";
 
 /// What a suite run showed besides its output.
 #[derive(Clone, Debug, Default)]
@@ -1375,6 +1389,33 @@ end Specs.Shipping
             assert_eq!(report.diagnostics[0].code, code);
             assert_eq!(report.decision, decision);
         }
+    }
+
+    #[test]
+    fn a_forged_oracle_reply_is_missing_evidence_and_not_a_counterexample() {
+        let entry = SuiteReportEntry {
+            language: "both".into(),
+            command: "true".into(),
+            passed: false,
+            duration_ms: 1,
+            detail: format!(
+                "{DISTRUSTED_REPLY} \"a\" is not what the oracle answers\ncounterexample input: 1\nexpected: 2\nactual: 3"
+            ),
+            oracle_replies: None,
+            suite_reported_comparisons: None,
+            comparison_mode: None,
+        };
+        let facts = SuiteFacts {
+            failing: Vec::new(),
+            exited_zero: true,
+        };
+        let index = Index {
+            root: Path::new("."),
+            features: Vec::new(),
+        };
+        let found = index.suite(&entry, &facts);
+        assert_eq!(found.code, Code::Evidence);
+        assert_eq!(found.counterexample, None);
     }
 
     #[test]

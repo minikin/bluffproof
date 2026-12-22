@@ -9,7 +9,7 @@ use serde_json::Value;
 mod corpus_support;
 mod oracle_support;
 
-use oracle_support::query_raw_oracle;
+use oracle_support::{query_raw_oracle, report_comparison};
 
 fn query_envelope_json(slug: &str, raw_input_json: &str) -> Value {
     let envelope = format!(r#"{{"spec":"{slug}","input":{raw_input_json}}}"#);
@@ -33,6 +33,7 @@ fn assert_boundaries_and_rejections(
     for raw in boundaries {
         let impl_val = evaluate_wire_fn(raw)
             .unwrap_or_else(|err| panic!("[{slug}] Rust rejected valid boundary '{raw}': {err}"));
+        report_comparison(slug, raw, &impl_val.to_string());
         let oracle_val = query_envelope_json(slug, raw);
         assert!(
             oracle_val.get("error").is_none(),
@@ -73,6 +74,7 @@ fn assert_generated_case(
             "[{slug}] Rust failed on generated input: {err}\ninput: {raw}"
         ))
     })?;
+    report_comparison(slug, raw, &impl_val.to_string());
     let oracle_val = query_envelope_json(slug, raw);
     if oracle_val.get("error").is_some() {
         return Err(TestCaseError::fail(format!(
@@ -199,6 +201,7 @@ fn shared_wire_rejection_and_edge_fixture_matches_oracle() {
                 case.spec, case.reason
             )
         });
+        report_comparison(&case.spec, &case.raw, &rust_val.to_string());
         let oracle_val = query_envelope_json(&case.spec, &case.raw);
         assert!(
             oracle_val.get("error").is_none(),

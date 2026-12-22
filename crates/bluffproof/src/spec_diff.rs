@@ -1506,7 +1506,7 @@ fn diff_config(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Vec
             .named(key)
             .texts(old, new);
         match key.as_str() {
-            "require_suites" | "hook.unsure" | "openspec.capabilities" => {}
+            "require_suites" | "hook.unsure" | "max_parallel_suites" | "openspec.capabilities" => {}
             "openspec.changes" | "openspec.root" => {
                 item = item.because("the requirements and scenarios this affects are listed");
             }
@@ -1522,8 +1522,9 @@ fn setting_class(key: &str, old: Option<&str>, new: Option<&str>) -> Class {
         "require_suites" => ("false", "true"),
         "hook.unsure" => ("\"ask\"", "\"ask\""),
         "openspec.capabilities" => return capabilities_class(old, new),
-        // Which requirements are verified now is compared by `diff_openspec`.
-        "openspec.changes" | "openspec.root" => return Class::Other,
+        // How many suites run at once changes the speed of a run, not what it checks. Which
+        // requirements are verified now is compared by `diff_openspec`.
+        "max_parallel_suites" | "openspec.changes" | "openspec.root" => return Class::Other,
         _ => return Class::Weakening,
     };
     let (old, new) = (old.unwrap_or(default), new.unwrap_or(default));

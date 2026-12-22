@@ -528,11 +528,27 @@ The suite started the oracle process, or received only `{"error":"<message>"}` r
 evaluating a valid input against the model. Run a property test against the spec before
 exiting.
 
-**`suite needs at least 100 non-error oracle replies, found 3`.** A suite for hand-written
-Lean modules must get at least 100 non-error replies from the oracle, across all its
-requests. The starter test from `bluffproof init --name` sends 100 values and passes, so a
-smaller count means it was cut down or replaced by a smaller smoke test. Use a property test
-of 100 cases or more, as the [language guides](guides/typescript.md) show.
+**`spec "Clamp" needs at least 100 distinct inputs compared with the oracle, found 3`.** A
+suite for a hand-written spec must report at least 100 different inputs with the output of
+your implementation. For each input, append one line to the file that
+`BLUFFPROOF_PARITY_REPORT` names:
+
+```json
+{"spec":"01-clamp","input":{"value":15,"low":2,"high":10},"actual":{"result":10}}
+```
+
+- A count of 0 means that the test compares replies but does not report them. The starter
+  tests from `bluffproof init` and the [language guides](guides/typescript.md) show the few
+  lines to add.
+- A low count means that the test repeats inputs or stopped early. Inputs that the oracle
+  rejects do not count. Use a property test of 100 cases or more.
+- A suite without a `spec` key must reach the minimum for every selected spec. Give each spec
+  its own `[suites.<name>]` table with a `spec` key to split them.
+- A spec with fewer than 100 possible inputs cannot reach the minimum. Write it as a
+  [feature](guides/writing-a-spec.md), which `verify` compares on every combination.
+
+**`spec "Clamp" needs at least 100 non-error oracle replies, found 3`.** The same suite must
+also get at least 100 non-error replies through `BLUFFPROOF_ORACLE_BIN`.
 
 **`spec "01-clamp" needs at least 1005 non-error oracle replies, found 1003`.** With a
 compiled feature, each suite that covers it needs one non-error reply per scenario row plus
@@ -550,8 +566,8 @@ features is held to the same minimum for every feature, or only for the one that
 **`spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
 The oracle answered, but no test reported its comparisons. The generated parity test
 appends one line per comparison, `{"spec":"01-clamp","input":<input>,"actual":<actual>}`,
-to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when it matches a
-recorded oracle reply for the same input. A hand-written suite for a compiled feature has to
+to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when the oracle
+answered the same input during the suite and gives the same output again. A hand-written suite for a compiled feature has to
 write the same lines. A count of 0 also appears when the `BEGIN GENERATED PARITY TESTS`
 block was replaced by a test that never records a comparison.
 
@@ -560,13 +576,17 @@ Related failures from the same check:
 | Message | Cause |
 |---|---|
 | `BLUFFPROOF_PARITY_REPORT has no matching oracle reply for spec "01-clamp", input <input>` | A line names an input that the oracle never answered, or more lines than replies name it |
-| `spec "01-clamp" disagrees with the compiled oracle` | A line's `actual` differs from the oracle's reply. The `counterexample input:`, `expected:` and `actual:` lines follow. |
+| `spec "01-clamp" disagrees with the compiled oracle` | A line's `actual` differs from the oracle's answer. The test's own assertions or exit status do not matter. The `counterexample input:`, `expected:` and `actual:` lines follow. |
 | `spec "01-clamp" is missing the implementation comparison for scenario "<title>"` | No matching line covers that scenario row's input |
 | `spec "01-clamp" needs at least 200 distinct parity inputs, found 1` | The comparisons repeat too few inputs. Sampled schemas need 200, or fewer when the schema allows fewer than 400. A boolean and enum schema of at most 1,000 combinations needs every combination, plus one more comparison for each scenario, so repeating one input cannot hide a missing cell. |
-| `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with `spec`, `input` and `actual`, and optionally `harness` |
+| `invalid BLUFFPROOF_PARITY_REPORT line 3: <error>` | A line is not a JSON object with `spec`, `input` and `actual`, and optionally `harness`. Tests that run in parallel must write each line in one call. |
 | `spec "01-clamp" has no comparison for the guided input <input>` | The parity test is older than this version of Bluffproof, so run `bluffproof compile`. A hand-written suite must compare every input in the file `BLUFFPROOF_PARITY_INPUTS` names. |
 | `tests/01_clamp_oracle.rs is a generated parity test, but no suite ran it` | `[suites]` has no suite for that language, or its command skips the test. Add one, or delete the test if the project has no implementation in that language. |
 | `specs/corpus/01-clamp.jsonl line 3 is not an input of this feature` | The feature's fields changed after the input was saved, or the line was edited. Correct or remove that line. |
+| `oracle reply log <name>, line 3: <error>` | The program behind `BLUFFPROOF_ORACLE_BIN` printed a line that is not JSON |
+| `the logged oracle reply for spec "01-clamp" is not what the oracle answers` | The recorded reply differs from the answer `verify` got itself. The suite wrote to the recording, or the oracle does not always give the same answer. |
+| `the oracle <path> changed while the suites ran, so its answers cannot be trusted` | A suite rebuilt or replaced the oracle. Keep suites from running `lake build` or writing to `formal/.lake`. |
+| `asking the oracle again for the inputs the suite reported: <error>` | The oracle crashed or ran out of time on a reported input. The message names the first request without a reply. |
 
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
 The code between the two generated blocks of the parity test still names `SCENARIOS`,
@@ -664,9 +684,8 @@ helper, even one that only forwards to `Specs.<Module>.evalWireJson`, a local `l
 arm. Without `--spec`, a suite with no `spec` key counts only replies on proven routes.
 
 **`suite "sample" targets spec "Alpha" (Alpha), which has no oracle route proven to evaluate it in formal/Main.lean`.**
-No route is proven to reach that module. Under `--spec`, a suite without a `spec` key needs
-100 replies on proven routes for each selected classic module, and fails the same way when
-one has none.
+No route is proven to reach that module. A suite without a `spec` key needs evidence on proven
+routes for each selected classic module, and fails the same way when one has none.
 
 **`BLUFFPROOF_ORACLE_BIN does not exist: <path>`.** The variable is set in your
 environment and points at a missing file. Unset it, and `verify` uses the Lake build
@@ -679,6 +698,11 @@ JSON field `oracleOverride`. When the note adds
 `Its bytes differ from the oracle this run built, so the run is not recorded as complete verification`,
 the stamp has `"complete": false` and the Stop hook does not accept it. Unset the variable
 for a complete run.
+
+**`BLUFFPROOF_ORACLE_BIN=<path> does not match the oracle this run built, <path>, so parity with it says nothing about the proven model`.**
+Under `--require-suites` or `require_suites = true`, `verify` accepts only the oracle it built.
+Unset the variable the message names. The usual cause is a value left over from running a test
+by hand.
 
 **`cannot read the effective Lake configuration in formal/: reading formal/lakefile.toml: <error>`**
 or **`invalid formal/lakefile.toml: <error>`.** Create the file or fix the TOML at the position
@@ -742,6 +766,16 @@ printed, `formal/.lake/bluffproof/last-failure.log`.
 
 ## Configuration and flags
 
+**`Proof cache: <reason>` in a passing report.** A cache entry was ignored, or the result was not
+stored, and the proofs were checked as usual. `another build of bluffproof made it` is normal after
+an update. `other users can write to <path>` needs `chmod go-w`. `the oracle in the build directory
+is not the one that was built with the cached proofs` means that something other than this project's
+last passing run wrote `formal/.lake`: if you do not know what, run `verify --fresh`.
+
+**`--save-proofs saved nothing: <reason>`.** The directory is inside the project or cannot be
+written, the proofs have no key, or a file changed during the run. Commit
+`formal/lake-manifest.json` if Lake wrote it.
+
 **`refusing to write report output to verification input <path>`.** `--output`,
 `--json-output` or `--github-output` names a file that `verify` fingerprints or protects,
 so writing the report there would change the inputs it checks or overwrite source, agent or
@@ -788,7 +822,7 @@ make `formal/.lake/` writable, and run `verify` again.
 table keys in `.bluffproof.toml` and are case-sensitive.
 
 **`invalid config <path>: TOML parse error at line 1, column 1`**, followed by
-``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook`, `openspec` ``. Unknown keys
+``unknown field `requires_suites`, expected one of `require_suites`, `max_parallel_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect` ``. Unknown keys
 are rejected so that a typo does not silently disable a setting. [Configuration](reference/config.md) lists every key.
 The top-level key is `require_suites`, with an underscore. The Action input is
 `require-suites`, with a hyphen.
@@ -821,7 +855,10 @@ Each item below is a known gap that this release does not fix.
 
 - `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` overrides are not checked against the
   sources that built them. `verify` warns, marks the report with `oracleOverride`, and
-  writes a complete stamp only when the override's bytes match the oracle it built.
+  writes a complete stamp only when the override's bytes match the oracle it built. With
+  required suites, an override with other bytes fails the run.
+- `verify` compares the outputs a test reports, not where they came from. A test that reports
+  the oracle's reply, or a value it did not get from your code, passes. Review the adapter.
 - Custom helper dispatch is not credited, by design. Only the generated
   `Specs.<Module>.evalWireJson inputJson` arm counts.
 

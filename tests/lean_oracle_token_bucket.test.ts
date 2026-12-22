@@ -5,14 +5,20 @@ import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   MAX_SAFE_INT,
-  evaluate,
+  evaluate as evaluateTokenBucket,
   evaluateWire,
   type Config,
   type OracleRequest,
   type OracleResponse,
   type Request,
 } from "../ts/tokenBucket.js";
-import { resolveOracleBin } from "./oracle_bin.js";
+import { reportComparison, resolveOracleBin } from "./oracle_bin.js";
+
+function evaluate(request: OracleRequest): OracleResponse {
+  const actual = evaluateTokenBucket(request);
+  reportComparison("token-bucket", JSON.stringify(request), actual);
+  return actual;
+}
 
 const ORACLE_QUERY_TIMEOUT_MS = 5_000;
 

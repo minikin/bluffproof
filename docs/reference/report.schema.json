@@ -40,7 +40,8 @@
         "doctor",
         "agents",
         "checkApproved",
-        "plan"
+        "plan",
+        "proofCache"
       ]
     },
     "gate": {
@@ -388,6 +389,34 @@
         },
         "runUrl": {
           "type": "string"
+        },
+        "proofCache": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "used",
+            "stored"
+          ],
+          "properties": {
+            "used": {
+              "type": "boolean"
+            },
+            "stored": {
+              "type": "boolean"
+            },
+            "source": {
+              "enum": [
+                "local",
+                "trusted"
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            }
+          }
         }
       }
     },

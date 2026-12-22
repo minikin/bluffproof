@@ -45,6 +45,33 @@ in your own code, skip a package only when it is exactly `not_needed`, and stop 
 [`verify --fresh`](../reference/cli.md#building-from-clean) builds the proofs and the oracle in a
 new directory. `--require-suites` fails a run that compared nothing.
 
+## Reuse proofs
+
+`--fresh` builds the proofs again for every change to the implementation. A cache directory that the
+agent cannot write to avoids that. Fill it in a job that checks out only approved commits, for
+example after each merge:
+
+```sh
+bluffproof verify --fresh --proof-only --save-proofs /srv/proofs
+```
+
+Mount the directory read-only in the container that checks the agent's work, and name it in step 3:
+
+```sh
+bluffproof verify --fresh --require-suites --proof-cache /proofs
+```
+
+If the specs and proofs are the same, `verify` takes the oracle from there and runs only the scan,
+the scenario replay and the suites. Otherwise, or if the entry is damaged, it builds from clean.
+`proofCache.used` in the JSON report says which of the two happened, and `proofCached` in the output
+of `bluffproof plan --base "$approved" --proof-cache /proofs --format json` predicts it.
+
+- Both sides need the same `bluffproof` program and the same Lean version and platform.
+- The files belong to the user who saved them and are private. If the check runs as another user,
+  run `chmod -R go+rX` on the directory. It must not be writable for the group or others.
+- Never let the job that runs the agent's code write to the directory. Bluffproof cannot tell a
+  false entry from a true one.
+
 ## Several packages
 
 List the code each package compiles from other directories under

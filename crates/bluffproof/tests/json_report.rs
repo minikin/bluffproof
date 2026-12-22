@@ -415,7 +415,10 @@ fn a_run_without_comparisons_is_not_a_pass() {
         "{checked}"
     );
 
-    let proofs = verify(&["--proof-only"]).expect("Lean toolchain");
+    let empty = tempfile::tempdir().expect("proof cache");
+    let empty = empty.path().display().to_string();
+    let proofs = verify(&["--proof-only", "--proof-cache", &empty]).expect("Lean toolchain");
+    assert_eq!(proofs["proofCache"]["used"], false, "{proofs}");
     fs::remove_file(root.join(".bluffproof.toml")).expect("remove the config");
     fs::remove_dir_all(root.join("tests")).expect("remove the suite");
     let no_suite = verify(&[]).expect("Lean toolchain");
@@ -623,6 +626,10 @@ fn a_fresh_run_names_the_files_of_the_project() {
     );
     write(&root.join(feature), &FEATURE.replace("40", "41"));
     fresh(10, "BP102");
+    let inside = root.join("saved").display().to_string();
+    let args = ["--fresh", "--proof-only", "--save-proofs", &inside];
+    let unsaved = failing(root, &args, 2).expect("Lean toolchain");
+    assert_eq!(unsaved["diagnostics"][0]["code"], "BP016", "{unsaved}");
     // A link could lead back to prepared build output, so nothing is judged.
     let planted = root.join("specs/link");
     std::os::unix::fs::symlink("/etc/hosts", planted).expect("link");

@@ -1,4 +1,5 @@
 use std::env;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -142,6 +143,23 @@ impl OracleProcess {
             }
         }
     }
+}
+
+/// Records what the implementation returned for `raw_input`. `bluffproof verify` compares every
+/// row with the oracle itself. Call this before asserting, so a mismatch is on record even when
+/// the exit status of the test run is lost. Outside `verify` it does nothing.
+pub(crate) fn report_comparison(slug: &str, raw_input: &str, actual_json: &str) {
+    let Some(path) = env::var_os("BLUFFPROOF_PARITY_REPORT") else {
+        return;
+    };
+    // One write per row, so rows from parallel tests cannot interleave.
+    let row = format!("{{\"spec\":\"{slug}\",\"input\":{raw_input},\"actual\":{actual_json}}}\n");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut report| report.write_all(row.as_bytes()))
+        .unwrap_or_else(|err| panic!("failed to append to BLUFFPROOF_PARITY_REPORT: {err}"));
 }
 
 pub(crate) fn query_raw_oracle(raw_line: &str) -> String {

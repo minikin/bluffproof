@@ -22,3 +22,18 @@ export function resolveOracleBin(): string {
 
   return primary;
 }
+
+/**
+ * Records what the implementation returned for `rawInputJson`. `bluffproof verify` compares every
+ * row with the oracle itself. Call this before asserting, so a mismatch is on record even when the
+ * exit status of the test run is lost. Outside `verify` it does nothing.
+ */
+export function reportComparison(slug: string, rawInputJson: string, actual: unknown): void {
+  const report = process.env.BLUFFPROOF_PARITY_REPORT;
+  if (report) {
+    fs.appendFileSync(
+      report,
+      `{"spec":${JSON.stringify(slug)},"input":${rawInputJson},"actual":${JSON.stringify(actual)}}\n`,
+    );
+  }
+}

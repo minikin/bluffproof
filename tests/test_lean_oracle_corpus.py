@@ -54,7 +54,11 @@ from corpus_py_specs import (  # noqa: E402
     utf8_validator,
     vector_clock,
 )
-from strict_json_eq import assert_strict_json_equal, resolve_oracle_bin  # noqa: E402
+from strict_json_eq import (  # noqa: E402
+    assert_strict_json_equal,
+    report_comparison,
+    resolve_oracle_bin,
+)
 
 CORPUS_MODULES = (
     leaky_bucket,
@@ -212,6 +216,7 @@ def test_shared_wire_rejection_and_edge_fixture(corpus_oracle: CorpusOracleHandl
         raw = case["raw"]
         reason = case["reason"]
         py_val = evaluators[slug](raw)
+        report_comparison(slug, raw, py_val)
         lean_val = _query_spec_raw(corpus_oracle, slug, raw)
         assert "error" not in lean_val, f"[{slug}] Lean rejected shared acceptance '{reason}': {lean_val}"
         assert_strict_json_equal(py_val, lean_val, f"{slug} shared acceptance ({reason})")
@@ -225,6 +230,7 @@ def test_corpus_boundaries_and_invalid_wires(
     assert len(spec_mod.BOUNDARY_INPUTS) >= 4
     for raw in spec_mod.BOUNDARY_INPUTS:
         py_val = spec_mod.evaluate_wire(raw)
+        report_comparison(slug, raw, py_val)
         lean_val = _query_spec_raw(corpus_oracle, slug, raw)
         assert "error" not in lean_val, f"[{slug}] Lean error on valid boundary {raw}: {lean_val}"
         assert_strict_json_equal(py_val, lean_val, f"{slug} boundary {raw}")
@@ -244,6 +250,7 @@ def _make_property_test(spec_mod: Any) -> Any:
     @settings(max_examples=1000, deadline=None)
     def _prop_test(corpus_oracle: CorpusOracleHandle, raw_input: str) -> None:
         py_val = spec_mod.evaluate_wire(raw_input)
+        report_comparison(slug, raw_input, py_val)
         lean_val = _query_spec_raw(corpus_oracle, slug, raw_input)
         assert "error" not in lean_val, f"[{slug}] Lean error {lean_val!r} on {raw_input}"
         assert_strict_json_equal(py_val, lean_val, f"{slug} prop {raw_input}")

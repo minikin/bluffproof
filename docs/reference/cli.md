@@ -54,6 +54,9 @@ OPTIONS
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
   --fresh                  Build in a new directory and trust no existing formal/.lake
+  --no-cache               Check the proofs even when they passed before for the same files
+  --proof-cache <dir>      Accept saved proofs from this trusted directory, also in CI
+  --save-proofs <dir>      Save the proofs of a passing --fresh run for --proof-cache
   --format <format>        Render human, json, markdown, or pr-comment (default: human)
   --pr-comment             Alias for --format pr-comment
   --comment-marker <text>  Set the sticky PR comment marker
@@ -90,7 +93,7 @@ EXIT CODES
 | Flag | Default | Effect |
 |---|---|---|
 | `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With compiled features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
-| `--require-suites` | off, or `require_suites` from the config | Fail with exit 13 when no suite is selected. |
+| `--require-suites` | off, or `require_suites` from the config | Fail with exit 13 when no suite is selected, or when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a binary other than the oracle this run built. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
 | `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
 | `--spec <filter>` | every spec module | Report and count theorems only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. Kernel Check covers those modules and what they import. The Forbidden Scan still covers every file, Lake still builds every module, and the Axiom Audit still rejects forbidden declarations in every module the oracle imports. |
@@ -122,15 +125,25 @@ Oracle Parity even when its tests pass:
   must cover every selected feature across its suites, and under `--spec` a `--suite` run
   must still cover the selected features. A generated parity test that no suite ran fails the
   run, except under `--suite`.
-- Otherwise the suite needs at least 100 non-error replies in total.
+- Each hand-written spec the suite covers needs at least 100 non-error replies, and at least
+  100 distinct inputs in `BLUFFPROOF_PARITY_REPORT` with the output of your implementation.
+  `verify` asks the oracle for each reported input again and fails the suite on the first
+  difference, whatever the suite's exit status. An input that both sides reject is compared
+  but does not count. A suite without a `spec` key must do this for every selected spec.
+  A module that another spec imports and that has no `evalWireJson` is a helper, not a spec,
+  and needs no comparisons.
+
+There is no lower minimum for a hand-written spec with a small domain, because `verify` cannot
+tell from a Lean model how many inputs exist. Write such a spec as a
+[feature](../guides/writing-a-spec.md), whose schema `verify` reads and checks in full.
 
 With compiled features, `verify` also refuses to start the suites while a generated parity
 test's adapter still names `SCENARIOS`, with
 ``<path> uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``
 `compile --check` and `--proof-only` skip this check.
 
-`--require-suites` governs only the case where no suite is selected at all: without it,
-such a run passes on the Lean stages alone.
+`--require-suites` does not change these minimums. Without it, a run with no suite passes on
+the Lean stages alone, and a run may use an oracle override that matches no source.
 
 `--suite` needs a `[suites]` table. With automatic detection there is nothing to select,
 and `verify` stops with `--suite requires at least one configured suite`. An unknown name
@@ -155,6 +168,30 @@ the record of a passed run for the agent hooks, `bluffproof-verified.json`, is w
 
 `--fresh` does not cover what your test runner built before: see
 [Coding agents in a pipeline](../guides/agent-pipelines.md#build-directories).
+
+### Proof cache
+
+When the specs, the Lean files and the tools are the same as in a run that passed, `verify` skips
+the Lake Build, the Kernel Check and the Axiom Audit. The Forbidden Scan, the scenario replay and
+the parity suites always run. The report says so in a `Proof cache:` line and in the `proofCache`
+object, and it also gives the reason when an entry was ignored.
+[How the cache works](../explanation/how-it-works.md#proof-cache) says what it is worth.
+
+| Run | Cache |
+|---|---|
+| On your computer | Reads and writes `$XDG_CACHE_HOME/bluffproof/proofs`, by default `~/.cache/bluffproof/proofs` |
+| `CI` is set, and neither empty, `0` nor `false` | None |
+| `--fresh` | None |
+| `--proof-cache <dir>`, or `BLUFFPROOF_PROOF_CACHE=<dir>` | Reads only `<dir>`, also in CI and with `--fresh` |
+| `--no-cache` | None, whatever the environment says |
+| `--fresh --save-proofs <dir>` | Checks everything and then writes to `<dir>` |
+
+`--save-proofs` keeps the oracle and the compiled modules with the result, about 125 MB for a small
+project, so that `--proof-cache` works where nothing was built. It fails when it cannot save. A run
+with `--spec` can use a cached result, but never stores one. No cache directory may be inside the
+project's repository.
+
+A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
 ### Output
 
@@ -274,15 +311,16 @@ stays under 16 KB. The complete log is in `formal/.lake/bluffproof/last-failure.
 | `toolchain` | string | Contents of `formal/lean-toolchain` |
 | `specsTotal`, `specsPassed` | number | Spec modules discovered and passed |
 | `theoremsVerified`, `examplesVerified` | number | Audited public theorems and `example` declarations |
-| `comparisons` | number | How often a passing suite compared the implementation with the oracle, over all suites. For a hand-written spec it counts oracle replies, which only the suite's own assertions compare. |
+| `comparisons` | number | How often a passing suite compared the implementation with the oracle, over all suites. |
 | `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `oracleParity` | string | `pending`, `passed` or `failed` |
 | `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without compiled features or after an earlier stage failed. |
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
+| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `specsOmitted` | number | How many entries a failed run left out of `specs` to stay short. Omitted when none. |
-| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, and `comparisonMode`: `suite_reported` for a compiled feature, with `suiteReportedComparisons` counting the report lines that matched the oracle, or `suite_assertions` when only the suite's own assertions compared the replies. |
+| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
 
@@ -299,7 +337,7 @@ stays under 16 KB. The complete log is in `formal/.lake/bluffproof/last-failure.
 | `BLUFFPROOF_ORACLE_BIN` | A shim that records calls and replies while running the real oracle |
 | `LEAN_ORACLE_BIN` | The same shim, for harnesses written against the old name |
 | `BLUFFPROOF_SPEC` | The suite's `spec` key, when set |
-| `BLUFFPROOF_PARITY_REPORT` | A file where generated parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the recorded oracle replies. `harness` is optional. |
+| `BLUFFPROOF_PARITY_REPORT` | A file where parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the oracle. `harness` is optional. |
 | `BLUFFPROOF_PARITY_INPUTS` | A JSON file with, for each sampled feature, the `inputs` the suite must compare and the `nats` and `strings` its generator should favour. See [Which inputs are compared](../explanation/how-it-works.md#which-inputs-are-compared). |
 | `BLUFFPROOF_PARITY_FAILURES` | A file where a parity test appends one `{"spec":"<slug>","input":<input>}` JSON line for a shrunk input that failed, for `verify` to save in `specs/corpus/<slug>.jsonl` |
 | `PATH` | The suite's `env.PATH` when set. Otherwise the Lean `bin` directory and `.venv/bin` from the project root, then the inherited `PATH`. |
@@ -397,8 +435,11 @@ The feature lands in `specs/<slug>.feature.md` for Markdown inputs or
 Without `--bdd` or `--from`, `init` writes a prose Markdown spec, `specs/<slug>.md`, and a
 hand-written starter Lean module that `compile` never touches. `--lang` defaults to `rust`. `ts` writes the starter test for vitest, `python` for pytest
 and `rust` for `cargo test`. Each starter test sends the 100 values 0 to 98 and
-`9007199254740991` to the oracle in one process and compares the replies with a starter
-`evaluate` that returns its input, which meets the 100-reply minimum of Oracle Parity. `init` writes the spec document, the Lean model and check
+`9007199254740991` to the oracle in one process, compares the replies with a starter
+`evaluate` that returns its input, and reports each comparison in `BLUFFPROOF_PARITY_REPORT`,
+which meets the 100-input minimum of Oracle Parity. It fails when the oracle does not answer
+in time, and names the input. The starter model rejects an output above `9007199254740991`.
+`init` writes the spec document, the Lean model and check
 modules, and a starter parity test, and creates `formal/` with its toolchain pin, lakefile,
 `OracleWire.lean`, `Specs.lean` and `Main.lean` when they are missing. It never overwrites
 a file. When `Specs.lean` or `Main.lean` already exists, it prints the lines to add under
@@ -721,9 +762,10 @@ The working tree is compared with the merge base of HEAD and <ref>, for every pa
 the repository. The decision is needs_proof, needs_comparison, not_needed or error.
 
 OPTIONS
-  --base <ref>       Branch, tag or commit that was verified
-  --format <format>  Render human or json (default: human)
-  -h, --help         Print help
+  --base <ref>         Branch, tag or commit that was verified
+  --proof-cache <dir>  Look for saved proofs in this trusted directory
+  --format <format>    Render human or json (default: human)
+  -h, --help           Print help
 
 EXIT CODES
   0  A decision was made
@@ -763,7 +805,7 @@ among the proof inputs always needs a proof.
 `json` output has `schemaVersion` `1`, `command`, `decision`, `reason`, `proofNeeded`,
 `comparisonNeeded`, `base`, `baseCommit`, `mergeBases`, `affectedPackages`, `packages`,
 `irrelevantChanges`, `irrelevantChangeCount` and `notes`. Each package has `path`, `decision`,
-`reason`, both flags, `specs`, `proofKey`, `changeCount`, `changes` and `warnings`. `specs` names
+`reason`, both flags, `specs`, `proofKey`, `proofCached`, `changeCount`, `changes` and `warnings`. `specs` names
 the Lean modules the change concerns. It is there to read, not to narrow a run: `verify` the
 whole package. The lists of changes stop at 50 entries. An error has `error`. `failedStage`,
 `diagnostics`, `nextAction` and `logPath` are those of
@@ -772,7 +814,10 @@ not a verdict.
 
 `proofKey` is a hash of everything the proofs depend on: specs, Lean files, lakefiles, the
 manifest, the pinned toolchain, the `[openspec]` settings and the version of Bluffproof. It is
-`null` when a symlink is among them. `verify` does not read a proof cache.
+`null` when a symlink or a Lean file with `include_str` is among them. `proofCached` says whether
+the [proof cache](#proof-cache) that `verify` would read here holds that key. It does not change
+`proofNeeded`, and it is no promise: `plan` does not start Lean, so only `verify` notices that
+another Lean version made the entry.
 
 ## agents
 

@@ -1,0 +1,332 @@
+//! Lets `verify` skip the build, the kernel check and the audits when they passed before for the
+//! same files. The scan, the feature checks, the scenario replay and the suites always run.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsStr;
+use std::path::Path;
+
+use super::{LeanCheck, LeanTools, OracleTarget, TempDirGuard, VerifyOptions};
+use crate::config::Config;
+use crate::lake_policy::LakePackage;
+use crate::proof_cache::{Build, Entry, Proven, ProvenSpec, Source, Store};
+use crate::proof_key::package_key;
+use crate::report::ProofCacheReport;
+use crate::repository::Repository;
+
+/// These replace a part of the toolchain, and neither the key nor `lean --version` names them.
+const TOOL_OVERRIDES: [&str; 10] = [
+    "LAKE",
+    "LAKE_HOME",
+    "LAKE_OVERRIDE_LEAN",
+    "LEAN",
+    "LEAN_AR",
+    "LEAN_CC",
+    "LEAN_GITHASH",
+    "LEAN_PATH",
+    "LEAN_SRC_PATH",
+    "LEAN_SYSROOT",
+];
+
+/// The axioms each spec depends on, by module.
+pub(super) type SpecAxioms = BTreeMap<String, Vec<String>>;
+
+/// The proof cache during one run.
+pub(super) struct ProofCache {
+    /// Where to look, and to record a local result.
+    store: Option<Store>,
+    /// Where `--save-proofs` writes.
+    save: Option<Store>,
+    key: Option<String>,
+    build: Option<Build>,
+    pub(super) report: Option<ProofCacheReport>,
+    /// The build output of a saved entry, which the suites still use.
+    unpacked: Option<TempDirGuard>,
+}
+
+/// What the Lean stages would have returned.
+pub(super) struct Hit {
+    pub(super) axioms: SpecAxioms,
+    pub(super) tools: LeanTools,
+}
+
+impl ProofCache {
+    /// Only a `--save-proofs` directory that cannot be used is an error. Without a cache the
+    /// proofs are checked.
+    pub(super) fn open(root: &Path, opts: &VerifyOptions) -> Result<Self, String> {
+        let mut cache = Self {
+            store: None,
+            save: None,
+            key: None,
+            build: None,
+            report: None,
+            unpacked: None,
+        };
+        if let Some(dir) = &opts.save_proofs {
+            // What is saved was proved by this run, so nothing is looked up.
+            cache.save = Some(Store::to_save(dir, root)?);
+            return Ok(cache);
+        }
+        match Store::choose(&opts.cache, opts.fresh, root) {
+            Ok(Some(store)) => {
+                cache.report = Some(ProofCacheReport::new(store.source));
+                cache.store = Some(store);
+            }
+            Ok(None) => {}
+            Err(reason) => cache.report = Some(ProofCacheReport::unusable(reason)),
+        }
+        Ok(cache)
+    }
+
+    fn note(&mut self, reason: String) {
+        if let Some(report) = &mut self.report {
+            report.note = Some(reason);
+        }
+    }
+
+    /// Looks for the proofs of the files in `check.repo_root` as they are now. On a hit from a
+    /// saved entry, `oracle` becomes the saved oracle.
+    pub(super) fn find(
+        &mut self,
+        check: &LeanCheck<'_>,
+        opts: &VerifyOptions,
+        (path_env, elan_home): (&OsStr, Option<&Path>),
+        oracle: &mut Result<OracleTarget, String>,
+    ) -> Result<Option<Hit>, String> {
+        if self.store.is_none() && self.save.is_none() {
+            return Ok(None);
+        }
+        let key = match cacheable(check.repo_root, opts.suites.config_path.as_deref()) {
+            Ok(key) => key,
+            Err(reason) if self.save.is_some() => return Err(reason),
+            Err(reason) => {
+                self.note(reason);
+                return Ok(None);
+            }
+        };
+        if let Some(report) = &mut self.report {
+            report.key = Some(key.clone());
+        }
+        self.key = Some(key.clone());
+        let needs_oracle = !opts.proof_only || !check.type_ranges.is_empty();
+        match self.look_up(&key, check, (path_env, elan_home), oracle, needs_oracle) {
+            Ok(hit) => {
+                if let (Some(_), Some(report)) = (&hit, &mut self.report) {
+                    report.used = true;
+                }
+                Ok(hit)
+            }
+            Err(reason) => {
+                self.note(reason);
+                Ok(None)
+            }
+        }
+    }
+
+    fn look_up(
+        &mut self,
+        key: &str,
+        check: &LeanCheck<'_>,
+        (path_env, elan_home): (&OsStr, Option<&Path>),
+        oracle: &mut Result<OracleTarget, String>,
+        needs_oracle: bool,
+    ) -> Result<Option<Hit>, String> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let found = match store.source {
+            Source::Local => store.local(key, check.packages)?,
+            Source::Trusted => store.saved(key)?,
+        };
+        let Some(entry) = found else {
+            return Ok(None);
+        };
+        let axioms = proven_axioms(&entry, check)?;
+        if entry.oracle.is_some() != oracle.is_ok() {
+            return Err("the cached proofs were built with another set of Lake targets".into());
+        }
+
+        let mut packages = check.packages.to_vec();
+        let mut unpacked = None;
+        match store.source {
+            Source::Local => {
+                if needs_oracle && let Ok(target) = &oracle {
+                    let build = Build::read(&[], Some(&target.binary));
+                    if !build.is_ok_and(|build| build.oracle == entry.oracle) {
+                        return Err(
+                            "the oracle in the build directory is not the one that was built with the cached proofs"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            Source::Trusted => {
+                let dir = TempDirGuard::new("bluffproof-proofs")?;
+                let libs = store.unpack(&entry, packages.len(), dir.path())?;
+                for (package, lib) in packages.iter_mut().zip(libs) {
+                    package.lib_dir = lib;
+                }
+                unpacked = Some(dir);
+            }
+        }
+        let tools = LeanTools::resolve(check.repo_root, &packages, path_env, elan_home)?;
+        if tools.version()? != entry.lean {
+            return Err("the cached proofs were checked by another Lean".into());
+        }
+        if let Some(installation) = &entry.toolchain
+            && *installation != tools.installation()?
+        {
+            return Err("the cached proofs were checked by another installation of Lean".into());
+        }
+        if let (Some(dir), Ok(target)) = (&unpacked, oracle) {
+            target.binary = dir.path().join("oracle");
+        }
+        self.unpacked = unpacked;
+        Ok(Some(Hit { axioms, tools }))
+    }
+
+    /// Notes what Lake just built, before it is checked.
+    pub(super) fn built(
+        &mut self,
+        packages: &[LakePackage],
+        oracle: &Result<OracleTarget, String>,
+    ) {
+        if self.key.is_none() {
+            return;
+        }
+        let oracle = oracle.as_ref().ok().map(|target| target.binary.as_path());
+        match Build::read(packages, oracle) {
+            Ok(build) => self.build = Some(build),
+            Err(reason) => self.note(reason),
+        }
+    }
+
+    /// Records that every Lean stage and the scenario replay passed. A run of `--spec` checked
+    /// only a part and records nothing. The error is one of `--save-proofs`.
+    pub(super) fn keep(
+        &mut self,
+        check: &LeanCheck<'_>,
+        opts: &VerifyOptions,
+        axioms: &SpecAxioms,
+        tools: &LeanTools,
+    ) -> Result<(), String> {
+        if check.filtered || self.report.as_ref().is_some_and(|report| report.used) {
+            return Ok(());
+        }
+        let kept = self.write(check, opts, axioms, tools);
+        match kept {
+            Ok(written) => {
+                if let Some(report) = &mut self.report {
+                    report.stored = written;
+                }
+                if self.save.is_some() && !written {
+                    return Err("the build output could not be read".into());
+                }
+                Ok(())
+            }
+            Err(reason) if self.save.is_some() => Err(reason),
+            Err(reason) => {
+                self.note(format!("the result was not stored: {reason}"));
+                Ok(())
+            }
+        }
+    }
+
+    fn write(
+        &self,
+        check: &LeanCheck<'_>,
+        opts: &VerifyOptions,
+        axioms: &SpecAxioms,
+        tools: &LeanTools,
+    ) -> Result<bool, String> {
+        let (Some(key), Some(build)) = (&self.key, &self.build) else {
+            return Ok(false);
+        };
+        let local = self
+            .store
+            .as_ref()
+            .filter(|store| store.source == Source::Local);
+        if local.is_none() && self.save.is_none() {
+            return Ok(false);
+        }
+        build.unchanged()?;
+        if cacheable(check.repo_root, opts.suites.config_path.as_deref())? != *key {
+            return Err("the proof inputs changed during the run. Lake writes formal/lake-manifest.json when it is missing: commit it, then run `verify` again".into());
+        }
+        let proven = |toolchain| -> Result<Proven, String> {
+            Ok(Proven {
+                key: key.clone(),
+                lean: tools.version()?,
+                toolchain,
+                specs: check
+                    .specs
+                    .iter()
+                    .map(|spec| ProvenSpec {
+                        module: spec.module_name.clone(),
+                        theorems: spec.theorems.len(),
+                        examples: spec.example_count,
+                        axioms: axioms.get(&spec.module_name).cloned().unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+        };
+        if let Some(store) = local {
+            let toolchain = Some(tools.installation()?);
+            store.keep(&Entry::new(proven(toolchain)?, build)?)?;
+        }
+        if let Some(store) = &self.save {
+            store.save(&Entry::new(proven(None)?, build)?, build)?;
+        }
+        Ok(true)
+    }
+}
+
+/// The key of the project at `root`, or why its proofs cannot be cached.
+fn cacheable(root: &Path, config_path: Option<&Path>) -> Result<String, String> {
+    if let Some(name) = TOOL_OVERRIDES
+        .into_iter()
+        .find(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return Err(format!("{name} is set, which can replace a part of Lean"));
+    }
+    if config_path.is_some() {
+        // The key reads the project's own file.
+        let openspec = |path| -> Result<_, String> {
+            Ok(Config::load(root, path)?.and_then(|(_, config)| config.openspec))
+        };
+        if openspec(config_path)? != openspec(None)? {
+            return Err(
+                "the [openspec] table of --config differs from the one in .bluffproof.toml".into(),
+            );
+        }
+    }
+    let top = root
+        .canonicalize()
+        .map_err(|err| format!("resolving {}: {err}", root.display()))?;
+    package_key(&Repository { top }, b"")
+}
+
+/// The axioms of the selected specs, when the entry covers exactly the specs there are.
+fn proven_axioms(entry: &Entry, check: &LeanCheck<'_>) -> Result<SpecAxioms, String> {
+    let known: BTreeMap<&str, &ProvenSpec> = entry
+        .specs
+        .iter()
+        .map(|spec| (spec.module.as_str(), spec))
+        .collect();
+    let covered = check.specs.iter().all(|spec| {
+        known.get(spec.module_name.as_str()).is_some_and(|proven| {
+            proven.theorems == spec.theorems.len() && proven.examples == spec.example_count
+        })
+    });
+    if !covered || (!check.filtered && known.len() != check.specs.len()) {
+        return Err("the cached proofs are not those of the specs in the project".into());
+    }
+    Ok(check
+        .specs
+        .iter()
+        .map(|spec| {
+            let proven = known[spec.module_name.as_str()];
+            (spec.module_name.clone(), proven.axioms.clone())
+        })
+        .collect())
+}
