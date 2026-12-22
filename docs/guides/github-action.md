@@ -68,7 +68,7 @@ its report to the job summary.
    to `on-failure`. The comment is matched by its first line, `comment-marker`.
 
 The Action step fails when `verify` exits non-zero, or when `fail-on-weakening` applies.
-Steps 6 and 7 still run on both passing
+Steps 7 and 8 still run on both passing
 and failing runs (skipping cancelled workflows), so a failure still leaves its report on the
 pull request.
 
