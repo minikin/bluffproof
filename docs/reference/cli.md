@@ -803,8 +803,9 @@ EXIT CODES
 disk, with untracked files, are compared with the commit `--base` names. Give it a commit that
 passed `verify`: `not_needed` means that the files are still those, and says nothing about the
 base itself. No history is needed, only that commit. If `--base` is a branch that moved on, its
-later changes count as differences and a note says so. Name the verified commit by its hash to see
-only what changed since.
+later changes count as differences and a note says so. Name the verified commit by its full
+hash to see only what changed since. Whoever can write to the repository can also move a branch or
+a tag.
 
 | `decision` | `proofNeeded` | `comparisonNeeded` | Cause |
 |---|---|---|---|
