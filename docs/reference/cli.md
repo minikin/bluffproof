@@ -486,15 +486,16 @@ change means. A renamed rule, scenario, theorem or file is listed as removed and
 | `corpus` | Lines of `specs/corpus/*.jsonl` |
 | `suite`, `setting` | The `[suites.<name>]` tables and every other key of `.bluffproof.toml` and of the `--config` file |
 | `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, `formal/lakefile.toml`, `formal/lakefile.lean` and `formal/lake-manifest.json` |
-| `openspec` | Files under `openspec/`, by file |
+| `requirement`, `scenario`, `enum` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values and `@enum` variants |
+| `openspec` | Every other file in the OpenSpec directory, by file. Also a listed spec whose text changed outside the requirements and scenario values |
 | `file` | Any other file under `specs/` or `formal/` |
 
 Each change has one class:
 
 | Class | Changes |
 |---|---|
-| `weakening` | Anything above that was removed or reads differently, except as listed under `other`. Also a loosened setting, a setting `diff` does not know, a first `[suites]` table (it turns suite detection off) and a second lakefile |
-| `other` | Changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files under `openspec/changes/`, and kind `file` |
+| `weakening` | Anything above that was removed or reads differently, except as listed under `other`. Also a loosened setting, a setting `diff` does not know, a first `[suites]` table (it turns suite detection off), a second lakefile, a capability taken off `[openspec] capabilities`, and a version whose OpenSpec specs cannot be read |
+| `other` | Changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files of OpenSpec changes, the `[openspec]` keys `changes` and `root`, and kind `file` |
 | `addition` | New items, and settings made stricter |
 
 Read the `other` changes too. A theorem keeps its text when a definition it uses changes,

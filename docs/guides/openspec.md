@@ -81,6 +81,10 @@ An agent with the [lifecycle hooks](agents.md) needs your approval to edit a ver
 main spec of a listed capability, or its delta in a listed change. It can write new changes
 freely.
 
+`bluffproof diff` compares listed capabilities by requirement and scenario, with the listed
+changes applied. Archiving a change you had listed therefore shows no weakening, while taking
+a capability off the list does.
+
 ## What is an error
 
 Anything that reads as a requirement or scenario but would not be verified stops the run with

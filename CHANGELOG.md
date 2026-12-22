@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scenario is a checked example. `changes` applies the deltas of active changes with the
   rules of `openspec archive`. `compile`, `verify` and `doctor` name every capability that is
   not verified, the JSON report has an `openspec` object, and the agent hook asks before a
-  verified spec changes. See `docs/guides/openspec.md` and `examples/openspec-shipping`.
+  verified spec changes. `bluffproof diff` compares the listed capabilities by requirement
+  and scenario. See `docs/guides/openspec.md` and `examples/openspec-shipping`.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
   specs, suites, settings, corpus lines and Lean build files that were removed, changed or
   added since the merge base. `--fail-on-weakening` exits 1 when something was removed,

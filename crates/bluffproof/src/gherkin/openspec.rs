@@ -24,6 +24,18 @@ pub(crate) struct Project {
 pub(crate) struct Capability {
     pub(crate) id: String,
     pub(crate) feature: FeatureSpec,
+    pub(crate) text: Text,
+}
+
+/// What a capability says beyond its typed values, for `bluffproof diff`.
+#[derive(Debug, Default)]
+pub(crate) struct Text {
+    /// Each requirement's name and the text above its first scenario.
+    pub(crate) requirements: Vec<(String, String)>,
+    /// Each `@enum` field and its variants.
+    pub(crate) enums: Vec<(String, String)>,
+    /// Everything outside the Requirements section.
+    pub(crate) context: String,
 }
 
 /// What the project keeps in `OpenSpec` beyond the capabilities it compiles.
@@ -87,32 +99,125 @@ impl Coverage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    File,
+    Dir,
+    /// A symlink or another special file. `to_dir` is a symlink that leads to a directory.
+    Other {
+        to_dir: bool,
+    },
+}
+
+/// Files by their path from the project root. `None` is a symlink.
+pub(crate) type Files = BTreeMap<String, Option<Vec<u8>>>;
+
+/// Where specs are read from: the project directory, or one side of a comparison.
+#[derive(Clone, Copy)]
+pub(crate) enum Tree<'a> {
+    Disk(&'a Path),
+    Memory(&'a Files),
+}
+
+impl Tree<'_> {
+    /// The entries of `dir`, or `None` when it does not exist.
+    fn list(self, dir: &Path) -> Result<Option<Vec<(String, Node)>>, String> {
+        let failed = |err: std::io::Error| format!("reading {}: {err}", dir.display());
+        let mut found = BTreeMap::new();
+        match self {
+            Self::Disk(root) => {
+                let entries = match fs::read_dir(root.join(dir)) {
+                    Ok(entries) => entries,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(failed(err)),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(failed)?;
+                    let name = entry.file_name().into_string().map_err(|name| {
+                        format!("{} is not a UTF-8 path", dir.join(name).display())
+                    })?;
+                    let kind = entry.file_type().map_err(failed)?;
+                    found.insert(name, node(kind, &entry.path()));
+                }
+            }
+            Self::Memory(files) => {
+                let prefix = format!("{}/", dir.display());
+                for (path, content) in files.range(prefix.clone()..) {
+                    let Some(rest) = path.strip_prefix(&prefix) else {
+                        break;
+                    };
+                    let (name, node) = match (rest.split_once('/'), content) {
+                        (Some((name, _)), _) => (name, Node::Dir),
+                        (None, Some(_)) => (rest, Node::File),
+                        // Where the link leads is not recorded, so it is refused like a directory.
+                        (None, None) => (rest, Node::Other { to_dir: true }),
+                    };
+                    found.insert(name.to_owned(), node);
+                }
+                if found.is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(found.into_iter().collect()))
+    }
+
+    fn node(self, path: &Path) -> Result<Option<Node>, String> {
+        match self {
+            Self::Disk(root) => match fs::symlink_metadata(root.join(path)) {
+                Ok(meta) => Ok(Some(node(meta.file_type(), &root.join(path)))),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(format!("reading {}: {err}", path.display())),
+            },
+            Self::Memory(files) => Ok(match files.get(&path.display().to_string()) {
+                Some(Some(_)) => Some(Node::File),
+                Some(None) => Some(Node::Other { to_dir: true }),
+                None => self.list(path)?.map(|_| Node::Dir),
+            }),
+        }
+    }
+
+    fn read(self, path: &Path) -> Result<String, String> {
+        let failed = |err: &dyn std::fmt::Display| format!("reading {}: {err}", path.display());
+        let bytes = match self {
+            Self::Disk(root) => fs::read(root.join(path)).map_err(|err| failed(&err))?,
+            Self::Memory(files) => files
+                .get(&path.display().to_string())
+                .cloned()
+                .flatten()
+                .ok_or_else(|| failed(&"not a regular file"))?,
+        };
+        String::from_utf8(bytes).map_err(|_| failed(&"not valid UTF-8"))
+    }
+}
+
+fn node(kind: fs::FileType, path: &Path) -> Node {
+    if kind.is_dir() {
+        Node::Dir
+    } else if kind.is_file() {
+        Node::File
+    } else {
+        Node::Other {
+            to_dir: path.is_dir(),
+        }
+    }
+}
+
 /// The spec files under a `specs` directory, keyed by capability path.
 type SpecFiles = BTreeMap<String, PathBuf>;
 
-/// Finds every capability under `specs`, relative to `root`, as `OpenSpec` does: dot entries are
+/// Finds every capability under `specs` as `OpenSpec` does: dot entries are
 /// skipped, and a directory symlink is not followed.
-fn discover(root: &Path, specs: &Path) -> Result<SpecFiles, String> {
+fn discover(tree: Tree<'_>, specs: &Path) -> Result<SpecFiles, String> {
     let mut found = SpecFiles::new();
     let mut pending = vec![(specs.to_path_buf(), Vec::<String>::new())];
     while let Some((dir, segments)) = pending.pop() {
-        let failed = |err: std::io::Error| format!("reading {}: {err}", dir.display());
-        let entries = match fs::read_dir(root.join(&dir)) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound && segments.is_empty() => continue,
-            Err(err) => return Err(failed(err)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(failed)?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|name| format!("{} is not a UTF-8 path", dir.join(name).display()))?;
+        for (name, node) in tree.list(&dir)?.unwrap_or_default() {
             if name.starts_with('.') {
                 continue;
             }
             let path = dir.join(&name);
-            if entry.file_type().map_err(failed)?.is_dir() {
+            if node == Node::Dir {
                 let mut segments = segments.clone();
                 segments.push(name);
                 pending.push((path, segments));
@@ -126,42 +231,40 @@ fn discover(root: &Path, specs: &Path) -> Result<SpecFiles, String> {
 
 /// Rejects a Markdown file that `OpenSpec` skips although it reads as a spec: `Spec.md`,
 /// `specs/spec.md`, or a delta such as `specs/orders.md` in a change.
-fn check_unread(root: &Path, specs: &Path, delta: bool) -> Result<(), String> {
+fn check_unread(tree: Tree<'_>, specs: &Path, delta: bool) -> Result<(), String> {
     let mut pending = vec![(specs.to_path_buf(), true)];
     while let Some((dir, top)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(root.join(&dir)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = dir.join(&name);
+        for (name, node) in tree.list(&dir)?.unwrap_or_default() {
             if name.starts_with('.') {
                 continue;
             }
-            let linked = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-            if linked && root.join(&path).is_dir() {
+            let path = dir.join(&name);
+            if node == (Node::Other { to_dir: true }) {
                 return Err(format!(
                     "refusing symlinked directory {}; OpenSpec does not follow it",
                     path.display()
                 ));
             }
-            if !linked && root.join(&path).is_dir() {
+            if node == Node::Dir {
                 pending.push((path, false));
                 continue;
             }
             let spec = name.eq_ignore_ascii_case(SPEC_FILE);
-            let holds_delta = || {
-                Path::new(&name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                    && fs::read_to_string(root.join(&path)).is_ok_and(|source| {
-                        source
-                            .to_lowercase()
-                            .lines()
-                            .any(|line| line.starts_with("##") && line.contains("requirement"))
-                    })
+            let markdown = Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            let unread = if spec {
+                top || name != SPEC_FILE
+            } else {
+                delta
+                    && markdown
+                    && tree
+                        .read(&path)?
+                        .to_lowercase()
+                        .lines()
+                        .any(|line| line.starts_with("##") && line.contains("requirement"))
             };
-            if (spec && (top || name != SPEC_FILE)) || (!spec && delta && holds_delta()) {
+            if unread {
                 return Err(format!(
                     "OpenSpec does not read {}; move it to {}/<capability>/{SPEC_FILE}",
                     path.display(),
@@ -189,79 +292,59 @@ struct Selection {
 }
 
 /// Active changes that carry spec deltas.
-fn active_changes(root: &Path, changes: &Path) -> Result<Vec<Change>, String> {
-    let entries = match fs::read_dir(root.join(changes)) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("reading {}: {err}", changes.display())),
-    };
+fn active_changes(tree: Tree<'_>, changes: &Path) -> Result<Vec<Change>, String> {
     let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("reading {}: {err}", changes.display()))?;
-        let Ok(name) = entry.file_name().into_string() else {
-            return Err(format!(
-                "{} holds a path that is not UTF-8",
-                changes.display()
-            ));
-        };
-        if name == "archive" || name.starts_with('.') || !entry.path().is_dir() {
+    for (name, node) in tree.list(changes)?.unwrap_or_default() {
+        if name == "archive" || name.starts_with('.') || node == Node::File {
             continue;
         }
-        let deltas = discover(root, &changes.join(&name).join("specs"))?;
+        let deltas = discover(tree, &changes.join(&name).join("specs"))?;
         if !deltas.is_empty() {
             found.push(Change { name, deltas });
         }
     }
-    found.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(found)
 }
 
 /// Whether `changes/archive` holds `name` under the date prefix `openspec archive` gives it.
-fn is_archived(root: &Path, changes: &Path, name: &str) -> bool {
-    fs::read_dir(root.join(changes).join("archive"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            let entry = entry.file_name();
-            let Some((date, archived)) =
-                entry.to_str().and_then(|entry| entry.split_at_checked(11))
-            else {
-                return false;
-            };
+fn is_archived(tree: Tree<'_>, changes: &Path, name: &str) -> Result<bool, String> {
+    let entries = tree.list(&changes.join("archive"))?.unwrap_or_default();
+    Ok(entries.iter().any(|(entry, _)| {
+        entry.split_at_checked(11).is_some_and(|(date, archived)| {
             archived == name
                 && date.char_indices().all(|(at, ch)| match at {
                     4 | 7 | 10 => ch == '-',
                     _ => ch.is_ascii_digit(),
                 })
         })
+    }))
 }
 
-fn select(root: &Path, config: &OpenSpecConfig) -> Result<Selection, String> {
+fn select(tree: Tree<'_>, config: &OpenSpecConfig) -> Result<Selection, String> {
     let base = config.root();
     let specs = base.join("specs");
     let changes_dir = base.join("changes");
-    check_plain_dir(root, &specs)?;
-    check_plain_dir(root, &changes_dir)?;
-    check_unread(root, &specs, false)?;
-    let main = discover(root, &specs)?;
-    let mut active = active_changes(root, &changes_dir)?;
+    check_plain_dir(tree, &specs)?;
+    check_plain_dir(tree, &changes_dir)?;
+    check_unread(tree, &specs, false)?;
+    let main = discover(tree, &specs)?;
+    let mut active = active_changes(tree, &changes_dir)?;
     let mut changes = Vec::new();
     let mut coverage = Coverage::default();
     for name in &config.changes {
         if let Some(at) = active.iter().position(|change| change.name == *name) {
             let deltas = changes_dir.join(name).join("specs");
-            check_plain_dir(root, &deltas)?;
-            check_unread(root, &deltas, true)?;
+            check_plain_dir(tree, &deltas)?;
+            check_unread(tree, &deltas, true)?;
             changes.push(active.remove(at));
             coverage.changes.push(name.clone());
-        } else if root.join(&changes_dir).join(name).is_dir() {
-            check_unread(root, &changes_dir.join(name).join("specs"), true)?;
+        } else if tree.node(&changes_dir.join(name))?.is_some() {
+            check_unread(tree, &changes_dir.join(name).join("specs"), true)?;
             return Err(format!(
                 "[openspec] lists change {name:?}, but {} has no spec deltas. Write them, or remove the change from .bluffproof.toml.",
                 changes_dir.join(name).join("specs").display()
             ));
-        } else if is_archived(root, &changes_dir, name) {
+        } else if is_archived(tree, &changes_dir, name)? {
             // The main specs hold it now, so what is verified is what they say.
             coverage.archived.push(name.clone());
         } else {
@@ -315,42 +398,38 @@ fn select(root: &Path, config: &OpenSpecConfig) -> Result<Selection, String> {
 }
 
 /// Rejects a symlink on the way to `relative`, which could move specs out of the fingerprint.
-fn check_plain_dir(root: &Path, relative: &Path) -> Result<(), String> {
+fn check_plain_dir(tree: Tree<'_>, relative: &Path) -> Result<(), String> {
     let mut path = PathBuf::new();
     for part in relative.components() {
         path.push(part);
-        match fs::symlink_metadata(root.join(&path)) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
+        match tree.node(&path)? {
+            Some(Node::Dir) => {}
+            Some(_) => {
                 return Err(format!(
                     "{} must be a directory and not a symlink",
                     path.display()
                 ));
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(format!("reading {}: {err}", path.display())),
+            None => return Ok(()),
         }
     }
     Ok(())
 }
 
-fn read_spec(root: &Path, path: &Path) -> Result<String, String> {
+fn read_spec(tree: Tree<'_>, path: &Path) -> Result<String, String> {
     if ignored_path(path) {
         return Err(format!(
             "{} is in a directory the verification stamp does not cover; rename that directory",
             path.display()
         ));
     }
-    let failed = |err: std::io::Error| format!("reading {}: {err}", path.display());
-    let full = root.join(path);
-    let meta = fs::symlink_metadata(&full).map_err(failed)?;
-    if !meta.is_file() {
+    if tree.node(path)? != Some(Node::File) {
         return Err(format!(
             "{} must be a regular file and not a symlink",
             path.display()
         ));
     }
-    let source = fs::read_to_string(&full).map_err(failed)?;
+    let source = tree.read(path)?;
     if source.contains('\0') {
         return Err(format!(
             "reading {}: spec contains NUL bytes",
@@ -396,11 +475,19 @@ fn config(root: &Path, config_path: Option<&Path>) -> Result<Option<OpenSpecConf
 /// Reads every capability `[openspec]` lists, with the listed changes applied. A project without
 /// that table compiles none, and its capabilities are reported as unverified.
 pub(crate) fn load(root: &Path, config_path: Option<&Path>) -> Result<Project, String> {
-    let Some(config) = config(root, config_path)? else {
+    load_from(Tree::Disk(root), config(root, config_path)?.as_ref())
+}
+
+/// `load` for any tree and an already parsed `[openspec]` table.
+pub(crate) fn load_from(
+    tree: Tree<'_>,
+    config: Option<&OpenSpecConfig>,
+) -> Result<Project, String> {
+    let Some(config) = config else {
         return Ok(Project {
             capabilities: Vec::new(),
             coverage: Coverage {
-                unverified: discover(root, Path::new("openspec/specs")).map_or_else(
+                unverified: discover(tree, Path::new("openspec/specs")).map_or_else(
                     |_| vec!["openspec/specs".into()],
                     |specs| specs.into_keys().collect(),
                 ),
@@ -408,15 +495,12 @@ pub(crate) fn load(root: &Path, config_path: Option<&Path>) -> Result<Project, S
             },
         });
     };
-    let mut selection = select(root, &config)?;
+    let mut selection = select(tree, config)?;
     names(&selection.ids)?;
     let mut capabilities = Vec::new();
     for id in &selection.ids {
-        if let Some(feature) = read_capability(root, &selection, id)? {
-            capabilities.push(Capability {
-                id: id.clone(),
-                feature,
-            });
+        if let Some(capability) = read_capability(tree, &selection, id)? {
+            capabilities.push(capability);
         } else {
             selection.coverage.unverified.push(id.clone());
         }
@@ -434,26 +518,30 @@ pub(crate) fn load(root: &Path, config_path: Option<&Path>) -> Result<Project, S
 
 /// `None` is a capability a change retires, under `capabilities = "all"`.
 fn read_capability(
-    root: &Path,
+    tree: Tree<'_>,
     selection: &Selection,
     id: &str,
-) -> Result<Option<FeatureSpec>, String> {
+) -> Result<Option<Capability>, String> {
     let (slug, _) = slug(id)?;
     let mut sources = parse::Sources::default();
     let mut spec = selection
         .main
         .get(id)
-        .map(|path| parse::parse_main(&mut sources, path.clone(), &read_spec(root, path)?))
+        .map(|path| parse::parse_main(&mut sources, path.clone(), &read_spec(tree, path)?))
         .transpose()?;
     for change in &selection.changes {
         if let Some(path) = change.deltas.get(id) {
-            let source = read_spec(root, path)?;
+            let source = read_spec(tree, path)?;
             spec = Some(parse::overlay(&mut sources, spec, path.clone(), &source)?);
         }
     }
     let path = selection.specs.join(id).join(SPEC_FILE);
     match spec {
-        Some(spec) if !spec.is_empty() => parse::to_feature(&sources, id, &slug, &spec).map(Some),
+        Some(spec) if !spec.is_empty() => Ok(Some(Capability {
+            id: id.to_owned(),
+            feature: parse::to_feature(&sources, id, &slug, &spec)?,
+            text: spec.text(),
+        })),
         Some(_) if selection.all && !selection.changes.is_empty() => Ok(None),
         _ => Err(format!(
             "{}: line 1: the capability has no `### Requirement: <name>` left to verify. Add one, or remove {id:?} from [openspec] capabilities.",
@@ -466,7 +554,7 @@ fn read_capability(
 pub(crate) fn identities(root: &Path) -> Result<Vec<(String, String)>, String> {
     config(root, None)?.map_or_else(
         || Ok(Vec::new()),
-        |config| names(&select(root, &config)?.ids),
+        |config| names(&select(Tree::Disk(root), &config)?.ids),
     )
 }
 
@@ -553,7 +641,7 @@ pub(crate) fn archive_changes_verified(root: &Path, change: Option<&str>) -> boo
         return true;
     };
     discover(
-        root,
+        Tree::Disk(root),
         &config.root().join("changes").join(change).join("specs"),
     )
     .map_or(true, |deltas| ids.iter().any(|id| deltas.contains_key(id)))

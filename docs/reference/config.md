@@ -50,7 +50,7 @@ env = { RUST_BACKTRACE = "1" }
 | `[openspec]` | table | none | The [OpenSpec](../guides/openspec.md) capabilities to compile and verify. |
 | `capabilities` | array of strings or `"all"` | required | Capability paths under `<root>/specs/`, such as `"identity/user-auth"`. |
 | `changes` | array of strings | none | Changes under `<root>/changes/` whose deltas are applied to those capabilities, in this order. |
-| `root` | string | `"openspec"` | The OpenSpec directory, relative to the project root. |
+| `root` | string | `"openspec"` | The OpenSpec directory, relative to the project root. The verification stamp does not cover `docs/`, `target/` and `node_modules/`, so specs there are refused. |
 
 `require_suites` is spelt with an underscore. The GitHub Action input is `require-suites`.
 

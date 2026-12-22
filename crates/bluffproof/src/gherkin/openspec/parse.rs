@@ -7,6 +7,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use super::Text;
+
 use super::super::{
     Attachment, Block, Case, Clause, Dialect, Feature, FeatureSpec, Step, error, finish_block,
     finish_feature, is_gfm_delimiter_row, is_named_tag_prefix, is_unicode_blank, key_valid,
@@ -105,6 +107,8 @@ pub(super) struct Spec {
     /// Tag lines from the Purpose section.
     tags: Vec<Line>,
     requirements: Vec<Requirement>,
+    /// The visible text outside the Requirements section.
+    context: String,
     /// The line errors about the whole spec point at.
     at: usize,
 }
@@ -112,6 +116,33 @@ pub(super) struct Spec {
 impl Spec {
     pub(super) fn is_empty(&self) -> bool {
         self.requirements.is_empty()
+    }
+
+    pub(super) fn text(&self) -> Text {
+        let mut enums: Vec<&str> = self.tags.iter().map(|tag| tag.text.as_str()).collect();
+        let mut requirements = Vec::new();
+        for requirement in &self.requirements {
+            let above = requirement.lines[1..]
+                .iter()
+                .take_while(|line| heading(line.live()).is_none());
+            let (tags, prose): (Vec<&Line>, Vec<&Line>) = above.partition(|line| is_tag(line));
+            enums.extend(tags.iter().map(|tag| tag.text.as_str()));
+            requirements.push((requirement.name.clone(), visible(prose)));
+        }
+        let enums = enums
+            .iter()
+            .flat_map(|line| line.split("@enum(").skip(1))
+            .filter_map(|tag| tag.split_once(')')?.0.split_once(':'))
+            .map(|(field, variants)| {
+                let variants: Vec<_> = variants.split(',').map(str::trim).collect();
+                (field.trim().to_owned(), variants.join(", "))
+            })
+            .collect();
+        Text {
+            requirements,
+            enums,
+            context: self.context.clone(),
+        }
     }
 }
 
@@ -529,10 +560,24 @@ fn check_setext(lines: &[Line]) -> Result<(), String> {
     Ok(())
 }
 
+fn is_tag(line: &Line) -> bool {
+    is_named_tag_prefix(line.live().trim().trim_start_matches('`').trim_start())
+}
+
+/// The words a reader sees in `lines`, fenced code included.
+fn visible<'a>(lines: impl IntoIterator<Item = &'a Line>) -> String {
+    let words: Vec<&str> = lines
+        .into_iter()
+        .filter(|line| !line.hidden)
+        .flat_map(|line| line.text.split_whitespace())
+        .collect();
+    words.join(" ")
+}
+
 /// Collects a tag line, or checks that a prose line hides nothing.
 fn tag_or_prose(line: &Line, tags: &mut Vec<Line>) -> Result<(), String> {
     let text = line.live().trim();
-    if is_named_tag_prefix(text.trim_start_matches('`').trim_start()) {
+    if is_tag(line) {
         if text.contains("@slug") || line.mixed {
             return Err(error(line.at, Lookalike::Tag.advice()));
         }
@@ -625,6 +670,7 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
         at: base + 1,
         ..Spec::default()
     };
+    let mut context: Vec<&Line> = preamble.iter().collect();
     let mut purpose = None;
     let mut requirements = None;
     for (header, name, body) in sections {
@@ -633,6 +679,7 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
                 for line in body {
                     tag_or_prose(line, &mut spec.tags)?;
                 }
+                context.extend(body.iter().filter(|line| !is_tag(line)));
                 &mut purpose
             }
             "requirements" => {
@@ -643,6 +690,8 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
             _ => {
                 check_prose(header)?;
                 body.iter().try_for_each(check_prose)?;
+                context.push(header);
+                context.extend(body);
                 continue;
             }
         };
@@ -656,6 +705,7 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
             ));
         }
     }
+    spec.context = visible(context);
     for (name, found) in [("Purpose", purpose), ("Requirements", requirements)] {
         if found.is_none() {
             return Err(error(base + 1, format!("missing `## {name}` section")));
@@ -909,8 +959,8 @@ fn apply(spec: Option<Spec>, mut delta: Delta, base: usize) -> Result<Spec, Stri
         }
         Spec {
             tags: std::mem::take(&mut delta.tags),
-            requirements: Vec::new(),
             at: base + 1,
+            ..Spec::default()
         }
     };
     merge(&mut spec.requirements, delta, created)?;
