@@ -855,7 +855,8 @@ fn toolchain_commands_run(bin: &Path, home: Option<&Path>, toolchain: &str) -> R
     for tool in ["lean", "lake"] {
         let mut cmd = Command::new(bin);
         apply_elan_env(&mut cmd, home);
-        cmd.args(["run", toolchain, tool, "--", "--version"])
+        // elan passes a `--` on to the tool, which takes it for a file name.
+        cmd.args(["run", toolchain, tool, "--version"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         match cmd.output() {
@@ -4696,6 +4697,20 @@ command = ["broken"]
             ci_run_url_with(&url_gh).as_deref(),
             Some("https://github.com/minikin/bluffproof/actions/runs/42")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_checks_pass_only_the_version_flag_to_the_tool() {
+        let root = temp_test_dir("elan-run");
+        let elan = root.join("elan");
+        // Like elan 4.5.0, which runs the tool with every argument after its name.
+        write_script(
+            &elan,
+            "#!/bin/sh\n[ \"$1 $2\" = 'run stable' ] && [ $# -eq 4 ] && [ \"$4\" = --version ]\n",
+        );
+        assert_eq!(toolchain_commands_run(&elan, None, "stable"), Ok(()));
+        fs::remove_dir_all(root).expect("remove test directory");
     }
 
     fn write_script(path: &Path, body: &str) {
