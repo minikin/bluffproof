@@ -179,6 +179,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
   `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
 - The Action and the workflows pin third-party actions to commit SHAs.
+- No command passes escape sequences from the project to the terminal, for example from a suite
+  name, a command, a toolchain name or a configuration error. They are shown as `\u001b`, which
+  in a JSON report is the same character as before.
 
 ### Fixed
 
@@ -240,6 +243,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in for a missing cell, and repeating one scenario cannot cover the others.
 - The GitHub Action keeps its caches when verification fails. The proof cache is saved
   before the parity suites run, and caches saved by earlier versions are not reused.
+- A closed stdout, as in `bluffproof verify | head -1`, ends every command with an error message
+  and exit code 2. `verify`, `doctor` and `help` panicked with exit code 101.
 
 ### Changed
 
