@@ -418,6 +418,24 @@ fn removed_suites_and_loosened_settings_are_weakenings() {
 }
 
 #[test]
+fn running_more_or_fewer_suites_at_once_is_not_a_weakening() {
+    let repo = Repo::new();
+    let path = ".bluffproof.toml";
+    for (limit, change) in [(1, "added"), (4, "changed")] {
+        write(
+            repo.root(),
+            path,
+            format!("max_parallel_suites = {limit}\n{CONFIG}"),
+        );
+        assert_eq!(
+            repo.changes(),
+            [format!("other {change} setting max_parallel_suites")]
+        );
+        repo.mark_base();
+    }
+}
+
+#[test]
 fn a_config_file_named_on_the_command_line_is_compared() {
     let repo = Repo::new();
     let root = repo.root();

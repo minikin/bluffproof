@@ -1248,7 +1248,10 @@ fn diff_config(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Vec
         let mut item = Change::file(setting_class(key, old, new), change, "setting", path)
             .named(key)
             .texts(old, new);
-        if !matches!(key.as_str(), "require_suites" | "hook.unsure") {
+        if !matches!(
+            key.as_str(),
+            "require_suites" | "hook.unsure" | "max_parallel_suites"
+        ) {
             item = item.because("whether this loosens verification is not known");
         }
         out.push(item);
@@ -1260,6 +1263,8 @@ fn setting_class(key: &str, old: Option<&str>, new: Option<&str>) -> Class {
     let (default, strict) = match key {
         "require_suites" => ("false", "true"),
         "hook.unsure" => ("\"ask\"", "\"ask\""),
+        // How many suites run at once changes the speed of a run, not what it checks.
+        "max_parallel_suites" => return Class::Other,
         _ => return Class::Weakening,
     };
     let (old, new) = (old.unwrap_or(default), new.unwrap_or(default));
