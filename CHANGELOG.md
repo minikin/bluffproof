@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
   six requests in all. A passing run reports 10 suite-reported comparisons:
   those six plus 4 scenario rows.
+- Build provenance attestations for release archives, checked with
+  `gh attestation verify`.
+- A `lake-cache` input on the GitHub Action. `"false"` builds the proofs from scratch.
+- `SECURITY.md`: how to report a verification bypass privately.
+
+### Security
+
+- `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
+  `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
+- The Action and the workflows pin third-party actions to commit SHAs.
 
 ### Fixed
 
@@ -28,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Oracle Parity for a small finite domain requires every enumerated input, and one
   extra comparison for each scenario row. An input outside the domain cannot stand
   in for a missing cell, and repeating one scenario cannot cover the others.
+- The GitHub Action keeps its caches when verification fails. The proof cache is saved
+  before the parity suites run, and caches saved by earlier versions are not reused.
 
 ### Changed
 
@@ -37,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Oracle Parity requires every enumerated input, plus one more comparison for each
   scenario row. A verification stamp from an earlier rules epoch does not satisfy the
   stop hook.
+- Release builds use full LTO and strip symbols, which makes the binary about 28% smaller.
 
 ## [0.1.0] - 2026-12-08
 
