@@ -4,7 +4,7 @@
 |---|---|
 | `bluffproof verify` | Run the Lean stages and the oracle parity suites |
 | `bluffproof init` | Scaffold a spec from a prose Markdown document or, with `--bdd` or `--from`, a Gherkin feature, with its Lean modules and a parity test |
-| `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md` and `specs/*.feature` |
+| `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md`, `specs/*.feature` and the listed [OpenSpec capabilities](../guides/openspec.md) |
 | `bluffproof agents` | Install or check the rules, skills and hooks for Claude Code, Codex and Antigravity |
 | `bluffproof hook` | Answer one lifecycle event from a coding agent |
 | `bluffproof toolchain` | Install the Lean toolchain pinned in `formal/lean-toolchain` |
@@ -20,7 +20,8 @@ Settings resolve in one order everywhere: a command-line flag overrides
 
 `verify`, `toolchain` and `doctor` work on the nearest directory, starting from the current
 one and walking up, that contains `formal/lakefile.toml`, a regular `specs/` directory
-with at least one regular `.feature` or `.feature.md` file, or `.git`.
+with at least one regular `.feature` or `.feature.md` file, a `.bluffproof.toml` with an
+`[openspec]` table, or `.git`.
 `.bluffproof.toml`, `formal/`, `.elan/` and `.venv/` are all looked up there.
 
 `init`, `compile` and `agents` use the current directory when it holds
@@ -220,6 +221,7 @@ the suite output contains one, and the stage or suite log. See
 | `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `oracleParity` | string | `pending`, `passed` or `failed` |
 | `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without compiled features or after an earlier stage failed. |
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
+| `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
 | `failureExcerpt` | string or null | The log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, and `comparisonMode`: `suite_reported` for a compiled feature, with `suiteReportedComparisons` counting the report lines that matched the oracle, or `suite_assertions` when only the suite's own assertions compared the replies. |
@@ -343,7 +345,7 @@ USAGE
 ```
 
 `compile` discovers every `specs/*.feature.md` and `specs/*.feature` file in the project
-root, or parses only the Gherkin feature files you name (treating `.feature.md`, `.md` and
+root and every capability listed under [`[openspec]`](config.md#keys), or parses only the Gherkin feature files you name (treating `.feature.md`, `.md` and
 `.markdown` as Cucumber Markdown, and `.feature` as classic Gherkin), and for each one:
 
 - rewrites the `-- BEGIN GENERATED TYPES`, `-- BEGIN GENERATED WIRE` and
@@ -367,7 +369,7 @@ After the last feature it installs the agent files, as `bluffproof agents` would
 
 | Flag | Default | Effect |
 |---|---|---|
-| `<feature>` | every `specs/*.feature.md` and `specs/*.feature` | Generate Lean, check and parity test files only for these features, while checking `specs/` siblings for slug and module collisions. Repeatable. |
+| `<feature>` | every `specs/*.feature.md` and `specs/*.feature`, and the listed OpenSpec capabilities | Generate Lean, check and parity test files only for these features, while checking `specs/` siblings for slug and module collisions. Repeatable. |
 | `--check` | off | Write nothing. Exit 1 when one of the files listed under [Checks](#checks) is out of date. Agent files are not checked: run `bluffproof agents --check` for those. |
 | `--lang <lang>` | one test per root manifest, `rust` without one | Add a parity test in this language |
 | `--force-tests` | off | Replace whole parity tests from the template, including the `evaluate` you connected |
@@ -471,7 +473,7 @@ writes the agent's decision to stdout. `--event` falls back to the payload's
 | Event | Effect |
 |---|---|
 | `SessionStart` | Records the session's baseline fingerprint in `formal/.lake/bluffproof-sessions.json`, keyed by the payload's session, conversation or thread id |
-| `PreToolUse` | Asks before an edit of an existing `specs/*.feature.md` or `specs/*.feature`, or refuses it for Codex. Denies edits to generated Lean blocks, `OracleWire.lean`, the hook wrapper, the hook settings files, the verification stamp and session files and the repository's own `bluffproof` builds, and git commands that skip or redirect hooks. While `specs/` holds a feature, it also denies edits to `formal/Main.lean`, `formal/Specs.lean` and `formal/lakefile.toml` with `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` Checks file tool edits, shell commands and Codex `apply_patch` calls, including the native payload with `tool_name: "apply_patch"` and the patch in `tool_input.command`. Asks, or refuses for Codex, when a shell command does something the hook does not model and could reach a protected file. |
+| `PreToolUse` | Asks before an edit of an existing `specs/*.feature.md` or `specs/*.feature`, or of a verified [OpenSpec](../guides/openspec.md) spec, or refuses it for Codex. Denies edits to generated Lean blocks, `OracleWire.lean`, the hook wrapper, the hook settings files, the verification stamp and session files and the repository's own `bluffproof` builds, and git commands that skip or redirect hooks. While `specs/` holds a feature, it also denies edits to `formal/Main.lean`, `formal/Specs.lean` and `formal/lakefile.toml` with `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` Checks file tool edits, shell commands and Codex `apply_patch` calls, including the native payload with `tool_name: "apply_patch"` and the patch in `tool_input.command`. Asks, or refuses for Codex, when a shell command does something the hook does not model and could reach a protected file. |
 | `PostToolUse` | Reminds Claude Code and Codex to run `compile` after a feature edit, or `verify` after a Lean edit, and repeats the entrypoint message after an edit to a formal entrypoint |
 | `Stop` | Sends the agent back once with the `verify` command, unless a complete, passing `verify` has stamped the current files, or the verified paths have no uncommitted change and still match the session's baseline. With the hooks installed, a session without a baseline needs the stamp. |
 

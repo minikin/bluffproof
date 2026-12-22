@@ -78,6 +78,9 @@ The four rules:
 - Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
 ```
 
+When `.bluffproof.toml` has an `[openspec]` table, `bluffproof agents` adds two rules about
+[OpenSpec specs](openspec.md) to these files and to the skill.
+
 The skill expands them into four steps. It keeps specs human-owned, compiles after every
 feature change, has the agent write a total `evaluate` and a non-vacuous theorem per rule
 without `partial`, `sorry`, `axiom` or `native_decide`, and ends with a passing
@@ -202,6 +205,7 @@ payload the same way. The decision depends on the target.
 | Target | File tool edit or `apply_patch` | Shell command |
 |---|---|---|
 | An existing `specs/*.feature.md` or `specs/*.feature` | Ask in Claude Code, force a prompt in Antigravity, deny in Codex | The same |
+| An existing `spec.md` of a capability listed under [`[openspec]`](openspec.md), or its delta in a listed change | Ask, or deny in Codex | The same, and for `openspec archive` of a change that is not listed but touches a listed capability |
 | A new `specs/*.feature.md` or `specs/*.feature` | Allow | Allow |
 | A `formal/Specs/*.lean` file with generated markers | Deny when a generated block changes, allow `*** Delete File:` for an orphan with no matching feature in `specs/`, allow otherwise | Deny, except `rm`, `unlink`, `shred` and `git rm` on an orphan with no matching feature in `specs/` |
 | `formal/Specs/OracleWire.lean` | Deny | Deny |

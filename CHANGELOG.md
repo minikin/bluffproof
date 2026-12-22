@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- OpenSpec projects can compile and verify their capabilities in place. List them under
+  `[openspec]` in `.bluffproof.toml`: each requirement needs its own theorem and each
+  scenario is a checked example. `changes` applies the deltas of active changes with the
+  rules of `openspec archive`. `compile`, `verify` and `doctor` name every capability that is
+  not verified, the JSON report has an `openspec` object, and the agent hook asks before a
+  verified spec changes. See `docs/guides/openspec.md` and `examples/openspec-shipping`.
 - `examples/bdd-access` decides which API token a signed-in user may create.
   The input is one scope (`read`, `write`, or `admin`) and a confirmation flag,
   six requests in all. A passing run reports 10 suite-reported comparisons:

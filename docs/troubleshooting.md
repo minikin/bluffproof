@@ -715,7 +715,7 @@ make `formal/.lake/` writable, and run `verify` again.
 table keys in `.bluffproof.toml` and are case-sensitive.
 
 **`invalid config <path>: TOML parse error at line 1, column 1`**, followed by
-``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook` ``. Unknown keys
+``unknown field `requires_suites`, expected one of `require_suites`, `suites`, `hook`, `openspec` ``. Unknown keys
 are rejected so that a typo does not silently disable a setting. [Configuration](reference/config.md) lists every key.
 The top-level key is `require_suites`, with an underscore. The Action input is
 `require-suites`, with a hyphen.

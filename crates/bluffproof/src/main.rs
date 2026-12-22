@@ -35,7 +35,7 @@ COMMANDS
   doctor     Check this project's Lean toolchain, config, oracle, and suites
   toolchain  Install the pinned Lean toolchain (--local uses .elan/)
   init       Scaffold a Lean spec and a parity test
-  compile    Generate Lean models and tests from Gherkin features
+  compile    Generate Lean models and tests from Gherkin or OpenSpec
   agents     Install or check agent rules, skills, and hooks
   hook       Handle an agent lifecycle event
 

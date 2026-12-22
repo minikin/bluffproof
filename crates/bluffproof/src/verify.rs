@@ -584,6 +584,7 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
         println!("  Config: no .bluffproof.toml");
     }
 
+    doctor_openspec(repo_root, options, &mut block);
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
     match oracle_build_readiness(
@@ -625,6 +626,20 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
         }
     }
     doctor_verdict(ready, blocker)
+}
+
+fn doctor_openspec(repo_root: &Path, options: &SuiteOptions, block: &mut impl FnMut(String)) {
+    match gherkin::openspec::load(repo_root, options.config_path.as_deref()) {
+        Ok(project) => {
+            if let Some(openspec) = project.coverage.report(|_| true) {
+                println!("  OpenSpec: {}", openspec.summary("selected"));
+            }
+        }
+        Err(err) => {
+            println!("  OpenSpec: {err}");
+            block(err);
+        }
+    }
 }
 
 fn toolchain_tools_available(
@@ -2686,6 +2701,7 @@ fn run_lean_gates(
             return None;
         }
     };
+    report.openspec.clone_from(&checked.openspec);
     let lakefile = match lakefile {
         Ok(lakefile) => lakefile,
         Err(err) => {
@@ -2774,7 +2790,8 @@ fn relocated_feature_layout(
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| gherkin::feature_stem(&entry.path()).is_some());
+        .any(|entry| gherkin::feature_stem(&entry.path()).is_some())
+        || matches!(gherkin::openspec::configured(repo_root), Ok(Some(_)));
     if !has_features {
         return None;
     }
