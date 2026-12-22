@@ -1,0 +1,160 @@
+# JSON reports
+
+`verify`, `compile`, `doctor`, `agents`, `check-approved` and `plan` print one JSON object with `--format json`. The
+object names what failed, where it is and what to do next, so a script or a coding agent
+does not have to read logs. The [JSON Schema](report.schema.json) describes the same object.
+
+## Example
+
+`specs/01-shipping.feature.md` says that an order of 2500 ships free. The model charges for it,
+and its proof of the rule still holds:
+
+```gherkin
+# Feature: Shipping
+
+## Rule: Every order costs at most 7
+
+### Scenario: Large order
+
+* Given total is 2500
+* Then fee is 0
+```
+
+```lean
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := 7 }
+```
+
+`bluffproof verify --proof-only --format json` exits 12 and starts with:
+
+<!-- example: wrong model -->
+```json
+{
+  "schemaVersion": 1,
+  "decision": "failed",
+  "passed": false,
+  "failedStage": "lakeBuild",
+  "diagnostics": [
+    {
+      "code": "BP211",
+      "stage": "lakeBuild",
+      "message": "scenario \"Large order\" fails in the Lean model: evaluate must return {\"fee\":0} for {\"total\":2500}.",
+      "scenario": "Large order",
+      "spec": { "file": "specs/01-shipping.feature.md", "line": 5 },
+      "lean": { "file": "formal/Specs/Shipping.lean", "line": 40 },
+      "hint": "Correct `evaluate` in the Lean model."
+    }
+  ],
+  "nextAction": "Correct `evaluate` in the Lean model. Then run `bluffproof verify --proof-only --spec Shipping`.",
+  "logPath": "formal/.lake/bluffproof/last-failure.log"
+}
+```
+
+The `message` also carries what Lean said, left out here.
+
+## Fields of every report
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schemaVersion` | number | `1`. It changes when a field is removed or changes meaning. New fields and new codes do not change it. |
+| `command` | string | The name of the command. `verify` leaves it out. |
+| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` leaves it out. |
+| `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved`, `plan` or `proofCache` |
+| `diagnostics` | array | What failed, the likely cause first. Empty when the run passed. |
+| `nextAction` | string or null | The fix for the first diagnostic and the command that checks it |
+| `logPath` | string or null | The complete log of a failed `verify`, from the project root |
+
+`verify` adds the fields listed under [JSON report](cli.md#json-report). `compile` adds
+`created`, `updated`, `removed`, `notes` and `agentFiles`, the number of agent files it wrote.
+`doctor` adds `toolchain` and `checks`, a list of `name` and `status`. `agents` adds
+`agentFiles`. [`check-approved`](cli.md#check-approved) and [`plan`](cli.md#plan) list their own
+fields and decisions.
+
+Arguments that cannot be parsed print a message on stderr and no JSON, with exit code 2.
+
+## Decision
+
+`verify` sums up the run in `decision`, so that a script does not have to combine other fields.
+
+| `decision` | Exit code | Meaning |
+|---|---|---|
+| `passed` | 0 | The proofs hold, and the suites compared the implementation with the model and found no difference |
+| `failed` | 10 to 13 | The project is wrong or incomplete |
+| `not_checked` | 0 | The proofs hold, but the implementation was not compared, or not for every spec |
+| `error` | 1 or 2 | `verify` could not judge the project: configuration, features that do not parse, toolchain, or an unexpected error |
+
+`decision` is never `passed` when `comparisons` is 0. A run is `not_checked` when it:
+
+- used `--proof-only`
+- found no suite to run
+- used `--suite` and left a spec without a comparison
+- compared against an oracle from `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` that differs
+  from the one this run built
+
+`not_checked` exits 0, because the run did all it was asked to do, and checking proofs alone is a
+normal step while you write a spec. The exit code alone therefore does not show that the
+implementation was tested. To make a run without a suite fail, pass `--require-suites` or set
+`require_suites = true`: the exit code is then 13 and `decision` is `failed`. A gate that must
+not accept anything less should check that `decision` is `passed`.
+
+`comparisons` counts what the passing suites compared, and each entry of `specs` has its own
+count. A module that only supports other specs can have 0 there in a run that passed.
+
+## Fields of a diagnostic
+
+| Field | Type | Meaning |
+|---|---|---|
+| `code` | string | One of the [codes](#codes) |
+| `stage` | string | As in `failedStage` |
+| `message` | string | What went wrong |
+| `hint` | string | How to fix it |
+| `counterexample` | object | `input`, `expected`, `actual`, and the `suite` and `seed` when known. A value is JSON when the suite printed JSON, otherwise the text it printed. |
+| `rule`, `scenario` | string | The title of the rule, requirement or scenario |
+| `spec` | object | `file` and `line` in the feature or OpenSpec file |
+| `lean` | object | `file` and `line` in the Lean module |
+| `file` | object | `file` and `line` of any other file, such as a parity test |
+
+Only `code`, `stage`, `message` and `hint` are always there. Files are relative to the project
+root, and `line` is left out when it is not known.
+
+## Codes
+
+The code decides the exit code of the command. When a run has several diagnostics, the first
+one counts.
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `BP001` | 1 | Unexpected error, such as a file that cannot be read or written |
+| `BP002` | 1 | A report file could not be written |
+| `BP003` | 1 | The project changed while `verify` ran, or the verification stamp could not be written |
+| `BP011` | 2 | Invalid configuration, or an unknown `--suite` |
+| `BP012` | 2 | Lean, Lake or the pinned toolchain is missing |
+| `BP013` | 2 | A report path is a verification input |
+| `BP014` | 2 | `doctor` found a suite or an oracle that cannot run |
+| `BP015` | 2 | `check-approved` or `plan` could not compare the project with the commit |
+| `BP016` | 2 | `--save-proofs` could not save the proofs |
+| `BP101` | 2 | A feature or an OpenSpec spec does not parse, or two of them collide |
+| `BP102` | 10 | Generated files do not match the features |
+| `BP103` | 10 | A model or theorem you wrote no longer fits the feature |
+| `BP104` | 10 | Agent files are missing or out of date |
+| `BP201` | 11 | A Lean file or a Lake setting could weaken the proofs |
+| `BP202` | 11 | Lean reports an error or a warning outside a scenario or rule |
+| `BP203` | 11 | The theorem of a rule is not proved |
+| `BP204` | 11 | A rule has no theorem of its own, or a theorem says nothing |
+| `BP205` | 11 | The Lean kernel rejected a module |
+| `BP206` | 11 | The Axiom Audit rejected a theorem or a decoder, or could not run |
+| `BP211` | 12 | The model gives a different result than a scenario |
+| `BP212` | 12 | The compiled oracle gives a different result than a scenario |
+| `BP301` | 13 | The implementation and the model give different results |
+| `BP302` | 13 | A parity suite failed without naming an input |
+| `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
+| `BP304` | 13 | The parity suites could not start, or do not cover every spec |
+| `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
+| `BP402` | 15 | `check-approved` found a protected file that differs |
+
+## Size
+
+A failed `verify`, `compile`, `doctor` or `agents` prints less than 16 KB, in JSON and in the default format. `verify` shortens long
+excerpts and values, drops blocks that a log repeats, and lists fewer passing specs, with the
+number it left out in `specsOmitted`. Everything the failed stage printed is in the file that
+`logPath` names. The next failed run replaces it.

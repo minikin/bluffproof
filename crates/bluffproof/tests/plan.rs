@@ -154,6 +154,8 @@ fn error(output: &Output) -> String {
     assert_eq!(report["decision"], "error", "{report:#}");
     assert_eq!(report["proofNeeded"], true, "{report:#}");
     assert_eq!(report["comparisonNeeded"], true, "{report:#}");
+    assert_eq!(report["failedStage"], "plan", "{report:#}");
+    assert_eq!(report["diagnostics"][0]["code"], "BP015", "{report:#}");
     report["error"].as_str().expect("error").to_owned()
 }
 

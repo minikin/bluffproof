@@ -15,6 +15,7 @@ use std::str::FromStr;
 use serde::Serialize;
 
 use crate::config::{Capabilities, Config, OpenSpecConfig};
+use crate::diagnostics::Code;
 use crate::gherkin::openspec::{self, Capability, Tree};
 use crate::gherkin::{self, FeatureSpec};
 use crate::lean_audit;
@@ -179,7 +180,12 @@ pub(crate) fn run_diff(cwd: &Path, root: &Path, options: &DiffOptions) -> i32 {
                 DiffFormat::Github => render_github(&report),
             };
             let blocked = options.fail_on_weakening && report.summary.weakening > 0;
-            (text, i32::from(blocked))
+            let code = if blocked {
+                Code::Weakening.exit_code()
+            } else {
+                0
+            };
+            (text, code)
         }
         Err(message) => {
             eprintln!("error: {message}");

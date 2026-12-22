@@ -147,9 +147,17 @@ fn a_suite_passes_only_with_distinct_agreeing_comparisons_for_every_spec() {
         return;
     };
     let root = project.path();
-    let excerpt = |mode: &str| {
+    let excerpt = |mode: &str, code: &str| {
         set_mode(root, mode);
         let (ok, json) = verify(root, None);
+        assert_eq!(json["decision"], "failed", "{mode}: {json:#}");
+        let first = &json["diagnostics"][0];
+        assert_eq!(first["code"], code, "{mode}: {json:#}");
+        assert_eq!(
+            first["counterexample"].is_object(),
+            code == "BP301",
+            "{mode}: {json:#}"
+        );
         assert!(!ok, "{mode}: {json:#}");
         assert_eq!(json["oracleParity"], "failed", "{mode}: {json:#}");
         json["failureExcerpt"]
@@ -163,35 +171,45 @@ fn a_suite_passes_only_with_distinct_agreeing_comparisons_for_every_spec() {
     assert!(ok, "{json:#}");
     assert_eq!(json["suites"][0]["comparisonMode"], "suite_reported");
     assert_eq!(json["suites"][0]["suiteReportedComparisons"], 240);
+    assert_eq!(json["decision"], "passed", "{json:#}");
+    assert_eq!(json["comparisons"], 240, "{json:#}");
+    let specs = json["specs"].as_array().expect("specs");
+    for name in ["Specs.Example", "Specs.Other"] {
+        let spec = specs.iter().find(|spec| spec["moduleName"] == name);
+        assert_eq!(spec.expect(name)["comparisons"], 120, "{json:#}");
+    }
 
     let found = |spec: &str, count: usize| {
         format!(
             "spec {spec:?} needs at least 100 distinct inputs compared with the oracle, found {count}."
         )
     };
-    for (mode, expected) in [
-        ("same input", found("Example", 1)),
-        ("stops early", found("Example", 60)),
-        ("reports nothing", found("Example", 0)),
+    for (mode, code, expected) in [
+        ("same input", "BP303", found("Example", 1)),
+        ("stops early", "BP303", found("Example", 60)),
+        ("reports nothing", "BP303", found("Example", 0)),
         (
             "swallows a mismatch",
+            "BP301",
             "counterexample input: {\"value\":50}\nexpected: {\"result\":52}\nactual: {\"result\":0}"
                 .to_owned(),
         ),
         (
             "forges logs",
+            "BP301",
             "expected: {\"result\":2}\nactual: {\"result\":0}".to_owned(),
         ),
         (
             "rounds",
+            "BP301",
             "expected: {\"result\":9007199254740993}\nactual: {\"result\":9007199254740992}"
                 .to_owned(),
         ),
     ] {
-        let excerpt = excerpt(mode);
+        let excerpt = excerpt(mode, code);
         assert!(excerpt.contains(&expected), "{mode}: {excerpt}");
     }
-    let one_spec = excerpt("covers one spec");
+    let one_spec = excerpt("covers one spec", "BP303");
     assert!(
         one_spec.contains("spec \"Other\"") && one_spec.contains("must cover every selected spec"),
         "{one_spec}"

@@ -54,6 +54,9 @@ fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, St
     })
 }
 
+/// Starts the line about a Lean process that the system stopped.
+pub(crate) const STOPPED: &str = "The process ended with signal";
+
 /// What a failed command printed, and why it ended when it was killed or printed nothing.
 fn failure_text(output: &Output) -> String {
     use std::fmt::Write as _;
@@ -451,6 +454,7 @@ mod tests {
         let killed = failure_of("printf partial; kill -9 $$");
         assert!(killed.starts_with("partial\n"), "{killed}");
         assert!(killed.contains("signal: 9"), "{killed}");
+        assert!(killed.lines().any(|line| line.starts_with(STOPPED)));
         assert!(killed.contains("memory ran out"), "{killed}");
 
         let silent = failure_of("exit 3");

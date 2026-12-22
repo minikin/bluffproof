@@ -136,7 +136,7 @@ release such as `leanprover/lean4:v4.36.0`.
 If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of seconds.
 
 **`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
-The operating system stopped Lean. Close other programs, avoid running several `verify` commands at
+The operating system stopped Lean, so `verify` exits 1 and says nothing about the proofs. Close other programs, avoid running several `verify` commands at
 the same time, or use a machine with more memory. Then run the command again.
 
 **`elaborated private theorem 'Shared.sound' in Specs.Basic is missing from the axiom audit`**
@@ -759,6 +759,10 @@ The oracle reads a whole line before it replies.
 the suite output. Put the oracle value on the expected side of the assertion, or print a
 one-line JSON object with `expected` and `actual` keys. See
 [Failure evidence](explanation/how-it-works.md#failure-evidence).
+
+**The report shows only part of the log.** A failed `verify` prints less than 16 KB. The line
+`Full log:`, or `logPath` in the JSON report, names the file with everything the failed stage
+printed, `formal/.lake/bluffproof/last-failure.log`.
 
 ## Configuration and flags
 

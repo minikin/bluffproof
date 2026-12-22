@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::approved::{Format, package_text, print_report};
 use crate::config::PathPattern;
+use crate::diagnostics::{Outcome, SCHEMA_VERSION, Stage};
 use crate::digest::object_id;
 use crate::gherkin;
 use crate::lake_policy;
@@ -27,7 +28,6 @@ use crate::repository::{
 use crate::spec_diff::{Git, git_failure, json_text, records, sanitize};
 use references::References;
 
-const SCHEMA_VERSION: u32 = 1;
 const MAX_LISTED: usize = 50;
 const MAX_SUBMODULE_DEPTH: usize = 5;
 const NOTES: [&str; 3] = [
@@ -145,6 +145,8 @@ struct PlanReport {
     schema_version: u32,
     command: &'static str,
     decision: Decision,
+    #[serde(flatten)]
+    outcome: Outcome,
     reason: String,
     proof_needed: bool,
     comparison_needed: bool,
@@ -179,17 +181,14 @@ pub(crate) fn plan_error(message: &str, format: Format) -> i32 {
     if format == Format::Human {
         return 2;
     }
-    let failure = serde_json::json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "command": "plan",
-        "decision": "error",
+    let details = serde_json::json!({
         "reason": message,
-        "error": message,
         "proofNeeded": true,
         "comparisonNeeded": true,
         "affectedPackages": [],
         "packages": [],
     });
+    let failure = Outcome::error("plan", Stage::Plan, message, details);
     print_report(&json_text(&failure), 2)
 }
 
@@ -263,6 +262,7 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
         schema_version: SCHEMA_VERSION,
         command: "plan",
         decision,
+        outcome: Outcome::default(),
         reason,
         proof_needed: decision == Decision::NeedsProof,
         comparison_needed: decision != Decision::NotNeeded,

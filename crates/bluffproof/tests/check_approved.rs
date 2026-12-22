@@ -112,6 +112,8 @@ fn error(output: &Output) -> String {
     let report = json(output);
     assert_eq!(report["decision"], "error", "{report:#}");
     assert_eq!(report["passed"], false, "{report:#}");
+    assert_eq!(report["failedStage"], "checkApproved", "{report:#}");
+    assert_eq!(report["diagnostics"][0]["code"], "BP015", "{report:#}");
     report["error"].as_str().expect("error").to_owned()
 }
 
@@ -122,6 +124,7 @@ fn changes(output: &Output) -> Vec<String> {
     assert_eq!(report["schemaVersion"], 1);
     assert_eq!(report["decision"], "different", "{report:#}");
     assert_eq!(report["passed"], false, "{report:#}");
+    assert_eq!(report["diagnostics"][0]["code"], "BP402", "{report:#}");
     let packages = report["packages"].as_array().expect("packages");
     packages
         .iter()

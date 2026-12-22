@@ -1544,6 +1544,7 @@ mod tests {
             }],
             input,
             output: Fields::new(),
+            lines: super::super::SourceLines::default(),
             declared: std::collections::BTreeMap::new(),
         }
     }

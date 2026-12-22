@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The JSON report of `verify` has a `decision`: `passed`, `failed`, `not_checked` or `error`.
+  It is never `passed` without comparisons, so a run with `--proof-only` or without a suite is
+  `not_checked` and still exits 0. `comparisons` counts how often the suites compared the
+  implementation with the oracle, in total and per spec. The GitHub Action has outputs with the
+  same names.
 - `bluffproof check-approved --commit <hash>` compares specs, proofs, settings and oracle tests
   with a commit a human approved, byte for byte. Changed, deleted, new and ignored files,
   symlinks and changed modes all fail, and neither Git settings nor a changed object database
@@ -45,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them, and a mistyped command or option gets a suggestion.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written
   specs, suites, settings, corpus lines and Lean build files that were removed, changed or
-  added since the merge base. `--fail-on-weakening` exits 1 when something was removed,
+  added since the merge base. `--fail-on-weakening` exits 14 when something was removed,
   changed or loosened. It compares text for a human reviewer and does not judge meaning.
 - On pull requests the GitHub Action shows that comparison at the top of the job summary
   and the comment. The new input `fail-on-weakening` (default `false`) makes it block, and
@@ -72,6 +77,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compare the saved inputs first, and the agent hook asks before one is changed.
 - Half of the sampled inputs use a new seed in each run. A failure prints it, and
   `BLUFFPROOF_PARITY_SEED` repeats the run.
+- The JSON report of `verify` starts with `schemaVersion`, `failedStage`, `diagnostics`,
+  `nextAction` and `logPath`. A diagnostic has a stable code and names the scenario or rule,
+  its line in the feature or OpenSpec file, the Lean line and the counterexample. An error of
+  `lake build` is traced back to the scenario or rule it belongs to. `compile`, `doctor` and
+  `agents` take `--format json` too. See `docs/reference/json-report.md` and
+  `docs/reference/report.schema.json`.
+- A failed `verify` writes its complete log to `formal/.lake/bluffproof/last-failure.log` and
+  names that file.
+- `verify --github-annotations` marks the failing feature and Lean lines in a pull request. The
+  Action uses it.
 - Signed integers and optional values in Gherkin features and OpenSpec capabilities.
   `@int(delta)` makes a field a Lean `Int`, and `@optional(note)` makes it an `Option` whose
   absent value is `null`. `@optional(tags[])` makes array elements optional. The parity tests
@@ -84,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The GitHub Action puts `human` and `json` reports into a code block in the job summary and the
+  comment, so text printed by a test cannot render as Markdown or HTML there.
 - `verify` no longer lets Lake take build files from its shared artifact cache.
 - `diff` ignores grafts and the commit graph, and never starts a transport to fetch objects.
 - **Breaking:** `verify` rejects Lake settings that can change the proofs or the oracle
@@ -156,6 +173,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** exit codes say what failed. 1 is now an unexpected error only. 2 also covers a
+  feature that does not parse and every `doctor` problem. 10 means generated files or
+  agent files are out of date, 11 a proof failed, 12 a scenario failed, 13 parity failed, 14
+  `diff --fail-on-weakening` found something and 15 `check-approved` found a difference.
+- **Breaking:** a failed `verify` prints less than 16 KB in the default and JSON formats.
+  `failureExcerpt` and the `detail` of a suite hold the start and end of the log, and `specs`
+  lists only some of the passing modules, with the rest counted in `specsOmitted`.
 - **Breaking:** a suite must report at least 100 distinct inputs for each hand-written spec it
   covers, with the output of your implementation. Replies alone no longer count. For each
   input, append one line `{"spec":"<slug>","input":<input>,"actual":<output>}` to the file named
@@ -166,7 +190,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imports and that has no `evalWireJson` needs none. To split them, give each spec its own
   `[suites.<name>]` table with a `spec` key.
 - **Breaking:** with `--require-suites` or `require_suites = true`, `BLUFFPROOF_ORACLE_BIN` and
-  `LEAN_ORACLE_BIN` may only name the oracle that the run built. Any other binary exits 1.
+  `LEAN_ORACLE_BIN` may only name the oracle that the run built. Any other binary exits 13.
 - `comparisonMode` in the JSON report is `suite_reported` for every passing suite, and
   `suiteReportedComparisons` is always present.
 - The scenario replay starts one oracle process for each route instead of one for each scenario.
@@ -179,7 +203,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
   for a compiled feature must also compare every input in the file that
   `BLUFFPROOF_PARITY_INPUTS` names.
-- **Breaking:** `compile` and `compile --check` exit 1 when code outside the generated blocks
+- **Breaking:** `compile` and `compile --check` exit 10 when code outside the generated blocks
   no longer fits the feature: a leftover scenario lookup, a model that reads a removed input
   field, or a proved theorem for a rule that was renamed or removed. The message names the
   line and the fix.

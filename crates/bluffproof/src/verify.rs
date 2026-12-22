@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::agents::LakeOutputs;
 use crate::config::Config;
+use crate::diagnostics::{self, Code, CommandReport, DISTRUSTED_REPLY, Failure, Stage, SuiteFacts};
 use crate::gherkin::FeatureSpec;
 use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
@@ -35,6 +36,7 @@ use crate::report::{
 use crate::{agents, gherkin, lake_policy, proof_cache};
 
 use cached::{ProofCache, SpecAxioms};
+pub(crate) use lean_tools::STOPPED;
 #[cfg(test)]
 pub(crate) use lean_tools::audit_fixture;
 use lean_tools::{LeanTools, run_lake_build};
@@ -106,6 +108,7 @@ pub(crate) struct VerifyOptions {
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
     pub(crate) proof_only: bool,
+    pub(crate) github_annotations: bool,
     /// Build from a copy of the sources instead of trusting `formal/.lake`.
     pub(crate) fresh: bool,
     pub(crate) cache: proof_cache::CacheOptions,
@@ -586,44 +589,81 @@ fn oracle_build_readiness(
     }
 }
 
-pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
+/// What `doctor` looked at. Prints each check as it runs, or keeps them for the JSON report.
+struct Doctor {
+    json: bool,
+    checks: Vec<Value>,
+    blockers: Vec<Failure>,
+}
+
+impl Doctor {
+    fn check(&mut self, name: &str, status: &str) {
+        if self.json {
+            self.checks.push(json!({"name": name, "status": status}));
+        } else {
+            println!("  {name}: {status}");
+        }
+    }
+
+    fn block(&mut self, code: Code, reason: impl Into<String>) {
+        self.blockers.push(Failure::at(Stage::Doctor, code)(reason));
+    }
+
+    fn verdict(self, root: &Path, toolchain: &str) -> i32 {
+        let code = i32::from(!self.blockers.is_empty()) * 2;
+        if self.json {
+            let details = [
+                ("toolchain".into(), json!(toolchain)),
+                ("checks".into(), Value::Array(self.checks)),
+            ];
+            CommandReport::new("doctor", details.into_iter().collect())
+                .failed(root, &self.blockers)
+                .print();
+        } else if let Some(reason) = self.blockers.first() {
+            eprintln!("Not ready: {reason}");
+        } else {
+            println!("Ready.");
+        }
+        code
+    }
+}
+
+pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions, json: bool) -> i32 {
+    let mut doctor = Doctor {
+        json,
+        checks: Vec::new(),
+        blockers: Vec::new(),
+    };
     let (path_env, elan_home) = match augmented_env(repo_root) {
         Ok(env_pair) => env_pair,
         Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
+            doctor.block(Code::Toolchain, err);
+            return doctor.verdict(repo_root, &read_toolchain(repo_root));
         }
     };
     let toolchain = read_toolchain(repo_root);
 
-    println!("Repository: {}", repo_root.display());
-    println!("Pinned Lean toolchain: {toolchain}");
-    let mut blocker: Option<String> = None;
-    let mut block = |reason: String| {
-        if blocker.is_none() {
-            blocker = Some(reason);
-        }
-    };
-    if let Err(err) = lake_policy::check_toolchain(&toolchain) {
-        block(err);
+    if !json {
+        println!("Repository: {}", repo_root.display());
+        println!("Pinned Lean toolchain: {toolchain}");
     }
-    let mut ready = toolchain_tools_available(&path_env, repo_root, &mut block);
+    if let Err(err) = lake_policy::check_toolchain(&toolchain) {
+        doctor.block(Code::Toolchain, err);
+    }
+    let ready = toolchain_tools_available(&path_env, repo_root, &mut doctor);
     if command_in_path(Path::new("elan"), &path_env, repo_root) {
-        if !doctor_pinned_toolchain(
+        doctor_pinned_toolchain(
             repo_root,
             &path_env,
             elan_home.as_deref(),
             &toolchain,
-            &mut block,
-        ) {
-            ready = false;
-        }
+            &mut doctor,
+        );
     } else if ready {
         for tool in ["lean", "lake"] {
             if let Err(err) = direct_tool_version(tool, &path_env) {
-                println!("  {tool}: {err}");
-                ready = false;
-                block(err);
+                doctor.check(tool, &err);
+                doctor.block(Code::Toolchain, err);
             }
         }
     }
@@ -631,24 +671,24 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
     let plan = match SuitePlan::resolve(repo_root, options, false) {
         Ok(plan) => plan,
         Err(err) => {
-            block(err);
-            return doctor_verdict(ready, blocker);
+            doctor.block(Code::Config, err);
+            return doctor.verdict(repo_root, &toolchain);
         }
     };
     if let Some(path) = &plan.config_path {
-        println!("  Config: {} (valid)", path.display());
+        doctor.check("Config", &format!("{} (valid)", path.display()));
     } else {
-        println!("  Config: no .bluffproof.toml");
+        doctor.check("Config", "no .bluffproof.toml");
     }
 
-    doctor_openspec(repo_root, options, &mut block);
+    doctor_openspec(repo_root, options, &mut doctor);
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
     match oracle_build_readiness(repo_root, bluffproof_bin.as_deref(), legacy_bin.as_deref()) {
-        Ok(status) => println!("  Oracle: {status}"),
+        Ok(status) => doctor.check("Oracle", &status),
         Err(err) => {
-            println!("  Oracle: {err}");
-            block(err);
+            doctor.check("Oracle", &err);
+            doctor.block(Code::Setup, err);
         }
     }
     if plan.suites.is_empty() {
@@ -657,38 +697,39 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
         } else {
             "none selected"
         };
-        println!("  Parity suites: {status}");
+        doctor.check("Parity suites", status);
         if plan.require_suites {
-            block("parity suites are required but none are selected.".into());
+            doctor.block(
+                Code::Setup,
+                "parity suites are required but none are selected.",
+            );
         }
     }
     for suite in &plan.suites {
         match suite.check(&path_env) {
-            Ok(()) => println!(
-                "  Suite {}: {} ({})",
-                suite.name,
-                suite.argv.join(" "),
-                suite.cwd.display()
+            Ok(()) => doctor.check(
+                &format!("Suite {}", suite.name),
+                &format!("{} ({})", suite.argv.join(" "), suite.cwd.display()),
             ),
             Err(err) => {
-                println!("  Suite {}: {err}", suite.name);
-                block(err);
+                doctor.check(&format!("Suite {}", suite.name), &err);
+                doctor.block(Code::Setup, err);
             }
         }
     }
-    doctor_verdict(ready, blocker)
+    doctor.verdict(repo_root, &toolchain)
 }
 
-fn doctor_openspec(repo_root: &Path, options: &SuiteOptions, block: &mut impl FnMut(String)) {
+fn doctor_openspec(repo_root: &Path, options: &SuiteOptions, doctor: &mut Doctor) {
     match gherkin::openspec::load(repo_root, options.config_path.as_deref()) {
         Ok(project) => {
             if let Some(openspec) = project.coverage.report(|_| true) {
-                println!("  OpenSpec: {}", openspec.summary("selected"));
+                doctor.check("OpenSpec", &openspec.summary("selected"));
             }
         }
         Err(err) => {
-            println!("  OpenSpec: {err}");
-            block(err);
+            doctor.check("OpenSpec", &err);
+            doctor.block(Code::Feature, err);
         }
     }
 }
@@ -698,8 +739,8 @@ fn doctor_pinned_toolchain(
     path_env: &OsStr,
     elan_home: Option<&Path>,
     toolchain: &str,
-    block: &mut impl FnMut(String),
-) -> bool {
+    doctor: &mut Doctor,
+) {
     let mut elan = Command::new("elan");
     elan.env("PATH", path_env).current_dir(repo_root);
     if let Some(home) = elan_home {
@@ -707,7 +748,7 @@ fn doctor_pinned_toolchain(
     }
     match toolchain_installed(&mut elan, toolchain) {
         Ok(true) => {
-            println!("  Toolchain: installed");
+            doctor.check("Toolchain", "installed");
             let elan_program = elan_home
                 .map(|home| {
                     home.join("bin")
@@ -716,23 +757,22 @@ fn doctor_pinned_toolchain(
                 .filter(|path| path.is_file())
                 .unwrap_or_else(|| PathBuf::from("elan"));
             if let Err(err) = toolchain_commands_run(&elan_program, elan_home, toolchain) {
-                println!("  Toolchain: {err}");
-                block(err);
-                return false;
+                doctor.check("Toolchain", &err);
+                doctor.block(Code::Toolchain, err);
             }
-            true
         }
         Ok(false) => {
-            println!("  Toolchain: not installed via elan");
-            block(format!(
-                "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
-            ));
-            false
+            doctor.check("Toolchain", "not installed via elan");
+            doctor.block(
+                Code::Toolchain,
+                format!(
+                    "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
+                ),
+            );
         }
         Err(err) => {
-            println!("  Toolchain: {err}");
-            block(err);
-            false
+            doctor.check("Toolchain", &err);
+            doctor.block(Code::Toolchain, err);
         }
     }
 }
@@ -750,33 +790,21 @@ fn direct_tool_version(tool: &str, path_env: &OsStr) -> Result<(), String> {
     }
 }
 
-fn toolchain_tools_available(
-    path_env: &OsStr,
-    repo_root: &Path,
-    block: &mut impl FnMut(String),
-) -> bool {
+fn toolchain_tools_available(path_env: &OsStr, repo_root: &Path, doctor: &mut Doctor) -> bool {
     let mut ready = true;
     for tool in ["lean", "lake"] {
         let found = command_in_path(Path::new(tool), path_env, repo_root);
         let status = if found { "available" } else { "missing" };
-        println!("  {tool}: {status}");
+        doctor.check(tool, status);
         if !found {
             ready = false;
-            block(format!(
-                "{tool} is missing. Run `bluffproof toolchain --local`."
-            ));
+            doctor.block(
+                Code::Toolchain,
+                format!("{tool} is missing. Run `bluffproof toolchain --local`."),
+            );
         }
     }
     ready
-}
-
-fn doctor_verdict(toolchain_ready: bool, blocker: Option<String>) -> i32 {
-    let Some(reason) = blocker else {
-        println!("Ready.");
-        return 0;
-    };
-    eprintln!("Not ready: {reason}");
-    if toolchain_ready { 1 } else { 2 }
 }
 
 const ELAN_INSTALL: &str = include_str!("elan-install.sh");
@@ -792,7 +820,7 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
             Ok(shared) => Some(shared.unwrap_or_else(|| repo_root.join(".elan"))),
             Err(err) => {
                 eprintln!("error: {err}");
-                return 1;
+                return Code::Toolchain.exit_code();
             }
         },
         InstallScope::Global => env::var_os("ELAN_HOME").map(PathBuf::from),
@@ -819,11 +847,11 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
 
     let Some(install_home) = home.or(default_home) else {
         eprintln!("error: HOME is not set, so elan has no install directory");
-        return 1;
+        return Code::Toolchain.exit_code();
     };
     if let Err(err) = install_elan(&install_home, &toolchain) {
         eprintln!("error: {err}");
-        return 1;
+        return Code::Toolchain.exit_code();
     }
     let bin = install_home
         .join("bin")
@@ -868,7 +896,7 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
         Ok(listed) => listed,
         Err(err) => {
             eprintln!("error: {err}");
-            return 1;
+            return Code::Toolchain.exit_code();
         }
     };
     if listed && toolchain_commands_run(bin, home, toolchain).is_ok() {
@@ -881,16 +909,16 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
         Ok(status) if status.success() => {}
         Ok(status) => {
             eprintln!("error: installation failed ({status})");
-            return 1;
+            return Code::Toolchain.exit_code();
         }
         Err(err) => {
             eprintln!("error: failed to install {toolchain}: {err}");
-            return 1;
+            return Code::Toolchain.exit_code();
         }
     }
     if let Err(err) = toolchain_commands_run(bin, home, toolchain) {
         eprintln!("error: {err}");
-        return 1;
+        return Code::Toolchain.exit_code();
     }
     println!("Installed {toolchain}.");
     0
@@ -1685,11 +1713,16 @@ fn is_bluffproof_json(source: &str) -> bool {
     })
 }
 
-fn reject_report_outputs(report: &mut VerifyReport, error: String) -> i32 {
+fn reject_report_outputs(report: &mut VerifyReport, opts: &VerifyOptions, error: String) -> i32 {
+    report.passed = false;
     report.preflight_failure = Some("Output");
     eprintln!("error: {error}");
+    let code = diagnostics::conclude_late(report, Stage::Output, Code::ReportPath, &error);
     report.failure_excerpt = Some(error);
-    2
+    if opts.format == OutputFormat::Json {
+        println!("{}", report.to_json());
+    }
+    code
 }
 
 pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
@@ -1710,7 +1743,7 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         suites: Vec::new(),
     };
     if let Err(err) = validate_report_outputs(repo_root, opts, plan.as_ref().unwrap_or(&fallback)) {
-        return reject_report_outputs(&mut report, err);
+        return reject_report_outputs(&mut report, opts, err);
     }
     match plan {
         Ok(plan) => verify_and_stamp(repo_root, opts, &plan, &mut report, started),
@@ -1718,8 +1751,18 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
             report.preflight_failure = Some("Config");
             report.failure_excerpt = Some(err);
             report.total_duration_ms = Some(elapsed_ms(started));
-            finalize_verify(&mut report, opts, 2, || Ok(()))
+            let config_path = opts.suites.config_path.as_deref();
+            let code = diagnostics::conclude(repo_root, config_path, &mut report, 2);
+            annotate(repo_root, opts, &report);
+            finalize_verify(&mut report, opts, code, || Ok(()))
         }
+    }
+}
+
+/// The runner reads workflow commands from both streams, and the report goes to stdout.
+fn annotate(root: &Path, opts: &VerifyOptions, report: &VerifyReport) {
+    if opts.github_annotations {
+        eprint!("{}", diagnostics::annotations(root, &report.diagnostics));
     }
 }
 
@@ -1757,7 +1800,7 @@ fn verify_and_stamp(
     });
     let mut code = verify_project(root, opts, plan, &lake_config, report);
     if let Err(err) = validate_report_outputs(root, opts, plan) {
-        return reject_report_outputs(report, err);
+        return reject_report_outputs(report, opts, err);
     }
     let mut pending = None;
     if code == 0
@@ -1782,6 +1825,8 @@ fn verify_and_stamp(
         }
     }
     report.total_duration_ms = Some(elapsed_ms(started));
+    code = diagnostics::conclude(root, config_path, report, code);
+    annotate(root, opts, report);
     finalize_verify(report, opts, code, || {
         if let Some((before, stamp)) = pending {
             let lake_outputs = lake_outputs.clone()?;
@@ -2413,7 +2458,8 @@ fn lean_gates_in_place(
         Ok(fresh) => fresh,
         Err(err) => {
             report.lake_build = GateStatus::Failed;
-            report.failure_excerpt = Some(err);
+            report.failure_excerpt = Some(err.message.clone());
+            report.failure = Some(err);
             return None;
         }
     };
@@ -2430,8 +2476,11 @@ fn lean_gates_in_place(
         report,
     );
     report.proof_cache = cache.report.take();
-    if let (None, Some(fresh), Some(excerpt)) = (&gates, &fresh, &mut report.failure_excerpt) {
-        *excerpt = fresh.in_project(excerpt);
+    if let (None, Some(fresh)) = (&gates, &fresh) {
+        let failure = report.failure.as_mut().map(|failure| &mut failure.message);
+        for text in report.failure_excerpt.iter_mut().chain(failure) {
+            *text = fresh.in_project(text);
+        }
     }
     let mut gates = gates?;
     gates.cache = Some(cache);
@@ -2451,7 +2500,7 @@ fn fresh_project(
     opts: &VerifyOptions,
     lakefile: &Result<toml::Table, String>,
     lean_path: &OsStr,
-) -> Result<Option<fresh::FreshProject>, String> {
+) -> Result<Option<fresh::FreshProject>, Failure> {
     let Some(lakefile) = lakefile.as_ref().ok().filter(|_| opts.fresh) else {
         return Ok(None);
     };
@@ -2463,9 +2512,13 @@ fn fresh_project(
         })
     };
     if resolve_command_in_path(Path::new("lake"), lean_path, repo_root).is_some_and(inside) {
-        return Err("`lake` comes from inside the project, which --fresh does not trust. Install the toolchain with `bluffproof toolchain`, or set BLUFFPROOF_ELAN_HOME to one outside the project.".into());
+        return Err(Failure::at(Stage::LakeBuild, Code::Toolchain)(
+            "`lake` comes from inside the project, which --fresh does not trust. Install the toolchain with `bluffproof toolchain`, or set BLUFFPROOF_ELAN_HOME to one outside the project.",
+        ));
     }
-    fresh::FreshProject::copy(repo_root, opts.suites.config_path.as_deref(), lakefile).map(Some)
+    fresh::FreshProject::copy(repo_root, opts.suites.config_path.as_deref(), lakefile)
+        .map(Some)
+        .map_err(Failure::at(Stage::LakeBuild, Code::Internal))
 }
 
 /// Whether `oracle` holds the same bytes as the artifact this run built. A missing target or a
@@ -2569,16 +2622,12 @@ fn run_parity(
         match plan_suite_requirements(&plan.suites, specs, &aliases, plan.filtered_by_name) {
             Ok(runs) => runs,
             Err(err) => {
-                report.oracle_parity = GateStatus::Failed;
-                report.failure_excerpt = Some(err);
-                return 1;
+                return parity_failed(report, err);
             }
         };
     let active_slugs: BTreeSet<&str> = specs.all_slugs.iter().map(String::as_str).collect();
     if let Err(err) = gherkin::harness::check_no_orphan_harnesses(root, &active_slugs) {
-        report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(err);
-        return 1;
+        return parity_failed(report, err);
     }
     if suite_runs.is_empty() {
         return empty_suite_parity(plan.require_suites, report);
@@ -2599,9 +2648,7 @@ fn run_parity(
             plan.config_path.as_deref(),
         )
     {
-        report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(err);
-        return 1;
+        return parity_failed(report, err);
     }
 
     let oracle = match oracle_bin.and_then(|binary| TrustedOracle::new(root, binary)) {
@@ -2613,22 +2660,29 @@ fn run_parity(
     });
     let mut tested = BTreeSet::new();
     for (mut entry, observed) in runs {
+        report.suite_facts.insert(
+            entry.language.clone(),
+            SuiteFacts {
+                failing: observed.failing.clone(),
+                exited_zero: observed.exited_zero,
+            },
+        );
         for note in save_failing_inputs(root, features, &observed.failing) {
             entry.detail.push('\n');
             entry.detail.push_str(&note);
         }
+        count_comparisons(report, specs, &observed.compared);
         tested.extend(observed.tested);
         report.suites.push(entry);
     }
 
+    report.uncompared = uncompared(specs, report);
     let all_suites_ok = report.suites.iter().all(|s| s.passed);
     if all_suites_ok
         && !plan.filtered_by_name
         && let Err(err) = check_generated_tests_ran(root, features, &tested)
     {
-        report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(err);
-        return 1;
+        return parity_failed(report, err);
     }
     report.oracle_parity = if all_suites_ok {
         GateStatus::Passed
@@ -2649,6 +2703,54 @@ fn run_parity(
     }
 
     i32::from(!report.passed)
+}
+
+/// The specs that no passing suite compared, which `--suite` allows. A module that only supports
+/// other specs needs no comparison.
+fn uncompared(specs: ParityFeatures<'_>, report: &VerifyReport) -> Vec<String> {
+    let classic = specs.classic_scope.into_iter().flat_map(|classic| {
+        classic
+            .selected
+            .iter()
+            .filter(|stem| !classic.support.contains(*stem))
+    });
+    let expected: BTreeSet<_> = specs
+        .selected
+        .iter()
+        .map(|feature| &feature.module)
+        .chain(classic)
+        .map(|stem| format_spec_module_name(stem))
+        .collect();
+    report
+        .specs
+        .iter()
+        .filter(|spec| spec.comparisons == 0 && expected.contains(&spec.module_name))
+        .map(|spec| spec.module_name.clone())
+        .collect()
+}
+
+/// Adds what a passing suite compared to the report and to the spec each route evaluates.
+fn count_comparisons(
+    report: &mut VerifyReport,
+    specs: ParityFeatures<'_>,
+    compared: &BTreeMap<String, usize>,
+) {
+    for (route, count) in compared {
+        report.comparisons += count;
+        let feature = specs.selected.iter().find(|feature| feature.slug == *route);
+        let owner = feature.map(|feature| feature.module.as_str()).or_else(|| {
+            let routes = &specs.classic_scope?.routes.routes;
+            routes.get(route)?.as_deref()
+        });
+        let module = owner.map(format_spec_module_name);
+        if let Some(spec) = report
+            .specs
+            .iter_mut()
+            .find(|spec| Some(&spec.module_name) == module.as_ref())
+        {
+            spec.comparisons += count;
+        }
+    }
 }
 
 /// Runs `job` on every item with at most `limit` threads and returns the results in item order.
@@ -3066,6 +3168,7 @@ fn run_lean_gates(
                 Some(cause) => format!("Spec discovery failed:\n{err}\n{cause}"),
                 None => format!("Spec discovery failed:\n{err}"),
             });
+            report.failure = Some(err);
             return None;
         }
     };
@@ -3577,6 +3680,7 @@ fn finish_lean_gates(
             example_count: spec.example_count,
             axioms: axioms.remove(&spec.module_name).unwrap_or_default(),
             passed: true,
+            comparisons: 0,
         });
     }
 
@@ -3610,15 +3714,11 @@ fn finish_lean_gates(
 fn render_verify(report: &VerifyReport, opts: &VerifyOptions) -> String {
     match opts.format {
         OutputFormat::Human => render_human(report),
-        OutputFormat::Json => verify_json(report),
+        OutputFormat::Json => report.to_json(),
         OutputFormat::Markdown | OutputFormat::PrComment => {
             render_pr_comment(report, &opts.comment_marker)
         }
     }
-}
-
-fn verify_json(report: &VerifyReport) -> String {
-    serde_json::to_string_pretty(report).expect("verification report fields serialize to JSON")
 }
 
 fn write_verify_outputs(
@@ -3632,7 +3732,7 @@ fn write_verify_outputs(
     for (kind, path) in opts.report_outputs() {
         let result = match kind {
             ReportOutput::Main => agents::write_atomic(path, rendered.as_bytes()),
-            ReportOutput::Json => agents::write_atomic(path, verify_json(report).as_bytes()),
+            ReportOutput::Json => agents::write_atomic(path, report.to_json().as_bytes()),
             ReportOutput::GitHub if append_github => create_dir_all_for(path).and_then(|()| {
                 let contents = render_github_output(report, code, opts.output_path.as_deref());
                 OpenOptions::new()
@@ -3694,15 +3794,15 @@ fn finalize_verify(
         .map_err(Clone::clone)
         .and_then(|_| write_verify_outputs(report, opts, code, &rendered, true));
     let failure = match write {
-        Err(err) => Some(("Output", err)),
-        Ok(()) if code == 0 => persist().err().map(|err| ("Stamp", err)),
+        Err(err) => Some(("Output", Stage::Output, err)),
+        Ok(()) if code == 0 => persist().err().map(|err| ("Stamp", Stage::Stamp, err)),
         Ok(()) => None,
     };
-    if let Some((stage, err)) = failure {
+    if let Some((name, stage, err)) = failure {
         report.passed = false;
-        report.preflight_failure = Some(stage);
+        report.preflight_failure = Some(name);
+        code = diagnostics::conclude_late(report, stage, stage.code(), &err);
         report.failure_excerpt = Some(err);
-        code = 1;
         rendered = render_verify(report, opts);
         let append_github =
             original_length.is_ok_and(|length| match restore_github_output(output_path, length) {
@@ -4272,6 +4372,9 @@ struct SuiteObservations {
     failing: Vec<(String, Value)>,
     /// The slug and language of each generated parity test with enough comparisons.
     tested: BTreeSet<(String, String)>,
+    /// How often a passing suite compared each oracle route.
+    compared: BTreeMap<String, usize>,
+    exited_zero: bool,
 }
 
 #[derive(Default)]
@@ -4490,7 +4593,7 @@ impl ParityLogs {
             let answer = &answers[key];
             if answer.json != logged.reply {
                 return Err(format!(
-                    "the logged oracle reply for spec {:?} is not what the oracle answers\ncounterexample input: {}\nexpected: {}\nactual: {}",
+                    "{DISTRUSTED_REPLY} {:?} is not what the oracle answers\ncounterexample input: {}\nexpected: {}\nactual: {}",
                     key.0, key.1, answer.json, logged.reply
                 ));
             }
@@ -4642,6 +4745,7 @@ fn run_suite(
         if !out.status.success() {
             return Err(combined);
         }
+        observations.exited_zero = true;
         let checked = match failing?.first() {
             None => check_parity_logs(&logs, requirements, oracle),
             Some((slug, input)) => Err(format!(
@@ -4660,6 +4764,7 @@ fn run_suite(
     let (evidence, detail) = match result {
         Ok(mut evidence) => {
             observations.tested = std::mem::take(&mut evidence.tested);
+            observations.compared = std::mem::take(&mut evidence.compared);
             (Some(evidence), String::new())
         }
         Err(err) => (None, err),
@@ -4681,6 +4786,7 @@ struct SuiteEvidence {
     oracle_replies: usize,
     comparisons: usize,
     tested: BTreeSet<(String, String)>,
+    compared: BTreeMap<String, usize>,
 }
 
 /// Checks each route group's minimum and returns the replies counted across all groups.
@@ -4877,6 +4983,10 @@ fn check_parity_logs(
         },
         comparisons: comparisons.values().map(|evidence| evidence.count).sum(),
         tested,
+        compared: comparisons
+            .into_iter()
+            .map(|(route, found)| (route, found.count))
+            .collect(),
     })
 }
 
@@ -4909,6 +5019,7 @@ mod tests {
                 comment_marker: String::new(),
                 spec_filter: None,
                 proof_only: false,
+                github_annotations: false,
                 fresh: false,
                 cache: proof_cache::CacheOptions::default(),
                 save_proofs: None,
@@ -5170,6 +5281,23 @@ command = ["broken"]
         assert!(chosen(None, None).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directories_of_a_killed_run_are_passed_over() {
+        let prefix = "bluffproof-left-behind";
+        let next = NEXT_TEMP_ID.load(Ordering::Relaxed);
+        let left: Vec<PathBuf> = (next..next + 50)
+            .map(|id| env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id())))
+            .collect();
+        for path in &left {
+            fs::create_dir(path).expect("left behind");
+        }
+        let fresh = TempDirGuard::new(prefix);
+        for path in &left {
+            fs::remove_dir(path).expect("clean up");
+        }
+        assert!(!left.contains(&fresh.expect("a new directory").path().to_path_buf()));
     }
 
     #[test]
@@ -7208,8 +7336,8 @@ def main : IO Unit := do
         assert!(note.contains("BLUFFPROOF_ORACLE_BIN"), "{note}");
         assert!(render_human(&report).contains("source not checked"));
         assert!(render_pr_comment(&report, "<!-- m -->").contains("BLUFFPROOF_ORACLE_BIN"));
-        assert!(verify_json(&report).contains("\"oracleOverride\""));
-        assert!(!verify_json(&VerifyReport::default()).contains("oracleOverride"));
+        assert!(report.to_json().contains("\"oracleOverride\""));
+        assert!(!VerifyReport::default().to_json().contains("oracleOverride"));
     }
 
     #[test]

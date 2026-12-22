@@ -208,10 +208,10 @@ Without a `.bluffproof.toml`, `verify` runs the test with these commands:
   `.venv/bin/pytest` is absent, `specs/` holds a `.feature.md` or `.feature` file, and at least one
   `tests/*_oracle.py` file exists.
 
-`compile --check` writes nothing. It exits 1 with
+`compile --check` writes nothing. It exits 10 with
 ``formal/Specs/RateLimit.lean is out of sync. Run `bluffproof compile`.`` when anything
 `compile` would write is stale, including a parity test that is missing for one of the
-manifests above, and with a missing-theorem message when a rule has no theorem, which
+manifests above, and exits 11 with a missing-theorem message when a rule has no theorem, which
 makes it a cheap CI step. It does not check the agent files, so a project that keeps them
 also runs `bluffproof agents --check`. [Command line](../reference/cli.md#checks) lists
 every check.
@@ -507,7 +507,7 @@ Edit the feature and run `bluffproof compile` again. It rewrites the three gener
 blocks and the check module, appends a `sorry` stub for every `Rule:` that has no theorem
 yet, and keeps your model and proofs. A stub `evaluate` or theorem that nobody has edited
 follows the feature. A rule you delete or rename leaves the theorem you proved behind, and
-`compile` exits 1 and names it until you remove it or change its `-- Rule <n>: <title>`
+`compile` exits 10 and names it until you remove it or change its `-- Rule <n>: <title>`
 comment. See [Placeholders and edited code](../reference/cli.md#placeholders-and-edited-code).
 
 `compile` also rewrites the two generated blocks of the parity test, so new scenarios,

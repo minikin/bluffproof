@@ -240,6 +240,8 @@ fn saved_proofs_replace_the_build_only_where_they_are_named() {
     assert!(!ok, "{json:#}");
     let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
     assert!(excerpt.contains("inside the project"), "{json:#}");
+    assert_eq!(json["failedStage"], "proofCache", "{json:#}");
+    assert_eq!(json["diagnostics"][0]["code"], "BP016", "{json:#}");
 
     let mut save = project.command(&["verify", "--proof-only", "--format", "json"]);
     save.args(["--fresh", "--save-proofs", &saved]);

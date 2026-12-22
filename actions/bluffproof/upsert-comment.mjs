@@ -3,6 +3,8 @@ import fs from "node:fs";
 const DEFAULT_MARKER = "<!-- bluffproof-report -->";
 const LEGACY_MARKER = "<!-- lean-spec-report -->";
 const MAX_COMMENT_CHARS = 65_000;
+// With the fences and a spec diff of at most 20,000 bytes, the comment stays under the limit.
+const MAX_FENCED_CHARS = 30_000;
 const TRUNCATION_NOTICE = "\n\n_(truncated to fit GitHub comment limit; see Job Summary for full report)_";
 
 /** @param {string | undefined} login */
@@ -60,6 +62,25 @@ export function normalizeCommentMode(mode) {
 }
 
 /**
+ * Puts a report that is not Markdown into a code block. It can hold any text a test printed, so
+ * the fence is longer than any run of backticks in it, and a long report is cut inside the block.
+ * @param {string} report
+ * @param {string | undefined} format
+ * @returns {string}
+ */
+export function fenceReport(report, format) {
+  if (format !== "human" && format !== "json") {
+    return report;
+  }
+  const kept = Array.from(report);
+  const text =
+    kept.length > MAX_FENCED_CHARS ? `${kept.slice(0, MAX_FENCED_CHARS).join("")}\n[cut]` : report;
+  const longest = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2);
+  const fence = "`".repeat(longest + 1);
+  return `${fence}${format === "json" ? "json" : "text"}\n${text.trimEnd()}\n${fence}\n`;
+}
+
+/**
  * @param {{
  *   github: {
  *     paginate: { iterator: (fn: unknown, params: Record<string, unknown>) => AsyncIterable<{ data: Array<{ id: number; body?: string; user?: { type?: string; login?: string }; performed_via_github_app?: { slug?: string } | null }> }> };
@@ -84,6 +105,7 @@ export function normalizeCommentMode(mode) {
  *   status?: string;
  *   bodyPath?: string;
  *   body?: string;
+ *   format?: string;
  *   specDiffPath?: string;
  *   weakening?: boolean;
  *   runUrl?: string;
@@ -100,6 +122,7 @@ export async function upsertBluffproofComment({
   status,
   bodyPath,
   body,
+  format,
   specDiffPath,
   weakening = false,
   runUrl,
@@ -137,6 +160,8 @@ export async function upsertBluffproofComment({
       core?.warning?.("Bluffproof report is missing or empty. Skipping the PR comment.");
       return { action: "skipped" };
     }
+  } else {
+    report = fenceReport(report, format);
   }
   let commentBody = report.split(/\r?\n/, 1)[0].trim() === normalizedMarker
     ? report

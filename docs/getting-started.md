@@ -519,8 +519,11 @@ the toolchain. The second line groups the five stages.
 | `Parity` | Oracle Parity runs each suite, with its duration, its evidence and its command on its own `[ok]` or `[FAIL]` line |
 
 A failing run adds a `Failed stage:` line and, for a suite failure, a `Counterexample`
-section with the input, the oracle's value and your implementation's value. The exit code
-is 0 on success, 1 when a stage fails, and 2 for a usage, config or toolchain problem.
+section with the input, the oracle's value and your implementation's value. It then names the
+failing scenario or rule with its line, what to do next and the file with the full log. The
+exit code is 0 on success, 2 for a usage, config or toolchain problem, 11 for a proof, 12 for
+a scenario and 13 for a parity failure. [Exit codes](reference/cli.md#exit-codes) lists all of
+them, and [JSON reports](reference/json-report.md) has the same answer for scripts.
 
 ## Run an example
 

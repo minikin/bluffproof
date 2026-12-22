@@ -10,6 +10,12 @@ use std::path::Path;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::diagnostics::{
+    self, Counterexample, Diagnostic, Failure, MAX_OUTPUT, SCHEMA_VERSION, Shrink, SuiteFacts,
+    parse_value,
+};
 
 use crate::proof_cache::Source;
 
@@ -231,6 +237,35 @@ pub(crate) struct SpecReportEntry {
     pub(crate) example_count: usize,
     pub(crate) axioms: Vec<String>,
     pub(crate) passed: bool,
+    /// How many of the report's comparisons are about this spec.
+    #[serde(default)]
+    pub(crate) comparisons: usize,
+}
+
+/// What a consumer may conclude from a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Decision {
+    /// The proofs hold and the implementation agreed with the model wherever they were compared.
+    Passed,
+    /// The project is wrong or incomplete.
+    Failed,
+    /// The proofs hold, and nothing says the implementation follows them.
+    NotChecked,
+    /// The run could not judge the project.
+    #[default]
+    Error,
+}
+
+impl Decision {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NotChecked => "not_checked",
+            Self::Error => "error",
+        }
+    }
 }
 
 // These labels are interned by the deserializer rather than borrowed from the report.
@@ -367,12 +402,29 @@ impl ProofCacheReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct VerifyReport {
+    #[serde(default)]
+    pub(crate) schema_version: SchemaVersion,
+    #[serde(default)]
+    pub(crate) decision: Decision,
     pub(crate) passed: bool,
+    #[serde(default)]
+    pub(crate) failed_stage: Option<diagnostics::Stage>,
+    /// What failed, the cause first.
+    #[serde(default)]
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    #[serde(default)]
+    pub(crate) next_action: Option<String>,
+    /// The complete log of a failed run, from the project root.
+    #[serde(default)]
+    pub(crate) log_path: Option<String>,
     pub(crate) toolchain: String,
     pub(crate) specs_total: usize,
     pub(crate) specs_passed: usize,
     pub(crate) theorems_verified: usize,
     pub(crate) examples_verified: usize,
+    /// How often a passing suite compared the implementation with the oracle.
+    #[serde(default)]
+    pub(crate) comparisons: usize,
     pub(crate) forbidden_scan: GateStatus,
     pub(crate) lake_build: GateStatus,
     #[serde(default)]
@@ -398,6 +450,9 @@ pub(crate) struct VerifyReport {
     pub(crate) proof_cache: Option<ProofCacheReport>,
     pub(crate) failure_excerpt: Option<String>,
     pub(crate) specs: Vec<SpecReportEntry>,
+    /// How many entries a failed run left out of `specs` to stay short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) specs_omitted: Option<usize>,
     pub(crate) suites: Vec<SuiteReportEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) total_duration_ms: Option<u64>,
@@ -407,8 +462,236 @@ pub(crate) struct VerifyReport {
     pub(crate) run_url: Option<String>,
     #[serde(skip)]
     pub(crate) proof_only: bool,
+    /// The spec modules that a suite had to compare and none did.
+    #[serde(skip)]
+    pub(crate) uncompared: Vec<String>,
     #[serde(skip)]
     pub(crate) preflight_failure: Option<&'static str>,
+    /// The error, where the stage says more than its text.
+    #[serde(skip)]
+    pub(crate) failure: Option<Failure>,
+    /// By suite name.
+    #[serde(skip)]
+    pub(crate) suite_facts: BTreeMap<String, SuiteFacts>,
+}
+
+/// The version of the JSON report. Reports from before it existed read as the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct SchemaVersion(u32);
+
+impl Default for SchemaVersion {
+    fn default() -> Self {
+        Self(SCHEMA_VERSION)
+    }
+}
+
+impl VerifyReport {
+    /// Zero comparisons, and comparisons with an oracle this run did not build, are never a pass.
+    pub(crate) fn decide(&self, code: i32) -> Decision {
+        match code {
+            0 if self.not_checked().is_some() => Decision::NotChecked,
+            0 => Decision::Passed,
+            1 | 2 => Decision::Error,
+            _ => Decision::Failed,
+        }
+    }
+
+    /// Why a run that exits 0 says too little about the implementation.
+    pub(crate) fn not_checked(&self) -> Option<String> {
+        if self.comparisons == 0 || self.oracle_parity != GateStatus::Passed {
+            Some("no suite compared the implementation with the model".into())
+        } else if self.oracle_override_unmatched {
+            Some(
+                "the suites compared the implementation with an oracle this run did not build"
+                    .into(),
+            )
+        } else if self.uncompared.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "no suite compared the implementation with {}",
+                clip_line(&self.uncompared.join(", "), 200)
+            ))
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        if self.passed {
+            diagnostics::to_json(self)
+        } else {
+            diagnostics::fit(self)
+        }
+    }
+}
+
+impl Shrink for VerifyReport {
+    fn shrink(&mut self, bytes: usize, items: usize, passed: usize) {
+        let texts = [
+            &mut self.next_action,
+            &mut self.oracle_override,
+            &mut self.commit_sha,
+            &mut self.run_url,
+        ];
+        for text in texts.into_iter().flatten() {
+            *text = clip_line(text, bytes.min(1_000));
+        }
+        self.toolchain = clip_line(&self.toolchain, bytes);
+        if let Some(text) = &mut self.failure_excerpt {
+            *text = excerpt(text, bytes);
+        }
+        self.diagnostics.truncate(items);
+        for found in &mut self.diagnostics {
+            found.shrink(bytes);
+        }
+        let total = self.specs.len();
+        self.specs.sort_by_key(|spec| spec.passed);
+        self.specs.truncate(passed);
+        for spec in &mut self.specs {
+            spec.axioms.truncate(items);
+            for text in [&mut spec.module_name, &mut spec.rel_path]
+                .into_iter()
+                .chain(&mut spec.axioms)
+            {
+                *text = clip_line(text, bytes);
+            }
+        }
+        let omitted = total - self.specs.len();
+        self.specs_omitted = (omitted > 0).then_some(omitted);
+        self.suites.sort_by_key(|suite| suite.passed);
+        self.suites.truncate(items);
+        let failed = self.suites.iter().filter(|suite| !suite.passed).count();
+        for suite in &mut self.suites {
+            suite.language = clip_line(&suite.language, bytes.min(200));
+            suite.command = clip_line(&suite.command, bytes.min(400));
+            suite.detail = excerpt(&suite.detail, bytes / failed.clamp(1, 3));
+        }
+        if let Some(openspec) = &mut self.openspec {
+            for names in [
+                &mut openspec.capabilities,
+                &mut openspec.unverified_capabilities,
+                &mut openspec.changes,
+                &mut openspec.pending_changes,
+            ] {
+                names.truncate(items);
+                for name in names {
+                    *name = clip_line(name, bytes);
+                }
+            }
+        }
+    }
+}
+
+/// The start and end of a log, without the blocks it repeats. The last lines in between that name
+/// a counterexample or its seed are kept.
+pub(crate) fn excerpt(text: &str, max_bytes: usize) -> String {
+    const KEPT: usize = 6;
+    let text = without_repeats(text);
+    let short = clip_log(&text, max_bytes, usize::MAX);
+    if short.shown == short.total {
+        return short.body;
+    }
+    let short = clip_log(&text, max_bytes / 4 * 3, usize::MAX);
+    let key_lines: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            let start = line.trim_start();
+            start.starts_with("expected:")
+                || start.starts_with("actual:")
+                || line.contains("counterexample input:")
+                || line.contains("BLUFFPROOF_PARITY_SEED=")
+        })
+        .collect();
+    let (mut kept, _) = take_within(key_lines.iter().rev(), KEPT, max_bytes / 5);
+    kept.retain(|line| !short.body.contains(line.as_str()));
+    kept.reverse();
+    if kept.is_empty() {
+        return short.body;
+    }
+    kept.push(String::new());
+    short.body.replacen(
+        " omitted]\n",
+        &format!(" omitted, among them]\n{}", kept.join("\n")),
+        1,
+    )
+}
+
+/// Drops a paragraph of a log that already appeared word for word, such as a panic message that
+/// a test runner prints again in its summary.
+fn without_repeats(text: &str) -> String {
+    const SHORT: usize = 40;
+    let mut seen = BTreeSet::new();
+    let kept: Vec<_> = text
+        .split("\n\n")
+        .filter(|block| {
+            let block = block.trim();
+            block.len() < SHORT || seen.insert(block)
+        })
+        .collect();
+    kept.join("\n\n")
+}
+
+/// Everything a failed run captured, for the log file.
+pub(crate) fn full_log(report: &VerifyReport) -> String {
+    let mut out = String::new();
+    for source in diagnostic_sources(report, pipeline(report)) {
+        let _ = writeln!(out, "{}:\n{}\n", source.title, source.text);
+    }
+    out
+}
+
+/// The input, expected and actual output that a test log names. With `shrunk`, the input a
+/// generated parity test recorded, only the values printed for that input count.
+pub(crate) fn counterexample(log: &str, shrunk: Option<&Value>) -> Option<Counterexample> {
+    let evidence = collect_evidence(log, usize::MAX, usize::MAX);
+    let value = |lines: &[(Mark, String)], wanted: Mark| {
+        let found: Vec<_> = lines
+            .iter()
+            .filter(|(mark, _)| *mark == wanted)
+            .map(|(mark, content)| evidence_value(*mark, content))
+            .collect();
+        (!found.is_empty()).then(|| parse_value(&found.join("\n")))
+    };
+    let input = |lines: &[(Mark, String)]| {
+        lines
+            .iter()
+            .filter(|(mark, _)| *mark == Mark::Witness)
+            .find_map(|(_, content)| witness_input(content))
+            .map(parse_value)
+            .or_else(|| value(lines, Mark::Witness))
+    };
+    let mut chunks = counterexample_chunks(&evidence.lines);
+    if let Some(shrunk) = shrunk {
+        chunks.retain(|chunk| input(chunk).as_ref() == Some(shrunk));
+    }
+    chunks
+        .iter()
+        .filter_map(|chunk| {
+            Some(Counterexample {
+                input: input(chunk)?,
+                expected: value(chunk, Mark::Expected)?,
+                actual: value(chunk, Mark::Actual)?,
+                suite: None,
+                seed: None,
+            })
+        })
+        .min_by_key(|found| found.input.to_string().len())
+}
+
+/// The value after the label that names a failing input.
+fn witness_input(content: &str) -> Option<&str> {
+    let lower = content.to_ascii_lowercase();
+    ["counterexample input:", "minimal failing input:", "input:"]
+        .iter()
+        .find_map(|label| Some(lower.find(label)? + label.len()))
+        .and_then(|start| content.get(start..))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The stage that failed, by the name the reports show.
+pub(crate) fn failed_stage_name(report: &VerifyReport) -> Option<&'static str> {
+    failed_stage(report, pipeline(report))
 }
 
 fn failed_stage(report: &VerifyReport, stages: [Stage; 5]) -> Option<&'static str> {
@@ -452,6 +735,8 @@ pub(crate) fn render_github_output(
         ("axiom-free", axiom_free_count(&report.specs).to_string()),
         ("oracle-suites", report.suites.len().to_string()),
         ("failed-suites", failed_suites(report).len().to_string()),
+        ("decision", report.decision.as_str().to_owned()),
+        ("comparisons", report.comparisons.to_string()),
         ("report-path", path),
     ] {
         if value.contains(['\r', '\n']) {
@@ -532,7 +817,8 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         let _ = writeln!(
             out,
             "  [{icon}] {} ({duration}): {}",
-            suite.language, suite.command
+            clip_line(&suite.language, 80),
+            clip_line(&suite.command, 200)
         );
     }
     if let Some(ms) = report.total_duration_ms {
@@ -540,10 +826,78 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     }
     if report.passed && report.proof_only {
         let _ = writeln!(out, "{PROOF_ONLY_SUCCESS}");
+    } else if report.decision == Decision::NotChecked
+        && let Some(reason) = report.not_checked()
+    {
+        let _ = writeln!(out, "Not checked: {reason}.");
     }
-    for source in diagnostic_sources(report, stages) {
-        let evidence = extract_evidence(source.text);
-        if evidence.counterexample {
+    if !report.passed {
+        render_human_failure(&mut out, report, stages);
+        if out.len() >= MAX_OUTPUT {
+            out = truncate_bytes_utf8(&out, MAX_OUTPUT - 2).to_owned();
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn render_human_failure(out: &mut String, report: &VerifyReport, stages: [Stage; 5]) {
+    const DETAILS: usize = 7_000;
+    const LISTED: usize = 6;
+    const VALUE: usize = 700;
+    let shown = |value: &Value| {
+        let text = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        clip_line(&text, VALUE)
+    };
+    let found = report
+        .diagnostics
+        .iter()
+        .find_map(|diagnostic| diagnostic.counterexample.as_ref());
+    if let Some(found) = found {
+        let origin = found.suite.as_ref().map_or_else(
+            || String::from("Corpus"),
+            |suite| format!("{} suite", clip_inline(suite, 40)),
+        );
+        let _ = writeln!(out, "\nCounterexample ({origin})");
+        for (label, value) in [
+            ("Input", &found.input),
+            ("Expected", &found.expected),
+            ("Actual", &found.actual),
+        ] {
+            let _ = writeln!(out, "  {label}: {}", shown(value));
+        }
+    }
+    if !report.diagnostics.is_empty() {
+        out.push('\n');
+    }
+    for diagnostic in report.diagnostics.iter().take(LISTED) {
+        let mut diagnostic = diagnostic.clone();
+        diagnostic.shrink(VALUE);
+        let _ = writeln!(out, "{}", diagnostic.human());
+    }
+    if report.diagnostics.len() > LISTED {
+        let _ = writeln!(out, "and {} more", report.diagnostics.len() - LISTED);
+    }
+    let next = report
+        .next_action
+        .iter()
+        .map(|next| format!("\nNext: {}\n", clip_line(next, VALUE)))
+        .chain(
+            report
+                .log_path
+                .iter()
+                .map(|path| format!("Full log: {path}\n")),
+        );
+    let next: String = next.collect();
+    out.push_str(&next);
+
+    let sources = diagnostic_sources(report, stages);
+    let budget = DETAILS / sources.len().clamp(1, 3);
+    for source in sources.iter().take(3) {
+        let evidence = source.evidence();
+        if found.is_none() && evidence.counterexample {
             let _ = writeln!(out, "\nCounterexample ({})", source.title);
             for (mark, content) in select_human_counterexample(&evidence.lines) {
                 let label = match mark {
@@ -559,13 +913,13 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
             out,
             "\n{} details:\n{}",
             source.title,
-            strip_ansi(source.text)
+            excerpt(source.text, budget)
         );
     }
-    out
 }
 
-fn select_human_counterexample(lines: &[(Mark, String)]) -> Vec<(Mark, String)> {
+/// Splits the evidence of a log into one group per failure, and keeps those with both outputs.
+fn counterexample_chunks(lines: &[(Mark, String)]) -> Vec<Vec<(Mark, String)>> {
     let mut chunks: Vec<Vec<(Mark, String)>> = Vec::new();
     let mut current: Vec<(Mark, String)> = Vec::new();
     let mut saw_diff = false;
@@ -583,14 +937,16 @@ fn select_human_counterexample(lines: &[(Mark, String)]) -> Vec<(Mark, String)> 
     if !current.is_empty() {
         chunks.push(current);
     }
+    chunks.retain(|chunk| {
+        let has = |wanted: Mark| chunk.iter().any(|(mark, _)| *mark == wanted);
+        has(Mark::Expected) && has(Mark::Actual)
+    });
+    chunks
+}
 
-    let chosen = chunks
+fn select_human_counterexample(lines: &[(Mark, String)]) -> Vec<(Mark, String)> {
+    let chosen = counterexample_chunks(lines)
         .into_iter()
-        .filter(|chunk| {
-            let has_expected = chunk.iter().any(|(mark, _)| *mark == Mark::Expected);
-            let has_actual = chunk.iter().any(|(mark, _)| *mark == Mark::Actual);
-            has_expected && has_actual
-        })
         .min_by_key(|chunk| {
             let no_witness = usize::from(!chunk.iter().any(|(mark, _)| *mark == Mark::Witness));
             (no_witness, chunk.len())
@@ -826,6 +1182,12 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
     body.push(&render_strip(report, stages));
     if report.proof_only {
         body.push(&format!("{PROOF_ONLY_SUCCESS}\n"));
+    } else if !report.suites.is_empty() && report.decision == Decision::NotChecked {
+        let reason = report.not_checked().unwrap_or_default();
+        body.push(&format!(
+            "> [!WARNING]\n> Not checked: {}.\n",
+            escape_text(&reason)
+        ));
     } else if report.suites.is_empty() {
         body.push(
             "> [!WARNING]\n> No differential suite ran. The formal specification proofs hold, but no implementation was tested against the compiled reference.\n",
@@ -1094,6 +1456,23 @@ fn more_notice(omitted: usize, noun: &str) -> String {
 struct DiagnosticSource<'a> {
     title: String,
     text: &'a str,
+    /// Whether the log compares outputs for an input. Only a suite and the scenario replay do.
+    /// In a proof failure the same words come from a tactic, such as the constraints that
+    /// `omega` calls a possible counterexample.
+    compares: bool,
+}
+
+impl DiagnosticSource<'_> {
+    fn evidence(&self) -> Evidence {
+        let mut evidence = extract_evidence(self.text);
+        if !self.compares {
+            evidence.counterexample = false;
+            for (mark, _) in &mut evidence.lines {
+                *mark = Mark::Note;
+            }
+        }
+        evidence
+    }
 }
 
 pub(crate) fn suite_failure_header(suite: &SuiteReportEntry) -> String {
@@ -1126,6 +1505,8 @@ fn diagnostic_sources(report: &VerifyReport, stages: [Stage; 5]) -> Vec<Diagnost
             sources.push(DiagnosticSource {
                 title,
                 text: excerpt,
+                compares: report.bdd_scenarios == Some(GateStatus::Failed)
+                    || report.oracle_parity == GateStatus::Failed,
             });
         }
     }
@@ -1133,6 +1514,7 @@ fn diagnostic_sources(report: &VerifyReport, stages: [Stage; 5]) -> Vec<Diagnost
         sources.push(DiagnosticSource {
             title: format!("{} suite", clip_inline(&suite.language, 40)),
             text: suite.detail.trim(),
+            compares: true,
         });
     }
     sources
@@ -1154,7 +1536,7 @@ fn render_diagnostics(report: &VerifyReport, stages: [Stage; 5], budget: usize) 
 }
 
 fn render_diagnostic(source: &DiagnosticSource<'_>, budget: usize) -> String {
-    let evidence = extract_evidence(source.text);
+    let evidence = source.evidence();
     let label = if evidence.lines.is_empty() {
         "Failure log"
     } else if evidence.counterexample {
@@ -1263,6 +1645,8 @@ struct Evidence {
     lines: Vec<(Mark, String)>,
     counterexample: bool,
     truncated: bool,
+    max_lines: usize,
+    line_bytes: usize,
 }
 
 impl Evidence {
@@ -1275,11 +1659,11 @@ impl Evidence {
     }
 
     fn push(&mut self, mark: Mark, content: &str) {
-        let line = (mark, clip_line(content, EVIDENCE_LINE_BYTES));
+        let line = (mark, clip_line(content, self.line_bytes));
         if self.lines.last() == Some(&line) {
             return;
         }
-        if self.lines.len() >= MAX_EVIDENCE_LINES {
+        if self.lines.len() >= self.max_lines {
             self.truncated = true;
             return;
         }
@@ -1289,7 +1673,15 @@ impl Evidence {
 }
 
 fn extract_evidence(log: &str) -> Evidence {
-    let mut evidence = Evidence::default();
+    collect_evidence(log, MAX_EVIDENCE_LINES, EVIDENCE_LINE_BYTES)
+}
+
+fn collect_evidence(log: &str, max_lines: usize, line_bytes: usize) -> Evidence {
+    let mut evidence = Evidence {
+        max_lines,
+        line_bytes,
+        ..Evidence::default()
+    };
     if let Some(pairs) = parse_json_container(log).as_ref().and_then(json_pairs) {
         for (mark, line) in pairs {
             evidence.push(mark, &line);
@@ -1475,7 +1867,7 @@ fn implicated_modules(text: &str) -> Vec<String> {
     found
 }
 
-fn is_shell_safe(name: &str) -> bool {
+pub(crate) fn is_shell_safe(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -1991,7 +2383,7 @@ fn truncate_bytes_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -2025,7 +2417,7 @@ fn clip_inline(text: &str, max_bytes: usize) -> String {
     clip_line(cleaned.trim(), max_bytes)
 }
 
-fn clip_line(line: &str, max_bytes: usize) -> String {
+pub(crate) fn clip_line(line: &str, max_bytes: usize) -> String {
     if line.len() <= max_bytes {
         return line.to_owned();
     }
@@ -2194,6 +2586,7 @@ mod tests {
                 Vec::new()
             },
             passed: true,
+            comparisons: 0,
         }
     }
 
@@ -2598,6 +2991,7 @@ mod tests {
                 theorem_count: 5,
                 example_count: 2,
                 axioms: vec![String::from("propext"), String::from("Classical.choice")],
+                comparisons: 0,
                 passed: i % 97 != 0,
             })
             .collect();
@@ -2871,6 +3265,93 @@ mod tests {
 
         let wide = clip_log(&"x".repeat(5_000), 1_000, 40);
         assert!(wide.body.len() <= 1_000);
+    }
+
+    #[test]
+    fn omega_constraints_are_not_a_counterexample() {
+        let log = "lake build --wfail failed:\nerror: Specs/Shipping.lean:52:2: omega could not prove the goal:\na possible counterexample may satisfy the constraints\n  a ≥ 0\nwhere\n a := ↑input.total\nexpected: a\nactual: b";
+        let mut report = VerifyReport {
+            forbidden_scan: GateStatus::Passed,
+            lake_build: GateStatus::Failed,
+            failure_excerpt: Some(log.into()),
+            ..VerifyReport::default()
+        };
+        let human = render_human(&report);
+        let comment = render_diagnostics(&report, pipeline(&report), 10_000);
+        for text in [&human, &comment] {
+            assert!(
+                !text.contains("Counterexample") && !text.contains("Input:"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Specs/Shipping.lean:52:2: omega could not"),
+                "{text}"
+            );
+            assert!(text.contains("a ≥ 0"), "{text}");
+        }
+        report.lake_build = GateStatus::Passed;
+        report.bdd_scenarios = Some(GateStatus::Failed);
+        assert!(render_human(&report).contains("Counterexample (Corpus)"));
+    }
+
+    #[test]
+    fn a_pass_needs_comparisons_of_every_feature_with_the_built_oracle() {
+        let checked = VerifyReport {
+            comparisons: 100,
+            ..passing_report()
+        };
+        assert_eq!(checked.decide(0), Decision::Passed);
+        for code in [1, 2] {
+            assert_eq!(checked.decide(code), Decision::Error);
+        }
+        for code in [10, 11, 12, 13] {
+            assert_eq!(checked.decide(code), Decision::Failed);
+        }
+        for (gap, reason) in [
+            (
+                VerifyReport {
+                    comparisons: 0,
+                    ..checked.clone()
+                },
+                "no suite compared the implementation with the model",
+            ),
+            (
+                VerifyReport {
+                    oracle_parity: GateStatus::Pending,
+                    ..checked.clone()
+                },
+                "no suite compared the implementation with the model",
+            ),
+            (
+                VerifyReport {
+                    oracle_override_unmatched: true,
+                    ..checked.clone()
+                },
+                "an oracle this run did not build",
+            ),
+            (
+                VerifyReport {
+                    uncompared: vec!["Specs.Refunds".into()],
+                    ..checked.clone()
+                },
+                "with Specs.Refunds",
+            ),
+        ] {
+            let mut gap = gap;
+            gap.decision = gap.decide(0);
+            assert_eq!(gap.decision, Decision::NotChecked);
+            let human = render_human(&gap);
+            assert!(
+                human.contains("Not checked: ") && human.contains(reason),
+                "{human}"
+            );
+            let comment = render_pass_body(&gap, pipeline(&gap), 10_000);
+            assert!(comment.contains(reason), "{comment}");
+            let outputs = render_github_output(&gap, 0, None);
+            assert!(outputs.contains("\ndecision=not_checked\n"), "{outputs}");
+        }
+        // A report from before the field existed never reads as a pass.
+        assert_eq!(VerifyReport::default().decision, Decision::Error);
     }
 
     #[test]
