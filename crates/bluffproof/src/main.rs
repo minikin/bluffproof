@@ -3,6 +3,7 @@ mod config;
 mod gherkin;
 mod lean_audit;
 mod report;
+mod spec_diff;
 mod verify;
 
 use std::env;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 
 use gherkin::compiler::{CompileOptions, init_bdd, run_compile};
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
+use spec_diff::{DiffOptions, run_diff};
 use verify::{
     InitLanguage, InstallScope, SuiteOptions, VerifyOptions, find_init_root, find_repo_root,
     run_doctor, run_init, run_toolchain, run_verify,
@@ -36,6 +38,7 @@ COMMANDS
   toolchain  Install the pinned Lean toolchain (--local uses .elan/)
   init       Scaffold a Lean spec and a parity test
   compile    Generate Lean models and tests from Gherkin or OpenSpec
+  diff       List spec, theorem and settings changes since a base commit
   agents     Install or check agent rules, skills, and hooks
   hook       Handle an agent lifecycle event
 
@@ -241,6 +244,50 @@ fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, Str
     Ok(ParseOutcome::Ready(options))
 }
 
+fn print_diff_usage() {
+    println!(
+        "\
+USAGE
+  bluffproof diff --base <ref> [options]
+
+Compares the working tree with its merge base with <ref>. It flags changed text for a human to
+review and does not judge meaning.
+
+OPTIONS
+  --base <ref>         Branch, tag or commit the change will merge into
+  --head <ref>         Compare this commit instead of the working tree
+  --config <path>      Also compare this config file, next to .bluffproof.toml
+  --format <format>    Render human, json, or github (default: human)
+  --fail-on-weakening  Exit 1 when something was removed, changed or loosened
+  -h, --help           Print help
+
+EXIT CODES
+  0  The comparison was made
+  1  A possible weakening was found, with --fail-on-weakening
+  2  Invalid arguments, or the comparison could not be made"
+    );
+}
+
+fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
+    let mut options = DiffOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(flag) = args.next() {
+        match flag {
+            "--base" => options.base = next_value(&mut args, flag)?.into(),
+            "--head" => options.head = Some(next_value(&mut args, flag)?.into()),
+            "--config" => options.config = Some(next_value(&mut args, flag)?.into()),
+            "--format" => options.format = next_value(&mut args, flag)?.parse()?,
+            "--fail-on-weakening" => options.fail_on_weakening = true,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(format!("unknown argument '{other}' for diff")),
+        }
+    }
+    if options.base.is_empty() {
+        return Err("diff requires --base <ref>".into());
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
 fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<bool>, String> {
     match args {
         [] => Ok(ParseOutcome::Ready(false)),
@@ -379,6 +426,9 @@ fn main() -> ExitCode {
             },
             |opts| run_compile(&find_init_root(&cwd), &opts),
         ),
+        ["diff", args @ ..] => dispatch(parse_diff_args(args), print_diff_usage, |opts| {
+            run_diff(&cwd, &repo_root, &opts)
+        }),
         ["agents", args @ ..] => dispatch(
             parse_agents_args(args),
             || println!("USAGE\n  bluffproof agents [--check]"),

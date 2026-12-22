@@ -84,6 +84,8 @@ export function normalizeCommentMode(mode) {
  *   status?: string;
  *   bodyPath?: string;
  *   body?: string;
+ *   specDiffPath?: string;
+ *   weakening?: boolean;
  *   runUrl?: string;
  *   core?: { info?: (msg: string) => void; warning?: (msg: string) => void };
  * }} params
@@ -98,6 +100,8 @@ export async function upsertBluffproofComment({
   status,
   bodyPath,
   body,
+  specDiffPath,
+  weakening = false,
   runUrl,
   core,
 }) {
@@ -137,6 +141,13 @@ export async function upsertBluffproofComment({
   let commentBody = report.split(/\r?\n/, 1)[0].trim() === normalizedMarker
     ? report
     : `${normalizedMarker}\n${report}`;
+  const specDiff =
+    specDiffPath && fs.existsSync(specDiffPath) ? fs.readFileSync(specDiffPath, "utf8").trim() : "";
+  if (specDiff) {
+    // The marker stays on the first line, and truncation cuts the report below the spec diff.
+    const rest = commentBody.replace(/^[^\n]*(\n|$)/, "");
+    commentBody = `${normalizedMarker}\n${specDiff}\n\n${rest}`;
+  }
   const codePoints = Array.from(commentBody);
   if (codePoints.length > MAX_COMMENT_CHARS) {
     const keep = Math.max(0, MAX_COMMENT_CHARS - Array.from(TRUNCATION_NOTICE).length);
@@ -219,7 +230,7 @@ export async function upsertBluffproofComment({
       return { action: "updated", commentId: target.id };
     }
 
-    if (normalizedMode === "on-failure" && passed) {
+    if (normalizedMode === "on-failure" && passed && !weakening) {
       core?.info?.(
         "Verification passed with no prior Bluffproof PR comment; skipping comment creation.",
       );
