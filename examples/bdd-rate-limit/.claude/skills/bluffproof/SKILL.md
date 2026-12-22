@@ -23,6 +23,8 @@ Run the compiler from the repository root after adding or updating a feature fil
 bluffproof compile
 ```
 
+It refreshes the placeholder model and theorem stubs nobody has edited, and never changes a model or proof you wrote. When code you wrote no longer fits the feature, it exits 1 and names the lines to change.
+
 Never edit `formal/Specs/OracleWire.lean` or lines inside `-- BEGIN GENERATED ... -- END GENERATED` blocks in `formal/Specs/*.lean`. Regenerate them with `bluffproof compile`.
 
 ### 3. Implement the Lean model and prove every rule
@@ -32,12 +34,13 @@ Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.l
 1. Write a total `evaluate` function without `partial`, `sorry`, `admit`, `axiom`, `native_decide`, or `set_option`.
 2. Replace every `sorry` stub with a non-vacuous theorem about `evaluate` for each `Rule:` in the feature file.
 3. Re-run `bluffproof compile` if you add public theorems so `formal/Specs/<SpecName>Check.lean` includes them in `#print axioms`.
-4. Run `bluffproof verify --proof-only` until Forbidden Scan, Spec Discovery, Lake Build, Kernel Check, and Axiom Audit pass.
+4. While you work, run `bluffproof verify --proof-only --spec <SpecName>` after each edit. It skips the parity suites and audits only that spec, so it answers faster. It is not enough to finish.
+5. Run `bluffproof verify --proof-only` until Forbidden Scan, Spec Discovery, Lake Build, Kernel Check, and Axiom Audit pass for every spec.
 
 ### 4. Wire parity tests and verify before stopping
 
 1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across every input of a boolean and enum domain of at most 1,000 values, or across 1,000 or more generated inputs otherwise, plus the wire-rejection checks.
-2. Run `bluffproof verify --require-suites` after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
+2. Run the full `bluffproof verify --require-suites`, without `--spec` or `--proof-only`, after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
 3. When a counterexample appears, fix the implementation divergence rather than relaxing the oracle or tests, or ask the user before revising `specs/`.
 
 <!-- END BLUFFPROOF -->

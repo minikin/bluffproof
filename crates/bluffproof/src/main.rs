@@ -1,6 +1,7 @@
 mod agents;
 mod config;
 mod gherkin;
+mod help;
 mod lean_audit;
 mod report;
 mod spec_diff;
@@ -18,77 +19,6 @@ use verify::{
     run_doctor, run_init, run_toolchain, run_verify,
 };
 
-const EXIT_CODES: &str = "\
-EXIT CODES
-  0  Success
-  1  Verification, setup, or output failed
-  2  Invalid arguments, invalid config, or missing Lean tools";
-
-fn usage_text() -> String {
-    format!(
-        "\
-bluffproof {}
-
-USAGE
-  bluffproof <command> [options]
-
-COMMANDS
-  verify     Check Lean proofs and run oracle parity suites
-  doctor     Check this project's Lean toolchain, config, oracle, and suites
-  toolchain  Install the pinned Lean toolchain (--local uses .elan/)
-  init       Scaffold a Lean spec and a parity test
-  compile    Generate Lean models and tests from Gherkin or OpenSpec
-  diff       List spec, theorem and settings changes since a base commit
-  agents     Install or check agent rules, skills, and hooks
-  hook       Handle an agent lifecycle event
-
-OPTIONS
-  -h, --help     Print help
-  -V, --version  Print version
-
-EXAMPLES
-  bluffproof init --name 01-rate-limit --lang rust
-  bluffproof toolchain --local
-  bluffproof verify --proof-only
-
-{EXIT_CODES}",
-        env!("CARGO_PKG_VERSION")
-    )
-}
-
-fn print_usage() {
-    println!("{}", usage_text());
-}
-
-fn print_verify_usage() {
-    println!(
-        "\
-USAGE
-  bluffproof verify [options]
-
-OPTIONS
-  --config <path>          Load a config file (default: .bluffproof.toml at repo root)
-  --suite <name>           Run a configured suite by name (repeatable)
-  --spec <filter>          Match Lean module names by substring
-  --require-suites         Fail if no oracle parity suites are selected
-  --proof-only             Verify Lean proofs and skip oracle parity
-  --format <format>        Render human, json, markdown, or pr-comment (default: human)
-  --pr-comment             Alias for --format pr-comment
-  --comment-marker <text>  Set the sticky PR comment marker
-  --output <path>          Write the rendered report to a file
-  --json-output <path>     Also write the JSON report to a file
-  --github-output <path>   Append verification outputs for GitHub Actions
-  -h, --help               Print help
-
-EXAMPLES
-  bluffproof verify --proof-only
-  bluffproof verify --suite rust --suite python --require-suites
-  bluffproof verify --format markdown --output verification.md
-
-{EXIT_CODES}"
-    );
-}
-
 enum ParseOutcome<T> {
     Ready(T),
     Help,
@@ -103,6 +33,7 @@ fn next_value<'a>(args: &mut Args<'_, 'a>, flag: &str) -> Result<&'a str, String
 }
 
 fn parse_suite_flag(
+    command: &str,
     options: &mut SuiteOptions,
     flag: &str,
     args: &mut Args<'_, '_>,
@@ -111,7 +42,7 @@ fn parse_suite_flag(
         "--config" => options.config_path = Some(next_value(args, flag)?.into()),
         "--suite" => options.names.push(next_value(args, flag)?.into()),
         "--require-suites" => options.require_suites = true,
-        other => return Err(format!("unknown argument '{other}'")),
+        other => return Err(help::unknown_argument(command, other)),
     }
     Ok(())
 }
@@ -144,7 +75,7 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
             "--spec" => opts.spec_filter = Some(next_value(&mut args, flag)?.into()),
             "--proof-only" => opts.proof_only = true,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
-            _ => parse_suite_flag(&mut opts.suites, flag, &mut args)?,
+            _ => parse_suite_flag("verify", &mut opts.suites, flag, &mut args)?,
         }
     }
 
@@ -161,7 +92,7 @@ fn parse_doctor_args(args: &[&str]) -> Result<ParseOutcome<SuiteOptions>, String
         if matches!(flag, "-h" | "--help") {
             return Ok(ParseOutcome::Help);
         }
-        parse_suite_flag(&mut options, flag, &mut args)?;
+        parse_suite_flag("doctor", &mut options, flag, &mut args)?;
     }
     Ok(ParseOutcome::Ready(options))
 }
@@ -171,9 +102,7 @@ fn parse_toolchain_args(args: &[&str]) -> Result<ParseOutcome<InstallScope>, Str
         [] => Ok(ParseOutcome::Ready(InstallScope::Global)),
         ["--local"] => Ok(ParseOutcome::Ready(InstallScope::Local)),
         ["-h" | "--help"] => Ok(ParseOutcome::Help),
-        [other, ..] => Err(format!(
-            "unexpected argument '{other}' for toolchain; usage: bluffproof toolchain [--local]"
-        )),
+        ["--local", other, ..] | [other, ..] => Err(help::unknown_argument("toolchain", other)),
     }
 }
 
@@ -215,7 +144,7 @@ fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<InitOptions<'a>>
             }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             name if !name.starts_with('-') => name,
-            other => return Err(format!("unknown argument '{other}' for init")),
+            other => return Err(help::unknown_argument("init", other)),
         };
         if options.slug.replace(name).is_some() {
             return Err("init accepts one spec name".into());
@@ -238,34 +167,10 @@ fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<CompileOptions>, Str
             "--force-tests" => options.force_tests = true,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             feature if !feature.starts_with('-') => options.features.push(feature.into()),
-            other => return Err(format!("unknown argument '{other}' for compile")),
+            other => return Err(help::unknown_argument("compile", other)),
         }
     }
     Ok(ParseOutcome::Ready(options))
-}
-
-fn print_diff_usage() {
-    println!(
-        "\
-USAGE
-  bluffproof diff --base <ref> [options]
-
-Compares the working tree with its merge base with <ref>. It flags changed text for a human to
-review and does not judge meaning.
-
-OPTIONS
-  --base <ref>         Branch, tag or commit the change will merge into
-  --head <ref>         Compare this commit instead of the working tree
-  --config <path>      Also compare this config file, next to .bluffproof.toml
-  --format <format>    Render human, json, or github (default: human)
-  --fail-on-weakening  Exit 1 when something was removed, changed or loosened
-  -h, --help           Print help
-
-EXIT CODES
-  0  The comparison was made
-  1  A possible weakening was found, with --fail-on-weakening
-  2  Invalid arguments, or the comparison could not be made"
-    );
 }
 
 fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
@@ -279,7 +184,7 @@ fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
             "--format" => options.format = next_value(&mut args, flag)?.parse()?,
             "--fail-on-weakening" => options.fail_on_weakening = true,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
-            other => return Err(format!("unknown argument '{other}' for diff")),
+            other => return Err(help::unknown_argument("diff", other)),
         }
     }
     if options.base.is_empty() {
@@ -293,7 +198,7 @@ fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<bool>, String> {
         [] => Ok(ParseOutcome::Ready(false)),
         ["--check"] => Ok(ParseOutcome::Ready(true)),
         ["-h" | "--help"] => Ok(ParseOutcome::Help),
-        [other, ..] => Err(format!("unexpected argument {other:?} for agents")),
+        ["--check", other, ..] | [other, ..] => Err(help::unknown_argument("agents", other)),
     }
 }
 
@@ -308,7 +213,7 @@ fn parse_hook_args(
             "--agent" if agent.is_none() => agent = Some(next_value(&mut args, arg)?.parse()?),
             "--event" if event.is_none() => event = Some(next_value(&mut args, arg)?.parse()?),
             "-h" | "--help" => return Ok(ParseOutcome::Help),
-            other => return Err(format!("unexpected argument {other:?} for hook")),
+            other => return Err(help::unknown_argument("hook", other)),
         }
     }
     Ok(ParseOutcome::Ready((
@@ -328,16 +233,18 @@ fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
         );
     }
     if options.bdd || options.from.is_some() {
-        if let Err(message) = init_bdd(
+        return match init_bdd(
             root,
             options.slug,
             options.from.as_deref(),
             &options.compile,
         ) {
-            eprintln!("error: {message}");
-            return 1;
-        }
-        return 0;
+            Ok(outcome) => outcome.print(root),
+            Err(message) => {
+                eprintln!("error: {message}");
+                1
+            }
+        };
     }
     let Some(slug) = options.slug else {
         eprintln!("error: init requires a specification slug");
@@ -354,105 +261,103 @@ fn init(root: &std::path::Path, options: &InitOptions<'_>) -> i32 {
     code
 }
 fn dispatch<T>(
+    command: &str,
     parsed: Result<ParseOutcome<T>, String>,
-    help: impl FnOnce(),
     run: impl FnOnce(T) -> i32,
 ) -> i32 {
     match parsed {
         Ok(ParseOutcome::Ready(options)) => run(options),
-        Ok(ParseOutcome::Help) => {
-            help();
-            0
-        }
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            2
-        }
+        Ok(ParseOutcome::Help) => print_help(command),
+        Err(message) => usage_error(&message),
     }
 }
 
+fn usage_error(message: &str) -> i32 {
+    eprintln!("error: {message}");
+    2
+}
+
+fn print_help(command: &str) -> i32 {
+    match help::command(command) {
+        Some(text) => {
+            println!("{text}");
+            0
+        }
+        None => usage_error(&help::unknown_command(command)),
+    }
+}
+
+/// The arguments as text, or the error for the first one that is not UTF-8.
+fn arguments() -> Result<Vec<String>, String> {
+    env::args_os()
+        .skip(1)
+        .enumerate()
+        .map(|(at, argument)| {
+            argument.into_string().map_err(|argument| {
+                format!(
+                    "argument {} is not valid UTF-8: {}",
+                    at + 1,
+                    argument.to_string_lossy()
+                )
+            })
+        })
+        .collect()
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let code = match arguments() {
+        Ok(args) => run(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        Err(message) => usage_error(&message),
+    };
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+fn run(args: &[&str]) -> i32 {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo_root = find_repo_root(&cwd);
-
-    let code = match args.as_slice() {
+    match args {
         [] => {
-            eprintln!("{}", usage_text());
+            eprintln!("{}", help::overview());
             2
         }
-        ["help", "verify"] => {
-            print_verify_usage();
+        ["-h" | "--help" | "help"] | ["help", "-h" | "--help" | "help"] => {
+            println!("{}", help::overview());
             0
         }
-        ["-h" | "--help" | "help"] => {
-            print_usage();
-            0
-        }
+        ["help", command] => print_help(command),
+        ["help", _, other, ..] => usage_error(&format!(
+            "help takes one command, and got an extra argument '{other}'"
+        )),
         ["-V" | "--version"] => {
             println!("bluffproof {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        ["doctor", args @ ..] => dispatch(
-            parse_doctor_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof doctor [--config <path>] [--suite <name>] [--require-suites]"
-                );
-            },
-            |opts| run_doctor(&repo_root, &opts),
-        ),
-        ["toolchain", args @ ..] => dispatch(
-            parse_toolchain_args(args),
-            || println!("USAGE\n  bluffproof toolchain [--local]"),
-            |scope| run_toolchain(&repo_root, scope),
-        ),
-        ["init", args @ ..] => dispatch(
-            parse_init_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof init <slug> [--lang rust|ts|python] [--bdd] [--no-agents]\n  bluffproof init --name <slug> [--lang rust|ts|python] [--bdd] [--no-agents]\n  bluffproof init --from <feature> [--lang rust|ts|python] [--no-agents]"
-                );
-            },
-            |opts| init(&find_init_root(&cwd), &opts),
-        ),
-        ["compile", args @ ..] => dispatch(
-            parse_compile_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof compile [--check] [<feature>...] [--lang rust|ts|python] [--no-agents] [--force-tests]"
-                );
-            },
-            |opts| run_compile(&find_init_root(&cwd), &opts),
-        ),
-        ["diff", args @ ..] => dispatch(parse_diff_args(args), print_diff_usage, |opts| {
+        ["doctor", args @ ..] => dispatch("doctor", parse_doctor_args(args), |opts| {
+            run_doctor(&repo_root, &opts)
+        }),
+        ["toolchain", args @ ..] => dispatch("toolchain", parse_toolchain_args(args), |scope| {
+            run_toolchain(&repo_root, scope)
+        }),
+        ["init", args @ ..] => dispatch("init", parse_init_args(args), |opts| {
+            init(&find_init_root(&cwd), &opts)
+        }),
+        ["compile", args @ ..] => dispatch("compile", parse_compile_args(args), |opts| {
+            run_compile(&find_init_root(&cwd), &opts)
+        }),
+        ["diff", args @ ..] => dispatch("diff", parse_diff_args(args), |opts| {
             run_diff(&cwd, &repo_root, &opts)
         }),
-        ["agents", args @ ..] => dispatch(
-            parse_agents_args(args),
-            || println!("USAGE\n  bluffproof agents [--check]"),
-            |check| agents::run_agents(&find_init_root(&cwd), check),
-        ),
-        ["hook", args @ ..] => dispatch(
-            parse_hook_args(args),
-            || {
-                println!(
-                    "USAGE\n  bluffproof hook --agent <claude|codex|antigravity> [--event <SessionStart|PreToolUse|PostToolUse|Stop>]"
-                );
-            },
-            |(agent, event)| agents::run_hook(&cwd, agent, event),
-        ),
-        ["verify", args @ ..] => dispatch(parse_verify_args(args), print_verify_usage, |opts| {
+        ["agents", args @ ..] => dispatch("agents", parse_agents_args(args), |check| {
+            agents::run_agents(&find_init_root(&cwd), check)
+        }),
+        ["hook", args @ ..] => dispatch("hook", parse_hook_args(args), |(agent, event)| {
+            agents::run_hook(&cwd, agent, event)
+        }),
+        ["verify", args @ ..] => dispatch("verify", parse_verify_args(args), |opts| {
             run_verify(&repo_root, &opts)
         }),
-        [other, ..] => {
-            eprintln!("error: unknown subcommand '{other}'\n{}", usage_text());
-            2
-        }
-    };
-
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+        [other, ..] => usage_error(&help::unknown_command(other)),
+    }
 }
 
 #[cfg(test)]

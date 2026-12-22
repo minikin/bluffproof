@@ -11,7 +11,10 @@
 | `bluffproof toolchain` | Install the Lean toolchain pinned in `formal/lean-toolchain` |
 | `bluffproof doctor` | Report on the toolchain, `.bluffproof.toml`, the oracle and each suite |
 
-`bluffproof help verify` prints the same text as `bluffproof verify --help`.
+`bluffproof help <command>` prints the same text as the `--help` option of that command. A
+mistyped command or option exits 2 and names the closest match, as in
+`unknown subcommand 'verfiy'. Did you mean 'verify'?` Options take their value as the next
+argument, `--lang ts`. An argument that is not valid UTF-8 exits 2 as well.
 `bluffproof --version` prints the version.
 
 Settings resolve in one order everywhere: a command-line flag overrides
@@ -34,6 +37,8 @@ agent's payload.
 
 <!-- output: bluffproof verify --help -->
 ```text
+Check the Lean proofs and run the oracle parity suites.
+
 USAGE
   bluffproof verify [options]
 
@@ -51,8 +56,13 @@ OPTIONS
   --github-output <path>   Append verification outputs for GitHub Actions
   -h, --help               Print help
 
+FAST CHECKS
+  While you edit one spec, --proof-only --spec <Name> skips the suites and audits
+  that spec alone. It does not replace a full run: finish with --require-suites.
+
 EXAMPLES
-  bluffproof verify --proof-only
+  bluffproof verify --proof-only --spec RateLimit
+  bluffproof verify --require-suites
   bluffproof verify --suite rust --suite python --require-suites
   bluffproof verify --format markdown --output verification.md
 
@@ -71,6 +81,11 @@ EXIT CODES
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
 | `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
 | `--spec <filter>` | every spec module | Run Kernel Check and Axiom Audit, and count theorems, only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. The Forbidden Scan still covers every file and Lake still builds every module. |
+
+While you edit one spec, `bluffproof verify --proof-only --spec <Name>` is the fastest check:
+it skips the suites and audits that spec alone. A full `bluffproof verify --require-suites` is
+still required before you finish, because the narrow run says nothing about your
+implementation or the other specs.
 
 `--proof-only` and `--require-suites` together are rejected with exit 2:
 `--proof-only conflicts with --require-suites`. `require_suites = true` in the config is
@@ -253,10 +268,23 @@ Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPR
 
 <!-- output: bluffproof init --help -->
 ```text
+Scaffold a spec, its Lean module, and a parity test.
+
 USAGE
-  bluffproof init <slug> [--lang rust|ts|python] [--bdd] [--no-agents]
-  bluffproof init --name <slug> [--lang rust|ts|python] [--bdd] [--no-agents]
-  bluffproof init --from <feature> [--lang rust|ts|python] [--no-agents]
+  bluffproof init <slug> [options]
+  bluffproof init --from <feature> [options]
+
+OPTIONS
+  --name <slug>     Name the spec, like the <slug> argument
+  --bdd             Start from a Gherkin feature in specs/<slug>.feature.md
+  --from <feature>  Copy an existing Gherkin feature into specs/ and compile it
+  --lang <lang>     Write the parity test in rust, ts, or python (default: rust)
+  --no-agents       Skip the agent rules, skills, and hooks
+  -h, --help        Print help
+
+EXAMPLES
+  bluffproof init 01-rate-limit --bdd --lang ts
+  bluffproof init --from docs/rate-limit.feature
 ```
 
 | Flag | Effect |
@@ -298,7 +326,8 @@ keeps a single feature format per `<slug>` filename.
 When the project root has no `Cargo.toml`, `package.json` or
 `pyproject.toml`, it writes a minimal one for `--lang`, with `Cargo.lock` and an empty
 `src/lib.rs` for Rust. Then it runs [compile](#compile) on the feature, which also
-installs the agent files. It prints nothing on success.
+installs the agent files. On success it prints the files it created or updated and the next
+step.
 [Writing a spec](../guides/writing-a-spec.md) describes the feature syntax and every
 generated file.
 
@@ -342,8 +371,24 @@ is given.
 
 <!-- output: bluffproof compile --help -->
 ```text
+Generate Lean types, examples, rule stubs, and parity tests from Gherkin features and the
+OpenSpec capabilities listed in .bluffproof.toml.
+
 USAGE
-  bluffproof compile [--check] [<feature>...] [--lang rust|ts|python] [--no-agents] [--force-tests]
+  bluffproof compile [<feature>...] [options]
+
+ARGUMENTS
+  <feature>...  Compile only these features (default: every feature in specs/ and listed capability)
+
+OPTIONS
+  --check        Write nothing and exit 1 when a generated file is out of date
+  --lang <lang>  Also write a parity test in rust, ts, or python
+  --force-tests  Replace whole parity tests, including the evaluate you connected
+  --no-agents    Skip the agent rules, skills, and hooks
+  -h, --help     Print help
+
+Models and proofs you wrote are kept. When one no longer fits the feature, compile
+exits 1 and names the lines to change.
 ```
 
 `compile` discovers every `specs/*.feature.md` and `specs/*.feature` file in the project
@@ -357,7 +402,10 @@ root and every capability listed under [`[openspec]`](config.md#keys), or parses
   with one `TYPES AND WIRE` block and `evaluate` in a `mutual` block, moves to this layout.
 - appends a `rule_<n>_<title>` theorem stub, proved by `sorry`, for each `Rule:` without a
   matching theorem, one named `rule_<n>_<title>` or placed right under a
-  `-- Rule <n>: <title>` comment, and keeps every other line outside the blocks
+  `-- Rule <n>: <title>` comment
+- refreshes the stub `evaluate` and removes the stubs of rules that are gone, while they are
+  still exactly what `compile` wrote. It keeps every other line outside the blocks. See
+  [Placeholders and edited code](#placeholders-and-edited-code).
 - rewrites `formal/Specs/<Module>Check.lean` with a `#print axioms` line per theorem
 - adds the module's imports to `formal/Specs.lean` and its dispatch arm to
   `formal/Main.lean`, then rewrites both in their generated form, without other lines.
@@ -376,6 +424,32 @@ After the last feature it installs the agent files, as `bluffproof agents` would
 | `--lang <lang>` | one test per root manifest, `rust` without one | Add a parity test in this language |
 | `--force-tests` | off | Replace whole parity tests from the template, including the `evaluate` you connected |
 | `--no-agents` | off | Skip the agent files |
+
+### Placeholders and edited code
+
+The stub `evaluate` looks up the scenarios of the feature. While nobody has edited it,
+`compile` rewrites it with the feature. One changed byte, a comment included, makes it yours,
+and `compile` never changes it again. To get a fresh stub, delete the definition and run
+`compile`.
+
+When the feature changes under a model you wrote, `compile` prints a `note:` on stderr with
+the new and removed fields and the new or changed scenarios, and exits 0. It cannot tell
+whether the model still computes the right result. `verify` does.
+
+When code outside the generated blocks provably no longer fits the feature, `compile` writes
+the generated files, names each place on stderr and exits 1:
+
+- `evaluate` is still a scenario lookup but contradicts a scenario of the feature
+- the model reads `input.<field>`, and the feature has no such input field
+- a `rule_<n>_<title>` theorem you proved sits under a `-- Rule <n>: <title>` comment for a
+  rule the feature no longer has. If it proves a renamed or renumbered rule, change the
+  comment to the rule's current number and title and delete the new stub. Otherwise delete
+  the theorem.
+
+`compile --check` fails with the same messages.
+
+A successful run prints the files it created, updated or removed, the number of agent files it
+wrote and the next step on stdout. `compile --check` prints nothing when it passes.
 
 ### Parity test blocks
 
@@ -427,6 +501,9 @@ TypeScript for `package.json` and Python for `pyproject.toml`, and one for `--la
 - a `Rule:` has no distinct public theorem, as described in
   [Writing a spec](../guides/writing-a-spec.md#how-verify-checks-the-theorems)
 
+`--check` alone also fails for the stale code listed under
+[Placeholders and edited code](#placeholders-and-edited-code).
+
 Two features that resolve to the same Lean module or oracle route, such as
 `specs/01-clamp.feature.md` and `specs/01-clamp.feature`, stop `compile`, `compile --check`
 and `verify`.
@@ -448,11 +525,12 @@ and a rule without a theorem makes it print
 
 <!-- output: bluffproof diff --help -->
 ```text
+Compare specs, theorems and settings with the merge base of a branch.
+
 USAGE
   bluffproof diff --base <ref> [options]
 
-Compares the working tree with its merge base with <ref>. It flags changed text for a human to
-review and does not judge meaning.
+Changed text is flagged for a human to review. Its meaning is not judged.
 
 OPTIONS
   --base <ref>         Branch, tag or commit the change will merge into
@@ -517,8 +595,14 @@ to run.
 
 <!-- output: bluffproof agents --help -->
 ```text
+Install or check the rules, skills, and hooks for Claude Code, Codex, and Antigravity.
+
 USAGE
   bluffproof agents [--check]
+
+OPTIONS
+  --check     Write nothing and exit 1 when a file is missing or out of date
+  -h, --help  Print help
 ```
 
 `agents` writes the rules, skills, hook settings and hook wrapper for Claude Code, Codex
@@ -526,15 +610,26 @@ and Antigravity into the project root. Existing files are merged. Only the block
 `<!-- BEGIN BLUFFPROOF -->` and `<!-- END BLUFFPROOF -->` of a Markdown file belongs to
 Bluffproof, and JSON settings keep every hook they already had. With `--check`, it writes
 nothing and exits 1 listing each file that is missing or out of date, or a wrapper that is
-not executable, followed by ``Run `bluffproof agents`.``.
+not executable, followed by ``Run `bluffproof agents`.``. Without `--check`, it prints how many
+files it wrote.
 [Coding agents](../guides/agents.md#managed-files) lists the ten files.
 
 ## hook
 
 <!-- output: bluffproof hook --help -->
 ```text
+Answer one agent lifecycle event. The installed hooks run this command.
+
 USAGE
-  bluffproof hook --agent <claude|codex|antigravity> [--event <SessionStart|PreToolUse|PostToolUse|Stop>]
+  bluffproof hook --agent <agent> [--event <event>]
+
+OPTIONS
+  --agent <agent>  Reply in the format of claude, codex, or antigravity
+  --event <event>  Handle SessionStart, PreToolUse, PostToolUse, or Stop
+                   (default: the event named in the payload)
+  -h, --help       Print help
+
+The JSON payload is read from stdin and the reply is written to stdout.
 ```
 
 The installed hook wrapper calls `hook`. It reads the agent's JSON payload from stdin and
@@ -543,10 +638,10 @@ writes the agent's decision to stdout. `--event` falls back to the payload's
 
 | Event | Effect |
 |---|---|
-| `SessionStart` | Records the session's baseline fingerprint in `formal/.lake/bluffproof-sessions.json`, keyed by the payload's session, conversation or thread id |
+| `SessionStart` | Records the session's baseline fingerprint in `formal/.lake/bluffproof-sessions.json`, keyed by the payload's session, conversation or thread id, and the state of the protected files in `formal/.lake/bluffproof-guard/` |
 | `PreToolUse` | Asks before an edit of an existing `specs/*.feature.md` or `specs/*.feature`, or of a verified [OpenSpec](../guides/openspec.md) spec, or refuses it for Codex. Denies edits to generated Lean blocks, `OracleWire.lean`, the hook wrapper, the hook settings files, the verification stamp and session files and the repository's own `bluffproof` builds, and git commands that skip or redirect hooks. While `specs/` holds a feature, it also denies edits to `formal/Main.lean`, `formal/Specs.lean` and `formal/lakefile.toml` with `Keep generated formal entrypoints intact; run 'bluffproof compile' instead.` Checks file tool edits, shell commands and Codex `apply_patch` calls, including the native payload with `tool_name: "apply_patch"` and the patch in `tool_input.command`. Asks, or refuses for Codex, when a shell command does something the hook does not model and could reach a protected file. |
-| `PostToolUse` | Reminds Claude Code and Codex to run `compile` after a feature edit, or `verify` after a Lean edit, and repeats the entrypoint message after an edit to a formal entrypoint |
-| `Stop` | Sends the agent back once with the `verify` command, unless a complete, passing `verify` has stamped the current files, or the verified paths have no uncommitted change and still match the session's baseline. With the hooks installed, a session without a baseline needs the stamp. |
+| `PostToolUse` | Reminds Claude Code and Codex to run `compile` after a feature edit, or `verify` after a Lean edit, and repeats the entrypoint message after an edit to a formal entrypoint. Reports features, `.bluffproof.toml` and hook registrations that changed without an approval prompt, whatever changed them. |
+| `Stop` | Sends the agent back once with the `verify` command, unless a complete, passing `verify` has stamped the current files, or the verified paths have no uncommitted change and still match the session's baseline. With the hooks installed, a session without a baseline needs the stamp. Also sends the agent back once for each protected file that changed without an approval prompt. |
 
 `hook` exits 0 with a JSON reply, except that a Codex denial or blocked stop exits 2 with
 the reason on stderr. Invalid arguments or an unreadable payload exit 2.

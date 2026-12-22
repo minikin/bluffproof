@@ -1,3 +1,4 @@
+mod guard;
 mod lifecycle;
 
 pub(crate) use lifecycle::{Agent, Event, run_hook};
@@ -22,6 +23,7 @@ const RULES: &str = "\
 - Get human approval before changing an existing feature in `specs/`.
 - Run `bluffproof compile` after changing a feature. Edit the model and proofs outside the generated regions.
 - Prove each rule as a property of the model. Remove every `sorry` and run `bluffproof verify --proof-only`.
+- While proving one spec, run `bluffproof verify --proof-only --spec <Name>` for a faster check. It does not replace the full verify.
 - Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
 ";
 /// Added to the rules of a project that compiles `OpenSpec` capabilities.
@@ -53,6 +55,8 @@ Run the compiler from the repository root after adding or updating a feature fil
 bluffproof compile
 ```
 
+It refreshes the placeholder model and theorem stubs nobody has edited, and never changes a model or proof you wrote. When code you wrote no longer fits the feature, it exits 1 and names the lines to change.
+
 Never edit `formal/Specs/OracleWire.lean` or lines inside `-- BEGIN GENERATED ... -- END GENERATED` blocks in `formal/Specs/*.lean`. Regenerate them with `bluffproof compile`.
 
 ### 3. Implement the Lean model and prove every rule
@@ -62,12 +66,13 @@ Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.l
 1. Write a total `evaluate` function without `partial`, `sorry`, `admit`, `axiom`, `native_decide`, or `set_option`.
 2. Replace every `sorry` stub with a non-vacuous theorem about `evaluate` for each `Rule:` in the feature file.
 3. Re-run `bluffproof compile` if you add public theorems so `formal/Specs/<SpecName>Check.lean` includes them in `#print axioms`.
-4. Run `bluffproof verify --proof-only` until Forbidden Scan, Spec Discovery, Lake Build, Kernel Check, and Axiom Audit pass.
+4. While you work, run `bluffproof verify --proof-only --spec <SpecName>` after each edit. It skips the parity suites and audits only that spec, so it answers faster. It is not enough to finish.
+5. Run `bluffproof verify --proof-only` until Forbidden Scan, Spec Discovery, Lake Build, Kernel Check, and Axiom Audit pass for every spec.
 
 ### 4. Wire parity tests and verify before stopping
 
 1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across every input of a boolean and enum domain of at most 1,000 values, or across 1,000 or more generated inputs otherwise, plus the wire-rejection checks.
-2. Run `bluffproof verify --require-suites` after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
+2. Run the full `bluffproof verify --require-suites`, without `--spec` or `--proof-only`, after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
 3. When a counterexample appears, fix the implementation divergence rather than relaxing the oracle or tests, or ask the user before revising `specs/`.
 ";
 const WRAPPER: &str = include_str!("agents/hook.sh");
@@ -83,20 +88,32 @@ const SESSION: &str = "formal/.lake/bluffproof-sessions.json";
 const SESSION_LOCK: &str = "formal/.lake/bluffproof-sessions.lock";
 
 pub(crate) fn run_agents(root: &Path, check: bool) -> i32 {
-    if let Err(message) = install(root, check) {
-        eprintln!("error: {message}");
-        return 1;
+    match install(root, check) {
+        Ok(None) => 0,
+        Ok(Some(0)) => {
+            println!("Every agent file is up to date.");
+            0
+        }
+        Ok(Some(count)) => {
+            let files = if count == 1 { "file" } else { "files" };
+            println!("Installed or updated {count} agent {files}.");
+            0
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            1
+        }
     }
-    0
 }
 
-pub(crate) fn install(root: &Path, check: bool) -> Result<(), String> {
+/// Installs the agent files and returns how many it wrote, or only checks them.
+fn install(root: &Path, check: bool) -> Result<Option<usize>, String> {
     let installation = plan_install(root)?;
     if check {
-        installation.check(root)
-    } else {
-        installation.apply()
+        return installation.check(root).map(|()| None);
     }
+    let count = installation.write_targets().count();
+    installation.apply().map(|()| Some(count))
 }
 
 pub(crate) struct Installation {
@@ -293,7 +310,7 @@ fn merge_hooks(settings: &mut Value, agent: Agent) -> Result<bool, String> {
         (
             "PostToolUse",
             match agent {
-                Agent::Claude => Some("Edit|Write|MultiEdit"),
+                Agent::Claude => Some("Edit|Write|MultiEdit|Bash"),
                 Agent::Codex => Some("^(Bash|apply_patch)$"),
                 Agent::Antigravity => Some("edit_file|write_file"),
             },
@@ -656,6 +673,14 @@ pub(crate) fn report_input_aliases(
             &|_| false,
         )?;
     }
+    let guard = root.join(guard::GUARD_DIR);
+    paths(
+        &guard,
+        &guard,
+        &mut BTreeSet::new(),
+        &mut protected_files,
+        &|_| true,
+    )?;
     Ok(ReportInputAliases {
         fingerprinted: InputIdentities::collect(input_files(
             root,
