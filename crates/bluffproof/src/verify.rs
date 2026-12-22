@@ -1,3 +1,4 @@
+mod cached;
 mod fresh;
 mod lean_tools;
 mod suite_process;
@@ -23,7 +24,7 @@ use crate::config::Config;
 use crate::gherkin::FeatureSpec;
 use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
-    AuditRecords, AxiomAudit, DiscoveredSpec, canonical_lean_ident_segment, discover_specs,
+    AuditRecords, DiscoveredSpec, canonical_lean_ident_segment, discover_specs,
     format_spec_module_name, module_axioms, parse_audit, scan_forbidden_tokens_with_main,
     verify_audit, verify_bdd_audit,
 };
@@ -31,8 +32,9 @@ use crate::report::{
     GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport,
     render_github_output, render_human, render_pr_comment, suite_failure_header,
 };
-use crate::{agents, gherkin, lake_policy};
+use crate::{agents, gherkin, lake_policy, proof_cache};
 
+use cached::{ProofCache, SpecAxioms};
 #[cfg(test)]
 pub(crate) use lean_tools::audit_fixture;
 use lean_tools::{LeanTools, run_lake_build};
@@ -94,6 +96,9 @@ pub(crate) struct VerifyOptions {
     pub(crate) proof_only: bool,
     /// Build from a copy of the sources instead of trusting `formal/.lake`.
     pub(crate) fresh: bool,
+    pub(crate) cache: proof_cache::CacheOptions,
+    /// Where to save the proofs and their build output for `--proof-cache`.
+    pub(crate) save_proofs: Option<PathBuf>,
     pub(crate) suites: SuiteOptions,
 }
 
@@ -2400,19 +2405,31 @@ fn lean_gates_in_place(
             return None;
         }
     };
+    let mut cache = match ProofCache::open(repo_root, opts) {
+        Ok(cache) => cache,
+        Err(err) => return save_proofs_failed(report, &err),
+    };
     let gates = run_lean_gates(
         fresh.as_ref().map_or(repo_root, fresh::FreshProject::root),
-        opts.spec_filter.as_deref(),
-        opts.suites.config_path.as_deref(),
+        opts,
         lakefile,
-        lean_path,
-        elan_home,
+        (lean_path, elan_home),
+        &mut cache,
         report,
     );
+    report.proof_cache = cache.report.take();
     if let (None, Some(fresh), Some(excerpt)) = (&gates, &fresh, &mut report.failure_excerpt) {
         *excerpt = fresh.in_project(excerpt);
     }
-    gates.map(|gates| (fresh, gates))
+    let mut gates = gates?;
+    gates.cache = Some(cache);
+    Some((fresh, gates))
+}
+
+fn save_proofs_failed<T>(report: &mut VerifyReport, reason: &str) -> Option<T> {
+    report.preflight_failure = Some("Proof Cache");
+    report.failure_excerpt = Some(format!("--save-proofs saved nothing: {reason}"));
+    None
 }
 
 /// The copy `--fresh` builds in. An invalid Lake configuration is left to the Lean stages, which
@@ -2468,6 +2485,8 @@ struct LeanGateResult {
     support_stems: BTreeSet<String>,
     oracle: Result<OracleTarget, String>,
     tools: LeanTools,
+    /// Holds the oracle and the modules of saved proofs until the suites are done.
+    cache: Option<ProofCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -2985,18 +3004,18 @@ fn ci_run_url() -> Option<String> {
 /// `lakefile` is the effective Lake configuration this run read, or the error reading it.
 fn run_lean_gates(
     repo_root: &Path,
-    spec_filter: Option<&str>,
-    config_path: Option<&Path>,
+    opts: &VerifyOptions,
     lakefile: &Result<toml::Table, String>,
-    path_env: &OsStr,
-    elan_home: Option<&Path>,
+    (path_env, elan_home): (&OsStr, Option<&Path>),
+    cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<LeanGateResult> {
+    let spec_filter = opts.spec_filter.as_deref();
     let formal_dir = repo_root.join("formal");
 
     // A configuration error is reported after spec discovery, as before, but a readable
     // configuration already names the oracle entry the forbidden-token scan exempts.
-    let oracle = lakefile
+    let mut oracle = lakefile
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|lakefile| resolve_oracle_target(&formal_dir, lakefile));
@@ -3023,7 +3042,7 @@ fn run_lean_gates(
         repo_root,
         &preflight_specs,
         spec_filter,
-        config_path,
+        opts.suites.config_path.as_deref(),
     ) {
         Ok(features) => features,
         Err(err) => {
@@ -3063,29 +3082,23 @@ fn run_lean_gates(
     };
     report.specs_total = specs.len();
 
-    let built = build_modules(&formal_dir, lakefile, &specs, path_env, elan_home);
-    if let Err(err) = built {
-        report.lake_build = GateStatus::Failed;
-        report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
-        return None;
-    }
-    report.lake_build = GateStatus::Passed;
-
-    let proofs = run_proof_checks(
-        &LeanCheck {
-            repo_root,
-            packages: &packages,
-            specs: &specs,
-            type_ranges: &checked.type_ranges,
-            entry: oracle.as_ref().ok().map(|target| target.module.as_str()),
-            filtered: spec_filter.is_some(),
-        },
-        path_env,
-        elan_home,
-        report,
-    )?;
+    let entry = oracle.as_ref().ok().map(|target| target.module.clone());
+    let check = LeanCheck {
+        repo_root,
+        packages: &packages,
+        specs: &specs,
+        type_ranges: &checked.type_ranges,
+        entry: entry.as_deref(),
+        filtered: spec_filter.is_some(),
+    };
+    let tool_env = (path_env, elan_home);
+    let proofs =
+        reuse_or_check_proofs(&check, lakefile, opts, tool_env, &mut oracle, cache, report)?;
 
     replay_scenarios(&formal_dir, &oracle, &checked.features, report)?;
+    if let Err(err) = cache.keep(&check, opts, &proofs.0, &proofs.1) {
+        return save_proofs_failed(report, &err);
+    }
 
     Some(finish_lean_gates(
         repo_root,
@@ -3096,6 +3109,39 @@ fn run_lean_gates(
         oracle,
         report,
     ))
+}
+
+/// Takes the results of the build, the kernel check and the audits from the proof cache, or runs
+/// these stages.
+fn reuse_or_check_proofs(
+    check: &LeanCheck<'_>,
+    lakefile: &toml::Table,
+    opts: &VerifyOptions,
+    (path_env, elan_home): (&OsStr, Option<&Path>),
+    oracle: &mut Result<OracleTarget, String>,
+    cache: &mut ProofCache,
+    report: &mut VerifyReport,
+) -> Option<(SpecAxioms, LeanTools)> {
+    match cache.find(check, opts, (path_env, elan_home), oracle) {
+        Ok(Some(hit)) => {
+            report.lake_build = GateStatus::Passed;
+            report.kernel_check = GateStatus::Passed;
+            report.axiom_audit = GateStatus::Passed;
+            return Some((hit.axioms, hit.tools));
+        }
+        Ok(None) => {}
+        Err(err) => return save_proofs_failed(report, &err),
+    }
+    let formal_dir = check.repo_root.join("formal");
+    let built = build_modules(&formal_dir, lakefile, check.specs, path_env, elan_home);
+    if let Err(err) = built {
+        report.lake_build = GateStatus::Failed;
+        report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
+        return None;
+    }
+    report.lake_build = GateStatus::Passed;
+    cache.built(check.packages, oracle);
+    run_proof_checks(check, path_env, elan_home, report)
 }
 
 fn build_modules(
@@ -3176,7 +3222,7 @@ fn run_proof_checks(
     path_env: &OsStr,
     elan_home: Option<&Path>,
     report: &mut VerifyReport,
-) -> Option<(AxiomAudit, LeanTools)> {
+) -> Option<(SpecAxioms, LeanTools)> {
     let audit_failed = |report: &mut VerifyReport, message: String| {
         report.axiom_audit = GateStatus::Failed;
         report.failure_excerpt = Some(message);
@@ -3209,7 +3255,10 @@ fn run_proof_checks(
     match result {
         Ok(map) => {
             report.axiom_audit = GateStatus::Passed;
-            Some((map, tools))
+            let axioms = |module: &str| module_axioms(&map, module).into_iter().collect();
+            let specs = check.specs.iter();
+            let specs = specs.map(|spec| (spec.module_name.clone(), axioms(&spec.module_name)));
+            Some((specs.collect(), tools))
         }
         Err(err) => {
             audit_failed(report, format!("Axiom audit failed:\n{err}"));
@@ -3501,12 +3550,11 @@ fn finish_lean_gates(
     specs_root: &Path,
     checked: gherkin::compiler::CheckedFeatures,
     specs: &[DiscoveredSpec],
-    (axioms_map, tools): (AxiomAudit, LeanTools),
+    (mut axioms, tools): (SpecAxioms, LeanTools),
     oracle: Result<OracleTarget, String>,
     report: &mut VerifyReport,
 ) -> LeanGateResult {
     for spec in specs {
-        let union = module_axioms(&axioms_map, &spec.module_name);
         report.theorems_verified += spec.theorems.len();
         report.examples_verified += spec.example_count;
         report.specs_passed += 1;
@@ -3515,7 +3563,7 @@ fn finish_lean_gates(
             rel_path: spec.rel_path.clone(),
             theorem_count: spec.theorems.len(),
             example_count: spec.example_count,
-            axioms: union.into_iter().collect(),
+            axioms: axioms.remove(&spec.module_name).unwrap_or_default(),
             passed: true,
         });
     }
@@ -3543,6 +3591,7 @@ fn finish_lean_gates(
         support_stems: gherkin::compiler::support_module_stems(specs_root),
         oracle,
         tools,
+        cache: None,
     }
 }
 
@@ -4849,6 +4898,8 @@ mod tests {
                 spec_filter: None,
                 proof_only: false,
                 fresh: false,
+                cache: proof_cache::CacheOptions::default(),
+                save_proofs: None,
                 suites: SuiteOptions::default(),
             };
             let github = root.join("github.txt");

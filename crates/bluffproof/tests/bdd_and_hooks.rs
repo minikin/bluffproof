@@ -53,6 +53,8 @@ fn cli(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bluffproof"));
     command
         .current_dir(root)
+        // Keeps the test out of the proof cache of whoever runs it.
+        .env("CI", "true")
         .env_remove("BLUFFPROOF_ELAN_HOME")
         .env_remove("BLUFFPROOF_ORACLE_BIN")
         .env_remove("LEAN_ORACLE_BIN");

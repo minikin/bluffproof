@@ -190,6 +190,36 @@ that defines tactics or macros, such as Mathlib, because the scan rejects them.
 `verify` stops the process with all its children and fails. `BLUFFPROOF_LEAN_TIMEOUT` sets one
 limit in seconds for all of them.
 
+### Proof cache
+
+Checking the same proofs again gives the same answer, so a later `verify` can skip the Lake Build,
+the Kernel Check and the Axiom Audit. An entry is found by a key, a hash of the content of the
+specs, every file in `formal/` and in its path dependencies, the `[openspec]` settings and the
+versions. File times do not count. It is used only when all of this holds:
+
+- The same `bluffproof` program made it, and `lean --version` prints the same version and platform.
+- The entry covers every spec in the project, with the same number of theorems and examples.
+- A local entry names the hash of every compiled module and of the oracle. Those in `formal/.lake`
+  must still have these hashes, so a replaced file does not pass, and the entry is worth as much as
+  checking that build output again. It also names the installed toolchain.
+- A saved entry, from `--save-proofs`, brings its own modules and oracle. They are unpacked into a
+  private directory and hashed there. Nothing in `formal/.lake` is used.
+
+The oracle is hashed before the scenario replay and the suites use it. `--proof-only` without
+compiled features does not run the oracle and does not hash it.
+
+An entry is written after the four stages and the replay passed for all specs, and only if the files
+stayed the same meanwhile. Suites do not matter for it, because they say nothing about the proofs.
+There is no key when a proof input is a symlink, when a Lean file uses `include_str`, or when a
+variable such as `LEAN_CC` replaces a part of the toolchain.
+
+The cache is a convenience, not evidence for others. It is outside the project, private to your user
+account, and entries that others own or can write to are ignored. But every program that runs as you
+can write a false entry, and a coding agent that is not confined to the project is such a program.
+Therefore `verify` ignores it in CI and with `--fresh`. Use `--no-cache` where you doubt it. A
+directory for `--proof-cache` is trusted because you name it: fill it from a job that runs no
+untrusted code, and mount it read-only.
+
 ### Scenario replay
 
 For each compiled feature, `verify` runs the built `bluffproof-oracle` once per scenario

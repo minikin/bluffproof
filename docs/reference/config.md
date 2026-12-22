@@ -109,6 +109,12 @@ when the package is in a subdirectory. `*` and `?` match inside one name, `**` m
 of directories, and a directory stands for everything in it. Absolute paths, `..`, `[`, `{` and
 `!` are rejected.
 
+## Settings outside the file
+
+The [proof cache](cli.md#proof-cache) has no key here, because whoever changes the project could
+then choose where proofs come from. `BLUFFPROOF_PROOF_CACHE` names a trusted directory for `verify`
+and `plan`, like `--proof-cache`. `XDG_CACHE_HOME` moves the local one.
+
 ## Automatic detection
 
 Without a `[suites]` table, `verify` looks for these manifests in the project root and runs

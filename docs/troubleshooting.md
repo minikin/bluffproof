@@ -762,6 +762,16 @@ one-line JSON object with `expected` and `actual` keys. See
 
 ## Configuration and flags
 
+**`Proof cache: <reason>` in a passing report.** A cache entry was ignored, or the result was not
+stored, and the proofs were checked as usual. `another build of bluffproof made it` is normal after
+an update. `other users can write to <path>` needs `chmod go-w`. `the oracle in the build directory
+is not the one that was built with the cached proofs` means that something other than this project's
+last passing run wrote `formal/.lake`: if you do not know what, run `verify --fresh`.
+
+**`--save-proofs saved nothing: <reason>`.** The directory is inside the project or cannot be
+written, the proofs have no key, or a file changed during the run. Commit
+`formal/lake-manifest.json` if Lake wrote it.
+
 **`refusing to write report output to verification input <path>`.** `--output`,
 `--json-output` or `--github-output` names a file that `verify` fingerprints or protects,
 so writing the report there would change the inputs it checks or overwrite source, agent or

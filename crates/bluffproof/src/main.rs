@@ -7,6 +7,7 @@ mod help;
 mod lake_policy;
 mod lean_audit;
 mod plan;
+mod proof_cache;
 mod proof_key;
 mod report;
 mod repository;
@@ -20,6 +21,7 @@ use std::process::ExitCode;
 use approved::{ApprovedOptions, Format, run_check_approved};
 use gherkin::compiler::{CompileOptions, init_bdd, run_compile};
 use plan::{PlanOptions, plan_error, run_plan};
+use proof_cache::CacheOptions;
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use spec_diff::{DiffOptions, run_diff};
 use verify::{
@@ -65,6 +67,8 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
         spec_filter: None,
         proof_only: false,
         fresh: false,
+        cache: CacheOptions::default(),
+        save_proofs: None,
         suites: SuiteOptions::default(),
     };
 
@@ -84,6 +88,9 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
             "--spec" => opts.spec_filter = Some(next_value(&mut args, flag)?.into()),
             "--proof-only" => opts.proof_only = true,
             "--fresh" => opts.fresh = true,
+            "--no-cache" => opts.cache.disabled = true,
+            "--proof-cache" => opts.cache.trusted = Some(next_value(&mut args, flag)?.into()),
+            "--save-proofs" => opts.save_proofs = Some(next_value(&mut args, flag)?.into()),
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             _ => parse_suite_flag("verify", &mut opts.suites, flag, &mut args)?,
         }
@@ -91,6 +98,19 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
 
     if opts.proof_only && opts.suites.require_suites {
         return Err("--proof-only conflicts with --require-suites".into());
+    }
+    if opts.cache.disabled && opts.cache.trusted.is_some() {
+        return Err("--no-cache conflicts with --proof-cache".into());
+    }
+    if opts.save_proofs.is_some() {
+        if !opts.fresh {
+            return Err("--save-proofs requires --fresh, because an existing formal/.lake is not to be trusted elsewhere".into());
+        }
+        if opts.spec_filter.is_some() || opts.cache.trusted.is_some() {
+            return Err(
+                "--save-proofs checks every proof itself. Remove --spec and --proof-cache".into(),
+            );
+        }
     }
     Ok(ParseOutcome::Ready(opts))
 }
@@ -227,6 +247,7 @@ fn parse_plan_args(args: &[&str]) -> Result<ParseOutcome<PlanOptions>, String> {
     while let Some(flag) = args.next() {
         match flag {
             "--base" => options.base = next_value(&mut args, flag)?.into(),
+            "--proof-cache" => options.cache.trusted = Some(next_value(&mut args, flag)?.into()),
             "--format" => options.format = next_value(&mut args, flag)?.parse()?,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             other => return Err(help::unknown_argument("plan", other)),
