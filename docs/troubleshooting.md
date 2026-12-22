@@ -135,6 +135,10 @@ release such as `leanprover/lean4:v4.36.0`.
 **`leanchecker timed out (600s limit)`.** Look for a proof or definition that does not finish.
 If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of seconds.
 
+**`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
+The operating system stopped Lean. Close other programs, avoid running several `verify` commands at
+the same time, or use a machine with more memory. Then run the command again.
+
 **`elaborated private theorem 'Shared.sound' in Specs.Basic is missing from the axiom audit`**
 or **`elaborated public theorem 'Specs.Foo.bar' in Specs.Foo is missing from audited Check coverage`.**
 The compiled module declares a theorem that the source scan did not find, such as
