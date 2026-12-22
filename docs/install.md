@@ -115,6 +115,8 @@ The download is large: Lean 4.36.0 takes 3.1 GB on disk on Linux x86_64.
 
 `--local` installs elan and the pinned toolchain into `.elan/` in the project root, which
 `verify` and `doctor` find without any `PATH` change. Add `.elan/` to `.gitignore`.
+Whoever can change the project can also change a toolchain in it, so `verify` prints a warning with
+its path. Where that matters, install Lean outside the project and use `verify --fresh`.
 Without `--local`, the toolchain goes into `$ELAN_HOME`, or `~/.elan` when that is unset.
 When elan is not installed yet, `toolchain` downloads a pinned elan release with `curl`,
 checks its SHA-256 with `sha256sum` or `shasum`, and only then runs it. It does this on

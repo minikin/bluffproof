@@ -181,11 +181,16 @@ and rejects every setting that is not on this list:
 `verify` does not support `lakefile.lean`, because Lake runs it as a program. Convert it with
 `cd formal && lake translate-config toml`, then delete it.
 
-A dependency must be a `path` dependency inside the project, outside directories the
-verification stamp skips such as `target` and `docs`. Its Lake configuration and Lean sources
+A dependency must be a `path` dependency inside the project, outside `specs/`, the build directory and
+directories the verification stamp skips such as `target` and `docs`. Its Lake configuration and Lean sources
 follow the same rules as yours. `verify` does not support Git and registry dependencies. Copy
 the package into the project, for example as a Git submodule. That does not help for a package
 that defines tactics or macros, such as Mathlib, because the scan rejects them.
+
+A Lean toolchain in the project, as `bluffproof toolchain --local` installs it, is used and
+trusted like the project's other files. Whoever can change the project can replace it with one
+that accepts any proof, so the report names the path of the toolchain and warns when it is in the
+repository. `verify --fresh` uses only a toolchain outside the repository.
 
 `formal/lean-toolchain` must name an official Lean release, such as
 `leanprover/lean4:v4.36.0`, `leanprover/lean4:stable` or a nightly.

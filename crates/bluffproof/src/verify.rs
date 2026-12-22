@@ -29,10 +29,12 @@ use crate::lean_audit::{
     format_spec_module_name, module_axioms, parse_audit, scan_forbidden_tokens_with_main,
     verify_audit, verify_bdd_audit,
 };
+use crate::report::TOOLCHAIN_IN_PROJECT;
 use crate::report::{
     GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport,
     render_github_output, render_human, render_pr_comment, suite_failure_header,
 };
+use crate::repository::Repository;
 use crate::{agents, gherkin, lake_policy, proof_cache};
 
 use cached::{ProofCache, SpecAxioms};
@@ -2327,7 +2329,48 @@ fn lean_environment(
         ));
         return Err(2);
     }
+    let project = project_top(repo_root);
+    let commands = ["lake", "lean"]
+        .map(|tool| resolve_command_in_path(Path::new(tool), &lean_path, repo_root));
+    let in_project = commands
+        .iter()
+        .flatten()
+        .chain(&elan_home)
+        .any(|path| leads_into(path, &project));
+    report.toolchain_path = commands[0].as_ref().map(|path| path.display().to_string());
+    report.toolchain_in_project = in_project.then_some(true);
     Ok((path_env, elan_home, lean_path))
+}
+
+/// The top of the Git repository that holds the project, or the project directory outside of one.
+fn project_top(repo_root: &Path) -> PathBuf {
+    Repository::find(repo_root).map_or_else(|_| repo_root.to_path_buf(), |(found, _)| found.top)
+}
+
+/// Whether `path` is below `dir` as it is written or with its links followed. A link in the
+/// project is as easy to change as a file.
+fn leads_into(path: &Path, dir: &Path) -> bool {
+    let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = [dir.to_path_buf(), resolved(dir)];
+    let paths = [path.to_path_buf(), resolved(path)];
+    // The parent directories of the path may be links as well.
+    let parent = path.parent().map(resolved);
+    paths
+        .iter()
+        .chain(&parent)
+        .any(|path| dir.iter().any(|dir| path.starts_with(dir)))
+}
+
+/// Names the toolchain that checked the proofs, on stderr too when the project holds it.
+fn note_toolchain(repo_root: &Path, tools: &LeanTools, report: &mut VerifyReport) {
+    let sysroot = tools.sysroot();
+    if leads_into(sysroot, &project_top(repo_root)) {
+        report.toolchain_in_project = Some(true);
+    }
+    report.toolchain_path = Some(sysroot.display().to_string());
+    if report.toolchain_in_project == Some(true) {
+        eprintln!("warning: {TOOLCHAIN_IN_PROJECT}");
+    }
 }
 
 fn verify_project(
@@ -2353,6 +2396,7 @@ fn verify_project(
     ) else {
         return 1;
     };
+    note_toolchain(repo_root, &gates.tools, report);
     if opts.proof_only {
         report.passed = true;
         return 0;
@@ -2454,7 +2498,7 @@ fn lean_gates_in_place(
     elan_home: Option<&Path>,
     report: &mut VerifyReport,
 ) -> Option<(Option<fresh::FreshProject>, LeanGateResult)> {
-    let fresh = match fresh_project(repo_root, opts, lakefile, lean_path) {
+    let fresh = match fresh_project(repo_root, opts, lakefile, report) {
         Ok(fresh) => fresh,
         Err(err) => {
             report.lake_build = GateStatus::Failed;
@@ -2499,21 +2543,14 @@ fn fresh_project(
     repo_root: &Path,
     opts: &VerifyOptions,
     lakefile: &Result<toml::Table, String>,
-    lean_path: &OsStr,
+    report: &VerifyReport,
 ) -> Result<Option<fresh::FreshProject>, Failure> {
     let Some(lakefile) = lakefile.as_ref().ok().filter(|_| opts.fresh) else {
         return Ok(None);
     };
-    let inside = |path: PathBuf| {
-        path.canonicalize().is_ok_and(|path| {
-            repo_root
-                .canonicalize()
-                .is_ok_and(|root| path.starts_with(root))
-        })
-    };
-    if resolve_command_in_path(Path::new("lake"), lean_path, repo_root).is_some_and(inside) {
+    if report.toolchain_in_project == Some(true) {
         return Err(Failure::at(Stage::LakeBuild, Code::Toolchain)(
-            "`lake` comes from inside the project, which --fresh does not trust. Install the toolchain with `bluffproof toolchain`, or set BLUFFPROOF_ELAN_HOME to one outside the project.",
+            "`lake` or `lean` comes from inside the project, which --fresh does not trust. Install the toolchain with `bluffproof toolchain`, or set BLUFFPROOF_ELAN_HOME to one outside the project.",
         ));
     }
     fresh::FreshProject::copy(repo_root, opts.suites.config_path.as_deref(), lakefile)
@@ -2617,6 +2654,9 @@ fn run_parity(
         let slug = feature.slug.as_str();
         aliases.insert(slug, slug);
         aliases.insert(strip_numeric_prefix(slug), slug);
+    }
+    if let Err(err) = check_cargo_targets(root, features) {
+        return parity_failed(report, err);
     }
     let suite_runs =
         match plan_suite_requirements(&plan.suites, specs, &aliases, plan.filtered_by_name) {
@@ -2816,6 +2856,81 @@ fn save_failing_inputs(
 
 /// Fails when a generated parity test exists that no suite ran, such as the Rust test of a
 /// project whose `[suites]` table only names TypeScript.
+/// Cargo runs a file in `tests/` unless the manifest says otherwise. `autotests = false`, or an
+/// entry with the test's name and another file, keeps an unchanged parity test from running.
+fn check_cargo_targets(root: &Path, features: &[FeatureSpec]) -> Result<(), String> {
+    let manifest = root.join("Cargo.toml");
+    let source = match fs::read_to_string(&manifest) {
+        Ok(source) => source,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot read Cargo.toml: {err}")),
+    };
+    // Cargo reports a manifest it cannot read.
+    let Ok(manifest) = source.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    let Some(package) = manifest.get("package") else {
+        return Ok(());
+    };
+    let automatic = package.get("autotests").and_then(toml::Value::as_bool) != Some(false);
+    let targets: Vec<&toml::Value> = manifest
+        .get("test")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    for feature in features {
+        let tests = gherkin::harness::generated_tests(root, feature);
+        for (_, path) in tests
+            .iter()
+            .filter(|(_, path)| path.extension().is_some_and(|extension| extension == "rs"))
+        {
+            let (Some(stem), Ok(relative)) = (path.file_stem(), path.strip_prefix(root)) else {
+                continue;
+            };
+            let text = |target: &toml::Value, key: &str| {
+                target
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(PathBuf::from)
+            };
+            let named =
+                |target: &toml::Value| text(target, "name").is_some_and(|name| name == stem);
+            let runs_it = |target: &toml::Value| {
+                text(target, "path").map_or_else(
+                    || named(target),
+                    |path| {
+                        let written = path
+                            .components()
+                            .filter(|part| *part != std::path::Component::CurDir);
+                        written.eq(relative.components())
+                    },
+                )
+            };
+            let off = |target: &&&toml::Value| {
+                target.get("test").and_then(toml::Value::as_bool) == Some(false)
+            };
+            let problem = if targets
+                .iter()
+                .any(|target| named(target) && !runs_it(target))
+            {
+                "a [[test]] entry gives its name to another file"
+            } else if targets.iter().filter(off).any(|target| runs_it(target)) {
+                "its [[test]] entry has `test = false`"
+            } else if !automatic && !targets.iter().any(|target| runs_it(target)) {
+                "`autotests = false` turns it off and no [[test]] entry names it"
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "Cargo does not run the parity test {}: {problem}. Correct Cargo.toml.",
+                relative.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_generated_tests_ran(
     root: &Path,
     features: &[FeatureSpec],
@@ -6559,6 +6674,47 @@ done
         assert_eq!(find_init_root(&root_src), root);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_manifest_that_keeps_a_parity_test_from_running_is_refused() {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        let source =
+            "# Feature: A\n\n## Rule: r\n\n### Scenario: s\n\n- Given a is 1\n- Then b is 1\n";
+        let feature = {
+            let path = Path::new("01-a.feature.md");
+            let (stem, dialect) = gherkin::dialect_and_stem(path);
+            gherkin::parse_feature_with_dialect(stem, source, dialect).expect("feature")
+        };
+        let features = [feature];
+        fs::create_dir(root.join("tests")).expect("tests");
+        fs::write(root.join("tests/01_a_oracle.rs"), "").expect("test");
+        let entry = "[[test]]\nname = \"01_a_oracle\"\n";
+        for (settings, targets, refused) in [
+            ("", String::new(), false),
+            ("autotests = false", String::new(), true),
+            ("autotests = false", entry.to_owned(), false),
+            ("", format!("{entry}path = \"tests/fake.rs\"\n"), true),
+            (
+                "",
+                format!("{entry}path = \"./tests/01_a_oracle.rs\"\n"),
+                false,
+            ),
+            ("", format!("{entry}test = false\n"), true),
+            (
+                "autotests = false",
+                "[[test]]\nname = \"all\"\npath = \"tests/01_a_oracle.rs\"\n".to_owned(),
+                false,
+            ),
+        ] {
+            let manifest = format!("[package]\nname = \"x\"\n{settings}\n{targets}");
+            fs::write(root.join("Cargo.toml"), &manifest).expect("manifest");
+            let checked = check_cargo_targets(root, &features);
+            assert_eq!(checked.is_err(), refused, "{manifest}: {checked:?}");
+        }
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("manifest");
+        assert_eq!(check_cargo_targets(root, &features), Ok(()));
     }
 
     #[test]

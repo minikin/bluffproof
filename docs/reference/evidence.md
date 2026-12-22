@@ -65,6 +65,10 @@ For each feature that the suite covers:
 - Every generated parity test needs a suite that runs it. A `[suites]` table that names only a
   Python suite fails while `tests/01_clamp_oracle.rs` exists. Add a suite for it, or delete the
   test if the project has no implementation in that language. `--suite` skips this check.
+- Cargo does not run a test file that `autotests = false` turns off, or whose name a `[[test]]` entry
+  gives to another file. `verify` fails when `Cargo.toml` does that to a generated parity test. The
+  report lines of a suite do not show which file wrote them. In a project that others can change,
+  compare the test and build configuration with [`check-approved`](cli.md#check-approved) first.
 - The adapter must call your code. While it still names `SCENARIOS`, the placeholder lookup,
   `verify` stops before any suite runs.
 

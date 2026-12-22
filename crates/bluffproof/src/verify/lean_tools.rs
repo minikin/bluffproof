@@ -160,6 +160,10 @@ impl LeanTools {
         Ok(tools)
     }
 
+    pub(super) fn sysroot(&self) -> &Path {
+        &self.sysroot
+    }
+
     /// Names this installation of the toolchain on this computer. A toolchain that was installed
     /// again or replaced gets another name, also in the same place.
     pub(super) fn installation(&self) -> Result<String, String> {

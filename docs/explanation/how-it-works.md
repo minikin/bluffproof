@@ -82,7 +82,8 @@ the tests in this repository start the oracle once and send one line per input. 
 Checking the same proofs again gives the same answer, so a later `verify` can skip the Lake Build,
 the Kernel Check and the Axiom Audit. An entry is found by a key, a hash of the content of the
 specs, every file in `formal/` and in its path dependencies, the `[openspec]` settings and the
-versions. File times do not count. It is used only when all of this holds:
+versions. Of `specs/corpus/`, only the saved inputs in `<slug>.jsonl` are left out. File times do not
+count. It is used only when all of this holds:
 
 - The same `bluffproof` program made it, and `lean --version` prints the same version and platform.
 - The entry covers every spec in the project, with the same number of theorems and examples.

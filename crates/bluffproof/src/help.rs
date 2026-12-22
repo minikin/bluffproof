@@ -189,12 +189,13 @@ Models and proofs you wrote are kept. When one no longer fits the feature, compi
 exits 10 and names the lines to change.";
 
 const DIFF: &str = "\
-Compare specs, theorems and settings with the merge base of a branch.
+List how specs, theorems and settings changed since the merge base of a branch.
 
 USAGE
   bluffproof diff --base <ref> [options]
 
-Changed text is flagged for a human to review. Its meaning is not judged.
+Changed text is flagged for a human to review. Its meaning is not judged. Changes that only
+<ref> has are listed apart, because this version lacks them.
 
 OPTIONS
   --base <ref>         Branch, tag or commit the change will merge into
@@ -210,13 +211,15 @@ EXIT CODES
   14  A possible weakening was found, with --fail-on-weakening";
 
 const CHECK_APPROVED: &str = "\
-Check that specs, proofs and oracle tests are byte for byte those of an approved commit.
+Check that specs, proofs, oracle tests and build settings are those of an approved commit.
 
 USAGE
   bluffproof check-approved --commit <hash> [options]
 
-The commit decides which files are protected. Changed, deleted and new files, symlinks and
-changed modes all fail. Who approved the commit is for the caller to check.
+The commit decides which files are protected. They are compared byte for byte. Changed,
+deleted and new files, symlinks and changed modes all fail. The report tells specs, proofs,
+settings and tests (rules) from build and test configuration (buildConfig). Who approved the
+commit is for the caller to check.
 
 OPTIONS
   --commit <hash>    The approved commit, as a full hash
@@ -235,8 +238,8 @@ Say which packages a change needs a proof or a comparison for, without starting 
 USAGE
   bluffproof plan --base <ref> [options]
 
-The working tree is compared with the merge base of HEAD and <ref>, for every package of
-the repository. The decision is needs_proof, needs_comparison, not_needed or error.
+The working tree is compared with the commit <ref> itself, for every package of the
+repository. The decision is needs_proof, needs_comparison, not_needed or error.
 
 OPTIONS
   --base <ref>         Branch, tag or commit that was verified

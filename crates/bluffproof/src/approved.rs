@@ -3,24 +3,28 @@
 //! is an error, never a pass.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::str::FromStr;
 
 use serde::Serialize;
 
+use crate::build_config::{config_dir, is_build_config, is_config_subdir, is_filled_by_tools};
 use crate::config::PathPattern;
 use crate::diagnostics::{Code, Outcome, SCHEMA_VERSION, Stage};
 use crate::repository::{
     Layout, Node, NodeKind, RepoPath, Repository, Start, TreeEntry, TreeFiles, TreeKind, Visit,
     file_name, join, owner, package_of_marker, packages, parent, resolve, shown, within,
+    within_any_case,
 };
 use crate::spec_diff::{is_oid, json_text, sanitize};
 
 const NOTES: [&str; 3] = [
     "Who made, signed or approved the commit is not checked. That is the caller's job.",
-    "Only protected files are compared. The implementation may differ.",
+    "Only protected files are compared. The implementation may differ, and so may files that a build or test configuration reads. [protect] paths adds files.",
     "The result is worth as much as the bluffproof and git programs that made it. Take both from a place the coding agent cannot write to.",
 ];
 
@@ -76,8 +80,19 @@ impl ChangeKind {
     }
 }
 
+/// Why a file is protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Class {
+    /// Specs, proofs, settings and parity tests: what the code is checked against.
+    Rules,
+    /// Decides what is compiled and which tests run. A new dependency changes it honestly.
+    BuildConfig,
+}
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Change {
+    class: Class,
     path: String,
     action: ChangeKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,10 +102,16 @@ struct Change {
 impl Change {
     fn new(path: &[u8], action: ChangeKind) -> Self {
         Self {
+            class: Class::Rules,
             path: shown(path),
             action,
             detail: None,
         }
+    }
+
+    fn of(mut self, class: Class) -> Self {
+        self.class = class;
+        self
     }
 
     fn because(mut self, detail: &'static str) -> Self {
@@ -113,6 +134,7 @@ struct PackageReport {
     path: String,
     decision: &'static str,
     protected_files: usize,
+    changed_classes: BTreeSet<Class>,
     changes: Vec<Change>,
     exclusions: Vec<Exclusion>,
     notes: Vec<String>,
@@ -127,6 +149,8 @@ struct ApprovedReport {
     passed: bool,
     #[serde(flatten)]
     outcome: Outcome,
+    /// The classes of every difference. With `buildConfig` alone, the rules are the approved ones.
+    changed_classes: BTreeSet<Class>,
     commit: String,
     repository: String,
     packages: Vec<PackageReport>,
@@ -230,7 +254,14 @@ fn check(cwd: &Path, options: &ApprovedOptions) -> Result<ApprovedReport, String
     let outcome = if passed {
         Outcome::default()
     } else {
-        let message = format!("{differing} protected files differ from commit {commit}");
+        let only_build = reports
+            .iter()
+            .flat_map(|report| &report.changes)
+            .all(|change| change.class == Class::BuildConfig);
+        let message = format!(
+            "{differing} protected files differ from commit {commit}{}",
+            if only_build { ONLY_BUILD_CONFIG } else { "" }
+        );
         Outcome::failed(Stage::CheckApproved, Code::Unapproved, &message)
     };
     Ok(ApprovedReport {
@@ -239,6 +270,11 @@ fn check(cwd: &Path, options: &ApprovedOptions) -> Result<ApprovedReport, String
         decision: decision(passed),
         passed,
         outcome,
+        changed_classes: reports
+            .iter()
+            .flat_map(|report| &report.changed_classes)
+            .copied()
+            .collect(),
         commit,
         repository: sanitize(&repository.top.display().to_string()),
         packages: reports,
@@ -249,6 +285,10 @@ fn check(cwd: &Path, options: &ApprovedOptions) -> Result<ApprovedReport, String
 fn decision(passed: bool) -> &'static str {
     if passed { "identical" } else { "different" }
 }
+
+const ONLY_BUILD_CONFIG: &str = ". All of them are build or test configuration. The specs, proofs, settings and parity tests are the approved ones";
+
+const TOOLCHAIN: &str = "a Lean toolchain in the project, not compared and not to be trusted. It can report any proof as checked. `bluffproof verify --fresh` does not use it";
 
 const NEW_PACKAGE: &str = "makes a package the approved commit does not have";
 
@@ -277,6 +317,7 @@ fn new_packages(
             path: package_text(&package),
             decision: decision(false),
             protected_files: 0,
+            changed_classes: BTreeSet::from([Class::Rules]),
             changes,
             exclusions: Vec::new(),
             notes: Vec::new(),
@@ -298,6 +339,10 @@ struct Scope<'a> {
     roots: Vec<RepoPath>,
     /// The files among `roots` that the suites name.
     suite_files: BTreeSet<RepoPath>,
+    /// Directories whose build configuration applies to the package or to one of its suites.
+    config_dirs: BTreeSet<RepoPath>,
+    /// The files that build configuration in the form of a link leads to.
+    config_files: BTreeSet<RepoPath>,
     patterns: Vec<PathPattern>,
     notes: Vec<String>,
 }
@@ -318,10 +363,6 @@ fn is_oracle_test(path: &[u8]) -> bool {
     name.ends_with(b"_oracle.rs")
         || name.ends_with(b".oracle.test.ts")
         || (name.starts_with(b"test_") && name.ends_with(b"_oracle.py"))
-}
-
-fn within_any_case(path: &[u8], dir: &[u8]) -> bool {
-    within(&path.to_ascii_lowercase(), &dir.to_ascii_lowercase())
 }
 
 impl<'a> Scope<'a> {
@@ -373,6 +414,19 @@ impl<'a> Scope<'a> {
                 ));
             }
         }
+        let is_test = |path: &RepoPath| {
+            suites.files.contains(path)
+                || suites.dirs.iter().any(|dir| within(path, dir))
+                || patterns.iter().any(|pattern| pattern.matches(path))
+                || (is_oracle_test(path) && owner(packages, path) == Some(package))
+        };
+        let mut config_dirs = BTreeSet::new();
+        for path in tree.keys().filter(|path| is_test(path)) {
+            add_with_parents(&mut config_dirs, parent(path));
+        }
+        for dir in suites.cwds.iter().chain([package]) {
+            add_with_parents(&mut config_dirs, dir);
+        }
         let mut notes = suites.notes;
         let has_test = !suites.files.is_empty()
             || !suites.dirs.is_empty()
@@ -384,7 +438,7 @@ impl<'a> Scope<'a> {
                 "No parity test is protected. If the package has one, name it under [protect] paths in .bluffproof.toml.".into(),
             );
         }
-        Ok(Self {
+        let mut scope = Self {
             repository,
             tree,
             packages,
@@ -392,15 +446,90 @@ impl<'a> Scope<'a> {
             layout,
             roots,
             suite_files: suites.files,
+            config_dirs,
+            config_files: BTreeSet::new(),
             patterns,
             notes,
-        })
+        };
+        scope.add_linked_config()?;
+        Ok(scope)
+    }
+
+    /// Protects the file an approved build configuration links to, as in a repository whose
+    /// packages share one `tsconfig.json`.
+    fn add_linked_config(&mut self) -> Result<(), String> {
+        let mut links: Vec<RepoPath> = self
+            .tree
+            .iter()
+            .filter(|(path, entry)| {
+                entry.kind == TreeKind::Link && self.class(path) == Some(Class::BuildConfig)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        while let Some(link) = links.pop() {
+            let Some(target) = self.link_target(&link)? else {
+                continue;
+            };
+            if self.tree[&target].kind == TreeKind::Link && !self.config_files.contains(&target) {
+                links.push(target.clone());
+            }
+            self.config_files.insert(target);
+        }
+        Ok(())
+    }
+
+    /// The entry of the approved commit that its link at `path` leads to directly.
+    fn link_target(&self, path: &RepoPath) -> Result<Option<RepoPath>, String> {
+        let text = self.repository.blob(&self.tree[path].oid)?;
+        let target = resolve(parent(path), Path::new(OsStr::from_bytes(&text)));
+        Ok(target.filter(|target| self.tree.contains_key(target)))
+    }
+
+    fn class(&self, path: &[u8]) -> Option<Class> {
+        let rules = self.roots.iter().any(|root| within_any_case(path, root))
+            || self.patterns.iter().any(|pattern| pattern.matches(path))
+            || (is_oracle_test(path) && owner(self.packages, path) == Some(self.package));
+        if rules {
+            return Some(Class::Rules);
+        }
+        let applies = || {
+            is_build_config(path)
+                && (self.config_dirs.contains(config_dir(path))
+                    || (owner(self.packages, path) == Some(self.package)
+                        && !self.is_filled(path)
+                        && self.submodule_of(path).is_none()))
+        };
+        (self.config_files.contains(path) || applies()).then_some(Class::BuildConfig)
     }
 
     fn protects(&self, path: &[u8]) -> bool {
-        self.roots.iter().any(|root| within_any_case(path, root))
-            || self.patterns.iter().any(|pattern| pattern.matches(path))
-            || (is_oracle_test(path) && owner(self.packages, path) == Some(self.package))
+        self.class(path).is_some()
+    }
+
+    /// Whether `path` is in a directory of installed packages or build output, of which the
+    /// approved commit holds nothing.
+    fn is_filled(&self, path: &[u8]) -> bool {
+        let mut dir = parent(path);
+        while !dir.is_empty() {
+            if is_filled_by_tools(file_name(dir)) && !holds(self.tree, dir) {
+                return true;
+            }
+            dir = parent(dir);
+        }
+        false
+    }
+
+    /// The submodule of the approved commit that holds `path`.
+    fn submodule_of<'p>(&self, path: &'p [u8]) -> Option<&'p [u8]> {
+        let mut dir = parent(path);
+        while !dir.is_empty() {
+            let entry = self.tree.get(dir);
+            if entry.is_some_and(|entry| entry.kind == TreeKind::Submodule) {
+                return Some(dir);
+            }
+            dir = parent(dir);
+        }
+        None
     }
 
     /// The protected places as directories or files to walk from.
@@ -447,6 +576,16 @@ impl<'a> Scope<'a> {
                             "existing Lake build output, not compared and not to be trusted. `bluffproof verify --fresh` does not read it",
                         );
                     }
+                    if self
+                        .tree
+                        .get(path)
+                        .is_some_and(|entry| entry.kind == TreeKind::Submodule)
+                    {
+                        exclude(
+                            "submodule",
+                            "a submodule. Build and test configuration in it is not compared",
+                        );
+                    }
                     if path != self.package.as_slice() && self.packages.contains(path) {
                         let needed = places.iter().any(|place| {
                             within(place, path) || within(path, place)
@@ -480,6 +619,7 @@ impl<'a> Scope<'a> {
                 scan.found.insert(path, node);
             }
         }
+        self.scan_config(&mut scan)?;
         // A build directory is not walked, but a file the commit holds there is still compared.
         for path in self.tree.keys() {
             if self.layout.is_build_output(path)
@@ -496,7 +636,7 @@ impl<'a> Scope<'a> {
                 scan.exclusions.insert(Exclusion {
                     path: shown(&elan),
                     kind: "toolchain",
-                    reason: "a Lean toolchain in the project, not compared and not to be trusted. `bluffproof verify --fresh` does not use it",
+                    reason: TOOLCHAIN,
                 });
             }
             dir = (!at.is_empty()).then(|| parent(at));
@@ -504,8 +644,44 @@ impl<'a> Scope<'a> {
         Ok(scan)
     }
 
+    /// Finds the build configuration in the directories above the package and outside of it, which
+    /// are only looked into, and what a link among it leads to.
+    fn scan_config(&self, scan: &mut Scan) -> Result<(), String> {
+        for dir in &self.config_dirs {
+            self.repository.walk(dir, &mut |path, node| {
+                if path == dir.as_slice() {
+                    return Visit::Enter;
+                }
+                if node.kind == NodeKind::Dir {
+                    let configures =
+                        parent(path) == dir.as_slice() && is_config_subdir(file_name(path));
+                    return if configures {
+                        Visit::Enter
+                    } else {
+                        Visit::Skip
+                    };
+                }
+                if self.class(path) == Some(Class::BuildConfig) {
+                    scan.found.insert(path.to_vec(), *node);
+                }
+                Visit::Skip
+            })?;
+        }
+        for path in &self.config_files {
+            if let Some(node) = self.repository.node(path)? {
+                scan.found.insert(path.clone(), node);
+            }
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------------------------
     // Comparison
+
+    /// A link in place of a directory counts for whatever was in it.
+    fn class_of(&self, path: &[u8]) -> Class {
+        self.class(path).unwrap_or(Class::Rules)
+    }
 
     fn compare(self) -> Result<PackageReport, String> {
         let expected: BTreeMap<&RepoPath, &TreeEntry> = self
@@ -529,16 +705,19 @@ impl<'a> Scope<'a> {
         for (&path, entry) in &expected {
             let node = scan.found.get(path);
             if let Some(change) = self.compare_file(path, entry, node, &scan, &contents)? {
-                changes.insert(change);
+                changes.insert(change.of(self.class_of(path)));
             }
         }
         for (path, node) in &scan.found {
             if !expected.contains_key(path) {
-                changes.insert(match node.kind {
-                    NodeKind::Link { .. } => Change::new(path, ChangeKind::Symlink),
-                    NodeKind::Special => Change::new(path, ChangeKind::NotRegular),
-                    _ => Change::new(path, ChangeKind::Added),
-                });
+                changes.insert(
+                    match node.kind {
+                        NodeKind::Link { .. } => Change::new(path, ChangeKind::Symlink),
+                        NodeKind::Special => Change::new(path, ChangeKind::NotRegular),
+                        _ => Change::new(path, ChangeKind::Added),
+                    }
+                    .of(self.class_of(path)),
+                );
             }
         }
         for path in &scan.new_markers {
@@ -565,6 +744,7 @@ impl<'a> Scope<'a> {
         Ok(PackageReport {
             path: package_text(self.package),
             decision: decision(changes.is_empty()),
+            changed_classes: changes.iter().map(|change| change.class).collect(),
             protected_files: expected.len(),
             changes: changes.into_iter().collect(),
             exclusions: scan.exclusions.into_iter().collect(),
@@ -582,6 +762,19 @@ impl<'a> Scope<'a> {
     ) -> Result<Option<Change>, String> {
         let executable = match entry.kind {
             TreeKind::File { executable } => executable,
+            // The file such a link leads to is compared as well.
+            TreeKind::Link
+                if self.class(path) == Some(Class::BuildConfig)
+                    && self.link_target(path)?.is_some() =>
+            {
+                let same = match node.map(|node| node.kind) {
+                    Some(NodeKind::Link { .. }) => {
+                        self.repository.read_link(path)? == self.repository.blob(&entry.oid)?
+                    }
+                    _ => false,
+                };
+                return Ok((!same).then(|| Change::new(path, ChangeKind::Changed)));
+            }
             TreeKind::Link => {
                 return Ok(Some(Change::new(path, ChangeKind::Symlink).because(
                     "the approved commit holds a symlink. Approve a commit with a regular file",
@@ -667,6 +860,22 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// Adds `dir` and every directory above it, the top of the repository included.
+fn add_with_parents(dirs: &mut BTreeSet<RepoPath>, dir: &[u8]) {
+    let mut at = dir;
+    while dirs.insert(at.to_vec()) && !at.is_empty() {
+        at = parent(at);
+    }
+}
+
+/// Whether the commit has a file below `dir`.
+fn holds(tree: &TreeFiles, dir: &[u8]) -> bool {
+    let below = join(dir, b"");
+    tree.range(below.clone()..)
+        .next()
+        .is_some_and(|(first, _)| first.starts_with(&below))
+}
+
 fn blob(entry: &TreeEntry) -> Option<&str> {
     matches!(entry.kind, TreeKind::File { .. }).then_some(entry.oid.as_str())
 }
@@ -676,6 +885,7 @@ fn blob(entry: &TreeEntry) -> Option<&str> {
 struct SuiteTests {
     files: BTreeSet<RepoPath>,
     dirs: BTreeSet<RepoPath>,
+    cwds: BTreeSet<RepoPath>,
     notes: Vec<String>,
 }
 
@@ -687,14 +897,7 @@ impl SuiteTests {
         name: &str,
         suite: &crate::config::SuiteConfig,
     ) {
-        let is_dir = |path: &RepoPath| {
-            path.is_empty() || {
-                let below = join(path, b"");
-                tree.range(below.clone()..)
-                    .next()
-                    .is_some_and(|(first, _)| first.starts_with(&below))
-            }
-        };
+        let is_dir = |path: &RepoPath| path.is_empty() || holds(tree, path);
         let cwd = suite.cwd.as_deref().unwrap_or(Path::new("."));
         let Some(cwd) = resolve(package, cwd) else {
             self.notes.push(format!(
@@ -702,6 +905,7 @@ impl SuiteTests {
             ));
             return;
         };
+        self.cwds.insert(cwd.clone());
         // `--flag=value` and `path::test` name a path as well.
         let words: Vec<&str> = suite
             .command
@@ -804,6 +1008,9 @@ fn render(report: &ApprovedReport) -> String {
             report.commit
         )
     };
+    if !report.changed_classes.is_empty() && !report.changed_classes.contains(&Class::Rules) {
+        out.push_str("Only build or test configuration differs. The specs, proofs, settings and parity tests are the approved ones.\n");
+    }
     for package in &report.packages {
         let _ = writeln!(
             out,
@@ -812,6 +1019,9 @@ fn render(report: &ApprovedReport) -> String {
         );
         for change in &package.changes {
             let _ = write!(out, "  {:<10} {}", change.action.label(), change.path);
+            if change.class == Class::BuildConfig {
+                out.push_str(" (build or test configuration)");
+            }
             if let Some(detail) = change.detail {
                 let _ = write!(out, " ({detail})");
             }

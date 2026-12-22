@@ -53,3 +53,11 @@ pub(crate) fn commit(root: &Path) -> String {
 pub(crate) fn json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|err| panic!("{err}: {output:?}"))
 }
+
+/// Rewrites the loose object `name` with the content of the object `other`.
+pub(crate) fn forge(root: &Path, name: &str, other: &str) {
+    let object = |oid: &str| root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    let target = object(name);
+    let _ = fs::remove_file(&target);
+    fs::copy(object(other), &target).expect("forge an object");
+}

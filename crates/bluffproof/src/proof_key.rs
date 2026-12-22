@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::digest::{Algorithm, Digest};
-use crate::repository::{Layout, NodeKind, Repository, Visit, join, shown, within};
+use crate::repository::{
+    Layout, NodeKind, Repository, Visit, is_saved_inputs, join, shown, within,
+};
 
 const INCLUDE: &[u8] = b"include_str";
 
@@ -31,8 +33,8 @@ pub(crate) fn package_key(repository: &Repository, package: &[u8]) -> Result<Str
 
 /// The key of a package's proofs: a hash of the specs, every file in `formal/` and in the Lake
 /// packages it requires (Lean sources, lakefiles, manifest and toolchain), the `[openspec]` table
-/// with the `OpenSpec` directory, and `versions`. Suites, the saved inputs in `specs/corpus` and
-/// build output are left out, because no Lean stage reads them.
+/// with the `OpenSpec` directory, and `versions`. Suites, the saved inputs in
+/// `specs/corpus/<slug>.jsonl` and build output are left out, because no Lean stage reads them.
 ///
 /// The key says nothing about the implementation: a cached proof never replaces Oracle Parity.
 /// A link or special file is an error, because its content is not known. So is a Lean file that
@@ -43,7 +45,6 @@ pub(crate) fn proof_cache_key(
     versions: ProofVersions<'_>,
 ) -> Result<String, String> {
     let layout = Layout::load(package, &|path| repository.read_file(path))?;
-    let corpus = join(&layout.specs, b"corpus");
     let is_lake_dir = |path: &[u8]| {
         layout
             .lake
@@ -59,7 +60,10 @@ pub(crate) fn proof_cache_key(
         .chain(&layout.openspec);
     for root in roots {
         let start = repository.walk(root, &mut |path, node| {
-            if is_lake_dir(path) || within(path, &corpus) {
+            if is_lake_dir(path) {
+                return Visit::Skip;
+            }
+            if matches!(node.kind, NodeKind::File { .. }) && is_saved_inputs(&layout.specs, path) {
                 return Visit::Skip;
             }
             // `buildDir` can name a directory that also holds sources, and Lake reads those.
@@ -95,7 +99,7 @@ pub(crate) fn proof_cache_key(
         digest.update(&(value.len() as u64).to_be_bytes());
         digest.update(value);
     };
-    feed(b"bluffproof proof key 1");
+    feed(b"bluffproof proof key 2");
     feed(versions.bluffproof.as_bytes());
     feed(versions.lean.as_bytes());
     let openspec = serde_json::to_vec(&layout.config.openspec).map_err(|err| err.to_string())?;
@@ -188,10 +192,20 @@ mod tests {
             write(dir.path(), path, &before);
             assert_eq!(key(&repository), original, "{path}");
         }
-        for path in ["p/formal/New.lean", "p/specs/b.md", "p/dep/data.txt"] {
+        for path in [
+            "p/formal/New.lean",
+            "p/specs/b.md",
+            "p/dep/data.txt",
+            "p/specs/corpus/lakefile.toml",
+            "p/specs/corpus/A.lean",
+            "p/specs/corpus/Bad Name.jsonl",
+            "p/specs/corpus/helper/a.jsonl",
+            "p/specs/corpus/x.jsonl/A.lean",
+        ] {
             write(dir.path(), path, "");
             assert_ne!(key(&repository), original, "{path}");
             fs::remove_file(dir.path().join(path)).expect("remove");
+            assert_eq!(key(&repository), original, "{path}");
         }
         fs::rename(
             dir.path().join("p/formal/Specs/A.lean"),
@@ -253,6 +267,25 @@ mod tests {
         assert_eq!(key(&repository), original);
         write(dir.path(), "p/formal/Specs/A.lean", "def a := 2\n");
         assert_ne!(key(&repository), original);
+    }
+
+    #[test]
+    fn a_lake_package_that_other_checks_leave_out_has_no_key() {
+        for (dep, expected) in [
+            ("../specs/corpus/helper", "in `specs/`"),
+            ("../SPECS/helper", "in `specs/`"),
+            ("out/dep", "in a build directory"),
+            (".lake/packages/dep", "in a build directory"),
+        ] {
+            let (dir, repository) = project();
+            write(
+                dir.path(),
+                "p/formal/lakefile.toml",
+                &format!("buildDir = \"out\"\n[[require]]\nname = \"d\"\npath = \"{dep}\"\n"),
+            );
+            let err = proof_cache_key(&repository, b"p", VERSIONS).expect_err(dep);
+            assert!(err.contains(expected), "{dep}: {err}");
+        }
     }
 
     #[test]

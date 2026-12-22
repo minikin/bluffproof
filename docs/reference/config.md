@@ -55,7 +55,7 @@ env = { RUST_BACKTRACE = "1" }
 | `changes` | array of strings | none | Changes under `<root>/changes/` whose deltas are applied to those capabilities, in this order. |
 | `root` | string | `"openspec"` | The OpenSpec directory, relative to the project root. The verification stamp does not cover `docs/`, `target/` and `node_modules/`, so specs there are refused. |
 | `[protect]` | table | none | More files for [`check-approved`](cli.md#check-approved) to protect. |
-| `paths` | array of patterns | required | Files of the repository, such as a hand-written parity test and what it includes. A pattern that matches no file of the approved commit is an error. |
+| `paths` | array of patterns | required | Files of the repository, such as a hand-written parity test and what it includes, or a script and a shared configuration file that the build or the tests use. `check-approved` protects `Cargo.toml`, `package.json` and similar files itself. A pattern that matches no file of the approved commit is an error. |
 
 `require_suites` is spelt with an underscore. The GitHub Action input is `require-suites`.
 
