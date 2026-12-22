@@ -3,6 +3,7 @@ import { @fs_imports@ } from 'node:fs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 @crypto_import@import { createInterface } from 'node:readline';
+import { inspect } from 'node:util';
 @imports@
 
 @no-option@type Json = boolean | number | string | Json[] | { [key: string]: Json };
@@ -61,8 +62,10 @@ class Oracle {
   }
 
   async query(input: string): Promise<Json> {
+    // The oracle reads a literal U+FFFD as a sign of invalid UTF-8.
+    const escaped = input.replaceAll('\uFFFD', '\\ufffd');
     const write = new Promise<void>((resolve, reject) => {
-      this.child.stdin.write(`{"spec":"${SLUG}","input":${input}}\n`, (err) => {
+      this.child.stdin.write(`{"spec":"${SLUG}","input":${escaped}}\n`, (err) => {
         if (err) reject(err);
         else resolve();
       });
@@ -103,14 +106,6 @@ function evaluate(input: Json): Json {
 }
 
 // BEGIN GENERATED PARITY TESTS
-function assertParity(input: string, actual: Json, expected: Json): void {
-  assert.deepEqual(actual, expected, [
-    `counterexample input: ${input}`,
-    `expected: ${JSON.stringify(expected)}`,
-    `actual: ${JSON.stringify(actual)}`,
-  ].join('\n'));
-}
-
 function canonicalize(value: Json): Json {
   if (Array.isArray(value)) return value.map(canonicalize);
 @no-option@  if (typeof value !== 'object') return value;
@@ -118,6 +113,33 @@ function canonicalize(value: Json): Json {
   return Object.fromEntries(
     Object.keys(value).sort().map(key => [key, canonicalize(value[key]!)]),
   );
+}
+
+/** `actual` as JSON, or as Node shows it when JSON hides how it differs from `expected`. */
+function shown(actual: Json, expected: Json): string {
+  let hidden = 'which is not JSON';
+  try {
+    if (JSON.stringify(canonicalize(actual)) !== JSON.stringify(canonicalize(expected))) {
+      return String(JSON.stringify(actual));
+    }
+    hidden = 'evaluate must return plain objects and arrays, without undefined fields or -0';
+  } catch {
+    // A BigInt or a cycle has no JSON.
+  }
+  const all = { depth: null, maxArrayLength: null, maxStringLength: null };
+  return `${inspect(actual, { ...all, breakLength: Infinity, compact: true })} (${hidden})`;
+}
+
+function assertParity(input: string, actual: Json, expected: Json): void {
+  try {
+    assert.deepEqual(actual, expected);
+  } catch {
+    throw new Error([
+      `counterexample input: ${input}`,
+      `expected: ${JSON.stringify(expected)}`,
+      `actual: ${shown(actual, expected)}`,
+    ].join('\n'));
+  }
 }
 
 @int@/**
@@ -143,20 +165,22 @@ test('matches Lean oracle', async () => {
   if (!binary) return;
   const oracle = new Oracle(binary);
   const report = process.env.BLUFFPROOF_PARITY_REPORT;
-  function recordComparison(raw: string, actual: Json): void {
+  const run = process.env.BLUFFPROOF_PARITY_RUN;
+  let comparisons = 0;
+  function writeReport(row: { [key: string]: Json }): void {
     if (report) {
-      const row = canonicalize({ spec: SLUG, harness: 'typescript', input: JSON.parse(raw) as Json, actual });
-      appendFileSync(report, JSON.stringify(row) + '\n');
+      const line = canonicalize({ spec: SLUG, harness: 'typescript', ...row });
+      appendFileSync(report, JSON.stringify(line) + '\n');
     }
   }
-  /** Compares evaluate with the oracle, and returns a message when they disagree. */
-  async function mismatch(input: Json, record = false): Promise<string | undefined> {
-    const raw = JSON.stringify(input);
-    const expected = await oracle.query(raw);
+  /** Compares evaluate with `expected`, and returns a message when they disagree. */
+  function difference(raw: string, expected: Json, record: boolean): string | undefined {
+    // evaluate gets its own copy, so a change it makes to its input cannot reach the comparison.
+    const given = JSON.parse(raw) as Json;
     let actual: Json;
     try {
-@no-int@      actual = evaluate(input);
-@int@      actual = withOneZero(evaluate(input));
+@no-int@      actual = evaluate(given);
+@int@      actual = withOneZero(evaluate(given));
     } catch (error) {
       const cause = `threw ${String(error)}`;
       return `counterexample input: ${raw}\nexpected: ${JSON.stringify(expected)}\nactual: ${cause}`;
@@ -164,19 +188,33 @@ test('matches Lean oracle', async () => {
     try {
       assertParity(raw, actual, expected);
     } catch (error) {
-      return (error as Error).message;
+      let { message } = error as Error;
+      const all = { depth: null, maxArrayLength: null, maxStringLength: null };
+      if (inspect(given, all) !== inspect(JSON.parse(raw), all)) {
+        message += '\nnote: evaluate changed the input it was given';
+      }
+      return message;
     }
-    if (record) recordComparison(raw, actual);
+    if (record) {
+      writeReport({ input: JSON.parse(raw) as Json, actual });
+      comparisons++;
+    }
     return undefined;
   }
+  /** Compares evaluate with the oracle, and returns a message when they disagree. */
+  async function mismatch(input: Json, record = false): Promise<string | undefined> {
+    const raw = JSON.stringify(input);
+    return difference(raw, await oracle.query(raw), record);
+  }
 @runner@  try {
+    // The last record says that every comparison was made, so code that ends the process early
+    // cannot pass.
+    if (run) writeReport({ run, event: 'started' });
     for (const [input, expected] of SCENARIOS) {
       const raw = JSON.stringify(input);
       assertParity(raw, await oracle.query(raw), expected);
-@no-int@      const actual = evaluate(input);
-@int@      const actual = withOneZero(evaluate(input));
-      assertParity(raw, actual, expected);
-      recordComparison(raw, actual);
+      const message = difference(raw, expected, true);
+      if (message) throw new Error(message);
     }
 @random_test@
     for (const input of INVALID_INPUTS) {
@@ -188,9 +226,10 @@ test('matches Lean oracle', async () => {
       }
     }
     await oracle.finish();
+    if (run) writeReport({ run, event: 'finished', comparisons });
   } catch (error) {
     await oracle.abort();
     throw error;
   }
-});
+}@timeout@);
 // END GENERATED PARITY TESTS

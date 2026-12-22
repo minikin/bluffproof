@@ -1,13 +1,13 @@
 def load_input_guide():
     """Values the sampler favours, and inputs every run compares.
 
-    `bluffproof verify` names a file with the constants of the Lean model. Without one, the
-    constants of the feature are used.
+    `bluffproof verify` names a file with the constants of the Lean model. Without an entry
+    there, the constants of the feature are used.
     """
     path = os.environ.get("BLUFFPROOF_PARITY_INPUTS")
     if not path:
         return GUIDE
-    return json.loads(Path(path).read_text(encoding="utf-8"))[SLUG]
+    return json.loads(Path(path).read_text(encoding="utf-8")).get(SLUG, GUIDE)
 
 
 def sample_input(shape, below, guide, nats, strings):
@@ -46,7 +46,7 @@ def sample_input(shape, below, guide, nats, strings):
         if kind == 1:
             return 'a"b\\é\n😀'
         if kind == 2:
-            return "a" * below(64)
+            return pick(["a", "é", "😀", "e\u0301"], "a") * below(64)
         number = str(below(1 << 53))
         if kind in (3, 4):
             return pick(guide["strings"], number)
@@ -74,13 +74,42 @@ def sample_input(shape, below, guide, nats, strings):
     return {key: sample_input(field, below, guide, nats, strings) for key, field in shape.items()}
 
 
-def shorter_values(items):
-    """Yield `items` without one run of neighbours, longest runs first."""
-    size = len(items)
+def windows(length):
+    """Yield the runs of neighbours in `length` items, longest runs first."""
+    size = length
     while size > 0:
-        for start in range(0, len(items) - size + 1, size):
-            yield items[:start] + items[start + size:]
+        for start in range(0, length - size + 1, size):
+            yield start, start + size
         size //= 2
+
+
+def shorter_values(items):
+    """Yield `items` without one run of neighbours.
+
+    A run equal to the one before it is left out, because the same items remain.
+    """
+    for start, end in windows(len(items)):
+        before = start - (end - start)
+        if before < 0 or items[before:start] != items[start:end]:
+            yield items[:start] + items[end:]
+
+
+def plainest(shape):
+    """Return the simplest value of `shape`."""
+@no-int@    if shape == "Nat":
+@int@    if shape in ("Nat", "Int"):
+        return 0
+    if shape == "Bool":
+        return False
+    if shape == "String":
+        return ""
+    if isinstance(shape, list):
+        return []
+@option@    if "$option" in shape:
+@option@        return None
+    if isinstance(shape.get("$enum"), list):
+        return shape["$enum"][0]
+    return {key: plainest(field) for key, field in shape.items()}
 
 
 def simpler_values(shape, value):
@@ -103,11 +132,16 @@ def simpler_values(shape, value):
             yield False
     elif shape == "String":
         yield from shorter_values(value)
-        for index, char in enumerate(value):
-            if char != "a":
-                yield value[:index] + "a" + value[index + 1:]
+        for start, end in windows(len(value)):
+            plain = "a" * (end - start)
+            if value[start:end] != plain:
+                yield value[:start] + plain + value[end:]
     elif isinstance(shape, list):
         yield from shorter_values(value)
+        for start, end in windows(len(value)):
+            plain = [plainest(shape[0])] * (end - start)
+            if value[start:end] != plain:
+                yield value[:start] + plain + value[end:]
         for index, old in enumerate(value):
             for new in simpler_values(shape[0], old):
                 yield value[:index] + [new] + value[index + 1:]

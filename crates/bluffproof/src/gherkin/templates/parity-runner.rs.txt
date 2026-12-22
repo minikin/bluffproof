@@ -7,16 +7,17 @@ fn minimize_input(oracle: &mut Oracle, input: &Json) -> (Json, String) {
         panic!("evaluate gave two different results for input {}", best.encode());
     };
     let mut budget = 10_000;
-    let mut candidates = simpler_values(&SCHEMA, &best).into_iter();
-    while let Some(candidate) = candidates.next().filter(|_| budget > 0) {
-        budget -= 1;
-        if let Err(simpler_message) = compare(oracle, &candidate, None) {
-            message = simpler_message;
-            best = candidate;
-            candidates = simpler_values(&SCHEMA, &best).into_iter();
+    loop {
+        let simpler = simpler_values(&SCHEMA, &best).take(budget).find_map(|candidate| {
+            budget -= 1;
+            let message = compare(oracle, &candidate, None).err()?;
+            Some((candidate, message))
+        });
+        match simpler {
+            Some(found) => (best, message) = found,
+            None => return (best, message),
         }
     }
-    (best, message)
 }
 
 #[rustfmt::skip]

@@ -1558,7 +1558,7 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
-        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 7},
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 8},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
     let stop = || {
@@ -2315,7 +2315,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
-            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 7},
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 8},
         })
         .to_string(),
     )

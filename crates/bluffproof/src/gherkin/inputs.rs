@@ -1,32 +1,23 @@
 //! The inputs `bluffproof verify` makes every parity suite compare: saved failing inputs, and
 //! inputs at the constants of the Lean model, the theorem statements and the feature.
 
+mod guided;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::Path;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use super::harness::{exhaustive_inputs, sample_value};
+use super::harness::exhaustive_inputs;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
 
 pub(crate) const EXTRACTOR: &str = include_str!("model_constants.lean");
 
 const MAX_SAFE_NAT: u64 = 9_007_199_254_740_991;
-
-/// Guided inputs built on the first scenario are always compared. The other scenarios add
-/// inputs until there are this many.
-const GUIDED_INPUTS: usize = 5_000;
-
-/// The longest string and array built from a constant that may be a length limit.
-const MAX_STRING_LENGTH: u64 = 1_024;
-const MAX_ARRAY_LENGTH: u64 = 256;
-
-/// Relations between number fields grow with the cube of their count.
-const MAX_RELATED_FIELDS: usize = 6;
 
 /// Number and String literals that decide what a model does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,12 +27,18 @@ pub(crate) struct Constants {
 }
 
 impl Constants {
+    /// The numbers in the rule titles.
+    fn of_rules(feature: &FeatureSpec) -> Self {
+        let nats = feature.rules.iter().flat_map(|rule| numbers_in(rule));
+        Self {
+            nats: nats.collect(),
+            ..Self::default()
+        }
+    }
+
     /// The numbers in the rule titles, and the numbers and strings in the scenario rows.
     pub(super) fn of_feature(feature: &FeatureSpec) -> Self {
-        let mut found = Self::default();
-        for rule in &feature.rules {
-            found.nats.extend(numbers_in(rule));
-        }
+        let mut found = Self::of_rules(feature);
         for scenario in &feature.scenarios {
             for value in scenario.input.values().chain(scenario.output.values()) {
                 found.add(value);
@@ -143,12 +140,13 @@ impl ParityInputs {
         }
         let models = extract(&sampled)?;
         for feature in sampled {
-            let mut constants = Constants::of_feature(feature);
-            constants.merge(models.get(&feature.module).ok_or_else(|| {
+            let model = models.get(&feature.module).ok_or_else(|| {
                 format!("the Lean model constants of {} are missing", feature.module)
-            })?);
+            })?;
+            let mut constants = Constants::of_feature(feature);
+            constants.merge(model);
             let mut inputs = saved.remove(feature.slug.as_str()).unwrap_or_default();
-            inputs.extend(guided_inputs(feature, &constants));
+            inputs.extend(guided::guided_inputs(feature, model));
             planned.required.insert(
                 feature.slug.clone(),
                 inputs.iter().map(canonical_json).collect(),
@@ -160,9 +158,16 @@ impl ParityInputs {
         Ok(planned)
     }
 
-    /// The file named by `BLUFFPROOF_PARITY_INPUTS`: one guide per feature slug.
+    /// The file named by `BLUFFPROOF_PARITY_INPUTS`: a JSON object with one guide per feature
+    /// slug, each on its own line. A generated Rust test reads only the line of its own spec,
+    /// because its parser knows only the types of that spec.
     pub(crate) fn file(&self) -> String {
-        json!(self.guides).to_string()
+        let lines: Vec<_> = self
+            .guides
+            .iter()
+            .map(|(slug, guide)| format!("{}:{guide}", json!(slug)))
+            .collect();
+        format!("{{\n{}\n}}\n", lines.join(",\n"))
     }
 
     /// The canonical JSON of each input a suite for `slug` must compare.
@@ -213,179 +218,6 @@ pub(crate) fn model_constants(
         }
     }
     Ok(found)
-}
-
-/// Inputs that differ from a scenario in one field, which takes each value next to a constant,
-/// or in one number field, which takes a value next to another field or to the sum or the
-/// difference of two others.
-fn guided_inputs(feature: &FeatureSpec, constants: &Constants) -> Vec<Value> {
-    let guide = Guide {
-        nats: constants.boundaries(),
-        strings: &constants.strings,
-    };
-    let mut seen: BTreeSet<String> = feature
-        .scenarios
-        .iter()
-        .map(|scenario| canonical_json(&Value::Object(scenario.input.clone())))
-        .collect();
-    let mut found = Vec::new();
-    for (index, scenario) in feature.scenarios.iter().enumerate() {
-        let candidates = guide
-            .objects(&feature.input, &scenario.input)
-            .into_iter()
-            .chain(related_inputs(&feature.input, &scenario.input));
-        for candidate in candidates {
-            if index > 0 && found.len() >= GUIDED_INPUTS {
-                return found;
-            }
-            if seen.insert(canonical_json(&candidate)) {
-                found.push(candidate);
-            }
-        }
-    }
-    found
-}
-
-struct Guide<'a> {
-    nats: BTreeSet<u64>,
-    strings: &'a BTreeSet<String>,
-}
-
-impl Guide<'_> {
-    /// `base` with one field replaced, for every field and every value to try there.
-    fn objects(&self, fields: &Fields, base: &Map<String, Value>) -> Vec<Value> {
-        let mut found = Vec::new();
-        for (key, ty) in fields {
-            let old = base.get(key).cloned().unwrap_or_else(|| sample_value(ty));
-            for new in self.values(ty, &old) {
-                let mut copy = base.clone();
-                copy.insert(key.clone(), new);
-                found.push(Value::Object(copy));
-            }
-        }
-        found
-    }
-
-    fn values(&self, ty: &KnownWireType, base: &Value) -> Vec<Value> {
-        let lengths = |limit: u64| {
-            self.nats
-                .iter()
-                .take_while(move |&&nat| nat <= limit)
-                .filter_map(|&nat| usize::try_from(nat).ok())
-        };
-        match ty {
-            KnownWireType::Nat => (std::iter::once(&0).chain(&self.nats))
-                .map(|nat| json!(nat))
-                .collect(),
-            KnownWireType::Int => (std::iter::once(&0).chain(&self.nats))
-                .filter_map(|&nat| i64::try_from(nat).ok())
-                .flat_map(|size| [json!(size), json!(-size)])
-                .collect(),
-            KnownWireType::Option(inner) => {
-                let present = if base.is_null() {
-                    sample_value(inner)
-                } else {
-                    base.clone()
-                };
-                std::iter::once(Value::Null)
-                    .chain(self.values(inner, &present))
-                    .collect()
-            }
-            KnownWireType::Bool => vec![json!(false), json!(true)],
-            KnownWireType::Enum { variants, .. } => {
-                variants.iter().map(|variant| json!(variant)).collect()
-            }
-            KnownWireType::String => {
-                let mut texts: BTreeSet<String> = lengths(MAX_STRING_LENGTH)
-                    .map(|length| "a".repeat(length))
-                    .collect();
-                texts.insert(String::new());
-                for text in self.strings {
-                    let mut shorter = text.clone();
-                    shorter.pop();
-                    texts.extend([shorter, format!("{text}a"), text.clone()]);
-                }
-                texts.into_iter().map(Value::String).collect()
-            }
-            KnownWireType::Object { fields, .. } => {
-                self.objects(fields, base.as_object().unwrap_or(&Map::new()))
-            }
-            KnownWireType::Array(element) => {
-                let items = base.as_array().cloned().unwrap_or_default();
-                let first = items.first().cloned();
-                let first = first.unwrap_or_else(|| sample_value(element));
-                let mut found: Vec<Value> = lengths(MAX_ARRAY_LENGTH)
-                    .map(|length| {
-                        let repeated = items.iter().chain(std::iter::repeat(&first));
-                        Value::Array(repeated.take(length).cloned().collect())
-                    })
-                    .collect();
-                found.push(json!([]));
-                for new in self.values(element, &first) {
-                    let rest = items.iter().skip(1).cloned();
-                    found.push(Value::Array(std::iter::once(new).chain(rest).collect()));
-                }
-                found
-            }
-        }
-    }
-}
-
-/// `base` with one number field equal to another or to the sum or difference of two others,
-/// and one to either side of that.
-fn related_inputs(fields: &Fields, base: &Map<String, Value>) -> Vec<Value> {
-    let base = Value::Object(base.clone());
-    let mut paths = Vec::new();
-    number_paths(fields, "", &mut paths);
-    paths.truncate(MAX_RELATED_FIELDS);
-    let value = |path: &String| base.pointer(path).and_then(Value::as_i64).unwrap_or(0);
-    let mut found = Vec::new();
-    for (target, signed) in &paths {
-        let mut centers = BTreeSet::new();
-        for (left, _) in paths.iter().filter(|(path, _)| path != target) {
-            centers.insert(value(left));
-            for (right, _) in (paths.iter()).filter(|(path, _)| path != target && path > left) {
-                centers.insert(value(left).saturating_add(value(right)));
-                centers.insert(value(left).saturating_sub(value(right)));
-            }
-        }
-        let near = Constants {
-            nats: centers.iter().map(|center| center.unsigned_abs()).collect(),
-            ..Constants::default()
-        };
-        for nat in near.boundaries() {
-            let negative = i64::try_from(nat).map_or(0, |nat| -nat);
-            let mut numbers = vec![json!(nat)];
-            if *signed && negative < 0 {
-                numbers.push(json!(negative));
-            }
-            for number in numbers {
-                let mut copy = base.clone();
-                if let Some(slot) = copy.pointer_mut(target) {
-                    *slot = number;
-                    found.push(copy);
-                }
-            }
-        }
-    }
-    found
-}
-
-/// The JSON pointers of the number fields outside arrays, and whether each is signed.
-fn number_paths(fields: &Fields, prefix: &str, found: &mut Vec<(String, bool)>) {
-    for (key, ty) in fields {
-        let path = format!("{prefix}/{}", key.replace('~', "~0").replace('/', "~1"));
-        let present = match ty {
-            KnownWireType::Option(inner) => inner,
-            other => other,
-        };
-        match present {
-            KnownWireType::Nat => found.push((path, false)),
-            KnownWireType::Int => found.push((path, true)),
-            KnownWireType::Object { fields, .. } => number_paths(fields, &path, found),
-            _ => {}
-        }
-    }
 }
 
 const CORPUS: &str = "specs/corpus";
@@ -559,6 +391,7 @@ pub(crate) fn save_failing_inputs(
 
 #[cfg(test)]
 mod tests {
+    use super::guided::guided_inputs;
     use super::*;
 
     const RATE_LIMIT: &str = "\

@@ -39,7 +39,7 @@ Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.l
 
 ### 4. Wire parity tests and verify before stopping
 
-1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across every input of a boolean and enum domain of at most 1,000 values, or across 1,000 or more generated inputs otherwise, plus the wire-rejection checks.
+1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across every input of a boolean and enum domain of at most 1,000 values, or across 1,000 or more generated inputs and every input in the file `BLUFFPROOF_PARITY_INPUTS` names otherwise, plus the wire-rejection checks.
 2. Run the full `bluffproof verify --require-suites`, without `--spec` or `--proof-only`, after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
 3. When a counterexample appears, fix the implementation divergence rather than relaxing the oracle or tests, or ask the user before revising `specs/`.
 

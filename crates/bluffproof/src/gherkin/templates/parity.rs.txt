@@ -161,7 +161,8 @@ fn quote(value: &str) -> String {
                 result.push('\\');
                 result.push(ch);
             }
-            c if u32::from(c) < 32 => {
+            // The oracle reads a literal U+FFFD as a sign of invalid UTF-8.
+            c if u32::from(c) < 32 || c == char::REPLACEMENT_CHARACTER => {
                 write!(result, "\\u{:04x}", u32::from(c)).expect("write string escape");
             }
             c => result.push(c),
@@ -298,7 +299,8 @@ impl Oracle {
 
     fn query(&mut self, input: &str) -> Json {
         let deadline = Instant::now() + TIMEOUT;
-        let request = format!("{{\"spec\":\"{SLUG}\",\"input\":{input}}}\n");
+        let request = format!("{{\"spec\":\"{SLUG}\",\"input\":{input}}}\n")
+            .replace(char::REPLACEMENT_CHARACTER, "\\ufffd");
         self.requests
             .as_ref()
             .expect("oracle stdin")
@@ -376,21 +378,48 @@ fn parity_result(input: &str, actual: &Json, expected: &Json) -> Result<(), Stri
 }
 
 #[rustfmt::skip]
-fn record_comparison(
-    report: Option<&mut std::fs::File>,
-    input: &str,
-    actual: &Json,
-) -> Result<(), String> {
-    if let Some(report) = report {
-        let line = format!(
-            "{{\"spec\":\"{SLUG}\",\"harness\":\"rust\",\"input\":{input},\"actual\":{}}}\n",
-            actual.encode()
-        );
-        report
-            .write_all(line.as_bytes())
-            .map_err(|error| format!("append Bluffproof parity report: {error}"))?;
+/// The lines `bluffproof verify` reads. The last one says that every comparison was made, so code
+/// that ends the process early cannot pass.
+struct ParityReport {
+    file: std::fs::File,
+    run: Option<String>,
+    comparisons: usize,
+}
+
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+impl ParityReport {
+    fn start() -> Option<Self> {
+        let path = std::env::var_os("BLUFFPROOF_PARITY_REPORT")?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        let mut report = Self {
+            file: file.expect("open Bluffproof parity report"),
+            run: std::env::var("BLUFFPROOF_PARITY_RUN").ok(),
+            comparisons: 0,
+        };
+        report.event("\"started\"");
+        Some(report)
     }
-    Ok(())
+
+    fn write(&mut self, fields: &str) {
+        let line = format!("{{\"spec\":\"{SLUG}\",\"harness\":\"rust\",{fields}}}\n");
+        self.file.write_all(line.as_bytes()).expect("append to Bluffproof parity report");
+    }
+
+    fn event(&mut self, event: &str) {
+        if let Some(run) = self.run.clone() {
+            self.write(&format!("\"run\":{},\"event\":{event}", quote(&run)));
+        }
+    }
+
+    fn compared(&mut self, input: &str, actual: &Json) {
+        self.write(&format!("\"input\":{input},\"actual\":{}", actual.encode()));
+        self.comparisons += 1;
+    }
+
+    fn finish(mut self) {
+        self.event(&format!("\"finished\",\"comparisons\":{}", self.comparisons));
+    }
 }
 
 @int@#[rustfmt::skip]
@@ -425,13 +454,9 @@ fn panic_text(cause: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[rustfmt::skip]
-fn compare(
-    oracle: &mut Oracle,
-    input: &Json,
-    report: Option<&mut std::fs::File>,
-) -> Result<(), String> {
+/// Compares `evaluate` with the output `expected`, and records an agreement in `report`.
+fn check(input: &Json, expected: &Json, report: Option<&mut ParityReport>) -> Result<(), String> {
     let raw = input.encode();
-    let expected = oracle.query(&raw);
 @no-int@    let actual = catch_unwind(AssertUnwindSafe(|| evaluate(input))).map_err(|cause| {
 @int@    let typed = typed(&SCHEMA, input);
 @int@    let actual = catch_unwind(AssertUnwindSafe(|| evaluate(&typed))).map_err(|cause| {
@@ -439,8 +464,17 @@ fn compare(
         let expected = expected.encode();
         format!("counterexample input: {raw}\nexpected: {expected}\nactual: panicked: {cause}")
     })?;
-    parity_result(&raw, &actual, &expected)?;
-    record_comparison(report, &raw, &actual)
+    parity_result(&raw, &actual, expected)?;
+    if let Some(report) = report {
+        report.compared(&raw, &actual);
+    }
+    Ok(())
+}
+
+#[rustfmt::skip]
+fn compare(oracle: &mut Oracle, input: &Json, report: Option<&mut ParityReport>) -> Result<(), String> {
+    let expected = oracle.query(&input.encode());
+    check(input, &expected, report)
 }
 
 @runner@#[test]
@@ -450,23 +484,13 @@ fn matches_lean_oracle() {
     let Some(mut oracle) = Oracle::start() else {
         return;
     };
-    let mut report = std::env::var_os("BLUFFPROOF_PARITY_REPORT").map(|path| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .expect("open Bluffproof parity report")
-    });
+    let mut report = ParityReport::start();
     for (input, output) in SCENARIOS {
         let expected = Json::parse(output).expect("generated scenario output");
         parity_result(input, &oracle.query(input), &expected)
             .unwrap_or_else(|message| panic!("{message}"));
-@no-int@        let actual = evaluate(&Json::parse(input).expect("generated scenario input"));
-@int@        let parsed = Json::parse(input).expect("generated scenario input");
-@int@        let actual = evaluate(&typed(&SCHEMA, &parsed));
-        parity_result(input, &actual, &expected).unwrap_or_else(|message| panic!("{message}"));
-        record_comparison(report.as_mut(), input, &actual)
-            .unwrap_or_else(|message| panic!("{message}"));
+        let input = Json::parse(input).expect("generated scenario input");
+        check(&input, &expected, report.as_mut()).unwrap_or_else(|message| panic!("{message}"));
     }
 @random_test@
     for input in INVALID_INPUTS {
@@ -479,5 +503,8 @@ fn matches_lean_oracle() {
         );
     }
     oracle.finish();
+    if let Some(report) = report {
+        report.finish();
+    }
 }
 // END GENERATED PARITY TESTS

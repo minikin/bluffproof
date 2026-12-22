@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Parity finds more mistakes. The guided inputs now also cover strings in the other case, with
+  extra spaces, in another Unicode form, with CRLF and NUL; lengths up to 10,000 characters and
+  5,000 items, in one-byte, multi-byte and surrogate-pair characters; arrays whose sum lands on
+  a constant; pairs of fields; each enum value with every boundary; products, quotients and
+  percentages, also near 2^53. See
+  [which inputs are compared](docs/explanation/how-it-works.md#which-inputs-are-compared) and
+  [the mistakes that can still pass](docs/explanation/how-it-works.md#mistakes-parity-can-miss).
+- A run narrowed by `--spec` or `--suite` lists the specs and suites it left out, and the JSON
+  report has them in `notRun`.
 - The JSON report of `verify` has a `decision`: `passed`, `failed`, `not_checked` or `error`.
   It is never `passed` without comparisons, so a run with `--proof-only` or without a suite is
   `not_checked` and still exits 0. `comparisons` counts how often the suites compared the
@@ -99,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Code under test that ends the process with status 0 partway, such as `process::exit(0)`,
+  `process.exit(0)` or `os._exit(0)`, no longer passes. Each generated parity test records that
+  it finished, bound to the run through `BLUFFPROOF_PARITY_RUN`, and `verify` requires that
+  record. The guided inputs no longer count toward the 1,000 generated ones.
+- A scenario lookup below the generated blocks of a parity test, which replaces the adapter in
+  TypeScript and Python, stops `verify`. So does code outside those blocks that uses the oracle.
 - The GitHub Action puts `human` and `json` reports into a code block in the job summary and the
   comment, so text printed by a test cannot render as Markdown or HTML there.
 - `verify` no longer lets Lake take build files from its shared artifact cache.
@@ -133,6 +148,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Rust project passes when one feature uses `@int` or `@optional` and another does not. Each
+  Rust test read the inputs of every feature and stopped at types it did not know.
+- A scenario with U+FFFD, the replacement character, no longer fails the Rust and TypeScript tests.
+- `evaluate` gets its own copy of the input in TypeScript and Python. Code that changed its
+  input gave a wrong message and no counterexample. The message now names the change.
+- The generated Vitest test has a limit of 10 minutes instead of the default 5 seconds, which a
+  slow machine could exceed.
+- An `evaluate` that throws on a scenario gives a counterexample in TypeScript and Python too.
+- The TypeScript test shows how `actual` differs when it prints like `expected`: a class
+  instance, a field that is `undefined`, or `-0`.
+- The report no longer says that parity passed when a suite's command hid the failure of its test.
 - `verify` no longer takes the recorded oracle replies or the test's exit status as proof.
   After each suite it asks the oracle it built for every reported input again, in one process,
   and compares the answers with the reported outputs. A test that swallows a mismatch, sends
@@ -173,6 +199,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** run `bluffproof compile` once to update the generated parity tests. A sampled
+  feature needs one comparison for each scenario, each guided or saved input and each of the
+  1,000 generated inputs. Before, guided inputs counted toward the 1,000. In a hand-written
+  suite, leave `harness` out of the report lines.
+- **Breaking:** a generated parity test may not use `Oracle` or `ORACLE_BIN` outside its
+  generated blocks. Move other tests that ask the oracle to a file of their own.
 - **Breaking:** exit codes say what failed. 1 is now an unexpected error only. 2 also covers a
   feature that does not parse and every `doctor` problem. 10 means generated files or
   agent files are out of date, 11 a proof failed, 12 a scenario failed, 13 parity failed, 14
@@ -199,9 +231,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The vacuity audit splits up to three `Option` values into cases, so a theorem whose
   hypotheses exclude both `none` and every `some` fails as a contradictory hypothesis.
   It lists every vacuous theorem at once instead of the first.
-- **Breaking:** run `bluffproof compile` once to update the generated parity tests. A
-  sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
-  for a compiled feature must also compare every input in the file that
+- **Breaking:** a sampled feature needs at least 200 distinct inputs instead of 16, and a
+  hand-written suite for a compiled feature must also compare every input in the file that
   `BLUFFPROOF_PARITY_INPUTS` names.
 - **Breaking:** `compile` and `compile --check` exit 10 when code outside the generated blocks
   no longer fits the feature: a leftover scenario lookup, a model that reads a removed input

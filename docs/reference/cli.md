@@ -112,8 +112,8 @@ Oracle Parity even when its tests pass:
 
 - With compiled features, each feature the suite covers needs one non-error reply to
   requests that name its full slug, such as `01-clamp`, and one matching suite-reported
-  comparison in `BLUFFPROOF_PARITY_REPORT`, for every scenario row plus the generated
-  inputs. When every field is a boolean, an enum, or an object of those, and there are at
+  comparison in `BLUFFPROOF_PARITY_REPORT`, for every scenario row, every guided or saved
+  input and every generated input. When every field is a boolean, an enum, or an object of those, and there are at
   most 1,000 combinations, the generated inputs are those combinations, each once.
   Otherwise the suite generates 1,000 inputs or more. The comparisons must cover every scenario
   row. A small finite feature must also cover every combination, plus one more
@@ -138,8 +138,10 @@ tell from a Lean model how many inputs exist. Write such a spec as a
 [feature](../guides/writing-a-spec.md), whose schema `verify` reads and checks in full.
 
 With compiled features, `verify` also refuses to start the suites while a generated parity
-test's adapter still names `SCENARIOS`, with
+test names `SCENARIOS` anywhere outside its two generated blocks, with
 ``<path> uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``
+Code there that uses `Oracle` or `ORACLE_BIN` is refused as well, because `evaluate` could then
+return the model's own answer. Keep other tests that ask the oracle in a file of their own.
 `compile --check` and `--proof-only` skip this check.
 
 `--require-suites` does not change these minimums. Without it, a run with no suite passes on
@@ -317,6 +319,7 @@ stays under 16 KB. The complete log is in `formal/.lake/bluffproof/last-failure.
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
 | `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
+| `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `specsOmitted` | number | How many entries a failed run left out of `specs` to stay short. Omitted when none. |
@@ -337,13 +340,14 @@ stays under 16 KB. The complete log is in `formal/.lake/bluffproof/last-failure.
 | `BLUFFPROOF_ORACLE_BIN` | A shim that records calls and replies while running the real oracle |
 | `LEAN_ORACLE_BIN` | The same shim, for harnesses written against the old name |
 | `BLUFFPROOF_SPEC` | The suite's `spec` key, when set |
-| `BLUFFPROOF_PARITY_REPORT` | A file where parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the oracle. `harness` is optional. |
+| `BLUFFPROOF_PARITY_REPORT` | A file where parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the oracle. Only generated tests set `harness`; a line that has it needs the start and end lines those tests write. |
+| `BLUFFPROOF_PARITY_RUN` | A value that is new for each suite in each run. A generated parity test repeats it in its first and last line in the report, so `verify` knows that the test finished. |
 | `BLUFFPROOF_PARITY_INPUTS` | A JSON file with, for each sampled feature, the `inputs` the suite must compare and the `nats` and `strings` its generator should favour. See [Which inputs are compared](../explanation/how-it-works.md#which-inputs-are-compared). |
 | `BLUFFPROOF_PARITY_FAILURES` | A file where a parity test appends one `{"spec":"<slug>","input":<input>}` JSON line for a shrunk input that failed, for `verify` to save in `specs/corpus/<slug>.jsonl` |
 | `PATH` | The suite's `env.PATH` when set. Otherwise the Lean `bin` directory and `.venv/bin` from the project root, then the inherited `PATH`. |
 | `ELAN_HOME` | The elan directory `verify` found, unless the suite's `env` sets it |
 
-Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
+Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES`, `BLUFFPROOF_PARITY_RUN`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
 
 A generated parity test also reads `BLUFFPROOF_PARITY_SEED`, a whole number below 2^32 that
 `verify` passes on when it is set. A failing test prints the seed that repeats its run.

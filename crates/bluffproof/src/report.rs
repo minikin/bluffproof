@@ -161,8 +161,9 @@ const WITNESS_KEYWORDS: [&str; 7] = [
     "seed:",
     "reproduce_failure",
 ];
-const NOTE_KEYWORDS: [&str; 7] = [
+const NOTE_KEYWORDS: [&str; 8] = [
     "error:",
+    "note: evaluate ",
     "forbidden '",
     "disallowed axiom",
     "sorryax",
@@ -460,6 +461,9 @@ pub(crate) struct VerifyReport {
     pub(crate) commit_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) run_url: Option<String>,
+    /// What `--spec` and `--suite` left out.
+    #[serde(default, skip_serializing_if = "NotRun::is_empty")]
+    pub(crate) not_run: NotRun,
     #[serde(skip)]
     pub(crate) proof_only: bool,
     /// The spec modules that a suite had to compare and none did.
@@ -473,6 +477,47 @@ pub(crate) struct VerifyReport {
     /// By suite name.
     #[serde(skip)]
     pub(crate) suite_facts: BTreeMap<String, SuiteFacts>,
+}
+
+/// The specs and suites a narrowed run left out.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct NotRun {
+    pub(crate) specs: Vec<String>,
+    pub(crate) suites: Vec<String>,
+}
+
+impl NotRun {
+    fn is_empty(&self) -> bool {
+        self.specs.is_empty() && self.suites.is_empty()
+    }
+
+    fn summary(&self) -> Option<String> {
+        const LISTED: usize = 10;
+        let part = |names: &[String], noun: &str, option: &str| {
+            let shown = names
+                .iter()
+                .take(LISTED)
+                .map(|name| clip_line(name, 80))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = names.len().saturating_sub(LISTED);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            (!names.is_empty()).then(|| format!("{noun} {shown}{more} (because of {option})"))
+        };
+        let parts: Vec<_> = [
+            part(&self.specs, "specs", "--spec"),
+            part(&self.suites, "suites", "--suite"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
 }
 
 /// The version of the JSON report. Reports from before it existed read as the current one.
@@ -566,6 +611,12 @@ impl Shrink for VerifyReport {
             suite.command = clip_line(&suite.command, bytes.min(400));
             suite.detail = excerpt(&suite.detail, bytes / failed.clamp(1, 3));
         }
+        for names in [&mut self.not_run.specs, &mut self.not_run.suites] {
+            names.truncate(items);
+            for name in names {
+                *name = clip_line(name, bytes);
+            }
+        }
         if let Some(openspec) = &mut self.openspec {
             for names in [
                 &mut openspec.capabilities,
@@ -598,6 +649,7 @@ pub(crate) fn excerpt(text: &str, max_bytes: usize) -> String {
             let start = line.trim_start();
             start.starts_with("expected:")
                 || start.starts_with("actual:")
+                || start.starts_with("note: evaluate ")
                 || line.contains("counterexample input:")
                 || line.contains("BLUFFPROOF_PARITY_SEED=")
         })
@@ -800,6 +852,9 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     }
     if let Some(openspec) = &report.openspec {
         let _ = writeln!(out, "  OpenSpec: {}", openspec.summary("in this run"));
+    }
+    if let Some(left_out) = report.not_run.summary() {
+        let _ = writeln!(out, "  Not run: {left_out}");
     }
     for suite in &report.suites {
         let icon = if suite.passed { "ok" } else { "FAIL" };
@@ -1070,7 +1125,8 @@ impl Stage {
 /// and a missing oracle binary fails before any suite. The first stage that did not pass
 /// is then marked [`Stage::Halted`], so the report always names where the run stopped.
 fn pipeline(report: &VerifyReport) -> [Stage; 5] {
-    let parity = if report.suites.is_empty() {
+    // The gate can fail after every suite passed, for example when no suite ran a generated test.
+    let parity = if report.suites.is_empty() || report.oracle_parity == GateStatus::Failed {
         Stage::from_gate(report.oracle_parity)
     } else if report.suites.iter().all(|suite| suite.passed) {
         Stage::Passed
@@ -1207,6 +1263,12 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
         body.push(&format!(
             "> [!NOTE]\n> OpenSpec: {}.\n",
             escape_text(&openspec.summary("in this run"))
+        ));
+    }
+    if let Some(left_out) = report.not_run.summary() {
+        body.push(&format!(
+            "> [!NOTE]\n> Not run: {}.\n",
+            escape_text(&left_out)
         ));
     }
     body.push(&render_scorecard(report));
@@ -2750,6 +2812,34 @@ mod tests {
         assert!(rate < general, "General sorts last");
         assert!(comment.contains("| `propext` | ✓ |"));
         assert!(comment.contains("| none | ✓ |"));
+    }
+
+    #[test]
+    fn a_parity_failure_after_passing_suites_is_not_shown_as_passed() {
+        let mut report = passing_report();
+        report.passed = false;
+        report.oracle_parity = GateStatus::Failed;
+        report.failure_excerpt = Some("no suite ran tests/01_clamp_oracle.rs".into());
+        let human = render_human(&report);
+        for line in ["Failed stage: Oracle Parity", "Parity: failed"] {
+            assert!(human.contains(line), "{line}: {human}");
+        }
+        assert!(!human.contains("Parity: passed"), "{human}");
+    }
+
+    #[test]
+    fn a_narrowed_run_names_what_it_left_out() {
+        let mut report = passing_report();
+        assert!(!render_human(&report).contains("Not run"));
+        assert!(!report.to_json().contains("notRun"));
+        report.not_run = NotRun {
+            specs: (0..12).map(|index| format!("Specs.S{index}")).collect(),
+            suites: vec!["python".into()],
+        };
+        let line = "Not run: specs Specs.S0, Specs.S1, Specs.S2, Specs.S3, Specs.S4, Specs.S5, Specs.S6, Specs.S7, Specs.S8, Specs.S9 and 2 more (because of --spec); suites python (because of --suite)";
+        assert!(render_human(&report).contains(line));
+        assert!(render_markdown(&report).contains("Not run: specs Specs.S0"));
+        assert!(report.to_json().contains("\"notRun\""));
     }
 
     #[test]
