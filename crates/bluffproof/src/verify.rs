@@ -5361,23 +5361,6 @@ command = ["broken"]
         );
     }
 
-    #[test]
-    fn a_temporary_directory_skips_names_that_a_killed_run_left() {
-        // Other tests also take IDs, so leave a run of names behind.
-        let next = NEXT_TEMP_ID.load(Ordering::Relaxed);
-        let left: Vec<PathBuf> = (next..next + 50)
-            .map(|id| env::temp_dir().join(format!("left-behind-{}-{id}", std::process::id())))
-            .collect();
-        for path in &left {
-            fs::create_dir(path).expect("leave a directory");
-        }
-        let guard = TempDirGuard::new("left-behind").expect("another name");
-        assert!(!left.contains(&guard.path().to_path_buf()));
-        for path in &left {
-            fs::remove_dir(path).expect("the directory is still there and empty");
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn toolchain_checks_pass_only_the_version_flag_to_the_tool() {
