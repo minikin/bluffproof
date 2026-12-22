@@ -2,3 +2,14 @@
 # Allow commands the agent hook cannot model. Proven writes to protected files are still denied,
 # and any change to this file still asks.
 unsure = "allow"
+
+# Only the suites that compare the specs. `cargo test --workspace` would also run the CLI's own
+# tests, which build many Lean projects. CI runs those in their own step.
+[suites.rust]
+command = ["cargo", "test", "--locked", "-p", "bluffproof-specs"]
+
+[suites.typescript]
+command = ["./node_modules/.bin/vitest", "run"]
+
+[suites.python]
+command = ["pytest"]
