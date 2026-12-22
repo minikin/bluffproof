@@ -56,17 +56,29 @@ pub(crate) struct TempDirGuard {
 }
 
 impl TempDirGuard {
+    /// Creates a private directory. A name that exists is never reused: a run that was killed
+    /// leaves its directory behind, and its process ID can come back.
     pub(crate) fn new(prefix: &str) -> Result<Self, String> {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
         #[cfg_attr(not(unix), expect(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
-        builder
-            .create(&path)
-            .map_err(|err| format!("failed creating temp dir {}: {err}", path.display()))?;
-        Ok(Self { path })
+        let mut attempts = 0;
+        loop {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            attempts += 1;
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists && attempts < 1000 => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed creating temp dir {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -5219,6 +5231,23 @@ command = ["broken"]
             ci_run_url_with(&url_gh).as_deref(),
             Some("https://github.com/minikin/bluffproof/actions/runs/42")
         );
+    }
+
+    #[test]
+    fn a_temporary_directory_skips_names_that_a_killed_run_left() {
+        // Other tests also take IDs, so leave a run of names behind.
+        let next = NEXT_TEMP_ID.load(Ordering::Relaxed);
+        let left: Vec<PathBuf> = (next..next + 50)
+            .map(|id| env::temp_dir().join(format!("left-behind-{}-{id}", std::process::id())))
+            .collect();
+        for path in &left {
+            fs::create_dir(path).expect("leave a directory");
+        }
+        let guard = TempDirGuard::new("left-behind").expect("another name");
+        assert!(!left.contains(&guard.path().to_path_buf()));
+        for path in &left {
+            fs::remove_dir(path).expect("the directory is still there and empty");
+        }
     }
 
     #[cfg(unix)]

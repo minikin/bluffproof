@@ -190,6 +190,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `verify` on many specs much faster.
 - `lake build` stops after 30 minutes and other Lean processes after 10. Set
   `BLUFFPROOF_LEAN_TIMEOUT` to change the limit.
+- A temporary directory that a killed run left behind no longer makes a later run fail.
 - When the system stops Lean, for example because memory ran out, the failure says so instead of
   being empty.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
