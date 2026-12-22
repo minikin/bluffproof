@@ -249,6 +249,7 @@ pub(super) fn error(line: usize, message: impl std::fmt::Display) -> String {
 fn key_valid(key: &str) -> bool {
     key.starts_with(|c: char| c.is_ascii_lowercase())
         && key.bytes().all(|c| c.is_ascii_alphanumeric())
+        && !crate::lean_audit::is_reserved_member(key)
         && !matches!(
             key,
             "abbrev"
@@ -315,18 +316,6 @@ fn key_valid(key: &str) -> bool {
                 | "postfix"
                 | "builtin_initialize"
                 | "initialize"
-                | "mk"
-                | "rec"
-                | "recOn"
-                | "casesOn"
-                | "brecOn"
-                | "below"
-                | "ibelow"
-                | "noConfusion"
-                | "noConfusionType"
-                | "ctorIdx"
-                | "toCtorIdx"
-                | "sizeOf_spec"
         )
 }
 
@@ -369,6 +358,16 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
                     || feature.enums.contains_key(field)
                 {
                     return Err(error(line, "invalid or duplicate enum field or variant"));
+                }
+                if let Some(name) =
+                    (variants.iter()).find(|name| crate::lean_audit::is_reserved_member(name))
+                {
+                    return Err(error(
+                        line,
+                        &format!(
+                            "the enum variant {name:?} is a name that Lean declares itself for every type. Choose another name."
+                        ),
+                    ));
                 }
                 feature
                     .enums

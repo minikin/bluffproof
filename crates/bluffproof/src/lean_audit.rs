@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::gherkin::compiler::GeneratedBlocks;
+
 const ALLOWED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
 /// Rejected wherever they appear in code. The audit of the built modules catches what these add,
@@ -71,6 +73,17 @@ const FORBIDDEN_KEYWORDS: &[&str] = &[
     "register_label_attr",
     "register_grind_attr",
     // Names the compiler looks up instead of the definition they extend.
+    "_unsafe_rec",
+    "_redArg",
+];
+
+/// The entries of [`FORBIDDEN_KEYWORDS`] that also have an effect as the name of a declaration.
+/// Any other entry inside «» is an ordinary name, except in an attribute list.
+const FORBIDDEN_NAMES: &[&str] = &[
+    "skipKernelTC",
+    "simprocAttr",
+    "sevalprocAttr",
+    "cbvSimprocAttr",
     "_unsafe_rec",
     "_redArg",
 ];
@@ -189,13 +202,26 @@ struct TheoremRecord {
     axioms: Vec<String>,
 }
 
-/// One line the checks of compiled features print.
+/// One line the meaning check prints.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-enum BddRecord {
-    Rejected { message: String },
-    Theorem { spec: usize, name: String },
-    Complete { specs: usize, theorems: usize },
+enum MeaningRecord {
+    Rejected {
+        message: String,
+    },
+    Theorem {
+        spec: usize,
+        name: String,
+    },
+    /// How many generated examples of a compiled feature hold when they are elaborated again.
+    Examples {
+        module: String,
+        count: usize,
+    },
+    Complete {
+        specs: usize,
+        theorems: usize,
+    },
 }
 
 /// The records of a complete run of the main audit.
@@ -621,7 +647,7 @@ pub(crate) fn scan_forbidden_tokens_with_main(
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let is_main = path == main_path;
 
-        for (idx, line) in stripped.lines().enumerate() {
+        for (idx, line) in without_quoted_keywords(&stripped).lines().enumerate() {
             let line_no = idx + 1;
             let tokens: Vec<&str> = split_ident_tokens(line);
             for &kw in FORBIDDEN_KEYWORDS {
@@ -629,7 +655,15 @@ pub(crate) fn scan_forbidden_tokens_with_main(
                     if kw == "partial" && is_main && is_authorized_main_loop(&tokens) {
                         continue;
                     }
-                    violations.push(format!("{}:{line_no}: forbidden '{kw}'", path.display()));
+                    let hint = if line.contains(&format!(".{kw}")) {
+                        format!(". To use a field with this name, write `.«{kw}»`")
+                    } else {
+                        String::new()
+                    };
+                    violations.push(format!(
+                        "{}:{line_no}: forbidden '{kw}'{hint}",
+                        path.display()
+                    ));
                 }
             }
             if line.contains("+native") {
@@ -651,6 +685,93 @@ pub(crate) fn scan_forbidden_tokens_with_main(
         Ok(())
     } else {
         Err(violations.join("\n"))
+    }
+}
+
+/// `stripped` with a neutral word for each «name» that only looks like a forbidden keyword. In an
+/// attribute list Lean reads the name inside «» as the attribute, so it stays there.
+fn without_quoted_keywords(stripped: &str) -> String {
+    let mut out = String::with_capacity(stripped.len());
+    let mut rest = stripped;
+    while let Some(start) = rest.find('«') {
+        let (before, quoted) = rest.split_at(start);
+        out.push_str(before);
+        let Some(end) = quoted.find('»') else {
+            rest = quoted;
+            break;
+        };
+        let (name, after) = quoted.split_at(end + '»'.len_utf8());
+        let word = &name['«'.len_utf8()..end];
+        let harmless = FORBIDDEN_KEYWORDS.contains(&word)
+            && !FORBIDDEN_NAMES.contains(&word)
+            && !in_brackets(&out);
+        out.push_str(if harmless { "«quoted»" } else { name });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every word the scan looks for.
+#[cfg(test)]
+pub(crate) fn scanned_words() -> Vec<&'static str> {
+    [FORBIDDEN_KEYWORDS, FORBIDDEN_ATTRIBUTES].concat()
+}
+
+/// Whether the end of `code` is inside an attribute list. An unclosed `@[` or `attribute [` counts.
+fn in_brackets(code: &str) -> bool {
+    let mut depth = 0_usize;
+    for (offset, ch) in code.char_indices().rev() {
+        match ch {
+            ']' => depth += 1,
+            '[' if depth > 0 => depth -= 1,
+            '[' => {
+                let before = code[..offset].trim_end();
+                if before.ends_with('@') || before.ends_with("attribute") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Names that Lean gives to the declarations it derives from a type. A constructor or field with
+/// such a name does not compile.
+const GENERATED_NAMES: &[&str] = &[
+    "below",
+    "brecOn",
+    "casesOn",
+    "ctorElim",
+    "ctorElimType",
+    "ctorIdx",
+    "ibelow",
+    "mk",
+    "noConfusion",
+    "noConfusionType",
+    "ofNat",
+    "ofNat_ctorIdx",
+    "rec",
+    "recOn",
+    "sizeOf_spec",
+    "toCtorIdx",
+    "_sizeOf_1",
+    "_sizeOf_inst",
+];
+
+/// Whether a field or an enum variant of a feature cannot have this name in Lean, even in «».
+pub(crate) fn is_reserved_member(name: &str) -> bool {
+    GENERATED_NAMES.contains(&name) || FORBIDDEN_NAMES.contains(&name)
+}
+
+/// `field` as it is declared in Lean, in «» when it is a word that Lean or the scan reads as
+/// something else.
+pub(crate) fn lean_field_name(field: &str) -> String {
+    if is_lean_keyword(field) || FORBIDDEN_KEYWORDS.contains(&field) {
+        format!("«{field}»")
+    } else {
+        field.to_owned()
     }
 }
 
@@ -1558,7 +1679,7 @@ pub(crate) fn parse_audit(output: &str, spec_count: usize) -> Result<AuditRecord
 
 /// Checks the audit's records against the theorems the sources declare.
 pub(crate) fn verify_audit(
-    bdd_modules: &BTreeMap<String, (usize, usize)>,
+    bdd_modules: &BTreeMap<String, GeneratedBlocks>,
     specs: &[DiscoveredSpec],
     records: &AuditRecords,
 ) -> Result<AxiomAudit, String> {
@@ -1684,9 +1805,19 @@ fn forbidden_message(reason: &str, name: &str, module: &str) -> String {
                 "forbidden macro in {module}: it changes the meaning of the syntax '{name}'"
             );
         }
+        "scoped" => {
+            return format!(
+                "instance '{name}' in {module} is `scoped`, so it changes what the text after an `open` means. Declare it without `scoped`."
+            );
+        }
+        "oracle" => {
+            return format!(
+                "the oracle's `main` uses '{name}' from {module}. It may use only its own module, Specs.OracleWire, the Lean toolchain and the `evalWireJson` of each spec, so that every reply comes from a proven model. Move the code into one of these."
+            );
+        }
         "extension" => {
             return format!(
-                "{module} registers an entry with the Lean extension '{name}', which is not known to be harmless data. Remove the attribute or command that adds it. If a newer Lean release added this extension, update Bluffproof."
+                "{module} registers an entry with the Lean extension '{name}', which is not known to be harmless data: such an entry can run code or change what other text means. Remove the attribute or command that adds it. If a newer Lean release added this extension, update Bluffproof."
             );
         }
         _ => return format!("forbidden {reason} '{name}' in {module}"),
@@ -1694,9 +1825,9 @@ fn forbidden_message(reason: &str, name: &str, module: &str) -> String {
     format!("{label} on '{name}' in {module}")
 }
 
-/// Checks the output of the compiled-feature checks against the theorems the main audit found.
-pub(crate) fn verify_bdd_audit(
-    bdd_modules: &BTreeMap<String, (usize, usize)>,
+/// Checks the output of the meaning check against the theorems the main audit found.
+pub(crate) fn verify_meaning(
+    bdd_modules: &BTreeMap<String, GeneratedBlocks>,
     specs: &[DiscoveredSpec],
     records: &AuditRecords,
     output: &str,
@@ -1710,27 +1841,35 @@ pub(crate) fn verify_bdd_audit(
         .collect();
     let expected_count = expected.len();
     let expected_specs = (0..specs.len()).filter(|&spec| is_bdd(spec)).count();
-    let mut lines = parse_records::<BddRecord>(output)?;
+    let mut lines = parse_records::<MeaningRecord>(output)?;
     let rejected: Vec<&str> = lines
         .iter()
         .filter_map(|record| match record {
-            BddRecord::Rejected { message } => Some(message.as_str()),
+            MeaningRecord::Rejected { message } => Some(message.as_str()),
             _ => None,
         })
         .collect();
     if !rejected.is_empty() {
-        return Err(rejected.join("\n"));
+        // An instance or a name that hides another causes most of what else fails.
+        let is_cause = |text: &&str| text.starts_with("INSTANCE:") || text.starts_with("NAME:");
+        let causes: Vec<_> = rejected.iter().copied().filter(is_cause).collect();
+        let shown = if causes.is_empty() { rejected } else { causes };
+        return Err(shown.join("\n"));
     }
     let complete = lines.pop();
+    let mut examples = BTreeMap::new();
     for record in &lines {
         match record {
-            BddRecord::Rejected { message } => return Err(message.clone()),
-            BddRecord::Theorem { spec, name } => {
+            MeaningRecord::Rejected { message } => return Err(message.clone()),
+            MeaningRecord::Theorem { spec, name } => {
                 if !expected.remove(&(*spec, name.as_str())) {
                     return Err(format!("unexpected audit record for theorem '{name}'"));
                 }
             }
-            BddRecord::Complete { .. } => {
+            MeaningRecord::Examples { module, count } => {
+                *examples.entry(module.as_str()).or_insert(0) += count;
+            }
+            MeaningRecord::Complete { .. } => {
                 return Err("the audit printed more than one completion record".into());
             }
         }
@@ -1738,7 +1877,21 @@ pub(crate) fn verify_bdd_audit(
     if let Some((_, name)) = expected.first() {
         return Err(format!("missing audit record for theorem '{name}'"));
     }
-    if !matches!(complete, Some(BddRecord::Complete { specs, theorems })
+    for spec in specs {
+        let Some(blocks) = bdd_modules.get(&spec.module_name) else {
+            continue;
+        };
+        let checked = examples.get(spec.module_name.as_str()).copied();
+        if checked != Some(blocks.scenarios) {
+            return Err(format!(
+                "EXAMPLE:{}:the generated block states {} scenarios, but Lean checks {} examples in it",
+                spec.module_name,
+                blocks.scenarios,
+                checked.unwrap_or(0)
+            ));
+        }
+    }
+    if !matches!(complete, Some(MeaningRecord::Complete { specs, theorems })
         if (specs, theorems) == (expected_specs, expected_count))
     {
         return Err("the audit did not finish: its completion record is missing or wrong".into());
@@ -2019,6 +2172,7 @@ fn is_trivial_conclusion(stripped: &str, original: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::fmt::Write as _;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -2038,6 +2192,17 @@ mod tests {
             private_theorems: Vec::new(),
             example_count: 0,
         }
+    }
+
+    /// The blocks of a compiled feature without a scenario.
+    fn demo_blocks() -> GeneratedBlocks {
+        let block = |name: &str| {
+            format!(
+                "-- BEGIN GENERATED {name} (do not edit; regenerate with: bluffproof compile)\n-- END GENERATED {name}\n"
+            )
+        };
+        let source = ["TYPES", "WIRE", "EXAMPLES"].map(block).concat();
+        GeneratedBlocks::find(&source, 0).expect("three blocks")
     }
 
     fn demo_specs(theorems: &[&str]) -> Vec<DiscoveredSpec> {
@@ -2184,7 +2349,7 @@ mod tests {
             "{err}"
         );
 
-        let compiled = BTreeMap::from([("Specs.Basic".to_owned(), (1, 2))]);
+        let compiled = BTreeMap::from([("Specs.Basic".to_owned(), demo_blocks())]);
         let records = parse_audit(&finished(&specs[..1], &trivial), 1).expect("records");
         assert_eq!(
             verify_audit(&compiled, &specs[..1], &records).expect_err("trivial rule"),
@@ -2207,14 +2372,20 @@ mod tests {
     #[test]
     fn compiled_feature_records_must_cover_every_public_theorem() {
         let specs = demo_specs(&["Specs.Demo.a"]);
-        let ranges = BTreeMap::from([("Specs.Demo".to_owned(), (1, 2))]);
+        let ranges = BTreeMap::from([("Specs.Demo".to_owned(), demo_blocks())]);
         let main = finished(&specs, &theorem_line(0, "Specs.Demo.a", &[]));
         let records = parse_audit(&main, 1).expect("records");
         let theorem = "{\"kind\":\"theorem\",\"spec\":0,\"name\":\"Specs.Demo.a\"}\n";
+        let examples = "{\"kind\":\"examples\",\"module\":\"Specs.Demo\",\"count\":0}\n";
         let complete = "{\"kind\":\"complete\",\"specs\":1,\"theorems\":1}\n";
-        let check = |output: &str| verify_bdd_audit(&ranges, &specs, &records, output);
-        check(&format!("{theorem}{complete}")).expect("complete output");
+        let check = |output: &str| verify_meaning(&ranges, &specs, &records, output);
+        check(&format!("{examples}{theorem}{complete}")).expect("complete output");
         for (output, expected) in [
+            (format!("{theorem}{complete}"), "checks 0 examples"),
+            (
+                format!("{}{theorem}{complete}", examples.replace(":0", ":1")),
+                "states 0 scenarios, but Lean checks 1",
+            ),
             (String::new(), "missing audit record"),
             (theorem.to_owned(), "missing audit record"),
             (complete.to_owned(), "missing audit record"),
@@ -2542,20 +2713,16 @@ end Specs.RoundFive
     }
 
     fn run_combined_audit(root: &Path, specs: &[DiscoveredSpec]) -> String {
-        run_audit(root, specs, None).expect("audit finishes")
+        run_audit(root, specs).expect("audit finishes")
     }
 
-    fn run_audit(
-        root: &Path,
-        specs: &[DiscoveredSpec],
-        type_ranges: Option<&BTreeMap<String, (usize, usize)>>,
-    ) -> Result<String, String> {
+    fn run_audit(root: &Path, specs: &[DiscoveredSpec]) -> Result<String, String> {
         for spec in specs {
             compile_lean_fixture(root, &[(&spec.check_module(), "")]);
         }
         let mut print_prefix = local_lean();
         print_prefix.arg("--print-prefix");
-        crate::verify::audit_fixture(root, print_prefix, specs, type_ranges)
+        crate::verify::audit_fixture(root, print_prefix, specs)
     }
 
     const PUBLIC_SHARED_SOUND: &str =
@@ -2730,7 +2897,7 @@ end Specs.RoundFive
         compile_lean_fixture(project.path(), modules);
         compile_lean_fixture(project.path(), &[("Specs.Basic", &source)]);
         let specs = [module_spec("Specs.Basic", &["Specs.Basic.sound"])];
-        let output = run_audit(project.path(), &specs, None)?;
+        let output = run_audit(project.path(), &specs)?;
         audit(&specs, &output)
     }
 
@@ -2841,9 +3008,7 @@ mutual
 def isEven : Nat → Bool | 0 => true | n + 1 => isOdd n
 def isOdd : Nat → Bool | 0 => false | n + 1 => isEven n
 end
-local notation "⟪" x "⟫" => State.mk x []
-infixl:65 " ⊞ " => fun (a b : Nat) => a + b
-@[simp] theorem State.count_mk (n : Nat) : (⟪n⟫).count = n := rfl
+@[simp] theorem State.count_mk (n : Nat) : (State.mk n []).count = n := rfl
 @[ext] structure Point where (x y : Nat)
 @[reducible, inline] def twice (n : Nat) : Nat := 2 * n
 def total (xs : List Nat) : Nat := Id.run do
@@ -2874,6 +3039,163 @@ private theorem helper (a b : Nat) : a + b = b + a := by omega
         }];
         let output = run_combined_audit(project.path(), &specs);
         audit(&specs, &output).expect("ordinary constructs pass");
+    }
+
+    /// The source check refuses these before the build. The audit of the built modules must refuse
+    /// them as well.
+    #[test]
+    fn what_changes_later_text_fails_the_audit_of_the_modules() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let theorem = "theorem basic (a b : Nat) : a + b = b + a := Nat.add_comm a b\n";
+        for (number, (source, expected)) in [
+            (
+                "notation \"zero\" => (1 : Nat)",
+                "changes the meaning of the syntax",
+            ),
+            (
+                "infixl:65 \" ⊞ \" => Nat.add",
+                "changes the meaning of the syntax",
+            ),
+            (
+                "macro_rules | `(term| 0) => `(1)",
+                "changes the meaning of the syntax",
+            ),
+            ("scoped instance : Inhabited Nat := ⟨7⟩", "is `scoped`"),
+            (
+                "def A.f := 1\nnamespace B\nexport A (f)\nend B",
+                "aliasExtension",
+            ),
+            (
+                "@[default_instance] instance : Inhabited Nat := ⟨7⟩",
+                "defaultInstanceExtension",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let module = format!("Specs.Later{number}");
+            let source =
+                format!("import Lean\nnamespace {module}\n{source}\n{theorem}end {module}\n");
+            compile_lean_fixture(project.path(), &[(&module, &source)]);
+            let specs = [module_spec(&module, &[&format!("{module}.basic")])];
+            let output = run_combined_audit(project.path(), &specs);
+            let err = audit(&specs, &output).expect_err(&source);
+            assert!(err.contains(expected), "{source}: {err}");
+        }
+    }
+
+    /// Every word of Lean's grammar and every name Lean derives from a type works as a field and as
+    /// an enum variant, or the feature that uses it is refused.
+    #[test]
+    fn every_word_of_lean_is_quoted_or_refused_as_a_name() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let names = r#"import Lean
+open Lean Elab Command
+inductive Pick where | one | two (n : Nat) deriving Repr, DecidableEq, FromJson, ToJson
+inductive Plain where | one | two deriving Repr, DecidableEq, FromJson, ToJson
+structure Pair where (a b : Nat) deriving Repr, DecidableEq, FromJson, ToJson
+run_cmd do
+  let env ← getEnv
+  let tokens := (Parser.getTokenTable env).values.toList
+  let derived := env.constants.map₂.toList.map (·.1) |>.filterMap fun name =>
+    match name with
+    | .str parent part => if [`Pick, `Plain, `Pair].contains parent then some part else none
+    | _ => none
+  for word in tokens ++ derived do
+    IO.println s!"word {word}"
+"#;
+        let printed = compile_lean_fixture(project.path(), &[("Names", names)]);
+        let words: BTreeSet<&str> = printed["Names"]
+            .lines()
+            .filter_map(|line| line.strip_prefix("word "))
+            .chain(scanned_words())
+            .filter(|word| !["one", "two", "a", "b"].contains(word))
+            .collect();
+        assert!(
+            words.contains("nomatch") && words.contains("casesOn"),
+            "{words:?}"
+        );
+        let parses = |tag: &str, given: &str| {
+            crate::gherkin::parse_feature(
+                Some("01-names"),
+                &format!(
+                    "{tag}Feature: F\n  Rule: R\n    Scenario: S\n      Given {given}\n      When run\n      Then ok is true\n"
+                ),
+            )
+            .is_ok()
+        };
+        let fields: Vec<_> = (words.iter())
+            .filter(|word| parses("", &format!("{word} is 1")))
+            .collect();
+        let variants: Vec<_> = (words.iter())
+            .filter(|word| {
+                parses(
+                    &format!("@enum(kind: {word})\n"),
+                    &format!("kind is {word}"),
+                )
+            })
+            .collect();
+        for expected in ["repeat", "admit", "extern", "nofun", "using"] {
+            assert!(fields.contains(&&expected), "{expected}");
+            assert!(variants.contains(&&expected), "{expected}");
+        }
+        let mut source = String::from("import Lean.Data.Json\nopen Lean (FromJson Json ToJson)\n");
+        let deriving = "  deriving Repr, DecidableEq, FromJson, ToJson\n";
+        for (number, fields) in fields.chunks(12).enumerate() {
+            let _ = writeln!(source, "structure Fields{number} where");
+            for field in fields {
+                let _ = writeln!(source, "  {} : Bool", lean_field_name(field));
+            }
+            let values: Vec<_> = (fields.iter())
+                .map(|field| format!("{} := true", lean_field_name(field)))
+                .collect();
+            let _ = writeln!(
+                source,
+                "{deriving}example : {{ {} : Fields{number} }}.{} = true := rfl",
+                values.join(", "),
+                lean_field_name(fields[0])
+            );
+        }
+        let _ = writeln!(source, "inductive Variants where");
+        for variant in &variants {
+            let _ = writeln!(source, "  | «{variant}»");
+        }
+        let _ = writeln!(
+            source,
+            "{deriving}example : Variants.«{}» = .«{}» := rfl",
+            variants[0], variants[0]
+        );
+        compile_lean_fixture(project.path(), &[("Fields", &source)]);
+    }
+
+    #[test]
+    fn a_quoted_keyword_is_an_ordinary_name_outside_an_attribute_list() {
+        for source in [
+            "  «admit» : Nat",
+            "{ «extern» := 1 }",
+            "[a, b.«sorry»]",
+            "@[simp] def «partial» := 1",
+        ] {
+            let kept = without_quoted_keywords(source);
+            assert_eq!(kept.matches("«quoted»").count(), 1, "{kept}");
+        }
+        for source in [
+            "@[«extern» \"x\"]",
+            "@[simp, «implemented_by» f]",
+            "attribute [«extern» \"x\"] f",
+            "def «_unsafe_rec» := 1",
+            "def «skipKernelTC» := 1",
+            "admit",
+            "«admit",
+        ] {
+            assert_eq!(without_quoted_keywords(source), source);
+        }
     }
 
     #[test]

@@ -33,7 +33,10 @@ namespace Specs.Alpha
 
 def evaluate (n : Nat) : Nat := n
 
-def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j
+def evalWireJson (j : Lean.Json) : Except String Lean.Json :=
+  .ok (match j.getNat? with
+    | .ok n => Lean.toJson (evaluate n)
+    | .error _ => j)
 
 theorem evaluate_id (n : Nat) : evaluate n = n := rfl
 
@@ -284,10 +287,11 @@ fn an_evaluator_declared_by_another_spec_module_is_not_credited() {
         return;
     };
     assert!(!ok, "{json:#}");
-    assert_eq!(json["oracleParity"], "failed", "{json:#}");
+    // The audit follows the compiled `main`, so it fails before the parity stage reads the route.
+    assert_eq!(json["axiomAudit"], "failed", "{json:#}");
     let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
     assert!(
-        excerpt.contains("Specs.Alpha.evalWireJson") && excerpt.contains("Specs.Alpha itself"),
+        excerpt.contains("uses 'Specs.Alpha.evalWireJson' from Specs.Beta"),
         "{json:#}"
     );
 }
@@ -495,8 +499,8 @@ fn a_stale_oracle_override_never_earns_a_complete_stamp() {
     fs::copy(&built, &stale).expect("keep the stale oracle");
     let alpha = root.join("formal/Specs/Alpha.lean");
     let broken = ALPHA
-        .replace("(j : Lean.Json)", "(_j : Lean.Json)")
-        .replace(":= .ok j", ":= .error \"broken\"");
+        .replace("Lean.toJson (evaluate n)", "Lean.toJson (evaluate n + 1)")
+        .replace("| .error _ => j", "| .error _ => \"broken\"");
     write(&alpha, &broken);
 
     let (ok, json) = verify(root, None, &[]).expect("toolchain");

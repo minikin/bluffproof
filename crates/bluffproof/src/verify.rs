@@ -1,6 +1,7 @@
 mod cached;
 mod fresh;
 mod lean_tools;
+mod source_check;
 mod suite_process;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +28,7 @@ use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
     AuditRecords, DiscoveredSpec, canonical_lean_ident_segment, discover_specs,
     format_spec_module_name, module_axioms, parse_audit, scan_forbidden_tokens_with_main,
-    verify_audit, verify_bdd_audit,
+    verify_audit, verify_meaning,
 };
 use crate::report::{
     GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport,
@@ -3202,8 +3203,10 @@ fn run_lean_gates(
         repo_root,
         packages: &packages,
         specs: &specs,
-        type_ranges: &checked.type_ranges,
+        blocks: &checked.blocks,
         entry: entry.as_deref(),
+        entry_path: &main_path,
+        lakefile,
         filtered: spec_filter.is_some(),
     };
     let tool_env = (path_env, elan_home);
@@ -3248,6 +3251,14 @@ fn reuse_or_check_proofs(
         Err(err) => return save_proofs_failed(report, &err),
     }
     let formal_dir = check.repo_root.join("formal");
+    let sources = match source_check::run(check, path_env, elan_home) {
+        Ok(sources) => sources,
+        Err(err) => {
+            report.forbidden_scan = GateStatus::Failed;
+            report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+            return None;
+        }
+    };
     let built = build_modules(&formal_dir, lakefile, check.specs, path_env, elan_home);
     if let Err(err) = built {
         report.lake_build = GateStatus::Failed;
@@ -3256,7 +3267,7 @@ fn reuse_or_check_proofs(
     }
     report.lake_build = GateStatus::Passed;
     cache.built(check.packages, oracle);
-    run_proof_checks(check, path_env, elan_home, report)
+    run_proof_checks(check, &sources, path_env, elan_home, report)
 }
 
 fn build_modules(
@@ -3324,8 +3335,11 @@ struct LeanCheck<'a> {
     repo_root: &'a Path,
     packages: &'a [lake_policy::LakePackage],
     specs: &'a [DiscoveredSpec],
-    type_ranges: &'a BTreeMap<String, (usize, usize)>,
+    blocks: &'a BTreeMap<String, gherkin::compiler::GeneratedBlocks>,
     entry: Option<&'a str>,
+    /// The file of the oracle entry.
+    entry_path: &'a Path,
+    lakefile: &'a toml::Table,
     /// Whether `--spec` limits the run.
     filtered: bool,
 }
@@ -3334,6 +3348,7 @@ struct LeanCheck<'a> {
 /// lists the modules to replay.
 fn run_proof_checks(
     check: &LeanCheck<'_>,
+    sources: &source_check::CheckedSources,
     path_env: &OsStr,
     elan_home: Option<&Path>,
     report: &mut VerifyReport,
@@ -3344,8 +3359,10 @@ fn run_proof_checks(
     };
     let audited = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home)
         .and_then(|tools| {
+            tools.check_module_roots()?;
             let output = tools.audit(check.specs, check.entry)?;
             let records = parse_audit(&output, check.specs.len())?;
+            sources.cover(&records.modules)?;
             Ok((tools, records))
         });
     let (tools, records) = match audited {
@@ -3365,8 +3382,8 @@ fn run_proof_checks(
     }
     report.kernel_check = GateStatus::Passed;
 
-    let result = verify_audit(check.type_ranges, check.specs, &records)
-        .and_then(|map| run_bdd_audit(&tools, check, &records).map(|()| map));
+    let result = verify_audit(check.blocks, check.specs, &records)
+        .and_then(|map| check_meaning(&tools, check, sources, &records).map(|()| map));
     match result {
         Ok(map) => {
             report.axiom_audit = GateStatus::Passed;
@@ -3382,18 +3399,16 @@ fn run_proof_checks(
     }
 }
 
-/// The checks of compiled features load the project's Lean extensions, so they run in a process
-/// of their own after the main audit has passed, and their output can only fail the run.
-fn run_bdd_audit(
+/// The meaning check loads the project's Lean extensions, so it runs in a process of its own after
+/// the main audit has passed, and its output can only fail the run.
+fn check_meaning(
     tools: &LeanTools,
     check: &LeanCheck<'_>,
+    sources: &source_check::CheckedSources,
     records: &AuditRecords,
 ) -> Result<(), String> {
-    if check.type_ranges.is_empty() {
-        return Ok(());
-    }
-    let output = tools.bdd_audit(check.specs, check.type_ranges)?;
-    verify_bdd_audit(check.type_ranges, check.specs, records, &output)
+    let output = tools.check_meaning(check.specs, check.blocks, sources.input())?;
+    verify_meaning(check.blocks, check.specs, records, &output)
 }
 
 /// The Lake executable that answers oracle requests: its target name, the module file Lake

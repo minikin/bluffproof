@@ -335,6 +335,13 @@ fn a_dependency_is_held_to_the_same_rules() {
         &["vendor/dep/Dep.lean", "implemented_by"],
     );
 
+    let project = dependency_project("Dep", "notation \"yes\" => true\n", HONEST);
+    assert_rejected(
+        project.path(),
+        "forbiddenScan",
+        &["vendor/dep/Dep.lean:1: the command `notation`"],
+    );
+
     let project = dependency_project(
         "Dep",
         "theorem Dep.add_zero (n : Nat) : n + 0 = n := rfl\n",
@@ -414,5 +421,27 @@ fn a_lean_process_over_its_time_limit_is_stopped() {
         excerpt.contains("`lake build --wfail` timed out (1s limit)")
             && excerpt.contains("BLUFFPROOF_LEAN_TIMEOUT"),
         "{json:#}"
+    );
+}
+
+#[test]
+fn the_oracle_may_answer_only_from_the_decoders_of_the_specs() {
+    let project = hand_written_project(&format!(
+        "{HONEST}def Specs.Basic.evalWireJson (n : Nat) : Nat := n\ndef Specs.Basic.reply (n : Nat) : Nat := n + 1\n"
+    ));
+    let main = project.path().join("formal/Main.lean");
+    let source = |name: &str| {
+        format!("import Specs.Basic\n\ndef main : IO Unit := IO.println (Specs.Basic.{name} 1)\n")
+    };
+    write(&main, &source("evalWireJson"));
+    let Some((ok, json)) = proof_only(project.path()) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    write(&main, &source("reply"));
+    assert_rejected(
+        project.path(),
+        "axiomAudit",
+        &["the oracle's `main` uses 'Specs.Basic.reply'"],
     );
 }

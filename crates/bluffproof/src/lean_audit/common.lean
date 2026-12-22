@@ -5,10 +5,22 @@ as data and print one JSON record per line. -/
 
 open Lean
 
+/-- The first and last line of a block. -/
+abbrev LineRange := Nat × Nat
+
+def LineRange.contains (range : LineRange) (line : Nat) : Bool :=
+  range.1 ≤ line && line ≤ range.2
+
+/-- Where the generated blocks of a compiled feature are. -/
+structure Blocks where
+  types : LineRange
+  wire : LineRange
+  examples : LineRange
+
 structure AuditSpec where
   module : Name
-  /-- The generated type lines of a compiled feature. -/
-  types? : Option (Nat × Nat)
+  /-- Set for a compiled feature. -/
+  blocks? : Option Blocks
 
 structure AuditInput where
   toolchainLib : System.FilePath
@@ -25,11 +37,18 @@ private def readName (json : Json) : Except String Name := do
   if name.isAnonymous then throw s!"invalid module name {json.compress}"
   return name
 
+private def readRange (json : Json) (field : String) : Except String LineRange := do
+  let range ← json.getObjVal? field
+  return (← (← range.getArrVal? 0).getNat?, ← (← range.getArrVal? 1).getNat?)
+
 private def readSpec (json : Json) : Except String AuditSpec := do
-  let types? ← match ← json.getObjVal? "types" with
+  let blocks? ← match ← json.getObjVal? "blocks" with
     | .null => pure none
-    | range => pure (some (← (← range.getArrVal? 0).getNat?, ← (← range.getArrVal? 1).getNat?))
-  return { module := ← readName (← json.getObjVal? "module"), types? }
+    | blocks => pure (some {
+        types := ← readRange blocks "types"
+        wire := ← readRange blocks "wire"
+        examples := ← readRange blocks "examples" })
+  return { module := ← readName (← json.getObjVal? "module"), blocks? }
 
 def readInput (path : System.FilePath) : IO AuditInput := do
   let text ← IO.FS.readFile path
