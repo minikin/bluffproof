@@ -142,7 +142,9 @@ oracle. `--fresh` copies the Lean sources and specs to a new temporary directory
 there. It neither reads nor deletes `formal/.lake`, a custom `buildDir`, or the `.lake` of a
 package that `formal/` requires, and it does not use Lake's artifact cache or a toolchain in the
 project's `.elan/`. The suites still run in the project, with the new oracle. A symlink among the
-copied files is an error. Expect the time of a first build.
+copied files is an error. Expect the time of a first build. Only
+the record of a passed run for the agent hooks, `bluffproof-verified.json`, is written to
+`formal/.lake`.
 
 `--fresh` does not cover what your test runner built before: see
 [Coding agents in a pipeline](../guides/agent-pipelines.md#build-directories).
