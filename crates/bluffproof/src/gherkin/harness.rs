@@ -756,6 +756,7 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
         ("@crypto_import@", parts.crypto_import),
         ("@guide_type@", parts.guide_type),
         ("@generator@", parts.generator),
+        ("@max_safe@", parts.max_safe),
     ];
     // Replace placeholders in the template only, since fixtures can contain the same text.
     substitute(template, &replacements)
@@ -776,6 +777,7 @@ struct RenderParts {
     crypto_import: &'static str,
     guide_type: &'static str,
     generator: &'static str,
+    max_safe: &'static str,
 }
 
 fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> RenderParts {
@@ -840,6 +842,11 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
             TS_ARBITRARY
         } else {
             TS_SAMPLE
+        },
+        max_safe: if exhaustive {
+            ""
+        } else {
+            "const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;\n"
         },
     }
 }
@@ -1186,7 +1193,7 @@ fn python_has_hypothesis(root: &Path) -> bool {
         || value.get("dependency-groups").is_some_and(groups)
 }
 
-const RUST_PRNG: &str = r#"    let guide = Guide::load();
+const RUST_PRNG: &str = r"    let guide = Guide::load();
     let fresh = fresh_seed();
     for input in &guide.inputs {
         if compare(&mut oracle, input, report.as_mut()).is_err() {
@@ -1200,7 +1207,7 @@ const RUST_PRNG: &str = r#"    let guide = Guide::load();
                 fail(&mut oracle, &input, fresh);
             }
         }
-    }"#;
+    }";
 const RUST_PROPTEST: &str = r#"    let guide = Guide::load();
     let fresh = fresh_seed();
     for input in &guide.inputs {
@@ -1550,7 +1557,7 @@ mod tests {
                 wide.insert("n".into(), KnownWireType::Nat);
                 wide
             })),
-            16
+            200
         );
         let mut unbounded = Fields::new();
         unbounded.insert("n".into(), KnownWireType::Nat);
@@ -1560,7 +1567,7 @@ mod tests {
             KnownWireType::Array(Box::new(KnownWireType::Bool)),
         );
         assert!(exhaustive_inputs(&spec(unbounded.clone())).is_none());
-        assert_eq!(min_distinct_bdd_inputs(&spec(unbounded)), 16);
+        assert_eq!(min_distinct_bdd_inputs(&spec(unbounded)), 200);
         assert_eq!(
             generated_case_count(&spec(bools(&[
                 "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"
@@ -1571,7 +1578,7 @@ mod tests {
             min_distinct_bdd_inputs(&spec(bools(&[
                 "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"
             ]))),
-            16
+            200
         );
         let mut quoted = Fields::new();
         quoted.insert("word".into(), enumeration(&[r#"a"b"#, r"c\d"]));
@@ -1612,9 +1619,10 @@ mod tests {
         ] {
             let source = render(root.path(), &flags, language);
             assert!(
-                !source.contains("numRuns: 1000")
-                    && !source.contains("cases: 1_000")
-                    && !source.contains("max_examples=1000")
+                !source.contains("numRuns")
+                    && !source.contains("cases: 500")
+                    && !source.contains("max_examples")
+                    && !source.contains("GUIDE")
                     && !source.contains("fn sample")
                     && !source.contains("def sample")
                     && !source.contains("function sample")
@@ -1625,6 +1633,9 @@ mod tests {
                 source.contains("for raw in CELLS") || source.contains("for (const raw of CELLS)"),
                 "{language:?}"
             );
+            if language == InitLanguage::TypeScript {
+                assert!(!source.contains("MAX_SAFE_INT"), "{source}");
+            }
             let literal = match language {
                 InitLanguage::Rust => {
                     for cell in &expected {
@@ -1665,13 +1676,14 @@ mod tests {
         numeric.insert("value".into(), KnownWireType::Nat);
         let numeric = spec(numeric);
         let rust = render(root.path(), &numeric, InitLanguage::Rust);
-        assert!(rust.contains("cases: 1_000"));
+        assert!(rust.contains("cases: 500"));
         assert!(!rust.contains("const CELLS"));
         let typescript = render(root.path(), &numeric, InitLanguage::TypeScript);
-        assert!(typescript.contains("numRuns: 1000"));
+        assert!(typescript.contains("numRuns: 500, seed: start"));
         assert!(typescript.contains("function arbitrary"));
+        assert!(typescript.contains("const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;"));
         let python = render(root.path(), &numeric, InitLanguage::Python);
-        assert!(python.contains("max_examples=1000"));
+        assert!(python.contains("max_examples=500"));
         assert!(python.contains("import random\n"));
         assert!(python.contains("def sample"));
     }

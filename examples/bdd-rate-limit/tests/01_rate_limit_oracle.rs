@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 #[rustfmt::skip]
 use std::io::{self, BufRead, BufReader, Write as _};
 #[rustfmt::skip]
+use std::panic::{AssertUnwindSafe, catch_unwind};
+#[rustfmt::skip]
 use std::process::{Child, Command, Stdio};
 #[rustfmt::skip]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -20,6 +22,8 @@ const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 const TIMEOUT: Duration = Duration::from_secs(5);
 #[rustfmt::skip]
 const SCHEMA: Shape = Shape::Object(&[("cost", Shape::Nat),("limit", Shape::Nat),("used", Shape::Nat),]);
+#[rustfmt::skip]
+const GUIDE: &str = "{\"inputs\":[],\"nats\":[0,1,2,3,4,5,6,7,8,9,10,11,9007199254740989,9007199254740990,9007199254740991],\"strings\":[]}";
 #[rustfmt::skip]
 const SCENARIOS: &[(&str, &str)] = &[
     ("{\"cost\":2,\"limit\":10,\"used\":8}", "{\"allowed\":true,\"rejected\":false,\"remaining\":0}"),
@@ -53,7 +57,7 @@ const INVALID_INPUTS: &[&str] = &[
 ];
 
 #[rustfmt::skip]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Json {
     Nat(u64),
     Bool(bool),
@@ -241,49 +245,202 @@ enum Shape {
 }
 
 #[rustfmt::skip]
-struct Rng(u64);
-
-#[rustfmt::skip]
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
+/// Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
+/// with the constants of the Lean model; without one, the constants of the feature are used.
+#[derive(Debug)]
+struct Guide {
+    inputs: Vec<Json>,
+    nats: Vec<u64>,
+    strings: Vec<String>,
 }
 
 #[rustfmt::skip]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-fn sample(shape: &Shape, rng: &mut Rng) -> Json {
-    match shape {
-        Shape::Nat => Json::Nat(match rng.next() % 6 {
-            0 => 0,
-            1 => MAX_SAFE_INT,
-            2 => rng.next() % 16,
-            _ => rng.next() & MAX_SAFE_INT,
-        }),
-        Shape::Bool => Json::Bool(rng.next().is_multiple_of(2)),
-        Shape::String => Json::String(match rng.next() % 4 {
+impl Guide {
+    fn load() -> Self {
+        let text = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").map_or_else(
+            || format!("{{\"{SLUG}\":{GUIDE}}}"),
+            |path| std::fs::read_to_string(path).expect("read BLUFFPROOF_PARITY_INPUTS"),
+        );
+        let Some(Json::Object(mut specs)) = Json::parse(&text) else {
+            panic!("BLUFFPROOF_PARITY_INPUTS is not a JSON object");
+        };
+        let Some(Json::Object(mut guide)) = specs.remove(SLUG) else {
+            panic!("BLUFFPROOF_PARITY_INPUTS has no entry for {SLUG}");
+        };
+        let mut list = |key: &str| match guide.remove(key) {
+            Some(Json::Array(items)) => items,
+            _ => panic!("BLUFFPROOF_PARITY_INPUTS has no {key} list for {SLUG}"),
+        };
+        Self {
+            inputs: list("inputs"),
+            nats: list("nats")
+                .into_iter()
+                .filter_map(|item| if let Json::Nat(value) = item { Some(value) } else { None })
+                .collect(),
+            strings: list("strings")
+                .into_iter()
+                .filter_map(|item| if let Json::String(value) = item { Some(value) } else { None })
+                .collect(),
+        }
+    }
+}
+
+#[rustfmt::skip]
+/// Draws one input. `nats` and `strings` hold the values already placed in it, so fields can
+/// equal each other, differ by one, or add up to one another.
+struct Sampler<'a> {
+    state: u64,
+    guide: &'a Guide,
+    nats: Vec<u64>,
+    strings: Vec<String>,
+}
+
+#[rustfmt::skip]
+impl<'a> Sampler<'a> {
+    fn draw(guide: &'a Guide, seed: u64) -> Json {
+        Self { state: seed, guide, nats: Vec::new(), strings: Vec::new() }.sample(&SCHEMA)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (value ^ (value >> 31)) % limit.max(1)
+    }
+
+    fn index(&mut self, length: usize) -> usize {
+        usize::try_from(self.below(length as u64)).unwrap_or(0)
+    }
+
+    fn known_nat(&mut self) -> u64 {
+        let placed = self.index(self.nats.len());
+        let guided = self.index(self.guide.nats.len());
+        let guided = self.guide.nats.get(guided).copied().unwrap_or(0);
+        if self.below(2) == 0 { guided } else { self.nats.get(placed).copied().unwrap_or(guided) }
+    }
+
+    fn nat(&mut self) -> u64 {
+        match self.below(8) {
+            0 => self.below(2) * MAX_SAFE_INT,
+            1 => self.below(16),
+            2 | 3 => (self.known_nat() + self.below(3)).saturating_sub(1).min(MAX_SAFE_INT),
+            4 => {
+                let (left, right) = (self.known_nat(), self.known_nat());
+                let base = if self.below(2) == 0 { left + right } else { left.abs_diff(right) };
+                (base + self.below(3)).saturating_sub(1).min(MAX_SAFE_INT)
+            }
+            _ => {
+                let bits = self.below(54);
+                self.below(1 << bits)
+            }
+        }
+    }
+
+    fn string(&mut self) -> String {
+        let number = self.below(1 << 53).to_string();
+        match self.below(8) {
             0 => String::new(),
             1 => String::from("a\"b\\é\n😀"),
-            _ => rng.next().to_string(),
-        }),
-        Shape::Enum(variants) => {
-            let index =
-                usize::try_from(rng.next() % variants.len() as u64).expect("enum index fits usize");
-            Json::String(variants[index].into())
+            2 | 3 => {
+                let index = self.index(self.guide.strings.len());
+                self.guide.strings.get(index).cloned().unwrap_or(number)
+            }
+            4 => {
+                let index = self.index(self.strings.len());
+                self.strings.get(index).cloned().unwrap_or(number)
+            }
+            5 => "a".repeat(self.index(64)),
+            _ => number,
         }
-        Shape::Object(fields) => Json::Object(
-            fields
-                .iter()
-                .map(|(key, field)| ((*key).into(), sample(field, rng)))
-                .collect(),
-        ),
-        Shape::Array(item) => {
-            Json::Array((0..rng.next() % 16).map(|_| sample(item, rng)).collect())
+    }
+
+    fn sample(&mut self, shape: &Shape) -> Json {
+        match shape {
+            Shape::Nat => {
+                let value = self.nat();
+                self.nats.push(value);
+                Json::Nat(value)
+            }
+            Shape::Bool => Json::Bool(self.below(2) == 0),
+            Shape::String => {
+                let value = self.string();
+                self.strings.push(value.clone());
+                Json::String(value)
+            }
+            Shape::Enum(variants) => Json::String(variants[self.index(variants.len())].into()),
+            Shape::Object(fields) => Json::Object(
+                fields.iter().map(|(key, field)| ((*key).into(), self.sample(field))).collect(),
+            ),
+            Shape::Array(item) => {
+                Json::Array((0..self.below(16)).map(|_| self.sample(item)).collect())
+            }
         }
+    }
+}
+
+#[rustfmt::skip]
+/// `items` without one run of neighbours, longest runs first.
+fn shorter<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    let mut found = Vec::new();
+    let mut size = items.len();
+    while size > 0 {
+        for start in (0..=items.len() - size).step_by(size) {
+            found.push([&items[..start], &items[start + size..]].concat());
+        }
+        size /= 2;
+    }
+    found
+}
+
+#[rustfmt::skip]
+/// The values one step simpler than `value`, the largest steps first.
+fn simpler(shape: &Shape, value: &Json) -> Vec<Json> {
+    match (shape, value) {
+        (Shape::Nat, Json::Nat(value)) => std::iter::successors(Some(*value), |step| Some(step / 2))
+            .take_while(|step| *step > 0)
+            .map(|step| Json::Nat(value - step))
+            .collect(),
+        (Shape::Bool, Json::Bool(true)) => vec![Json::Bool(false)],
+        (Shape::String, Json::String(value)) => {
+            let chars: Vec<char> = value.chars().collect();
+            let plain = (0..chars.len()).filter(|index| chars[*index] != 'a').map(|index| {
+                let mut copy = chars.clone();
+                copy[index] = 'a';
+                copy
+            });
+            let shorter = shorter(&chars).into_iter();
+            shorter.chain(plain).map(|chars| Json::String(chars.into_iter().collect())).collect()
+        }
+        (Shape::Enum(variants), Json::String(value)) => variants
+            .iter()
+            .take_while(|variant| *variant != value)
+            .map(|variant| Json::String((*variant).into()))
+            .collect(),
+        (Shape::Array(item), Json::Array(items)) => {
+            let mut found: Vec<Json> = shorter(items).into_iter().map(Json::Array).collect();
+            for (index, old) in items.iter().enumerate() {
+                for new in simpler(item, old) {
+                    let mut copy = items.clone();
+                    copy[index] = new;
+                    found.push(Json::Array(copy));
+                }
+            }
+            found
+        }
+        (Shape::Object(shapes), Json::Object(fields)) => {
+            let mut found = Vec::new();
+            for (key, field) in *shapes {
+                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler(field, old)) {
+                    let mut copy = fields.clone();
+                    copy.insert((*key).into(), new);
+                    found.push(Json::Object(copy));
+                }
+            }
+            found
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -432,7 +589,7 @@ fn record_comparison(
 ) -> Result<(), String> {
     if let Some(report) = report {
         let line = format!(
-            "{{\"spec\":\"{SLUG}\",\"input\":{input},\"actual\":{}}}\n",
+            "{{\"spec\":\"{SLUG}\",\"harness\":\"rust\",\"input\":{input},\"actual\":{}}}\n",
             actual.encode()
         );
         report
@@ -443,15 +600,89 @@ fn record_comparison(
 }
 
 #[rustfmt::skip]
+fn panic_text(cause: &(dyn std::any::Any + Send)) -> String {
+    let text = cause.downcast_ref::<String>().map(String::as_str);
+    let text = text.or_else(|| cause.downcast_ref::<&str>().copied());
+    text.unwrap_or("no panic message").to_owned()
+}
+
+#[rustfmt::skip]
 fn compare(
     oracle: &mut Oracle,
     input: &Json,
     report: Option<&mut std::fs::File>,
 ) -> Result<(), String> {
     let raw = input.encode();
-    let actual = evaluate(input);
-    parity_result(&raw, &actual, &oracle.query(&raw))?;
+    let expected = oracle.query(&raw);
+    let actual = catch_unwind(AssertUnwindSafe(|| evaluate(input))).map_err(|cause| {
+        let cause = panic_text(cause.as_ref()).replace('\n', " ");
+        let expected = expected.encode();
+        format!("counterexample input: {raw}\nexpected: {expected}\nactual: panicked: {cause}")
+    })?;
+    parity_result(&raw, &actual, &expected)?;
     record_comparison(report, &raw, &actual)
+}
+
+#[rustfmt::skip]
+/// Shrinks `input` to the simplest input that still disagrees, with its message.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn minimize(oracle: &mut Oracle, input: &Json) -> (Json, String) {
+    let mut best = input.clone();
+    let Err(mut message) = compare(oracle, &best, None) else {
+        panic!("evaluate gave two different results for input {}", best.encode());
+    };
+    let mut budget = 10_000;
+    let mut candidates = simpler(&SCHEMA, &best).into_iter();
+    while let Some(candidate) = candidates.next().filter(|_| budget > 0) {
+        budget -= 1;
+        if let Err(simpler_message) = compare(oracle, &candidate, None) {
+            message = simpler_message;
+            best = candidate;
+            candidates = simpler(&SCHEMA, &best).into_iter();
+        }
+    }
+    (best, message)
+}
+
+#[rustfmt::skip]
+/// Runs `work` without printing the panics it catches, such as one per shrinking step.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn quietly<T>(work: impl FnOnce() -> T) -> T {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = catch_unwind(AssertUnwindSafe(work));
+    std::panic::set_hook(hook);
+    result.unwrap_or_else(|cause| panic!("{}", panic_text(cause.as_ref())))
+}
+
+#[rustfmt::skip]
+/// Shrinks a failing input, hands it to `bluffproof verify` to save, and fails the test.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn fail(oracle: &mut Oracle, input: &Json, seed: u64) -> ! {
+    let (input, message) = quietly(|| minimize(oracle, input));
+    if let Some(path) = std::env::var_os("BLUFFPROOF_PARITY_FAILURES") {
+        let line = format!("{{\"spec\":\"{SLUG}\",\"input\":{}}}\n", input.encode());
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(line.as_bytes()))
+            .expect("append to BLUFFPROOF_PARITY_FAILURES");
+    }
+    panic!("{message}\nseed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)");
+}
+
+#[rustfmt::skip]
+/// A new 32-bit seed for each run, or the one in `BLUFFPROOF_PARITY_SEED`.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn fresh_seed() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let seed = std::env::var("BLUFFPROOF_PARITY_SEED").map_or_else(
+        |_| std::collections::hash_map::RandomState::new().build_hasher().finish() >> 32,
+        |seed| seed.parse().expect("BLUFFPROOF_PARITY_SEED must be a whole number"),
+    );
+    assert!(u32::try_from(seed).is_ok(), "BLUFFPROOF_PARITY_SEED must fit 32 bits");
+    seed
 }
 
 #[test]
@@ -477,13 +708,20 @@ fn matches_lean_oracle() {
         record_comparison(report.as_mut(), input, &actual)
             .unwrap_or_else(|message| panic!("{message}"));
     }
-    for seed in 0..1_000 {
-        compare(
-            &mut oracle,
-            &sample(&SCHEMA, &mut Rng(seed)),
-            report.as_mut(),
-        )
-        .unwrap_or_else(|message| panic!("{message}"));
+    let guide = Guide::load();
+    let fresh = fresh_seed();
+    for input in &guide.inputs {
+        if compare(&mut oracle, input, report.as_mut()).is_err() {
+            fail(&mut oracle, input, fresh);
+        }
+    }
+    for start in [0, fresh] {
+        for offset in 0..500 {
+            let input = Sampler::draw(&guide, start << 32 | offset);
+            if compare(&mut oracle, &input, report.as_mut()).is_err() {
+                fail(&mut oracle, &input, fresh);
+            }
+        }
     }
     for input in INVALID_INPUTS {
         let actual = oracle.query(input);

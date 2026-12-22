@@ -550,22 +550,19 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
     };
     let mut ready = toolchain_tools_available(&path_env, repo_root, &mut block);
     if command_in_path(Path::new("elan"), &path_env, repo_root) {
-        let mut elan = Command::new("elan");
-        elan.env("PATH", &path_env).current_dir(repo_root);
-        if let Some(home) = &elan_home {
-            elan.env("ELAN_HOME", home);
+        if !doctor_pinned_toolchain(
+            repo_root,
+            &path_env,
+            elan_home.as_deref(),
+            &toolchain,
+            &mut block,
+        ) {
+            ready = false;
         }
-        match toolchain_installed(&mut elan, &toolchain) {
-            Ok(true) => println!("  Toolchain: installed"),
-            Ok(false) => {
-                println!("  Toolchain: not installed via elan");
-                ready = false;
-                block(format!(
-                    "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
-                ));
-            }
-            Err(err) => {
-                println!("  Toolchain: {err}");
+    } else if ready {
+        for tool in ["lean", "lake"] {
+            if let Err(err) = direct_tool_version(tool, &path_env) {
+                println!("  {tool}: {err}");
                 ready = false;
                 block(err);
             }
@@ -575,8 +572,8 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
     let plan = match SuitePlan::resolve(repo_root, options, false) {
         Ok(plan) => plan,
         Err(err) => {
-            eprintln!("error: {err}");
-            return 2;
+            block(err);
+            return doctor_verdict(ready, blocker);
         }
     };
     if let Some(path) = &plan.config_path {
@@ -626,6 +623,63 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions) -> i32 {
         }
     }
     doctor_verdict(ready, blocker)
+}
+
+fn doctor_pinned_toolchain(
+    repo_root: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    toolchain: &str,
+    block: &mut impl FnMut(String),
+) -> bool {
+    let mut elan = Command::new("elan");
+    elan.env("PATH", path_env).current_dir(repo_root);
+    if let Some(home) = elan_home {
+        elan.env("ELAN_HOME", home);
+    }
+    match toolchain_installed(&mut elan, toolchain) {
+        Ok(true) => {
+            println!("  Toolchain: installed");
+            let elan_program = elan_home
+                .map(|home| {
+                    home.join("bin")
+                        .join(format!("elan{}", env::consts::EXE_SUFFIX))
+                })
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| PathBuf::from("elan"));
+            if let Err(err) = toolchain_commands_run(&elan_program, elan_home, toolchain) {
+                println!("  Toolchain: {err}");
+                block(err);
+                return false;
+            }
+            true
+        }
+        Ok(false) => {
+            println!("  Toolchain: not installed via elan");
+            block(format!(
+                "pinned toolchain {toolchain} is not installed. Run `bluffproof toolchain --local`."
+            ));
+            false
+        }
+        Err(err) => {
+            println!("  Toolchain: {err}");
+            block(err);
+            false
+        }
+    }
+}
+
+fn direct_tool_version(tool: &str, path_env: &OsStr) -> Result<(), String> {
+    let mut cmd = Command::new(tool);
+    cmd.env("PATH", path_env)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match cmd.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!("{tool} --version failed ({})", output.status)),
+        Err(err) => Err(format!("cannot run {tool}: {err}")),
+    }
 }
 
 fn toolchain_tools_available(
@@ -684,8 +738,9 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
             .then(|| PathBuf::from("elan"))
     });
 
+    let resolved_home = home.clone().or(default_home.clone());
     if let Some(bin) = elan_bin {
-        return finish_toolchain(&bin, home.as_deref(), &toolchain);
+        return finish_toolchain(&bin, resolved_home.as_deref(), &toolchain);
     }
 
     let temp_dir = match TempDirGuard::new("bluffproof-elan-init") {
@@ -724,9 +779,11 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
     cmd.arg(&tmp_script)
         .args(["-y", "--no-modify-path", "--default-toolchain"])
         .arg(&toolchain);
-    if let Some(home) = &home {
-        cmd.env("ELAN_HOME", home);
-    }
+    let Some(install_home) = home.clone().or(default_home) else {
+        eprintln!("error: HOME is not set, so elan has no install directory");
+        return 1;
+    };
+    cmd.env("ELAN_HOME", &install_home);
     match cmd.status() {
         Ok(status) if status.success() => {}
         Ok(status) => {
@@ -738,14 +795,10 @@ pub(crate) fn run_toolchain(repo_root: &Path, scope: InstallScope) -> i32 {
             return 1;
         }
     }
-    let Some(bin) = home.as_ref().map(|home| {
-        home.join("bin")
-            .join(format!("elan{}", env::consts::EXE_SUFFIX))
-    }) else {
-        eprintln!("error: elan was installed without a home directory");
-        return 1;
-    };
-    finish_toolchain(&bin, home.as_deref(), &toolchain)
+    let bin = install_home
+        .join("bin")
+        .join(format!("elan{}", env::consts::EXE_SUFFIX));
+    finish_toolchain(&bin, Some(&install_home), &toolchain)
 }
 
 fn apply_elan_env(cmd: &mut Command, home: Option<&Path>) {
@@ -772,7 +825,7 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
             return 1;
         }
     };
-    if listed && toolchain_commands_run(home).is_ok() {
+    if listed && toolchain_commands_run(bin, home, toolchain).is_ok() {
         println!("{toolchain} is already installed.");
         return 0;
     }
@@ -789,7 +842,7 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
             return 1;
         }
     }
-    if let Err(err) = toolchain_commands_run(home) {
+    if let Err(err) = toolchain_commands_run(bin, home, toolchain) {
         eprintln!("error: {err}");
         return 1;
     }
@@ -797,11 +850,11 @@ fn finish_toolchain(bin: &Path, home: Option<&Path>, toolchain: &str) -> i32 {
     0
 }
 
-fn toolchain_commands_run(home: Option<&Path>) -> Result<(), String> {
+fn toolchain_commands_run(bin: &Path, home: Option<&Path>, toolchain: &str) -> Result<(), String> {
     for tool in ["lean", "lake"] {
-        let mut cmd = Command::new(tool);
+        let mut cmd = Command::new(bin);
         apply_elan_env(&mut cmd, home);
-        cmd.arg("--version")
+        cmd.args(["run", toolchain, tool, "--", "--version"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         match cmd.output() {
@@ -2335,7 +2388,7 @@ fn run_parity(
     let mut tested = BTreeSet::new();
     for (suite, requirements) in suite_runs {
         let (mut entry, observed) =
-            run_suite_cmd(suite, &oracle_bin, path_env, elan_home, &requirements);
+            run_suite(suite, &oracle_bin, path_env, elan_home, &requirements);
         for note in save_failing_inputs(root, features, &observed.failing) {
             entry.detail.push('\n');
             entry.detail.push_str(&note);
@@ -3820,7 +3873,7 @@ struct SuiteObservations {
 #[derive(Default)]
 struct VerifiedComparisons {
     count: usize,
-    inputs: BTreeSet<String>,
+    inputs: BTreeMap<String, usize>,
     harnesses: BTreeMap<String, usize>,
 }
 
@@ -3964,7 +4017,7 @@ impl ParityLogs {
             if let Some(harness) = row.harness {
                 *evidence.harnesses.entry(harness).or_default() += 1;
             }
-            evidence.inputs.insert(key.1);
+            *evidence.inputs.entry(key.1).or_default() += 1;
         }
         Ok(verified)
     }
@@ -4065,7 +4118,7 @@ exit "$status"
     Ok(shim_path)
 }
 
-fn run_suite_cmd(
+fn run_suite(
     suite: &Suite,
     oracle_bin: &Path,
     path_env: &OsStr,
@@ -4202,6 +4255,38 @@ fn check_route_groups(
         .sum())
 }
 
+/// Every exhaustive cell must be compared, and each scenario needs one more
+/// comparison than the cell pass already supplied.
+fn check_exhaustive_coverage(
+    feature: &FeatureSpec,
+    evidence: &VerifiedComparisons,
+) -> Result<(), String> {
+    let Some(cells) = gherkin::harness::exhaustive_inputs(feature) else {
+        return Ok(());
+    };
+    let cell_inputs: BTreeSet<String> = cells.iter().map(canonical_json).collect();
+    for cell in &cell_inputs {
+        if evidence.inputs.get(cell).copied().unwrap_or(0) == 0 {
+            return Err(format!(
+                "spec {:?} is missing exhaustive parity input {cell}",
+                feature.slug
+            ));
+        }
+    }
+    for scenario in &feature.scenarios {
+        let input = canonical_json(&Value::Object(scenario.input.clone()));
+        let need = 1 + usize::from(cell_inputs.contains(&input));
+        let got = evidence.inputs.get(&input).copied().unwrap_or(0);
+        if got < need {
+            return Err(format!(
+                "spec {:?} needs {need} comparisons for scenario {:?}, found {got}",
+                feature.slug, scenario.title
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_parity_logs(
     logs: &ParityLogs,
     requirements: &ParityRequirements<'_>,
@@ -4263,18 +4348,19 @@ fn check_parity_logs(
         }
         for scenario in &feature.scenarios {
             let input = canonical_json(&Value::Object(scenario.input.clone()));
-            if !evidence.inputs.contains(&input) {
+            if !evidence.inputs.contains_key(&input) {
                 return Err(format!(
                     "spec {slug:?} is missing the implementation comparison for scenario {:?}",
                     scenario.title
                 ));
             }
         }
+        check_exhaustive_coverage(feature, evidence)?;
         if let Some(missing) = requirements
             .inputs
             .required(slug)
             .iter()
-            .find(|input| !evidence.inputs.contains(*input))
+            .find(|input| !evidence.inputs.contains_key(*input))
         {
             return Err(format!(
                 "spec {slug:?} has no comparison for the guided input {missing}. A suite must compare every input listed for its spec in the file BLUFFPROOF_PARITY_INPUTS names. Run `bluffproof compile` to update a generated parity test."
@@ -4477,6 +4563,7 @@ command = ["broken"]
         let all_slugs = vec!["01-a".into(), "02-b".into()];
         let specs = ParityFeatures {
             selected: &features,
+            inputs: ParityFeatures::slice(&[]).inputs,
             all_slugs: &all_slugs,
             filtered_by_spec: false,
             classic_scope: None,
@@ -4501,6 +4588,7 @@ command = ["broken"]
             &[second_suite],
             ParityFeatures {
                 selected: selected_only_first,
+                inputs: ParityFeatures::slice(&[]).inputs,
                 all_slugs: &all_slugs,
                 filtered_by_spec: true,
                 classic_scope: None,
@@ -4521,6 +4609,7 @@ command = ["broken"]
             &[classic_suite],
             ParityFeatures {
                 selected: selected_only_first,
+                inputs: ParityFeatures::slice(&[]).inputs,
                 all_slugs: &all_slugs,
                 filtered_by_spec: true,
                 classic_scope: None,
@@ -4654,6 +4743,16 @@ command = ["broken"]
             perms.set_mode(0o755);
             fs::set_permissions(path, perms).unwrap();
         }
+    }
+
+    fn run_suite_cmd(
+        suite: &Suite,
+        oracle_bin: &Path,
+        path_env: &OsStr,
+        elan_home: Option<&Path>,
+        requirements: &ParityRequirements<'_>,
+    ) -> SuiteReportEntry {
+        run_suite(suite, oracle_bin, path_env, elan_home, requirements).0
     }
 
     fn single_reply() -> ParityRequirements<'static> {
@@ -5083,53 +5182,53 @@ Feature: Example
             (
                 "01-example",
                 1,
-                16,
+                200,
                 "valid",
                 Some("non-error oracle replies, found 1"),
             ),
             (
                 "example",
                 1_001,
-                16,
+                200,
                 "valid",
                 Some("non-error oracle replies, found 0"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "empty",
                 Some("BLUFFPROOF_PARITY_REPORT, found 0"),
             ),
             (
                 "01-example",
                 1_001,
-                1,
+                199,
                 "valid",
-                Some("16 distinct parity inputs, found 1"),
+                Some("200 distinct parity inputs, found 199"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "fabricated",
                 Some("no matching oracle reply"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "wrong",
                 Some("actual: {\"result\":7}"),
             ),
             (
                 "01-example",
                 1_001,
-                16,
+                200,
                 "no-scenario",
                 Some("scenario \"Still zero\""),
             ),
-            ("01-example", 1_001, 16, "valid", None),
+            ("01-example", 1_001, 200, "valid", None),
         ] {
             let runner = bdd_parity_runner(route, requests, unique, mode);
             let plan = SuitePlan {
@@ -5188,6 +5287,40 @@ Feature: Flags
         """
 "#;
 
+    fn exhaustive_case_rows(
+        cells: &[Value],
+    ) -> Vec<(&'static str, Vec<Value>, Option<&'static str>)> {
+        let mut duplicated = cells.to_vec();
+        duplicated.remove(1);
+        while duplicated.len() < cells.len() + 2 {
+            duplicated.push(cells[0].clone());
+        }
+        let mut covered = cells.to_vec();
+        covered.push(cells[0].clone());
+        covered.push(cells[127].clone());
+        let mut repeated_scenario = cells.to_vec();
+        repeated_scenario.push(cells[0].clone());
+        repeated_scenario.push(cells[0].clone());
+        let mut outside = cells.to_vec();
+        outside[1] = json!({"outside": true});
+        outside.push(cells[0].clone());
+        outside.push(cells[127].clone());
+        vec![
+            (
+                "duplicate",
+                duplicated,
+                Some("missing exhaustive parity input"),
+            ),
+            ("outside", outside, Some("missing exhaustive parity input")),
+            (
+                "repeated-scenario",
+                repeated_scenario,
+                Some("needs 2 comparisons for scenario \"All set\""),
+            ),
+            ("covered", covered, None),
+        ]
+    }
+
     #[test]
     fn exhaustive_parity_requires_every_cell_and_keeps_scenario_rows() {
         let root = temp_test_dir("exhaustive-cells");
@@ -5214,23 +5347,8 @@ while IFS= read -r input; do
 done < "$1" >> "$BLUFFPROOF_PARITY_REPORT"
 "#,
         );
-        let mut duplicated = cells.clone();
-        duplicated.remove(1);
-        while duplicated.len() < cells.len() + 2 {
-            duplicated.push(cells[0].clone());
-        }
-        let mut covered = cells.clone();
-        covered.push(cells[0].clone());
-        covered.push(cells[127].clone());
         let path_env = env::var_os("PATH").unwrap_or_default();
-        for (name, rows, failure) in [
-            (
-                "duplicate",
-                &duplicated,
-                Some("128 distinct parity inputs, found 127"),
-            ),
-            ("covered", &covered, None),
-        ] {
+        for (name, rows, failure) in exhaustive_case_rows(&cells) {
             let rows_path = root.join(format!("{name}.ndjson"));
             let body = rows
                 .iter()
@@ -5809,6 +5927,7 @@ esac
     fn classic_only(scope: ClassicScope<'_>, filtered_by_spec: bool) -> ParityFeatures<'_> {
         ParityFeatures {
             selected: &[],
+            inputs: ParityFeatures::slice(&[]).inputs,
             all_slugs: &[],
             filtered_by_spec,
             classic_scope: Some(scope),
@@ -5897,6 +6016,7 @@ esac
         );
         let aliases = BTreeMap::new();
         let requirements = ParityRequirements {
+            inputs: ParityFeatures::slice(&[]).inputs,
             min_valid_replies: CLASSIC_MIN_REPLIES,
             targets: Vec::new(),
             aliases: &aliases,

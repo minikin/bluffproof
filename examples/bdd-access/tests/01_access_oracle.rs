@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 #[rustfmt::skip]
 use std::io::{self, BufRead, BufReader, Write as _};
 #[rustfmt::skip]
+use std::panic::{AssertUnwindSafe, catch_unwind};
+#[rustfmt::skip]
 use std::process::{Child, Command, Stdio};
 #[rustfmt::skip]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -48,7 +50,7 @@ const INVALID_INPUTS: &[&str] = &[
 ];
 
 #[rustfmt::skip]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Json {
     Nat(u64),
     Bool(bool),
@@ -381,7 +383,7 @@ fn record_comparison(
 ) -> Result<(), String> {
     if let Some(report) = report {
         let line = format!(
-            "{{\"spec\":\"{SLUG}\",\"input\":{input},\"actual\":{}}}\n",
+            "{{\"spec\":\"{SLUG}\",\"harness\":\"rust\",\"input\":{input},\"actual\":{}}}\n",
             actual.encode()
         );
         report
@@ -392,14 +394,26 @@ fn record_comparison(
 }
 
 #[rustfmt::skip]
+fn panic_text(cause: &(dyn std::any::Any + Send)) -> String {
+    let text = cause.downcast_ref::<String>().map(String::as_str);
+    let text = text.or_else(|| cause.downcast_ref::<&str>().copied());
+    text.unwrap_or("no panic message").to_owned()
+}
+
+#[rustfmt::skip]
 fn compare(
     oracle: &mut Oracle,
     input: &Json,
     report: Option<&mut std::fs::File>,
 ) -> Result<(), String> {
     let raw = input.encode();
-    let actual = evaluate(input);
-    parity_result(&raw, &actual, &oracle.query(&raw))?;
+    let expected = oracle.query(&raw);
+    let actual = catch_unwind(AssertUnwindSafe(|| evaluate(input))).map_err(|cause| {
+        let cause = panic_text(cause.as_ref()).replace('\n', " ");
+        let expected = expected.encode();
+        format!("counterexample input: {raw}\nexpected: {expected}\nactual: panicked: {cause}")
+    })?;
+    parity_result(&raw, &actual, &expected)?;
     record_comparison(report, &raw, &actual)
 }
 
