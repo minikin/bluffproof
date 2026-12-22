@@ -11,9 +11,114 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Config {
     pub(crate) require_suites: Option<bool>,
     pub(crate) max_parallel_suites: Option<NonZeroU32>,
+    /// Files outside the package that its implementation is built from, as patterns from the top
+    /// of the repository.
+    pub(crate) inputs: Option<Vec<String>>,
     pub(crate) suites: Option<BTreeMap<String, SuiteConfig>>,
     pub(crate) hook: Option<HookConfig>,
     pub(crate) openspec: Option<OpenSpecConfig>,
+    pub(crate) protect: Option<ProtectConfig>,
+}
+
+/// More files for `check-approved` to protect, as patterns from the top of the repository.
+#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProtectConfig {
+    pub(crate) paths: Vec<String>,
+}
+
+/// A path from the top of the repository, in which `*` and `?` match inside one name and `**`
+/// matches any number of directories. A pattern that matches a directory also matches everything
+/// in it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PathPattern(String);
+
+impl PathPattern {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let problem = if text.is_empty() {
+            "is empty"
+        } else if text.starts_with('/') || text.contains(':') {
+            "must be relative to the top of the repository"
+        } else if text.contains(['\\', '[', ']', '{', '}', '!']) {
+            "may use only `*`, `**` and `?`, with `/` between directories"
+        } else {
+            let parts = || text.strip_suffix('/').unwrap_or(text).split('/');
+            if parts().any(|part| part == "..") {
+                "must stay inside the repository"
+            } else if parts().any(|part| part.is_empty() || part == ".") {
+                "must be a plain path, without `.` or empty parts"
+            } else if parts().any(|part| part != "**" && part.contains("**")) {
+                "must use `**` as a whole directory name"
+            } else {
+                return Ok(Self(text.strip_suffix('/').unwrap_or(text).into()));
+            }
+        };
+        Err(format!("pattern {text:?} {problem}"))
+    }
+
+    pub(crate) fn matches(&self, path: &[u8]) -> bool {
+        let pattern: Vec<&[u8]> = self.0.split('/').map(str::as_bytes).collect();
+        let path: Vec<&[u8]> = path.split(|&byte| byte == b'/').collect();
+        matches_parts(&pattern, &path)
+    }
+
+    /// The directories before the first wildcard, or the whole path when there is none.
+    pub(crate) fn literal_prefix(&self) -> String {
+        self.0
+            .split('/')
+            .take_while(|part| !part.contains(['*', '?']))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+impl std::fmt::Display for PathPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Whether the pattern matches the path or a directory above it. Each row holds which prefixes of
+/// the path the pattern parts so far can match, so many `**` cannot make this slow.
+fn matches_parts(pattern: &[&[u8]], path: &[&[u8]]) -> bool {
+    let mut row = vec![false; path.len() + 1];
+    row[0] = true;
+    for part in pattern {
+        let mut next = vec![false; path.len() + 1];
+        for at in 0..=path.len() {
+            next[at] = if *part == b"**" {
+                row[at] || (at > 0 && next[at - 1])
+            } else {
+                at > 0 && row[at - 1] && matches_name(part, path[at - 1])
+            };
+        }
+        row = next;
+    }
+    row[1..].contains(&true)
+}
+
+fn matches_name(pattern: &[u8], name: &[u8]) -> bool {
+    let mut row = vec![false; name.len() + 1];
+    row[0] = true;
+    for &part in pattern {
+        let mut next = vec![false; name.len() + 1];
+        for at in 0..=name.len() {
+            next[at] = if part == b'*' {
+                row[at] || (at > 0 && next[at - 1])
+            } else {
+                at > 0 && row[at - 1] && (part == b'?' || part == name[at - 1])
+            };
+        }
+        row = next;
+    }
+    row[name.len()]
+}
+
+fn parse_patterns(patterns: &[String]) -> Result<Vec<PathPattern>, String> {
+    patterns
+        .iter()
+        .map(|text| PathPattern::parse(text))
+        .collect()
 }
 
 /// The `OpenSpec` capabilities `compile` and `verify` read, and the changes applied to them.
@@ -164,7 +269,23 @@ impl Config {
         if let Some(openspec) = &config.openspec {
             openspec.validate()?;
         }
+        config
+            .input_patterns()
+            .map_err(|err| format!("inputs: {err}"))?;
+        config
+            .protect_patterns()
+            .map_err(|err| format!("protect paths: {err}"))?;
         Ok(config)
+    }
+
+    /// The patterns of `inputs`, empty when the package lists none.
+    pub(crate) fn input_patterns(&self) -> Result<Vec<PathPattern>, String> {
+        parse_patterns(self.inputs.as_deref().unwrap_or_default())
+    }
+
+    pub(crate) fn protect_patterns(&self) -> Result<Vec<PathPattern>, String> {
+        let paths = self.protect.as_ref().map(|protect| &protect.paths[..]);
+        parse_patterns(paths.unwrap_or_default())
     }
 
     /// The hook's action for commands it cannot model. An unreadable or invalid config keeps
@@ -218,6 +339,65 @@ mod tests {
         );
         assert!(Config::parse("[hook]\nunsure = \"deny\"\n").is_err());
         assert!(Config::parse("[hook]\nother = true\n").is_err());
+    }
+
+    #[test]
+    fn path_patterns_match_names_directories_and_everything_below() {
+        for (pattern, path, matches) in [
+            ("backend/crates/**", "backend/crates/a/src/lib.rs", true),
+            ("backend/crates/**", "backend/cratesx/a", false),
+            ("backend/crates", "backend/crates/a/src/lib.rs", true),
+            ("backend/crates/", "backend/crates/a", true),
+            ("backend/Cargo.lock", "backend/Cargo.lock", true),
+            ("backend/Cargo.lock", "Cargo.lock", false),
+            ("**/Cargo.toml", "Cargo.toml", true),
+            ("**/Cargo.toml", "a/b/Cargo.toml", true),
+            ("a/**/z.rs", "a/z.rs", true),
+            ("a/**/z.rs", "a/b/c/z.rs", true),
+            ("a/*/z.rs", "a/b/c/z.rs", false),
+            ("a/*.rs", "a/b.rs", true),
+            ("a/*.rs", "a/b.ts", false),
+            ("a/?.rs", "a/bc.rs", false),
+            ("a/b", "a", false),
+            ("A/b", "a/b", false),
+        ] {
+            let parsed = PathPattern::parse(pattern).expect(pattern);
+            assert_eq!(parsed.matches(path.as_bytes()), matches, "{pattern} {path}");
+        }
+        assert_eq!(
+            PathPattern::parse("a/b/*.rs")
+                .expect("pattern")
+                .literal_prefix(),
+            "a/b"
+        );
+    }
+
+    #[test]
+    fn path_patterns_cannot_leave_the_repository() {
+        for bad in [
+            "",
+            "/etc",
+            "../x",
+            "a/../../x",
+            "./a",
+            "a//b",
+            "a\\\\b",
+            "[ab]",
+            "!a",
+            "a/b**",
+            "C:/x",
+        ] {
+            for table in [
+                format!("inputs = [\"{bad}\"]"),
+                format!("[protect]\npaths = [\"{bad}\"]"),
+            ] {
+                let err = Config::parse(&table).expect_err(&table);
+                assert!(err.contains("pattern"), "{table}: {err}");
+            }
+        }
+        let config = Config::parse("inputs = [\"a/**\"]\n[protect]\npaths = [\"b.md\"]").unwrap();
+        assert_eq!(config.input_patterns().unwrap().len(), 1);
+        assert_eq!(config.protect_patterns().unwrap()[0].to_string(), "b.md");
     }
 
     #[test]

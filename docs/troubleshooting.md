@@ -135,6 +135,10 @@ release such as `leanprover/lean4:v4.36.0`.
 **`leanchecker timed out (600s limit)`.** Look for a proof or definition that does not finish.
 If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of seconds.
 
+**`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
+The operating system stopped Lean. Close other programs, avoid running several `verify` commands at
+the same time, or use a machine with more memory. Then run the command again.
+
 **`elaborated private theorem 'Shared.sound' in Specs.Basic is missing from the axiom audit`**
 or **`elaborated public theorem 'Specs.Foo.bar' in Specs.Foo is missing from audited Check coverage`.**
 The compiled module declares a theorem that the source scan did not find, such as
@@ -800,7 +804,7 @@ make `formal/.lake/` writable, and run `verify` again.
 table keys in `.bluffproof.toml` and are case-sensitive.
 
 **`invalid config <path>: TOML parse error at line 1, column 1`**, followed by
-``unknown field `requires_suites`, expected one of `require_suites`, `max_parallel_suites`, `suites`, `hook`, `openspec` ``. Unknown keys
+``unknown field `requires_suites`, expected one of `require_suites`, `max_parallel_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect` ``. Unknown keys
 are rejected so that a typo does not silently disable a setting. [Configuration](reference/config.md) lists every key.
 The top-level key is `require_suites`, with an underscore. The Action input is
 `require-suites`, with a hyphen.

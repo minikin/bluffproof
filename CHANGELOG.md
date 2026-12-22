@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bluffproof check-approved --commit <hash>` compares specs, proofs, settings and oracle tests
+  with a commit a human approved, byte for byte. Changed, deleted, new and ignored files,
+  symlinks and changed modes all fail, and neither Git settings nor a changed object database
+  can hide them. The commit decides what is protected, and `[protect] paths` adds to it.
+- `bluffproof plan --base <ref>` says in well under a second which packages of a repository a
+  change needs a proof or a comparison for, without starting Lean. `inputs` in
+  `.bluffproof.toml` lists the code a package compiles from other directories.
+- `bluffproof verify --fresh` builds the proofs and the oracle in a new directory, so prepared
+  files in `formal/.lake` and a toolchain in the project's `.elan/` are not used.
+- A guide for [coding agents in a pipeline](docs/guides/agent-pipelines.md) without network.
 - OpenSpec projects can compile and verify their capabilities in place. List them under
   `[openspec]` in `.bluffproof.toml`: each requirement needs its own theorem and each
   scenario is a checked example. `changes` applies the deltas of active changes with the
@@ -56,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `verify` no longer lets Lake take build files from its shared artifact cache.
+- `diff` ignores grafts and the commit graph, and never starts a transport to fetch objects.
 - **Breaking:** `verify` rejects Lake settings that can change the proofs or the oracle
   binary, such as `moreLinkArgs`, `moreLeanArgs`, `plugins`, `extern_lib`,
   `precompileModules` and `leanOptions` outside a short list. The
@@ -155,6 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `verify` on many specs much faster.
 - `lake build` stops after 30 minutes and other Lean processes after 10. Set
   `BLUFFPROOF_LEAN_TIMEOUT` to change the limit.
+- When the system stops Lean, for example because memory ran out, the failure says so instead of
+  being empty.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at
   most 1,000 combinations, compare every combination in the generated Rust, TypeScript
   and Python parity tests. Larger and unbounded schemas still sample 1,000 inputs.

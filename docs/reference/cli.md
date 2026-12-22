@@ -6,6 +6,8 @@
 | `bluffproof init` | Scaffold a spec from a prose Markdown document or, with `--bdd` or `--from`, a Gherkin feature, with its Lean modules and a parity test |
 | `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md`, `specs/*.feature` and the listed [OpenSpec capabilities](../guides/openspec.md) |
 | `bluffproof diff` | List what changed in specs, theorem statements and verification settings since a base commit |
+| `bluffproof check-approved` | Check that specs, proofs and oracle tests are byte for byte those of an approved commit |
+| `bluffproof plan` | Say which packages a change needs a proof or a comparison for, without starting Lean |
 | `bluffproof agents` | Install or check the rules, skills and hooks for Claude Code, Codex and Antigravity |
 | `bluffproof hook` | Answer one lifecycle event from a coding agent |
 | `bluffproof toolchain` | Install the Lean toolchain pinned in `formal/lean-toolchain` |
@@ -33,6 +35,9 @@ with at least one regular `.feature` or `.feature.md` file, a `.bluffproof.toml`
 otherwise fall back to the same walk. `hook` starts the walk from the directory in the
 agent's payload.
 
+`check-approved` takes the closest package at or above the current directory from the approved
+commit, not from the disk. `plan` looks at every package of the repository.
+
 ## verify
 
 <!-- output: bluffproof verify --help -->
@@ -48,6 +53,7 @@ OPTIONS
   --spec <filter>          Match Lean module names by substring
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
+  --fresh                  Build in a new directory and trust no existing formal/.lake
   --format <format>        Render human, json, markdown, or pr-comment (default: human)
   --pr-comment             Alias for --format pr-comment
   --comment-marker <text>  Set the sticky PR comment marker
@@ -137,6 +143,21 @@ stops it with `unknown suite "<name>"; configured suites: <list>`. Both exit wit
 and scopes that suite to one feature. When `--suite` selects a suite whose `spec` names
 a compiled feature excluded by `--spec`, `verify` fails before running any suites. Without
 `--suite`, suites whose `spec` names an excluded feature are skipped.
+
+### Building from clean
+
+Lake keeps a build file when the trace next to it fits, and does not notice when the file itself
+was replaced. Whoever can write to `formal/.lake` can therefore plant a compiled module or an
+oracle. `--fresh` copies the Lean sources and specs to a new temporary directory and builds
+there. It neither reads nor deletes `formal/.lake`, a custom `buildDir`, or the `.lake` of a
+package that `formal/` requires, and it does not use Lake's artifact cache or a toolchain in the
+project's `.elan/`. The suites still run in the project, with the new oracle. A symlink among the
+copied files is an error. Expect the time of a first build. Only
+the record of a passed run for the agent hooks, `bluffproof-verified.json`, is written to
+`formal/.lake`.
+
+`--fresh` does not cover what your test runner built before: see
+[Coding agents in a pipeline](../guides/agent-pipelines.md#build-directories).
 
 ### Output
 
@@ -614,6 +635,137 @@ When the comparison cannot be made, `diff` exits 2 and says why, never "no chang
 missing commit, a shallow clone or a missing merge base it prints the `git fetch` command
 to run.
 
+## check-approved
+
+<!-- output: bluffproof check-approved --help -->
+```text
+Check that specs, proofs and oracle tests are byte for byte those of an approved commit.
+
+USAGE
+  bluffproof check-approved --commit <hash> [options]
+
+The commit decides which files are protected. Changed, deleted and new files, symlinks and
+changed modes all fail. Who approved the commit is for the caller to check.
+
+OPTIONS
+  --commit <hash>    The approved commit, as a full hash
+  --all              Check every package of the repository, not only the current one
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+EXIT CODES
+  0   The protected files are identical
+  2   Invalid arguments, or the comparison could not be made
+  15  A protected file differs
+```
+
+Run it before `verify` when a coding agent can write to the project. It answers whether the
+agent changed the rules it is checked against. The approved commit decides what is protected:
+
+| Protected | Files |
+|---|---|
+| Settings | `.bluffproof.toml` |
+| Proofs | Everything in `formal/`, and in each Lake package it requires by `path` |
+| Specs | Everything in `specs/`, with `specs/corpus/` |
+| OpenSpec | With an `[openspec]` table: everything in `<root>/specs/`, and `proposal.md` and `specs/` of each listed change |
+| Oracle tests | Files named `*_oracle.rs`, `*.oracle.test.ts` or `test_*_oracle.py` anywhere in the package |
+| Tests a suite names | Files in the `command` and `env` of a `[suites]` table, the test targets a Cargo command selects, and directories named there that are called `test`, `tests` or `__tests__` or lie in one |
+| Your own list | Files that [`[protect] paths`](config.md#keys) matches |
+
+A changed, deleted or new file fails, also one that Git ignores. So do a changed executable
+bit, a symlink in place of a file or of a directory above it, a submodule, and a new package.
+Files are compared as bytes, without the index, filters, attributes, line-ending settings,
+replacement objects or `GIT_*` variables. The hash of the commit and of every tree and file read
+from it is computed again. Names that differ from a protected one only in letter case count as
+new files.
+
+The commit must be named by its full hash, because a branch, tag or short hash can be moved.
+
+`json` output has `schemaVersion` `1`, `command`, `decision` (`identical`, `different` or
+`error`), `passed`, `commit`, `repository`, `packages` and `notes`. A package has `path`,
+`decision`, `protectedFiles`, `changes`, `exclusions` and `notes`. A change has `path`, `action`
+(`added`, `deleted`, `changed`, `mode`, `symlink`, `notRegular` or `submodule`) and sometimes
+`detail`. An error has `error` and no packages.
+
+Nothing is left out silently. `exclusions` lists:
+
+| `kind` | What it is |
+|---|---|
+| `buildOutput` | An existing `.lake` or Lake `buildDir`. Its files are not to be trusted: verify with `--fresh` |
+| `toolchain` | A Lean toolchain in `.elan/` at or above the package. `--fresh` does not use it |
+| `package` | A package inside this one. `--all` checks it too |
+| `link` | A symlink to a directory outside the protected places, which was not searched for oracle tests |
+| `git` | The `.git` directory at the top |
+
+The command does not check who made, signed or approved the commit, and the implementation may
+differ. It is as reliable as the `bluffproof` and `git` programs that run it, so take both from
+a place the agent cannot write to. In a repository with SHA-1 object names it is also as strong
+as SHA-1. Stop the agent first: a file that changes during the check is an error, and one that
+changes after it is not seen.
+
+## plan
+
+<!-- output: bluffproof plan --help -->
+```text
+Say which packages a change needs a proof or a comparison for, without starting Lean.
+
+USAGE
+  bluffproof plan --base <ref> [options]
+
+The working tree is compared with the merge base of HEAD and <ref>, for every package of
+the repository. The decision is needs_proof, needs_comparison, not_needed or error.
+
+OPTIONS
+  --base <ref>       Branch, tag or commit that was verified
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+EXIT CODES
+  0  A decision was made
+  2  Invalid arguments, or no decision could be made
+```
+
+`plan` reads files only. It starts no Lean, Lake or test suite and needs no network. The bytes on
+disk, with untracked files, are compared with the merge base of `HEAD` and `--base`. Give
+`--base` a commit that passed `verify`: `not_needed` means that nothing changed since then, and
+says nothing about the base itself.
+
+| `decision` | `proofNeeded` | `comparisonNeeded` | Cause |
+|---|---|---|---|
+| `needs_proof` | `true` | `true` | A spec, a Lean or Lake file, the toolchain or the `[openspec]` settings changed, or the proof inputs cannot be known |
+| `needs_comparison` | `false` | `true` | Only the implementation, tests, saved inputs or other settings changed |
+| `not_needed` | `false` | `false` | Nothing the package depends on changed |
+| `error` | `true` | `true` | No decision could be made. The exit code is 2 |
+
+Without [`inputs`](config.md#files-outside-the-package) in `.bluffproof.toml`, a change anywhere
+outside the package needs a comparison. With `inputs`, only these outside changes do:
+
+- a file that `inputs` matches, at the base or now, so a change cannot shorten its own list.
+  One in a `formal/` or `specs/` directory, or a `.lean` file, needs a proof as well
+- build and test configuration in a directory above the package, such as `Cargo.toml`,
+  `Cargo.lock`, `.cargo/config.toml`, `package.json`, lockfiles or `conftest.py`
+- code that the package's Cargo manifests or Rust files refer to by a written path: path
+  dependencies, `#[path]` and `include!`. `warnings` names it when `inputs` does not cover it
+- a `.gitignore`
+
+`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `LICENSE`,
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md` need nothing outside the proof directories, unless Rust
+code includes them. Any other Markdown counts, because programs embed it.
+
+Files that a `.gitignore` leaves out are not compared, except in the proof directories. A symlink
+among the proof inputs always needs a proof.
+
+`json` output has `schemaVersion` `1`, `command`, `decision`, `reason`, `proofNeeded`,
+`comparisonNeeded`, `base`, `baseCommit`, `mergeBases`, `affectedPackages`, `packages`,
+`irrelevantChanges`, `irrelevantChangeCount` and `notes`. Each package has `path`, `decision`,
+`reason`, both flags, `specs`, `proofKey`, `changeCount`, `changes` and `warnings`. `specs` names
+the Lean modules the change concerns. It is there to read, not to narrow a run: `verify` the
+whole package. The lists of changes stop at 50 entries.
+
+`proofKey` is a hash of everything the proofs depend on: specs, Lean files, lakefiles, the
+manifest, the pinned toolchain, the `[openspec]` settings and the version of Bluffproof. It is
+`null` when a symlink is among them. `verify` does not read a proof cache.
+
 ## agents
 
 <!-- output: bluffproof agents --help -->
@@ -744,4 +896,5 @@ A missing `--config` file is `Not ready:`, with that same exit.
 |---|---|
 | `0` | Success |
 | `1` | A verification stage or suite failed, `diff --fail-on-weakening` found a possible weakening, `--require-suites` found no suite, or a report file could not be written |
-| `2` | Invalid arguments, a `diff` that could not be made, an invalid or unreadable config file, a report path that is a verification input, or `lake` not found |
+| `2` | Invalid arguments, a `diff`, `check-approved` or `plan` that could not be made, an invalid or unreadable config file, a report path that is a verification input, or `lake` not found |
+| `15` | `check-approved` found a protected file that differs |
