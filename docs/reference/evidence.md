@@ -161,10 +161,14 @@ each of them, and the numbers next to it, into every field of the right type, on
 - It starts at the parity test, without the generated blocks, and follows the imports that lead to
   files of the project: relative ones in TypeScript and JavaScript; modules in the project, in
   `src/` or next to the file in Python; and in Rust the modules of the project's own library, of its
-  `path` dependencies and of theirs, also those declared with `workspace = true`.
-- It reads at most 64 files and 2 MB for each language of a feature, none above 512 KB, and never
-  follows a link or leaves the project. It does not follow path aliases of `tsconfig.json`,
-  `#[path]`, `include!` or an import whose path is computed.
+  `path` dependencies and of theirs, also those declared with `workspace = true`. Rust modules that
+  no path names, such as one with only an `impl`, are read last.
+- It reads at most 64 files and 2 MB for each language of a feature and 64 MB in a run, none above
+  512 KB, and at most 64 manifests. It looks for at most 5,000 file names, and uses the first 32
+  names of a longer path. It never follows a link or leaves the project. It does not follow
+  `#[path]` or `include!`. The report counts all of these as files left out.
+- It does not see path aliases of `tsconfig.json` or an import whose path is computed, and cannot
+  count them.
 - The first 100 numbers and 50 strings count, those closest to the adapter first. A product such as
   `24 * 60` counts too, and so do the numbers in `f"{...}"` and `` `${...}` ``. Strings have at most
   64 characters, and one with an inserted expression does not count.

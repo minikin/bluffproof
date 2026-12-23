@@ -74,6 +74,8 @@ impl CodeReader {
         let mut numbers = Nearest::new(known.nats.clone(), MAX_NUMBERS, |nat| {
             fits(&feature.input, Planted::Number(*nat))
         });
+        let mut near = Literals::default();
+        let mut others = Literals::default();
         let mut texts = Nearest::new(known.strings.clone(), MAX_TEXTS, |text: &String| {
             fits(&feature.input, Planted::Text(text))
         });
@@ -85,11 +87,23 @@ impl CodeReader {
                 continue;
             };
             let adapter = adapter_source(&source, language);
-            let reached = self.0.reach(test, &adapter, language, &mut |tokens| {
-                collect(tokens, &mut numbers, &mut texts);
-            });
+            let reached = self
+                .0
+                .reach(test, &adapter, language, &mut |tokens, other| {
+                    collect(tokens, if other { &mut others } else { &mut near });
+                });
             report.files += reached.files;
             report.skipped_files += reached.skipped;
+        }
+        // What an import names comes first, in every language.
+        for found in [near, others] {
+            for number in found.numbers {
+                numbers.add(number, false);
+            }
+            for text in found.texts {
+                let long = text.chars().nth(MAX_TEXT).is_some();
+                texts.add(text, long);
+            }
         }
         report.left_out = numbers.left_out + texts.left_out;
         report.fit_no_field = numbers.unfit + texts.unfit;
@@ -142,12 +156,15 @@ impl<T: Ord + Clone, F: Fn(&T) -> bool> Nearest<T, F> {
     }
 }
 
+/// Literals in the order of the files.
+#[derive(Default)]
+struct Literals {
+    numbers: Vec<u64>,
+    texts: Vec<String>,
+}
+
 /// Adds the literals in `tokens`, and the products of numbers such as `24 * 60 * 60`.
-fn collect(
-    tokens: &[Token],
-    numbers: &mut Nearest<u64, impl Fn(&u64) -> bool>,
-    texts: &mut Nearest<String, impl Fn(&String) -> bool>,
-) {
+fn collect(tokens: &[Token], found: &mut Literals) {
     // The product so far, and whether a `*` after it asks for the next factor.
     let mut product: Option<(u64, bool)> = None;
     for token in tokens {
@@ -164,12 +181,12 @@ fn collect(
         };
         match token {
             Token::Number(number) => {
-                numbers.add(*number, false);
+                found.numbers.push(*number);
                 if let Some((value, _)) = product {
-                    numbers.add(value, false);
+                    found.numbers.push(value);
                 }
             }
-            Token::Text(text) => texts.add(text.clone(), text.chars().nth(MAX_TEXT).is_some()),
+            Token::Text(text) => found.texts.push(text.clone()),
             _ => {}
         }
     }
@@ -234,7 +251,8 @@ mod tests {
         let numbers: Vec<_> = found.nats.into_iter().collect();
         assert_eq!(numbers, [11, 12, 13, 14, 15, 24, 60, 1440]);
         assert_eq!(found.strings, BTreeSet::from(["gold".to_owned()]));
-        assert_eq!((report.files, report.skipped_files), (7, 0));
+        // One import leaves the project.
+        assert_eq!((report.files, report.skipped_files), (7, 1));
     }
 
     #[test]
@@ -260,7 +278,8 @@ mod tests {
         ]);
         let (found, report) = read(dir.path(), &Constants::default());
         assert_eq!(found.nats, BTreeSet::from([21, 22, 24]));
-        assert_eq!((report.files, report.skipped_files), (4, 0));
+        // One import leaves the project.
+        assert_eq!((report.files, report.skipped_files), (4, 1));
         assert!(found.strings.contains("23"));
     }
 
@@ -406,6 +425,122 @@ mod tests {
         assert_eq!(count(&numbers.replace("is 1", "is a")), (10, 1, 1));
         let small = format!("@range(total, 0..9)\n{numbers}");
         assert_eq!(count(&small), (0, 62, 0));
+    }
+
+    #[test]
+    fn rust_modules_that_no_path_names_are_read_last() {
+        let many: Vec<_> = (0..100)
+            .map(|number| format!("{} ", 5000 + number))
+            .collect();
+        let dir = project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"shop\"\n[dependencies]\nrates = { path = \"rates\" }\n",
+            ),
+            (
+                "tests/01_fee_oracle.rs",
+                "mod helper; use shop::fee::deep::P; const A: u8 = 1;",
+            ),
+            ("tests/helper.rs", "const B: u8 = 2;"),
+            (
+                "src/lib.rs",
+                "mod imp; mod fee; mod inline { fn f() { if a {} } mod leaf; } pub use rates; use {fee::x, far};",
+            ),
+            ("src/imp.rs", "impl crate::P { fn f() -> u64 { 777 } }"),
+            ("src/fee.rs", "mod deep; const C: u8 = 3;"),
+            ("src/fee/deep.rs", "const D: u8 = 4;"),
+            ("src/inline/leaf.rs", "const E: u8 = 5;"),
+            ("src/unused.rs", "const F: u8 = 99;"),
+            ("rates/Cargo.toml", "[package]\nname = \"rates\"\n"),
+            ("rates/src/lib.rs", "const G: u8 = 6;"),
+        ]);
+        let (found, report) = read(dir.path(), &Constants::default());
+        assert_eq!(found.nats, BTreeSet::from([1, 2, 3, 4, 5, 6, 777]));
+        assert_eq!((report.files, report.skipped_files), (8, 0));
+
+        // A module that nothing names takes no place from the closer code of another language.
+        write(dir.path(), "src/imp.rs", &many.concat());
+        write(dir.path(), "tests/test_01_fee_oracle.py", "import near");
+        write(dir.path(), "src/near.py", "X = 888");
+        assert!(numbers(dir.path()).contains(&888));
+
+        // Files that are declared and not found are counted, and so is what `include!` names.
+        write(
+            dir.path(),
+            "src/imp.rs",
+            "#[path = \"x.rs\"] mod other; include!(\"y.rs\");",
+        );
+        assert_eq!(read(dir.path(), &Constants::default()).1.skipped_files, 2);
+    }
+
+    #[test]
+    fn imports_and_dependencies_past_a_limit_are_counted() {
+        let skipped = |files: &[(&str, &str)]| {
+            let dir = project(files);
+            let (found, report) = read(dir.path(), &Constants::default());
+            (found.nats.contains(&777), report.skipped_files)
+        };
+        let test = "tests/test_01_fee_oracle.py";
+        let fee = ("src/fee.py", "X = 777");
+        let same = format!("import {}os\nimport fee", "os, ".repeat(6_000));
+        assert_eq!(skipped(&[(test, &same), fee]), (true, 0));
+        let names: Vec<_> = (0..6_000).map(|name| format!("a{name}, ")).collect();
+        let other = format!("import {}os\nimport fee", names.concat());
+        let (found, count) = skipped(&[(test, &other), fee]);
+        assert!(!found && count > 5_000, "{count}");
+        let deep = format!("import {}b", "a.".repeat(40));
+        assert_eq!(skipped(&[(test, &deep)]), (false, 1));
+        assert_eq!(skipped(&[(test, "from ...far import x, y")]), (false, 1));
+
+        let script = "tests/01_fee.oracle.test.ts";
+        assert_eq!(
+            skipped(&[(script, "import a from '../../far'; import b from './gone'")]),
+            (false, 2)
+        );
+
+        let rust = "tests/01_fee_oracle.rs";
+        let path = format!("use shop::{}b;", "a::".repeat(40));
+        let own = "[package]\nname = \"shop\"\n";
+        let lib = ("src/lib.rs", "");
+        assert_eq!(
+            skipped(&[("Cargo.toml", own), (rust, &path), lib]),
+            (false, 1)
+        );
+        let names: Vec<_> = (0..70).map(|index| format!("d{index:02}")).collect();
+        let mut manifest = format!("{own}[dependencies]\nfar = {{ path = \"../far\" }}\n");
+        for name in &names {
+            manifest += &["\n", name, " = { path = \"", name, "\" }"].concat();
+        }
+        let manifests: Vec<_> = names
+            .iter()
+            .map(|name| {
+                (
+                    format!("{name}/Cargo.toml"),
+                    format!("[package]\nname = \"{name}\"\n"),
+                )
+            })
+            .collect();
+        let mut files = vec![("Cargo.toml", &*manifest), (rust, "use shop::x;"), lib];
+        files.extend(manifests.iter().map(|(path, text)| (&**path, &**text)));
+        // The manifest of the project is the first of the 64.
+        assert_eq!(skipped(&files), (false, 8));
+    }
+
+    #[test]
+    fn a_dependency_behind_a_link_is_counted() {
+        let library = "[package]\nname = \"rates\"\n";
+        let dir = project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"shop\"\n[dependencies]\nrates = { path = \"rates\" }\n",
+            ),
+            ("tests/01_fee_oracle.rs", "use rates::f;"),
+            ("real/Cargo.toml", library),
+            ("real/src/lib.rs", "const A: u8 = 77;"),
+        ]);
+        symlink("real", dir.path().join("rates")).expect("link");
+        let (found, report) = read(dir.path(), &Constants::default());
+        assert_eq!((found.nats.len(), report.skipped_files), (0, 1));
     }
 
     #[test]
