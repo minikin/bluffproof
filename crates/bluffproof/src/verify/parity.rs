@@ -1051,6 +1051,7 @@ mod tests {
     use super::super::tests::{classic_only, scope_with, temp_test_dir, write_script};
     use super::super::*;
     use super::*;
+    use crate::report::render_human;
 
     fn run_suite_cmd(
         suite: &Suite,
