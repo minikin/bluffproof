@@ -122,6 +122,8 @@ fn a_retired_harness_above_the_file_size_limit_fails_before_the_first_write() {
             "_",
             env!("CARGO_BIN_EXE_bluffproof"),
         ])
+        // The limit would cut off the profile of a coverage build.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()
         .expect("run limited compile");
     assert_eq!(limited.status.code(), Some(1), "{limited:?}");

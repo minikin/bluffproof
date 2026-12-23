@@ -7663,6 +7663,8 @@ fn fsize_limit_preserves_hardlinked_harness_rollback() {
             "_",
             bin,
         ])
+        // The limit would cut off the profile of a coverage build.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()
         .expect("run limited compile");
     assert_eq!(limited.status.code(), Some(1), "{limited:?}");
