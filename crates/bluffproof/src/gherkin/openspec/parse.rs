@@ -737,8 +737,13 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
             return Err(error(base + 1, format!("missing `## {name}` section")));
         }
     }
-    for (index, requirement) in spec.requirements.iter().enumerate() {
-        if let Some(first) = spec.requirements[..index]
+    check_unique_names(&spec.requirements)?;
+    Ok(spec)
+}
+
+fn check_unique_names(requirements: &[Requirement]) -> Result<(), String> {
+    for (index, requirement) in requirements.iter().enumerate() {
+        if let Some(first) = requirements[..index]
             .iter()
             .find(|first| fold(&first.name) == fold(&requirement.name))
         {
@@ -752,7 +757,7 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
             ));
         }
     }
-    Ok(spec)
+    Ok(())
 }
 
 fn read_delta(source: &str, base: usize) -> Result<Delta, String> {
@@ -761,32 +766,8 @@ fn read_delta(source: &str, base: usize) -> Result<Delta, String> {
     let (preamble, sections) = sections(&lines);
     preamble.iter().try_for_each(check_prose)?;
     let mut delta = Delta::default();
-    for (header, name, body) in sections {
-        match name.to_lowercase().as_str() {
-            "purpose" => {
-                delta.purpose_dropped |= body.iter().any(|line| line.hidden || line.mixed);
-                for line in body {
-                    tag_or_prose(line, &mut delta.tags)?;
-                }
-            }
-            "added requirements" => delta.added.extend(blocks(body, check_prose)?),
-            "modified requirements" => delta.modified.extend(blocks(body, check_prose)?),
-            "removed requirements" => read_removed(body, &mut delta.removed)?,
-            "renamed requirements" => read_renamed(body, &mut delta.renamed)?,
-            other
-                if fold(other).ends_with("requirements")
-                    || fold(other).ends_with("requirement") =>
-            {
-                return Err(error(
-                    header.at,
-                    "not a delta section, so nothing under it would be applied; use `## ADDED Requirements`, `## MODIFIED Requirements`, `## REMOVED Requirements` or `## RENAMED Requirements`",
-                ));
-            }
-            _ => {
-                check_prose(header)?;
-                body.iter().try_for_each(check_prose)?;
-            }
-        }
+    for section in sections {
+        read_delta_section(&mut delta, section)?;
     }
     if delta.added.is_empty()
         && delta.modified.is_empty()
@@ -799,6 +780,32 @@ fn read_delta(source: &str, base: usize) -> Result<Delta, String> {
         ));
     }
     Ok(delta)
+}
+
+fn read_delta_section(delta: &mut Delta, (header, name, body): Section<'_>) -> Result<(), String> {
+    match name.to_lowercase().as_str() {
+        "purpose" => {
+            delta.purpose_dropped |= body.iter().any(|line| line.hidden || line.mixed);
+            for line in body {
+                tag_or_prose(line, &mut delta.tags)?;
+            }
+        }
+        "added requirements" => delta.added.extend(blocks(body, check_prose)?),
+        "modified requirements" => delta.modified.extend(blocks(body, check_prose)?),
+        "removed requirements" => read_removed(body, &mut delta.removed)?,
+        "renamed requirements" => read_renamed(body, &mut delta.renamed)?,
+        other if fold(other).ends_with("requirements") || fold(other).ends_with("requirement") => {
+            return Err(error(
+                header.at,
+                "not a delta section, so nothing under it would be applied; use `## ADDED Requirements`, `## MODIFIED Requirements`, `## REMOVED Requirements` or `## RENAMED Requirements`",
+            ));
+        }
+        _ => {
+            check_prose(header)?;
+            body.iter().try_for_each(check_prose)?;
+        }
+    }
+    Ok(())
 }
 
 /// The requirement name in a heading quoted inside a list item, `` `### Requirement: Name` ``.
@@ -1014,85 +1021,108 @@ fn merge(
         apply_rename(list, rename)?;
     }
     for (at, name) in delta.removed {
-        if let Some(index) = position(list, &name) {
-            list.remove(index);
-        } else if !created && let Some(near) = near_miss(list, &name, None) {
-            return Err(misspelt(at, &name, near));
-        } else {
-            let known: Vec<_> = list
-                .iter()
-                .map(|requirement| format!("{:?}", requirement.name))
-                .collect();
-            let known = if known.is_empty() {
-                "it has none".to_owned()
-            } else {
-                format!("it has {}", known.join(", "))
-            };
-            warnings.push(error(
-                at,
-                format!(
-                    "REMOVED requirement {name:?} is not in the main spec, so nothing is removed; check its name, {known}"
-                ),
-            ));
-        }
+        remove(list, at, &name, created, warnings)?;
     }
     for modified in delta.modified {
-        let Some(index) = position(list, &modified.name) else {
-            return Err(near_miss(list, &modified.name, None).map_or_else(
-                || {
-                    error(
-                        modified.at(),
-                        format!(
-                            "MODIFIED requirement {:?} is not in the main spec",
-                            modified.name
-                        ),
-                    )
-                },
-                |near| misspelt(modified.at(), &modified.name, near),
-            ));
-        };
-        let mut incoming = modified.scenario_names();
-        let mut missing = String::new();
-        for name in list[index].scenario_names() {
-            if let Some(at) = incoming.iter().position(|kept| *kept == name) {
-                incoming.swap_remove(at);
-            } else {
-                let _ = write!(
-                    missing,
-                    "{}{name:?}",
-                    if missing.is_empty() { "" } else { ", " }
-                );
-            }
-        }
-        if !missing.is_empty() {
-            return Err(error(
-                modified.at(),
-                format!(
-                    "MODIFIED replaces the whole requirement and would drop these scenarios: {missing}; copy them into the change"
-                ),
-            ));
-        }
-        list[index] = modified;
+        modify(list, modified)?;
     }
     for added in delta.added {
-        if let Some(index) = position(list, &added.name) {
-            // The main spec already holds this text, as after an early sync.
-            if list[index].raw() == added.raw() {
-                continue;
-            }
-            return Err(error(
-                added.at(),
-                format!(
-                    "ADDED requirement {:?} already exists; use MODIFIED",
-                    added.name
-                ),
-            ));
-        }
-        if let Some(near) = near_miss(list, &added.name, None) {
-            return Err(misspelt(added.at(), &added.name, near));
-        }
-        list.push(added);
+        add(list, added)?;
     }
+    Ok(())
+}
+
+fn remove(
+    list: &mut Vec<Requirement>,
+    at: usize,
+    name: &str,
+    created: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Some(index) = position(list, name) {
+        list.remove(index);
+        return Ok(());
+    }
+    if !created && let Some(near) = near_miss(list, name, None) {
+        return Err(misspelt(at, name, near));
+    }
+    let known: Vec<_> = list
+        .iter()
+        .map(|requirement| format!("{:?}", requirement.name))
+        .collect();
+    let known = if known.is_empty() {
+        "it has none".to_owned()
+    } else {
+        format!("it has {}", known.join(", "))
+    };
+    warnings.push(error(
+        at,
+        format!(
+            "REMOVED requirement {name:?} is not in the main spec, so nothing is removed; check its name, {known}"
+        ),
+    ));
+    Ok(())
+}
+
+/// Replaces a requirement by its new text, which must keep every scenario.
+fn modify(list: &mut [Requirement], modified: Requirement) -> Result<(), String> {
+    let Some(index) = position(list, &modified.name) else {
+        return Err(near_miss(list, &modified.name, None).map_or_else(
+            || {
+                error(
+                    modified.at(),
+                    format!(
+                        "MODIFIED requirement {:?} is not in the main spec",
+                        modified.name
+                    ),
+                )
+            },
+            |near| misspelt(modified.at(), &modified.name, near),
+        ));
+    };
+    let mut incoming = modified.scenario_names();
+    let mut missing = String::new();
+    for name in list[index].scenario_names() {
+        if let Some(at) = incoming.iter().position(|kept| *kept == name) {
+            incoming.swap_remove(at);
+        } else {
+            let _ = write!(
+                missing,
+                "{}{name:?}",
+                if missing.is_empty() { "" } else { ", " }
+            );
+        }
+    }
+    if !missing.is_empty() {
+        return Err(error(
+            modified.at(),
+            format!(
+                "MODIFIED replaces the whole requirement and would drop these scenarios: {missing}; copy them into the change"
+            ),
+        ));
+    }
+    list[index] = modified;
+    Ok(())
+}
+
+fn add(list: &mut Vec<Requirement>, added: Requirement) -> Result<(), String> {
+    if let Some(index) = position(list, &added.name) {
+        // The main spec already holds this text, as after an early sync.
+        if list[index].raw() == added.raw() {
+            return Ok(());
+        }
+        return Err(error(
+            added.at(),
+            format!(
+                "ADDED requirement {:?} already exists; use MODIFIED",
+                added.name
+            ),
+        ));
+    }
+    if let Some(near) = near_miss(list, &added.name, None) {
+        return Err(misspelt(added.at(), &added.name, near));
+    }
+    list.push(added);
     Ok(())
 }
 
@@ -1169,98 +1199,140 @@ enum Previous {
 }
 
 fn read_scenario(header: &Line, title: &str, body: &[Line]) -> Result<Scenario, String> {
-    let mut bullets: Vec<Bullet> = Vec::new();
-    let mut previous = Previous::Other;
+    let mut reader = BulletReader {
+        bullets: Vec::new(),
+        previous: Previous::Other,
+    };
     for line in body {
-        let at = line.at;
+        reader.read(line)?;
+    }
+    let mut scenario = Scenario {
+        at: header.at,
+        title: title.to_owned(),
+        bullets: reader.bullets,
+    };
+    check_values(&mut scenario)?;
+    Ok(scenario)
+}
+
+/// The steps of one scenario, read line by line.
+struct BulletReader {
+    bullets: Vec<Bullet>,
+    previous: Previous,
+}
+
+impl BulletReader {
+    fn read(&mut self, line: &Line) -> Result<(), String> {
         if let Some(fence) = &line.fence {
-            previous = Previous::Other;
-            read_fence(&mut bullets, line, fence)?;
-            continue;
+            self.previous = Previous::Other;
+            return read_fence(&mut self.bullets, line, fence);
         }
         if line.hidden {
-            continue;
+            return Ok(());
         }
+        let at = line.at;
         let text = line.text.trim();
         if text.is_empty() {
-            previous = Previous::Other;
-        } else if line.mixed {
+            self.previous = Previous::Other;
+            return Ok(());
+        }
+        if line.mixed {
             return Err(error(
                 at,
                 "move the HTML comment to its own line; text in a scenario is read as values",
             ));
-        } else if text.starts_with('|') {
-            let bullet = bullets
-                .last_mut()
-                .ok_or_else(|| error(at, "this table has no step above it"))?;
-            if bullet.json.is_some() || (!bullet.table.is_empty() && previous != Previous::Table) {
-                return Err(error(
-                    at,
-                    "a step takes one table or one JSON code fence; join them, or add an `- **AND**` step",
-                ));
-            }
-            bullet.table.push((at, text.to_owned()));
-            previous = Previous::Table;
-        } else if let Some(Keyword {
+        }
+        if text.starts_with('|') {
+            self.table_row(at, text)
+        } else if let Some(keyword) = step(text) {
+            self.step(at, text, &keyword)
+        } else {
+            self.continuation(at, text)
+        }
+    }
+
+    fn table_row(&mut self, at: usize, text: &str) -> Result<(), String> {
+        let bullet = self
+            .bullets
+            .last_mut()
+            .ok_or_else(|| error(at, "this table has no step above it"))?;
+        if bullet.json.is_some() || (!bullet.table.is_empty() && self.previous != Previous::Table) {
+            return Err(error(
+                at,
+                "a step takes one table or one JSON code fence; join them, or add an `- **AND**` step",
+            ));
+        }
+        bullet.table.push((at, text.to_owned()));
+        self.previous = Previous::Table;
+        Ok(())
+    }
+
+    /// A line that opens with a keyword, `keyword`.
+    fn step(&mut self, at: usize, text: &str, keyword: &Keyword<'_>) -> Result<(), String> {
+        let Keyword {
             name: keyword,
             text: rest,
             bullet: is_bullet,
             ..
-        }) = step(text)
-        {
-            if !is_bullet || text.starts_with(|ch: char| ch.is_ascii_digit()) {
-                return Err(error(
-                    at,
-                    format!("write this step as a bullet: `- **{keyword}** ...`"),
-                ));
-            }
-            let clause = match keyword {
-                "GIVEN" => Clause::Given,
-                "WHEN" => Clause::When,
-                "THEN" => Clause::Then,
-                _ => bullets.last().map(|bullet| bullet.clause).ok_or_else(|| {
+        } = *keyword;
+        if !is_bullet || text.starts_with(|ch: char| ch.is_ascii_digit()) {
+            return Err(error(
+                at,
+                format!("write this step as a bullet: `- **{keyword}** ...`"),
+            ));
+        }
+        let clause = match keyword {
+            "GIVEN" => Clause::Given,
+            "WHEN" => Clause::When,
+            "THEN" => Clause::Then,
+            _ => self
+                .bullets
+                .last()
+                .map(|bullet| bullet.clause)
+                .ok_or_else(|| {
                     error(
                         at,
                         format!("{keyword} has no GIVEN, WHEN or THEN before it"),
                     )
                 })?,
-            };
-            bullets.push(Bullet {
-                at,
-                clause,
-                text: rest.to_owned(),
-                table: Vec::new(),
-                json: None,
-            });
-            previous = Previous::Text;
-        } else {
-            if let Some(kind) = looks_like(text) {
-                return Err(error(at, kind.advice()));
-            }
-            let continues = previous == Previous::Text
-                && !text.starts_with(['#', '>', '<'])
-                && strip_list_marker(text).is_none()
-                && !super::super::is_thematic_break(text)
-                && !text.bytes().all(|byte| matches!(byte, b'=' | b'-'));
-            let bullet = bullets.last_mut().filter(|_| continues).ok_or_else(|| {
-                error(
-                    at,
-                    "unexpected text in a scenario; start a step with `- **GIVEN**`, `- **WHEN**`, `- **THEN**` or `- **AND**`, or move the note into the requirement's text",
-                )
-            })?;
-            if !bullet.text.is_empty() {
-                bullet.text.push(' ');
-            }
-            bullet.text.push_str(text);
-        }
+        };
+        self.bullets.push(Bullet {
+            at,
+            clause,
+            text: rest.to_owned(),
+            table: Vec::new(),
+            json: None,
+        });
+        self.previous = Previous::Text;
+        Ok(())
     }
-    let mut scenario = Scenario {
-        at: header.at,
-        title: title.to_owned(),
-        bullets,
-    };
-    check_values(&mut scenario)?;
-    Ok(scenario)
+
+    /// A line without a keyword, which only the paragraph of the step above may hold.
+    fn continuation(&mut self, at: usize, text: &str) -> Result<(), String> {
+        if let Some(kind) = looks_like(text) {
+            return Err(error(at, kind.advice()));
+        }
+        let continues = self.previous == Previous::Text && continues_paragraph(text);
+        let bullet = self.bullets.last_mut().filter(|_| continues).ok_or_else(|| {
+            error(
+                at,
+                "unexpected text in a scenario; start a step with `- **GIVEN**`, `- **WHEN**`, `- **THEN**` or `- **AND**`, or move the note into the requirement's text",
+            )
+        })?;
+        if !bullet.text.is_empty() {
+            bullet.text.push(' ');
+        }
+        bullet.text.push_str(text);
+        Ok(())
+    }
+}
+
+/// Whether `text` goes on the paragraph above it and opens no other Markdown block.
+fn continues_paragraph(text: &str) -> bool {
+    !text.starts_with(['#', '>', '<'])
+        && strip_list_marker(text).is_none()
+        && !super::super::is_thematic_break(text)
+        && !text.bytes().all(|byte| matches!(byte, b'=' | b'-'))
 }
 
 fn read_fence(bullets: &mut [Bullet], line: &Line, fence: &Fence) -> Result<(), String> {
@@ -1302,54 +1374,8 @@ fn read_fence(bullets: &mut [Bullet], line: &Line, fence: &Fence) -> Result<(), 
 }
 
 fn check_values(scenario: &mut Scenario) -> Result<(), String> {
-    const ATTACH: &str =
-        "or put the values in a `| field | value |` table or a JSON code fence under the bullet";
     for bullet in &mut scenario.bullets {
-        let name = match bullet.clause {
-            Clause::Given => "GIVEN",
-            Clause::When => "WHEN",
-            Clause::Then => "THEN",
-        };
-        if bullet.attached() {
-            if let Some(lost) = dropped_value(&bullet.text, true) {
-                return Err(error(
-                    bullet.at,
-                    format!(
-                        "`{lost}` reads as a value, but this step takes its values from the table or JSON under it; move it there, or reword the text"
-                    ),
-                ));
-            }
-            if bullet.json.is_none() {
-                check_table(&bullet.table)?;
-            }
-            // Input that arrives with the action is still input.
-            if bullet.clause == Clause::When {
-                bullet.clause = Clause::Given;
-            }
-        } else if bullet.clause == Clause::When {
-            if bullet.text.is_empty() {
-                return Err(error(bullet.at, "WHEN has no text"));
-            }
-            if let Some(lost) = dropped_value(&bullet.text, false) {
-                return Err(error(
-                    bullet.at,
-                    format!(
-                        "`{lost}` reads as a value, but WHEN text is not checked; move it to a `- **GIVEN**` bullet, {ATTACH}. If it is not a value, reword it, as in `the {lost}`"
-                    ),
-                ));
-            }
-        } else if split_bindings(&bullet.text)
-            .into_iter()
-            .any(|part| binding(part).is_none())
-        {
-            return Err(error(
-                bullet.at,
-                format!(
-                    "{name} has no typed value in {:?}; write `key is value` with a camelCase key, as in `- **{name}** retryCount is 3 and active is true`, {ATTACH}",
-                    bullet.text
-                ),
-            ));
-        }
+        check_bullet(bullet)?;
     }
     let has = |clause| {
         scenario
@@ -1372,6 +1398,73 @@ fn check_values(scenario: &mut Scenario) -> Result<(), String> {
             format!(
                 "scenario {:?} has no input values; add a `- **GIVEN** key is value` bullet, {ATTACH}",
                 scenario.title
+            ),
+        ));
+    }
+    Ok(())
+}
+
+const ATTACH: &str =
+    "or put the values in a `| field | value |` table or a JSON code fence under the bullet";
+
+/// Checks that a step holds the values its keyword promises.
+fn check_bullet(bullet: &mut Bullet) -> Result<(), String> {
+    if bullet.attached() {
+        return check_attached(bullet);
+    }
+    if bullet.clause == Clause::When {
+        return check_action(bullet);
+    }
+    let name = match bullet.clause {
+        Clause::Given => "GIVEN",
+        Clause::When => "WHEN",
+        Clause::Then => "THEN",
+    };
+    if split_bindings(&bullet.text)
+        .into_iter()
+        .any(|part| binding(part).is_none())
+    {
+        return Err(error(
+            bullet.at,
+            format!(
+                "{name} has no typed value in {:?}; write `key is value` with a camelCase key, as in `- **{name}** retryCount is 3 and active is true`, {ATTACH}",
+                bullet.text
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A step with a table or JSON under it, which alone holds its values.
+fn check_attached(bullet: &mut Bullet) -> Result<(), String> {
+    if let Some(lost) = dropped_value(&bullet.text, true) {
+        return Err(error(
+            bullet.at,
+            format!(
+                "`{lost}` reads as a value, but this step takes its values from the table or JSON under it; move it there, or reword the text"
+            ),
+        ));
+    }
+    if bullet.json.is_none() {
+        check_table(&bullet.table)?;
+    }
+    // Input that arrives with the action is still input.
+    if bullet.clause == Clause::When {
+        bullet.clause = Clause::Given;
+    }
+    Ok(())
+}
+
+/// A `WHEN` step, whose text is not checked and so must hold no value.
+fn check_action(bullet: &Bullet) -> Result<(), String> {
+    if bullet.text.is_empty() {
+        return Err(error(bullet.at, "WHEN has no text"));
+    }
+    if let Some(lost) = dropped_value(&bullet.text, false) {
+        return Err(error(
+            bullet.at,
+            format!(
+                "`{lost}` reads as a value, but WHEN text is not checked; move it to a `- **GIVEN**` bullet, {ATTACH}. If it is not a value, reword it, as in `the {lost}`"
             ),
         ));
     }
