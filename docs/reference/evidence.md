@@ -17,6 +17,9 @@ names. The generated tests and the starter tests from `init` do this already:
 {"spec":"01-clamp","harness":"rust","input":{"high":10,"low":2,"value":15},"actual":{"result":10}}
 ```
 
+A Go test, and any other test that speaks the [adapter protocol](adapter-protocol.md), needs neither
+the shim nor this file. [Adapters](#adapters) says what `verify` does for them.
+
 `actual` is what your `evaluate` adapter returned. `harness` is `rust`, `typescript` or
 `python`, and only the generated tests set it.
 
@@ -49,9 +52,29 @@ came from your production code: a test that reports the oracle's own reply as `a
 so does code under test that asks the oracle and writes the report itself, because it runs in the
 same process as the test. The adapter is trusted, so read it in review.
 
+### Adapters
+
+`verify` sends the inputs to an [adapter](adapter-protocol.md) itself and compares each output as it
+arrives. So the counts below hold by construction, and what is left to check is that the outputs
+come from the test:
+
+- The adapter must answer every input, one at a time. Each case has a number that cannot be guessed,
+  so an answer sent early, late or twice fails.
+- Only one connection can answer for a spec, and it must send the hash of the fields that the feature
+  has now.
+- The adapter never sees the expected output, also not in the message about a failure.
+- The suite fails when anything in it asks the oracle about a spec that an adapter answers for.
+- A generated adapter that never connects fails the suite. So does a suite that exits with an error
+  after a good session, and a process that keeps the connection open after the suite has ended.
+
+A session that agrees on every input is recorded with the `comparisonMode` `runner`. As with every other
+test, code that is written to deceive can start the built oracle under its own path and copy
+the answers. Read the adapter in review.
+
 ## What a suite must show
 
-Every suite must exit 0 and start the oracle through the shim. The minimum depends on the spec.
+Every suite must exit 0, and start the oracle through the shim or connect an adapter. The minimum
+depends on the spec.
 
 ### Gherkin features and OpenSpec capabilities
 

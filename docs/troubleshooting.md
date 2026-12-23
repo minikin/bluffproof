@@ -694,6 +694,22 @@ Usually the code under test ended the process, for example with `process.exit(0)
 input that the message names. The same happens when the suite's command hides a failure, such
 as `npm test || true`, or stops the test early.
 
+**`no adapter connected for spec "01-clamp"`.** The suite ran, and the generated Go test did not. Check
+that the command in `.bluffproof.toml` includes `./tests/...`, has `-count=1` and no `-run` that leaves
+out `TestParity`. A suite in a container cannot connect.
+
+**`the go adapter of spec "01-clamp" was refused: it was made for other fields than the feature has now`.**
+Run `bluffproof compile`. An adapter that you wrote yourself has to send the schema in the message,
+after you have checked that it handles the new fields.
+
+**`tests/01_clamp_oracle/adapter_test.go still calls notConnected`.** Import your package in that file
+and let `evaluate` return what your code computes. The [Go guide](guides/go.md#connect-your-code) has
+an example.
+
+**The model's result is larger than 9007199254740991.** The oracle has no output for this input, so
+no implementation can agree with it. Limit the result in the model, for example with a rule that
+refuses such inputs, and do the same in the code.
+
 **`the rust parity test of spec "01-clamp" wrote no start record for its final record or its comparisons`.**
 The generated test is older than this version of Bluffproof, so run `bluffproof compile`. In a
 hand-written test, leave `harness` out of the lines.
@@ -870,12 +886,13 @@ snapshots, so it refuses a `buildDir` that holds `.lean` files or a source direc
 `buildDir` to its own directory. A file Lake does not account for, such as a data file a suite
 reads, is still checked, even when it is named like a Lake output.
 
-**Missing JavaScript or Python test runner.** When `vitest` or `pytest` is missing,
+**Missing test runner.** When `vitest`, `pytest` or `go` is missing,
 `verify` exits with one of these messages.
 
 ```text
 program ./node_modules/.bin/vitest is missing; run `npm ci`
 program pytest is missing; install pytest in PATH or .venv/bin
+program go is missing; install Go 1.21 or later from https://go.dev/dl/ and put its bin directory in PATH
 ```
 
 Install dependencies with `npm ci` or install `pytest`. `verify` adds `.venv/bin` at

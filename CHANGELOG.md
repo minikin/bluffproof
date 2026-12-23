@@ -102,6 +102,9 @@ Lean code and Lake settings:
 
 Parity:
 
+- **Breaking:** a project with a `go.mod` at its root and Gherkin features needs a Go parity test, and
+  `verify` runs `go test` for it. Run `bluffproof compile` and connect the test. If the project tests
+  the feature in another language only, name its commands in `[suites]`.
 - **Breaking:** run `bluffproof compile` once to update the generated parity tests. A sampled
   feature needs one comparison for each scenario, each guided or saved input and each of the 1,000
   generated inputs, and at least 200 distinct inputs instead of 16.
@@ -135,6 +138,13 @@ Files and toolchain:
 
 ### Added
 
+- `verify` checks Go code. `bluffproof init <slug> --bdd --lang go` and `compile --lang go` write a
+  test that uses only the standard library, with Go types for the inputs and outputs of the feature.
+  The [Go guide](docs/guides/go.md) and [examples/go-rate-limit](examples/go-rate-limit) show it.
+- The [adapter protocol](docs/reference/adapter-protocol.md) connects a test in any language. The test
+  answers inputs that `verify` sends over a local socket. `verify` picks the inputs, compares the
+  outputs and finds the simplest failing input. In JSON reports these suites have the
+  `comparisonMode` `runner`.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
   prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written specs,
