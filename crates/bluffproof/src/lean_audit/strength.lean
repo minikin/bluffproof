@@ -97,6 +97,7 @@ private partial def refuseCode (toolchainLib : System.FilePath) (modules : Array
     pending := pending.pop
     if seen.contains module then continue
     seen := seen.insert module
+    requireModuleName module
     if (← SearchPath.findModuleWithExt [toolchainLib] "olean" module).isSome then continue
     let (data, _) ← readModuleData (← findOLean module)
     for (extension, entries) in data.entries do
