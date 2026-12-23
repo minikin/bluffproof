@@ -311,6 +311,7 @@ impl<'a> Job<'a> {
     fn input(&self) -> Value {
         let target = self.target;
         let scenarios = target.feature.iter().flat_map(|feature| &feature.scenarios);
+        let ranges = target.feature.iter().flat_map(|feature| &feature.ranges);
         json!({
             "module": target.module,
             "file": target.file,
@@ -320,6 +321,9 @@ impl<'a> Job<'a> {
             "inputs": target.samples.inputs,
             "nats": target.samples.nats,
             "strings": target.samples.strings,
+            "ranges": ranges
+                .map(|(field, declared)| json!([field, declared.range.min, declared.range.max]))
+                .collect::<Vec<_>>(),
             "unstated": target.unstated,
             "unmodeled": target.unmodeled,
             "compiled": target.blocks.is_some(),

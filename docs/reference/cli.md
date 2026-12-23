@@ -423,7 +423,10 @@ through a link, and not when the file changed meanwhile.
 inputs mixed from those at random, the same ones in each run. It makes the input it finds smaller,
 and then has the Lean kernel confirm that the statement is false for it. JSON has `evaluation` in
 place of `kernel` in `confirmedBy` when the kernel could not. When no input is found, that is not
-evidence that the rule holds. In a hand-written spec, the search needs variables that Lean can read
+evidence that the rule holds. Every input stays inside each
+[`@range`](gherkin.md#number-ranges). A proof still has to hold for every number, so a rule that is
+false only outside stays `unproved` until its theorem has the range as a condition. In a
+hand-written spec, the search needs variables that Lean can read
 from JSON and values to try, which it has for numbers, booleans and strings. Otherwise the report
 says why it did not search.
 

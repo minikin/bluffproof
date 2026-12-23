@@ -40,6 +40,8 @@ structure Spec where
   inputs : Array Json
   nats : Array Nat
   strings : Array String
+  /-- The smallest and the largest number of each field with a `@range`. -/
+  ranges : Array (String × Int × Int)
   /-- Theorems whose statement `compile` wrote and nobody changed. -/
   unstated : Array Name
   /-- Whether the model is still the one `compile` wrote, which knows only the scenarios. -/
@@ -89,6 +91,8 @@ private def readSpec (json : Json) : Except String Spec := do
     inputs := ← array "inputs"
     nats := ← (← array "nats").mapM (·.getNat?)
     strings := ← (← array "strings").mapM (·.getStr?)
+    ranges := ← (← array "ranges").mapM fun range => do
+      return (← (← range.getArrVal? 0).getStr?, ← (← range.getArrVal? 1).getInt?, ← (← range.getArrVal? 2).getInt?)
     unstated := ← names json "unstated"
     unmodeled := ← (← json.getObjVal? "unmodeled").getBool?
     search := ← readSearch (← json.getObjVal? "search")
@@ -266,11 +270,21 @@ partial def isSmall : Json → Bool
   | .obj fields => fields.toList.all fun (_, value) => isSmall value
   | _ => true
 
+/-- Whether each number lies in the `@range` of its field. No caller passes another one, so a rule that
+is false only there gets no input. -/
+partial def Spec.allows (spec : Spec) (json : Json) (field := "") : Bool :=
+  match json with
+  | .num number => (spec.ranges.find? (·.1 == field)).all fun (_, least, most) =>
+    number.exponent == 0 && least ≤ number.mantissa && number.mantissa ≤ most
+  | .arr items => items.all (spec.allows · field)
+  | .obj fields => fields.toList.all fun (name, value) => spec.allows value name
+  | _ => true
+
 /-- The values to try for a variable of type `type`. -/
 def pool (spec : Spec) (type : Expr) : Array Json :=
   let all := spec.scenarios ++ spec.inputs
   let nats := spec.nats.map fun nat => (.num (.fromNat nat) : Json)
-  let found := match type.consumeMData with
+  let found : Array Json := match type.consumeMData with
     | .const name _ =>
       if name == spec.module ++ `SpecInput then all
       else if name == ``Nat then nats
@@ -280,6 +294,7 @@ def pool (spec : Spec) (type : Expr) : Array Json :=
       else if name == ``String then spec.strings.map .str
       else inner all
     | _ => inner all
+  let found := found.filter (spec.allows ·)
   if spec.search == .small then found.filter isSmall else found
 where
   inner (all : Array Json) : Array Json :=
@@ -302,13 +317,14 @@ def sample (pools : Array (Array Json)) (index : Nat) : Array Json := Id.run do
   return values
 
 /-- Makes the values smaller for as long as the statement stays false. -/
-partial def shrink (watch : Watch) (check : Array Json → Verdict) (values : Array Json) :
+partial def shrink (watch : Watch) (spec : Spec) (check : Array Json → Verdict) (values : Array Json) :
     IO (Array Json) := do
   let stop := (← IO.monoMsNow) + searchLimit
   let rec go (values : Array Json) (left : Nat) : IO (Array Json) := do
     let mut left := left
     for index in [0:values.size] do
       for value in smaller values[index]! do
+        unless spec.allows value do continue
         if left == 0 || (← IO.monoMsNow) > stop then return values
         left := left - 1
         let next := values.set! index value
@@ -318,7 +334,7 @@ partial def shrink (watch : Watch) (check : Array Json → Verdict) (values : Ar
 
 /-- Looks for values for which the statement is false. With `untilMet`, only for values that meet its
 conditions. -/
-def search (watch : Watch) (check : Array Json → Verdict) (pools : Array (Array Json))
+def search (watch : Watch) (spec : Spec) (check : Array Json → Verdict) (pools : Array (Array Json))
     (untilMet := false) : IO (Option (Array Json) × Nat × Nat) := do
   let stop := (← IO.monoMsNow) + searchLimit
   let mut matched := 0
@@ -335,7 +351,7 @@ def search (watch : Watch) (check : Array Json → Verdict) (pools : Array (Arra
       tried := tried + 1
       matched := matched + 1
       if untilMet then break
-    | .fails => return (some (← shrink watch check values), tried + 1, matched + 1)
+    | .fails => return (some (← shrink watch spec check values), tried + 1, matched + 1)
   return (none, tried, matched)
 
 /-! ## Finding a proof -/
@@ -513,7 +529,7 @@ unsafe def searchFor (watch : Watch) (spec : Spec) (options : Options) (state : 
   let (check, types) ← match compiled with
     | .ok (.ok compiled) => pure compiled
     | .ok (.error reason) | .error reason => return .impossible reason
-  let (found, tried, matched) ← search watch check (types.map (pool spec))
+  let (found, tried, matched) ← search watch spec check (types.map (pool spec))
   let some values := found
     | return if tried == 0 then .impossible "it has no values to try" else .nothing tried matched
   let (failing?, written) ← match ← inScope state options (explain type values).run with
@@ -658,7 +674,7 @@ unsafe def Reader.conditions (reader : Reader) (state : Command.State) (name : N
   unless (← inScope state options (wantsInput type)) matches .ok true do return []
   reader.begin name "search"
   let .ok (.ok (check, types)) ← inScope state options (compile type).run | return []
-  let (_, tried, matched) ← search watch check (types.map (pool spec)) (untilMet := true)
+  let (_, tried, matched) ← search watch spec check (types.map (pool spec)) (untilMet := true)
   return if tried == 0 then [] else [("tried", tried), ("matched", matched)]
 
 private def Judgement.fields : Judgement → List (String × Json)
@@ -849,6 +865,20 @@ unsafe def Reader.run (reader : Reader) (input : Parser.InputContext) (state : C
 the memory of an import back. -/
 abbrev Imported := IO.Ref (Option (String × Environment))
 
+/-- Fails when one of `modules`, or a module that they import, is a path. It reads them as data,
+because loading a module runs its initializers. -/
+partial def requireModuleNames (toolchainLib : System.FilePath) (modules : Array Name) : IO Unit := do
+  let mut pending := modules
+  let mut seen : NameSet := {}
+  while let some module := pending.back? do
+    pending := pending.pop
+    if seen.contains module then continue
+    seen := seen.insert module
+    requireModuleName module
+    if (← SearchPath.findModuleWithExt [toolchainLib] "olean" module).isSome then continue
+    let (data, _) ← readModuleData (← findOLean module)
+    pending := pending ++ data.imports.map (·.module)
+
 unsafe def runSpec (watch : Watch) (input : Input) (imported : Imported) (spec : Spec) : IO Unit := do
   let context := Parser.mkInputContext spec.source spec.file
   let (header, parser, messages) ← Parser.parseHeader context
@@ -865,7 +895,8 @@ unsafe def runSpec (watch : Watch) (input : Input) (imported : Imported) (spec :
       | none => load imports key
     catch error => return ← fail 1 error.toString
   let env := env.setMainModule spec.module
-  let fromToolchain ← env.header.moduleNames.mapM fun module =>
+  let fromToolchain ← env.header.moduleNames.mapM fun module => do
+    requireModuleName module
     return (← SearchPath.findModuleWithExt [input.toolchainLib] "olean" module).isSome
   let isProject (env : Environment) (name : Name) : Bool := match env.getModuleIdxFor? name with
     | some index => !(fromToolchain[index.toNat]?.getD true)
@@ -874,6 +905,7 @@ unsafe def runSpec (watch : Watch) (input : Input) (imported : Imported) (spec :
   { watch, spec, options := input.options, isProject : Reader }.run context state parser
 where
   load (imports : Array Import) (key : String) : IO Environment := do
+    requireModuleNames input.toolchainLib (imports.map (·.module))
     let env ← importModules imports input.options (loadExts := true)
     imported.set (some (key, env))
     return env

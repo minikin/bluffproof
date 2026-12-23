@@ -59,9 +59,13 @@ fn compile(root: &Path) {
 
 /// A compiled project with `model` and `rules` in place of the placeholders.
 fn project(model: &str, rules: &str) -> tempfile::TempDir {
+    project_of(FEATURE, model, rules)
+}
+
+fn project_of(feature: &str, model: &str, rules: &str) -> tempfile::TempDir {
     let project = tempfile::tempdir().expect("project");
     let root = project.path();
-    write(&root.join("specs/parking.feature.md"), FEATURE);
+    write(&root.join("specs/parking.feature.md"), feature);
     write(&root.join("formal/lean-toolchain"), &toolchain());
     compile(root);
     let mut source = read(root);
@@ -933,6 +937,115 @@ theorem long_stays_cost (input : SpecInput) (h : 10 < input.minutes) :
         let other = rule(&report, "long_stays_cost");
         assert_eq!(other["conditionsMet"], true, "{other:#}");
     }
+}
+
+#[test]
+fn an_input_that_breaks_a_rule_lies_in_the_range() {
+    let feature = format!("`@range(minutes, 5..600)`\n{FEATURE}");
+    // The first rule is false for every small number, also for 0. The second one is false from 601
+    // minutes on, which no caller can pass.
+    let rules = "-- Rule 1: The first ten minutes are free
+theorem rule_1_the_first_ten_minutes_are_free (input : SpecInput) :
+    5 < (evaluate input).fee := by
+  sorry
+
+-- Rule 2: A fee is never above 20
+theorem rule_2_a_fee_is_never_above_20 (input : SpecInput) :
+    (evaluate input).fee ≤ 24 := by
+  sorry";
+    let project = project_of(&feature, MODEL, rules);
+    let Some(report) = proved(project.path(), &["--check"], 11) else {
+        return;
+    };
+    let first = rule(&report, "rule_1_the_first_ten_minutes_are_free");
+    assert_eq!(first["status"], "false", "{first:#}");
+    assert_eq!(first["counterexample"]["input"], json!({"minutes": 5}));
+    assert_eq!(first["counterexample"]["confirmedBy"], "kernel");
+    // A theorem holds for every number, so the range does not prove this one.
+    let second = rule(&report, "rule_2_a_fee_is_never_above_20");
+    assert_eq!(second["status"], "unproved", "{second:#}");
+    assert!(second["counterexample"].is_null(), "{second:#}");
+
+    let condition =
+        "(input : SpecInput) (h : input.minutes ≤ 600) :\n    (evaluate input).fee ≤ 24";
+    let with_condition = rules.replace(
+        "(input : SpecInput) :\n    (evaluate input).fee ≤ 24",
+        condition,
+    );
+    assert_ne!(with_condition, rules);
+    let project = project_of(&feature, MODEL, &with_condition);
+    let report = proved(project.path(), &["--check"], 11).expect("Lean was there");
+    let second = rule(&report, "rule_2_a_fee_is_never_above_20");
+    assert_eq!(second["status"], "found", "{second:#}");
+}
+
+/// The source check refuses a path as an import, so only a compiled module can hold one.
+#[test]
+fn a_path_that_a_compiled_module_imports_is_not_loaded() {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    let Some(verify) = bluffproof(root) else {
+        return;
+    };
+    let lean = |directory: &Path, args: &[&Path]| {
+        let mut lean = Command::new("lean");
+        for (name, value) in verify.get_envs() {
+            match value {
+                Some(value) => lean.env(name, value),
+                None => lean.env_remove(name),
+            };
+        }
+        lean.current_dir(directory).env("LEAN_PATH", root);
+        let output = lean.args(args).output();
+        let output = output.expect("run lean");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+    // Loading the module runs its initializer.
+    let (evil, ran) = (root.join("data/Evil.lean"), root.join("ran"));
+    write(&evil, &format!("initialize IO.FS.writeFile {ran:?} \"\"\n"));
+    lean(
+        &root.join("data"),
+        &[Path::new("-o"), &evil.with_extension("olean"), &evil],
+    );
+    let helper = root.join("Helper.lean");
+    let import = root.join("data/Evil");
+    write(&helper, &format!("import «{}»\n", import.display()));
+    lean(
+        root,
+        &[Path::new("-o"), &helper.with_extension("olean"), &helper],
+    );
+    if ran.exists() {
+        fs::remove_file(&ran).expect("trace of the build");
+    }
+
+    let program = root.join("prove.lean");
+    write(
+        &program,
+        concat!(
+            include_str!("../src/lean_audit/common.lean"),
+            include_str!("../src/lean_audit/trivial.lean"),
+            include_str!("../src/lean_audit/statement.lean"),
+            include_str!("../src/lean_audit/vacuity.lean"),
+            include_str!("../src/lean_audit/prove.lean")
+        ),
+    );
+    let (input, records) = (root.join("input.json"), root.join("records"));
+    let lib = lean(root, &[Path::new("--print-libdir")]);
+    let spec = json!({
+        "module": "Specs.Basic", "file": "Basic.lean", "source": "import Helper\n",
+        "scenarios": [], "inputs": [], "nats": [], "strings": [], "ranges": [], "unstated": [],
+        "unmodeled": false, "compiled": false, "rules": [], "unjudged": [], "search": "all",
+        "skip": [], "limited": [], "known": []
+    });
+    let job = json!({
+        "toolchainLib": lib.trim(), "projectLibs": [root], "options": {}, "specs": [spec]
+    });
+    write(&input, &job.to_string());
+    lean(root, &[Path::new("--run"), &program, &input, &records]);
+    let records = fs::read_to_string(&records).expect("records");
+    assert!(!ran.exists(), "the initializer ran\n{records}");
+    assert!(records.contains("a compiled module imports"), "{records}");
 }
 
 /// What `compile` adds for a public theorem besides the rules.
