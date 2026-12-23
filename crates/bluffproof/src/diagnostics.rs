@@ -197,14 +197,14 @@ impl Stage {
     /// The code of an error the stage does not describe further.
     pub(crate) const fn code(self) -> Code {
         match self {
+            Self::ForbiddenScan
+            | Self::LakeBuild
+            | Self::KernelCheck
+            | Self::AxiomAudit
+            | Self::BddScenarios => self.proof_code(),
             Self::Config => Code::Config,
             Self::Toolchain => Code::Toolchain,
             Self::SpecDiscovery => Code::Feature,
-            Self::ForbiddenScan => Code::Forbidden,
-            Self::LakeBuild => Code::Build,
-            Self::KernelCheck => Code::Kernel,
-            Self::AxiomAudit => Code::Audit,
-            Self::BddScenarios => Code::Replay,
             Self::OracleParity => Code::ParitySetup,
             Self::Output => Code::Output,
             Self::Stamp => Code::Stamp,
@@ -212,6 +212,17 @@ impl Stage {
             Self::CheckApproved | Self::Plan => Code::Comparison,
             Self::ProofCache => Code::ProofCache,
             Self::Compile | Self::Agents => Code::Internal,
+        }
+    }
+
+    /// The code of a stage that checks the proofs.
+    const fn proof_code(self) -> Code {
+        match self {
+            Self::ForbiddenScan => Code::Forbidden,
+            Self::LakeBuild => Code::Build,
+            Self::KernelCheck => Code::Kernel,
+            Self::AxiomAudit => Code::Audit,
+            _ => Code::Replay,
         }
     }
 }
@@ -947,48 +958,7 @@ pub(crate) fn conclude(
         Some((first, rest)) if first.ends_with("failed:") && stage != Stage::OracleParity => rest,
         _ => &text,
     };
-    let index = || Index::load(root, config_path);
-    // Lean had no chance to judge the project.
-    let stopped = body
-        .lines()
-        .find(|line| line.starts_with(STOPPED))
-        .filter(|_| {
-            matches!(
-                stage,
-                Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
-            )
-        });
-    let mut found = match (stage, &report.failure) {
-        (_, Some(failure)) => {
-            let mut found = failure.diagnostics(root);
-            if failure.code == Code::RuleMissing {
-                name_missing_rule(&index(), &mut found);
-            }
-            found
-        }
-        _ if stopped.is_some() => {
-            Failure::at(stage, Code::Internal)(stopped.unwrap_or_default()).diagnostics(root)
-        }
-        (Stage::ForbiddenScan, _) => index().forbidden(body),
-        (Stage::LakeBuild, _) => index().build(body),
-        (Stage::BddScenarios, _) => vec![index().replay(body)],
-        (Stage::KernelCheck | Stage::AxiomAudit, _) => vec![index().proof(stage, body)],
-        (Stage::OracleParity, _) => {
-            let index = index();
-            let facts = SuiteFacts::default();
-            report
-                .suites
-                .iter()
-                .filter(|suite| !suite.passed)
-                .take(MAX_DIAGNOSTICS)
-                .map(|suite| {
-                    let facts = report.suite_facts.get(&suite.language).unwrap_or(&facts);
-                    index.suite(suite, facts)
-                })
-                .collect()
-        }
-        _ => Vec::new(),
-    };
+    let mut found = stage_diagnostics(root, config_path, report, stage, body);
     if found.is_empty() {
         let failure = Failure::at(stage, stage.code())(if body.trim().is_empty() {
             "verification failed without a message"
@@ -1007,6 +977,59 @@ pub(crate) fn conclude(
     report.diagnostics = found;
     report.decision = report.decide(code);
     code
+}
+
+/// What the failed `stage` says went wrong, read from what it recorded or printed.
+fn stage_diagnostics(
+    root: &Path,
+    config_path: Option<&Path>,
+    report: &VerifyReport,
+    stage: Stage,
+    body: &str,
+) -> Vec<Diagnostic> {
+    let index = || Index::load(root, config_path);
+    if let Some(failure) = &report.failure {
+        let mut found = failure.diagnostics(root);
+        if failure.code == Code::RuleMissing {
+            name_missing_rule(&index(), &mut found);
+        }
+        return found;
+    }
+    // Lean had no chance to judge the project.
+    let stopped = body
+        .lines()
+        .find(|line| line.starts_with(STOPPED))
+        .filter(|_| {
+            matches!(
+                stage,
+                Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
+            )
+        });
+    if let Some(line) = stopped {
+        return Failure::at(stage, Code::Internal)(line).diagnostics(root);
+    }
+    match stage {
+        Stage::ForbiddenScan => index().forbidden(body),
+        Stage::LakeBuild => index().build(body),
+        Stage::BddScenarios => vec![index().replay(body)],
+        Stage::KernelCheck | Stage::AxiomAudit => vec![index().proof(stage, body)],
+        Stage::OracleParity => suite_diagnostics(&index(), report),
+        _ => Vec::new(),
+    }
+}
+
+fn suite_diagnostics(index: &Index<'_>, report: &VerifyReport) -> Vec<Diagnostic> {
+    let facts = SuiteFacts::default();
+    report
+        .suites
+        .iter()
+        .filter(|suite| !suite.passed)
+        .take(MAX_DIAGNOSTICS)
+        .map(|suite| {
+            let facts = report.suite_facts.get(&suite.language).unwrap_or(&facts);
+            index.suite(suite, facts)
+        })
+        .collect()
 }
 
 /// Puts a failure to write the reports or the stamp in front of what `verify` found before.
