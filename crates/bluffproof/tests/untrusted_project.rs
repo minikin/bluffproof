@@ -482,6 +482,16 @@ fn a_session_start_does_not_read_a_large_tree_behind_a_link() {
     // Reading them takes minutes, so the bound needs no precision.
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(reply(&hook(root, "Stop")), json!({}));
+    let home = tempfile::tempdir().expect("home");
+    let verify = without_lean(root, home.path())
+        .args(["verify", "--proof-only"])
+        .output()
+        .expect("run verify");
+    let text = output_text(&verify);
+    assert!(
+        text.contains("warning: data leads to a place outside the project"),
+        "{text}"
+    );
 
     fs::remove_file(root.join("data")).expect("remove link");
     symlink(outside.path(), root.join("data")).expect("another target");
@@ -558,4 +568,43 @@ fn the_stop_hook_runs_no_program_the_repository_configures() {
     write(&root.join("src/lib.rs"), "changed");
     assert_eq!(reply(&hook(root, "Stop"))["decision"], "block");
     assert!(!mark.exists(), "a configured program ran");
+}
+
+#[test]
+fn the_stop_hook_compares_the_files_of_a_submodule() {
+    let library = tempfile::tempdir().expect("library");
+    write(&library.path().join("src/lib.rs"), "before");
+    git(library.path(), &["init", "-q"]);
+    git(library.path(), &["add", "-A"]);
+    git(library.path(), &["commit", "-qm", "start"]);
+
+    let project = project();
+    let root = project.path();
+    git(root, &["init", "-q"]);
+    let from = library.path().display().to_string();
+    git(root, &["submodule", "--quiet", "add", &from, "library"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "start"]);
+    assert!(hook(root, "SessionStart").status.success());
+    assert_eq!(reply(&hook(root, "Stop")), json!({}), "a clean submodule");
+
+    // The new session's baseline holds the edit, so only the comparison with the commit is left.
+    let source = root.join("library/src/lib.rs");
+    let edited = |text: &str, session: &str| {
+        write(&source, text);
+        fs::remove_file(root.join("formal/.lake/bluffproof-sessions.json")).expect("forget");
+        assert!(hook(root, "SessionStart").status.success(), "{session}");
+        reply(&hook(root, "Stop"))["decision"].clone()
+    };
+    assert_eq!(edited("after", "edited"), "block");
+    assert_eq!(edited("before", "restored"), json!(null));
+    write(&root.join("library/src/new.rs"), "new");
+    assert_eq!(edited("before", "a new file"), "block");
+    fs::remove_file(root.join("library/src/new.rs")).expect("remove");
+
+    // One that is not checked out has nothing to compare.
+    git(root, &["submodule", "--quiet", "deinit", "-f", "library"]);
+    fs::remove_file(root.join("formal/.lake/bluffproof-sessions.json")).expect("forget");
+    assert!(hook(root, "SessionStart").status.success());
+    assert_eq!(reply(&hook(root, "Stop")), json!({}), "not checked out");
 }

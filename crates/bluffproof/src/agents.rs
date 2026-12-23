@@ -1475,6 +1475,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hook_says_what_is_too_much_to_read() {
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        fs::write(root.join("one.rs"), "12345").expect("write input");
+        fs::write(root.join("two.rs"), "12345").expect("write input");
+        let within = |entries, bytes| {
+            snapshot_within(root, None, &[], None, Budget { entries, bytes })
+                .map(|snapshot| snapshot.fingerprint)
+        };
+        assert_eq!(within(2, 10), fingerprint(root));
+        let err = within(1, 10).expect_err("too many files");
+        assert!(err.contains("more than 1 files and directories"), "{err}");
+        let err = within(2, 9).expect_err("too much data");
+        assert!(err.contains("more data to check than"), "{err}");
+    }
+
+    #[test]
     fn stamp_matches_only_complete_verification_of_current_inputs() {
         let project = tempfile::tempdir().expect("create project");
         let root = project.path();
