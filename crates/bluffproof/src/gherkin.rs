@@ -384,13 +384,17 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
         }
         let (kind, body, remaining) = split_tag((line, text))?;
         text = remaining;
-        match kind {
-            "@slug" if feature.slug.is_none() => feature.slug = Some(body.trim()),
-            "@enum" => enum_tag(feature, line, body)?,
-            "@int" => int_tag(feature, line, body)?,
-            "@optional" => optional_tag(feature, line, body)?,
-            _ => return Err(error(line, format!("unexpected or duplicate tag {kind}"))),
-        }
+        let read = match kind {
+            "@slug" if feature.slug.is_none() => {
+                feature.slug = Some(body.trim());
+                Ok(())
+            }
+            "@enum" => enum_tag(feature, line, body),
+            "@int" => int_tag(feature, line, body),
+            "@optional" => optional_tag(feature, line, body),
+            _ => Err(error(line, format!("unexpected or duplicate tag {kind}"))),
+        };
+        read?;
     }
     Ok(())
 }

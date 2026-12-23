@@ -269,15 +269,7 @@ pub(super) fn stale_edits(root: &Path, features: &[FeatureSpec]) -> Result<Vec<S
             let RuleTheorem {
                 index, title, name, ..
             } = &theorem;
-            let moved = bdd_rules(&feature.rules).find(|(_, other, _)| other == title);
-            let advice = match moved
-                .or_else(|| bdd_rules(&feature.rules).find(|(other, _, _)| other == index))
-            {
-                Some((index, title, stub)) => format!(
-                    "If it proves Rule {index}, change its comment to `-- Rule {index}: {title}` and delete the stub {stub}. Otherwise delete the theorem."
-                ),
-                None => "Delete the theorem.".into(),
-            };
+            let advice = theorem_advice(feature, &theorem);
             stale.push(format!(
                 "{}: theorem {name} is for \"Rule {index}: {title}\", which the feature no longer has. {advice}",
                 place(theorem.offset)
@@ -285,6 +277,20 @@ pub(super) fn stale_edits(root: &Path, features: &[FeatureSpec]) -> Result<Vec<S
         }
     }
     Ok(stale)
+}
+
+/// What to do with a theorem for a rule that the feature no longer has. A rule with the same title,
+/// or else the same number, is probably the one that it proves now.
+fn theorem_advice(feature: &FeatureSpec, theorem: &RuleTheorem<'_>) -> String {
+    let moved = bdd_rules(&feature.rules)
+        .find(|(_, title, _)| *title == theorem.title)
+        .or_else(|| bdd_rules(&feature.rules).find(|(index, _, _)| *index == theorem.index));
+    match moved {
+        Some((index, title, stub)) => format!(
+            "If it proves Rule {index}, change its comment to `-- Rule {index}: {title}` and delete the stub {stub}. Otherwise delete the theorem."
+        ),
+        None => "Delete the theorem.".into(),
+    }
 }
 
 /// The first use of each `input.<field>` in the model that names no field. A model that binds
