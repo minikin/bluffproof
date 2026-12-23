@@ -691,15 +691,14 @@ fn parse_classic_header<'a>(
     Ok(())
 }
 
-fn parse_markdown_items<'a>(
+fn parse_markdown_items(
     slug_hint: Option<&str>,
-    items: &'a [MdItem],
+    items: &[MdItem],
     scanner_err: Option<String>,
 ) -> Result<FeatureSpec, String> {
     let mut feature = Feature::default();
     let mut block = Block::Description;
     let mut attachment_closed = None;
-    let mut empty = std::iter::empty::<Line<'a>>();
     for item in items {
         match item {
             MdItem::Blank => close_tables_on_blank_line(&mut block, &mut attachment_closed),
@@ -741,25 +740,13 @@ fn parse_markdown_items<'a>(
                         text: text.as_str(),
                     },
                 )? {
-                    if feature.title.is_none() {
-                        let Some(name) = clause.strip_prefix("Feature:") else {
-                            return Err(error(*line, "expected # Feature:"));
-                        };
-                        feature.title =
-                            Some((*line, heading_title(*line, name, Dialect::Markdown)?));
-                    } else if let Some(next) =
-                        start_block(&mut feature, &mut block, (*line, clause), Dialect::Markdown)?
-                    {
-                        block = next;
-                        attachment_closed = None;
-                    } else {
-                        parse_block_line(
-                            &mut block,
-                            (*line, clause),
-                            &mut attachment_closed,
-                            &mut empty,
-                        )?;
-                    }
+                    let clause = (*line, clause);
+                    parse_markdown_clause(
+                        &mut feature,
+                        &mut block,
+                        &mut attachment_closed,
+                        clause,
+                    )?;
                 }
             }
         }
@@ -770,6 +757,32 @@ fn parse_markdown_items<'a>(
     finish_block(&mut feature, block, Dialect::Markdown)?;
     check_unused_rule_background(&feature)?;
     finish_feature(feature, slug_hint, "expected # Feature:")
+}
+
+/// A heading, step or table row that the Markdown around it was taken off.
+fn parse_markdown_clause<'a>(
+    feature: &mut Feature<'a>,
+    block: &mut Block<'a>,
+    attachment_closed: &mut Option<TableBoundary>,
+    (line, clause): Line<'a>,
+) -> Result<(), String> {
+    if feature.title.is_none() {
+        let Some(name) = clause.strip_prefix("Feature:") else {
+            return Err(error(line, "expected # Feature:"));
+        };
+        feature.title = Some((line, heading_title(line, name, Dialect::Markdown)?));
+    } else if let Some(next) = start_block(feature, block, (line, clause), Dialect::Markdown)? {
+        *block = next;
+        *attachment_closed = None;
+    } else {
+        parse_block_line(
+            block,
+            (line, clause),
+            attachment_closed,
+            &mut std::iter::empty(),
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_markdown_indented(
