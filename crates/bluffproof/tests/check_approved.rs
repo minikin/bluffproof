@@ -265,6 +265,43 @@ fn links_fail_in_place_of_files_and_of_directories() {
     assert_eq!(project.changes(), ["symlink a/formal/x"]);
 }
 
+/// Everything below the link is out of reach, so the link itself is what differs.
+#[test]
+fn a_link_above_a_protected_place_fails() {
+    let mut project = Project::new();
+    write(
+        project.root(),
+        "a/.bluffproof.toml",
+        "[protect]\npaths = [\"lib/deep/rules/*.rs\"]\n",
+    );
+    write(project.root(), "lib/deep/rules/fee.rs", "// fee\n");
+    project.approved = commit(project.root());
+    project.assert_identical();
+
+    let other = tempfile::tempdir().expect("temp dir");
+    let moved = other.path().join("lib");
+    fs::rename(project.root().join("lib"), &moved).expect("move");
+    symlink(&moved, project.root().join("lib")).expect("link");
+    let found = project.changes();
+    assert!(found.contains(&"symlink lib".to_owned()), "{found:?}");
+}
+
+/// The build output is not walked, but a file of it that the commit holds is not skipped.
+#[test]
+fn a_committed_file_in_the_build_output_is_compared() {
+    let mut project = Project::new();
+    let kept = "a/formal/.lake/build/kept.txt";
+    write(project.root(), kept, "approved\n");
+    git(project.root(), &["add", "--force", kept]);
+    project.approved = commit(project.root());
+    project.assert_identical();
+
+    write(project.root(), kept, "changed\n");
+    assert_eq!(project.changes(), [format!("changed {kept}")]);
+    fs::remove_file(project.root().join(kept)).expect("remove");
+    assert_eq!(project.changes(), [format!("deleted {kept}")]);
+}
+
 #[test]
 fn a_link_elsewhere_is_named_and_not_followed() {
     let project = Project::new();
