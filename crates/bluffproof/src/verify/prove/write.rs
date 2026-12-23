@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::super::TempDirGuard;
 use super::super::lean_tools::{LeanTools, failure_text};
+use super::super::{TempDirGuard, suite_process};
 use super::Target;
 use super::program::{Help, Standing, Theorem};
 use crate::gherkin::compiler::replace_files;
@@ -172,7 +172,8 @@ pub(super) fn write(root: &Path, files: Vec<(&Target, String)>) -> Result<Vec<St
         planned.push((target.path.clone(), text));
     }
     if !planned.is_empty() {
-        replace_files(root, planned)?;
+        // Half of it would leave staged files beside the specs.
+        suite_process::uninterrupted(|| replace_files(root, planned))?;
     }
     Ok(written)
 }
