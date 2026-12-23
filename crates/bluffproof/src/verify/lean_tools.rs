@@ -249,7 +249,7 @@ impl LeanTools {
             .join(format!("{name}{}", env::consts::EXE_SUFFIX))
     }
 
-    fn toolchain_lib(&self) -> PathBuf {
+    pub(super) fn toolchain_lib(&self) -> PathBuf {
         self.sysroot.join("lib/lean")
     }
 
@@ -288,6 +288,46 @@ impl LeanTools {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn project_libs(&self) -> &[PathBuf] {
+        &self.project_libs
+    }
+
+    /// Compiles a program of Bluffproof that imports only the toolchain.
+    pub(super) fn compile(&self, source: &Path, compiled: &Path) -> Result<(), String> {
+        let mut cmd = self.command("lean")?;
+        // Lean refuses a source file outside its working directory.
+        cmd.current_dir(source.parent().unwrap_or(source))
+            .env("LEAN_PATH", self.toolchain_lib())
+            .arg("-o")
+            .arg(compiled)
+            .arg(source);
+        let output = run(cmd, CHECK_TIMEOUT, "`lean`")?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(failure_text(&output))
+        }
+    }
+
+    /// Runs `script`, which may import the modules in `dir` and those of the toolchain, on the
+    /// file `input`.
+    pub(super) fn program_command(
+        &self,
+        dir: &Path,
+        script: &Path,
+        input: &Path,
+    ) -> Result<Command, String> {
+        let modules = env::join_paths([dir, &self.toolchain_lib()])
+            .map_err(|err| format!("failed constructing LEAN_PATH entries: {err}"))?;
+        let mut cmd = self.command("lean")?;
+        cmd.env("LEAN_PATH", modules)
+            .arg("--run")
+            .arg(script)
+            .arg(input)
+            .current_dir(dir);
+        Ok(cmd)
     }
 
     /// A command for a tool of this toolchain that reads no environment the project can set.

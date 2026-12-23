@@ -71,7 +71,16 @@ are booleans or enums and there are at most 1,000 combinations, it tries all of 
 
 [Parity evidence](../reference/evidence.md) has the minimums and the full input rules.
 
-<!-- pending: strength score, stateful testing -->
+## How much the inputs would notice
+
+A pass says that no compared input showed a difference. It does not say whether the inputs could
+have shown one. So after a pass `verify` breaks the model on purpose, one small change at a time,
+and counts how many of these faults the compared inputs notice. For each one they miss, it names the
+change and an input that would catch it. This says something about the tests, not about your code,
+so it fails no run unless you set a threshold.
+[Strength score](../reference/evidence.md#strength-score) has the details.
+
+<!-- pending: stateful testing -->
 
 ## One oracle process per suite
 
