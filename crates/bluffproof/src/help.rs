@@ -70,27 +70,28 @@ Coding agents: run `bluffproof guide` first.
     )
 }
 
+const TEXTS: [(&str, &str); 12] = [
+    ("prove", PROVE),
+    ("verify", VERIFY),
+    ("doctor", DOCTOR),
+    ("toolchain", TOOLCHAIN),
+    ("init", INIT),
+    ("compile", COMPILE),
+    ("diff", DIFF),
+    ("check-approved", CHECK_APPROVED),
+    ("plan", PLAN),
+    ("agents", AGENTS),
+    ("guide", GUIDE),
+    ("hook", HOOK),
+];
+
 /// The help text of a command, or `None` when there is no such command.
 pub(crate) fn command(name: &str) -> Option<String> {
-    let text = match name {
-        "prove" => PROVE,
-        "verify" => VERIFY,
-        "doctor" => DOCTOR,
-        "toolchain" => TOOLCHAIN,
-        "init" => INIT,
-        "compile" => COMPILE,
-        "diff" => DIFF,
-        "check-approved" => CHECK_APPROVED,
-        "plan" => PLAN,
-        "agents" => AGENTS,
-        "guide" => GUIDE,
-        "hook" => HOOK,
-        _ => return None,
-    };
+    let (_, text) = TEXTS.iter().find(|(command, _)| *command == name)?;
     Some(if name == "verify" {
         format!("{text}\n\n{EXIT_CODES}")
     } else {
-        text.to_owned()
+        (*text).to_owned()
     })
 }
 
