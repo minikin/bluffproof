@@ -1424,7 +1424,7 @@ impl StampLakeOutputs {
 /// records, or `None` when that record is malformed.
 fn stamp_fingerprint(root: &Path, stamp: &Value) -> Option<String> {
     let outputs = recorded_lake_outputs(stamp).ok()?;
-    fingerprint_with(root, None, &[], outputs.as_ref()).ok()
+    hook_fingerprint(root, outputs.as_ref()).ok()
 }
 
 /// The `LakeOutputs` a stamp records, `Ok(None)` when it records none, or `Err` when the record

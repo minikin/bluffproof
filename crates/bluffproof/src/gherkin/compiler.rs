@@ -646,18 +646,28 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
         return check_compiled(root, &loaded.features, &modules, &slugs, opts.language);
     }
 
-    let Loaded {
-        features,
-        siblings,
-        notes,
-    } = &loaded;
-    if features.is_empty() {
+    if loaded.features.is_empty() {
         let planned = plan_empty_compile(root, &slugs, opts).map_err(failed(Code::OutOfSync))?;
         let outcome = Outcome::planned(&planned, std::iter::empty());
         apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
         return Ok(outcome);
     }
-    let planned = plan_compile_outputs(root, features, siblings, &languages, opts)
+    write_compiled(root, &loaded, &languages, opts)
+}
+
+/// Writes what the features compile to.
+fn write_compiled(
+    root: &Path,
+    loaded: &Loaded,
+    languages: &[InitLanguage],
+    opts: &CompileOptions,
+) -> Result<Outcome, Failure> {
+    let Loaded {
+        features,
+        siblings,
+        notes,
+    } = loaded;
+    let planned = plan_compile_outputs(root, features, siblings, languages, opts)
         .map_err(failed(Code::OutOfSync))?;
     let mut outcome = Outcome::planned(&planned, std::iter::empty());
     outcome.notes = placeholder::kept_models(root, features).map_err(failed(Code::Internal))?;
@@ -710,21 +720,11 @@ fn resolve_init_target(
         imported_feature(root, slug, from)?
     } else {
         let slug = slug.ok_or("--bdd requires a slug or --name <slug>")?;
-        let (classic, markdown) = feature_paths(root, slug);
-        let existing = match [&classic, &markdown].map(|path| exists_or_symlink(path)) {
-            [true, true] => return Err(feature_path_conflict(&classic, &markdown)),
-            [true, false] => Some(classic),
-            [false, true] => Some(markdown.clone()),
-            [false, false] => None,
-        };
-        if let Some(path) = existing {
-            super::module_name(slug)?;
-            ensure_regular_feature(&path)?;
-            let feature = read_feature(&path)?;
+        if let Some((path, feature)) = existing_feature(root, slug)? {
             return Ok((path, feature, None));
         }
         let (feature, source) = example_feature(slug)?;
-        (markdown, feature, source)
+        (feature_paths(root, slug).1, feature, source)
     };
     if !exists_or_symlink(&path) {
         return Ok((path, feature, Some(source)));
@@ -737,6 +737,21 @@ fn resolve_init_target(
         ));
     }
     Ok((path, feature, None))
+}
+
+/// The feature that `specs/` already holds for `slug`.
+fn existing_feature(root: &Path, slug: &str) -> Result<Option<(PathBuf, FeatureSpec)>, String> {
+    let (classic, markdown) = feature_paths(root, slug);
+    let path = match [&classic, &markdown].map(|path| exists_or_symlink(path)) {
+        [true, true] => return Err(feature_path_conflict(&classic, &markdown)),
+        [true, false] => classic,
+        [false, true] => markdown,
+        [false, false] => return Ok(None),
+    };
+    super::module_name(slug)?;
+    ensure_regular_feature(&path)?;
+    let feature = read_feature(&path)?;
+    Ok(Some((path, feature)))
 }
 
 /// The feature in `from`, with its text and its place in `specs/`.
@@ -885,9 +900,7 @@ fn apply_init_write_plan(
 
 fn ensure_writable_planned(project: &ProjectRoot, planned: &PlannedCompile) -> Result<(), String> {
     for (path, content) in &planned.files {
-        if read_optional(path)?.as_deref() != Some(content.as_str()) {
-            ensure_writable_target(project, path)?;
-        }
+        ensure_writable_unless_current(project, path, content)?;
     }
     for path in &planned.removals {
         if exists_or_symlink(path) {
@@ -896,9 +909,7 @@ fn ensure_writable_planned(project: &ProjectRoot, planned: &PlannedCompile) -> R
     }
     if let Some(installation) = &planned.installation {
         for (path, content) in installation.write_targets() {
-            if read_optional(path)?.as_deref() != Some(content) {
-                ensure_writable_target(project, path)?;
-            }
+            ensure_writable_unless_current(project, path, content)?;
         }
         if let Some(wrapper) = installation.wrapper_chmod_target()
             && !exists_or_symlink(wrapper)
@@ -907,6 +918,18 @@ fn ensure_writable_planned(project: &ProjectRoot, planned: &PlannedCompile) -> R
         }
     }
     Ok(())
+}
+
+/// A file that already holds `content` is not written, so it may be read-only.
+fn ensure_writable_unless_current(
+    project: &ProjectRoot,
+    path: &Path,
+    content: &str,
+) -> Result<(), String> {
+    if read_optional(path)?.as_deref() == Some(content) {
+        return Ok(());
+    }
+    ensure_writable_target(project, path)
 }
 
 fn ensure_writable_removable(project: &ProjectRoot, path: &Path) -> Result<(), String> {
@@ -3205,7 +3228,7 @@ fn check_entrypoints(
     let imported = imported_stems(&dispatch.spec_imports);
     let routed = features.iter().all(|feature| {
         imported.contains(feature.module.as_str())
-            && dispatch.arms.iter().any(|arm| arm.matches_feature(feature))
+            && dispatch.routes(feature)
             && (dispatch.signed || !feature.uses_int())
     });
     if routed {
@@ -3924,6 +3947,18 @@ const UNSIGNED_TOKENS: &str = "    validateRawNumberTokens false line\n";
 const SIGNED_TOKENS: &str = "    validateRawNumberTokens true line\n";
 
 impl MainDispatch {
+    /// The same routes, able to read the numbers of `features`, or `None` when one has no route.
+    fn covering(mut self, features: &[FeatureSpec]) -> Option<Self> {
+        // Another feature may need the sign already, so it is never turned off here.
+        self.signed |= features.iter().any(FeatureSpec::uses_int);
+        let routed = features.iter().all(|feature| self.routes(feature));
+        routed.then_some(self)
+    }
+
+    fn routes(&self, feature: &FeatureSpec) -> bool {
+        self.arms.iter().any(|arm| arm.matches_feature(feature))
+    }
+
     fn render(&self) -> String {
         let mut imports = vec![
             String::from("import Lean.Data.Json"),
@@ -6367,6 +6402,43 @@ fn active_routes<'f>(root: &Path, features: &'f [FeatureSpec]) -> Result<ActiveR
     })
 }
 
+/// `Main.lean` with a route for each of `features`, starting from what is there.
+fn with_routes(
+    mut source: Option<String>,
+    features: &[FeatureSpec],
+) -> Result<Option<String>, String> {
+    for feature in features {
+        let arm = dispatch_arm(feature);
+        source = Some(match source {
+            Some(existing) => insert_dispatch(&existing, &arm, feature)?,
+            None => render_main_lean_template(&arm, &feature.module),
+        });
+    }
+    Ok(source)
+}
+
+fn module_stems(features: &[FeatureSpec]) -> BTreeSet<String> {
+    features
+        .iter()
+        .map(|feature| feature.module.to_ascii_lowercase())
+        .collect()
+}
+
+/// The modules `Main.lean` uses, by their lowercase names.
+fn wired_modules(features: &[FeatureSpec]) -> BTreeSet<String> {
+    let mut modules = module_stems(features);
+    modules.insert(String::from("oraclewire"));
+    modules
+}
+
+/// The names of the modules `features` compile to.
+fn module_pairs(features: &[FeatureSpec]) -> BTreeSet<String> {
+    features
+        .iter()
+        .flat_map(|feature| [feature.module.clone(), format!("{}Check", feature.module)])
+        .collect()
+}
+
 fn plan_wire_project(
     root: &Path,
     features: &[FeatureSpec],
@@ -6375,71 +6447,74 @@ fn plan_wire_project(
     let formal_dir = root.join("formal");
     let specs_root = formal_dir.join("Specs");
     let spec_sources = load_spec_sources(&specs_root)?;
-    let specs_entry = load_specs_entry(&formal_dir)?;
-    let active_stems: BTreeSet<String> = features
-        .iter()
-        .map(|feature| feature.module.to_ascii_lowercase())
-        .collect();
-    let mut plan_active_modules = active_stems.clone();
-    plan_active_modules.insert(String::from("oraclewire"));
-    let mut active_specs = BTreeSet::new();
-    for feature in features {
-        active_specs.insert(feature.module.clone());
-        active_specs.insert(format!("{}Check", feature.module));
-    }
     let (specs_entry_path, specs_entry_content) =
-        plan_specs_entry_file(&formal_dir, &specs_root, features, &active_specs)?;
+        plan_specs_entry_file(&formal_dir, &specs_root, features, &module_pairs(features))?;
     let planned_specs_entry = parse_specs_entry(&specs_entry_content)?;
     files.push((specs_entry_path, specs_entry_content));
     let main = formal_dir.join("Main.lean");
-    let mut source = match read_optional(&main)? {
+    let kept = match read_optional(&main)? {
         Some(existing) if is_generated_bdd_main(&existing)? => {
-            let pruned = prune_main_lean(
-                &existing,
-                &active_stems,
-                &specs_root,
-                specs_entry.as_ref(),
-                &spec_sources,
-                Some(&active_routes(root, features)?),
-            )?;
-            check_module_import_all_migration(
-                &main,
-                &pruned,
-                specs_entry.as_ref(),
-                &spec_sources,
-                &plan_active_modules,
-            )?;
-            let downgraded = strip_module_mode_for_active_main(&pruned)?;
-            let stripped = strip_lean_comments_and_literals(&downgraded)?;
-            Some(rewrite_dispatch_input_binder(&downgraded, &stripped, true))
+            Some(kept_main(root, &existing, &spec_sources, features)?)
         }
         existing => existing,
     };
-    for feature in features {
-        let arm = dispatch_arm(feature);
-        source = Some(match source {
-            Some(existing) => insert_dispatch(&existing, &arm, feature)?,
-            None => render_main_lean_template(&arm, &feature.module),
-        });
-    }
-    if let Some(source) = source {
-        let mut dispatch = main_dispatch(
+    if let Some(source) = with_routes(kept, features)? {
+        let rendered = render_dispatch(
             &source,
             &spec_sources,
-            Some(&planned_specs_entry),
-            &plan_active_modules,
-        )
-        .filter(|dispatch| {
-            features
-                .iter()
-                .all(|feature| dispatch.arms.iter().any(|arm| arm.matches_feature(feature)))
-        })
-        .ok_or_else(|| out_of_sync(&main))?;
-        // Another feature may need the sign already, so it is never turned off here.
-        dispatch.signed |= features.iter().any(FeatureSpec::uses_int);
-        files.push((main, dispatch.render()));
+            &planned_specs_entry,
+            &wired_modules(features),
+            features,
+        );
+        files.push((main.clone(), rendered.ok_or_else(|| out_of_sync(&main))?));
     }
     Ok(files)
+}
+
+/// `Main.lean` as `compile` writes it, or `None` when `source` has no route for a feature.
+fn render_dispatch(
+    source: &str,
+    spec_sources: &[SpecSource],
+    specs_entry: &SpecsEntry,
+    active_modules: &BTreeSet<String>,
+    features: &[FeatureSpec],
+) -> Option<String> {
+    let dispatch = main_dispatch(source, spec_sources, Some(specs_entry), active_modules)?;
+    Some(dispatch.covering(features)?.render())
+}
+
+/// What stays of a generated `Main.lean`: the routes in use, in an ordinary file.
+fn kept_main(
+    root: &Path,
+    existing: &str,
+    spec_sources: &[SpecSource],
+    features: &[FeatureSpec],
+) -> Result<String, String> {
+    let formal_dir = root.join("formal");
+    let specs_entry = load_specs_entry(&formal_dir)?;
+    let pruned = prune_main_lean(
+        existing,
+        &module_stems(features),
+        &formal_dir.join("Specs"),
+        specs_entry.as_ref(),
+        spec_sources,
+        Some(&active_routes(root, features)?),
+    )?;
+    check_module_import_all_migration(
+        &formal_dir.join("Main.lean"),
+        &pruned,
+        specs_entry.as_ref(),
+        spec_sources,
+        &wired_modules(features),
+    )?;
+    without_module_mode(&pruned)
+}
+
+/// A pruned `Main.lean` as an ordinary file, with a name for the input that the new routes use.
+fn without_module_mode(pruned: &str) -> Result<String, String> {
+    let downgraded = strip_module_mode_for_active_main(pruned)?;
+    let stripped = strip_lean_comments_and_literals(&downgraded)?;
+    Ok(rewrite_dispatch_input_binder(&downgraded, &stripped, true))
 }
 
 fn strip_module_mode_for_active_main(source: &str) -> Result<String, String> {

@@ -100,6 +100,22 @@ pub(super) fn walk(
     Ok(walk.found)
 }
 
+impl Limit {
+    /// Counts `entry`, and reports whether it still fits.
+    fn take(&mut self, entry: &fs::DirEntry) -> std::io::Result<bool> {
+        let Some(entries) = self.entries.checked_sub(1) else {
+            return Ok(false);
+        };
+        self.entries = entries;
+        if self.bytes == u64::MAX || !entry.file_type()?.is_file() {
+            return Ok(true);
+        }
+        let bytes = self.bytes.checked_sub(entry.metadata()?.len());
+        self.bytes = bytes.unwrap_or_default();
+        Ok(bytes.is_some())
+    }
+}
+
 impl Walk<'_> {
     /// Adds what a directory of the project holds.
     fn follow(&mut self, dir: &Path) -> Result<(), String> {
@@ -170,7 +186,7 @@ impl Walk<'_> {
     /// Everything below `dir` without following a link, or `None` when it is over the limit.
     fn collect(&self, dir: &Path, limit: Limit) -> Result<Option<Found>, String> {
         let mut found = Found::default();
-        let (mut entries, mut bytes) = (0, 0_u64);
+        let mut left = limit;
         let mut dirs = vec![dir.to_path_buf()];
         while let Some(dir) = dirs.pop() {
             let failed = |err| format!("reading {}: {err}", dir.display());
@@ -184,20 +200,16 @@ impl Walk<'_> {
                 if !(self.include)(path.strip_prefix(self.base).unwrap_or(&path)) {
                     continue;
                 }
+                if !left.take(&entry).map_err(failed)? {
+                    return Ok(None);
+                }
                 let kind = entry.file_type().map_err(failed)?;
-                entries += 1;
                 if kind.is_dir() {
                     dirs.push(path);
                 } else if kind.is_symlink() {
                     found.links.push(path);
                 } else if kind.is_file() {
-                    if limit.bytes != u64::MAX {
-                        bytes += entry.metadata().map_err(failed)?.len();
-                    }
                     found.files.push(path);
-                }
-                if entries > limit.entries || bytes > limit.bytes {
-                    return Ok(None);
                 }
             }
         }
