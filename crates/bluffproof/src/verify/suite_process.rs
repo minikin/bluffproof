@@ -36,6 +36,8 @@ mod unix {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
 
+    use crate::verify::temporary;
+
     static ACTIVE_GROUPS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
     static SIGNAL_HANDLER: OnceLock<io::Result<()>> = OnceLock::new();
 
@@ -65,7 +67,7 @@ mod unix {
         let _ = kill_process(group, Signal::KILL);
     }
 
-    fn handle_termination() -> Result<(), String> {
+    pub(super) fn handle_termination() -> Result<(), String> {
         SIGNAL_HANDLER
             .get_or_init(|| {
                 let mut trappable = Vec::new();
@@ -87,6 +89,7 @@ mod unix {
                             for &group in groups.iter() {
                                 kill_suite(group);
                             }
+                            let _directories = temporary::remove_all();
                             let _ = signal_hook::low_level::emulate_default_handler(signal);
                         }
                     })?;
@@ -515,6 +518,14 @@ mod unix {
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         }
     }
+}
+
+/// Makes a signal that ends Bluffproof also end its suites and remove its temporary directories.
+#[cfg_attr(not(unix), expect(clippy::unnecessary_wraps))]
+pub(super) fn handle_termination() -> Result<(), String> {
+    #[cfg(unix)]
+    unix::handle_termination()?;
+    Ok(())
 }
 
 pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {

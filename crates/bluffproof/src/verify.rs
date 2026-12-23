@@ -10,17 +10,18 @@ mod prove;
 mod source_check;
 mod strength;
 mod suite_process;
+mod temporary;
 mod toolchain;
 
 pub(crate) use prove::{ProveOptions, run_prove};
 pub(crate) use strength::RouteInputs;
+pub(crate) use temporary::TempDirGuard;
 pub(crate) use toolchain::run_toolchain;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 use serde_json::{Value, json};
 
@@ -76,49 +77,6 @@ const REASK_TIMEOUT: Duration = Duration::from_secs(30);
 const TIMEOUT_PER_REQUEST: Duration = Duration::from_millis(10);
 const DEFAULT_SUITE_TIMEOUT: Duration = Duration::from_secs(600);
 const SHARED_ELAN_HOME: &str = "BLUFFPROOF_ELAN_HOME";
-
-static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
-
-pub(crate) struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    /// Creates a private directory. A name that exists is never reused: a run that was killed
-    /// leaves its directory behind, and its process ID can come back.
-    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
-        #[cfg_attr(not(unix), expect(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        let mut attempts = 0;
-        loop {
-            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-            attempts += 1;
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists && attempts < 1000 => {}
-                Err(err) => {
-                    return Err(format!(
-                        "failed creating temp dir {}: {err}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallScope {
@@ -3601,23 +3559,6 @@ command = ["broken"]
         assert!(chosen(None, None).is_err());
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn directories_of_a_killed_run_are_passed_over() {
-        let prefix = "bluffproof-left-behind";
-        let next = NEXT_TEMP_ID.load(Ordering::Relaxed);
-        let left: Vec<PathBuf> = (next..next + 50)
-            .map(|id| env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id())))
-            .collect();
-        for path in &left {
-            fs::create_dir(path).expect("left behind");
-        }
-        let fresh = TempDirGuard::new(prefix);
-        for path in &left {
-            fs::remove_dir(path).expect("clean up");
-        }
-        assert!(!left.contains(&fresh.expect("a new directory").path().to_path_buf()));
     }
 
     #[test]
