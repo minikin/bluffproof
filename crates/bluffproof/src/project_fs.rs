@@ -447,7 +447,7 @@ mod tests {
         }
         let err = root.write_new(new, "x").expect_err("write_new");
         assert!(err.contains("out is a symbolic link"), "{err}");
-        assert!(root.list(Path::new("out"), |_| true).is_empty());
+        assert_eq!(root.list(Path::new("out"), |_| true).len(), 0);
         root.remove_older(Path::new("out"), Duration::ZERO, |_| true);
 
         let kept: Vec<_> = fs::read_dir(outside.path())
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(root.existing_parent(file).expect("parent"), project.path());
         let created = root.create_parents(file).expect("create");
         assert_eq!(created, ["a", "a/b"].map(|dir| project.path().join(dir)));
-        assert!(root.create_parents(file).expect("again").is_empty());
+        assert_eq!(root.create_parents(file).expect("again").len(), 0);
         assert_eq!(root.write_new(file, "one"), Ok(true));
         assert_eq!(root.write_new(file, "two"), Ok(false));
         root.append(file, b"+").expect("append");

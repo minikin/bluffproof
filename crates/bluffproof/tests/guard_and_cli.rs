@@ -731,7 +731,7 @@ fn init_and_compile_say_what_they_wrote_and_what_is_next() {
     assert!(stdout(&again).starts_with(
         "Every generated file is up to date.\nFields read from the scenarios, input => output:\n  Example: value: Nat => result: Nat\nNext: "
     ));
-    assert!(again.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&again.stderr), "");
 
     let feature = "specs/01-example.feature.md";
     write(root, feature, &read(root, feature).replace("is 3", "is 4"));
@@ -741,10 +741,10 @@ fn init_and_compile_say_what_they_wrote_and_what_is_next() {
 
     let check = run(root, &["compile", "--check"]);
     succeeded(&check);
-    assert!(check.stdout.is_empty());
+    assert_eq!(stdout(&check), "");
     let agents = run(root, &["agents"]);
     assert_eq!(stdout(&agents), "Every agent file is up to date.\n");
-    assert!(run(root, &["agents", "--check"]).stdout.is_empty());
+    assert_eq!(stdout(&run(root, &["agents", "--check"])), "");
 }
 
 #[test]

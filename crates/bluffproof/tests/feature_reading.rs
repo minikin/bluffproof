@@ -79,7 +79,7 @@ fn compile_prints_how_it_read_every_field() {
         json!({"slug": "05-seal", "module": "Seal", "input": {"a": "Nat"}, "output": {"ok": "Bool"}})
     );
     assert_eq!(report["features"][0]["input"]["delta"], "Int");
-    assert!(passes(root.path(), &["--check"]).0.is_empty());
+    assert_eq!(passes(root.path(), &["--check"]).0, "");
 }
 
 #[test]

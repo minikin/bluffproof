@@ -83,7 +83,7 @@ fn guide_prints_the_embedded_file_and_nothing_else() {
         .expect("run bluffproof");
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).expect("UTF-8"), GUIDE);
-    assert!(output.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
 
 #[test]

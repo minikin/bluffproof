@@ -144,11 +144,11 @@ impl Digest {
             let block = std::mem::take(&mut self.tail);
             self.compress(&block);
         }
-        let mut blocks = bytes.chunks_exact(64);
-        for block in &mut blocks {
+        let (blocks, rest) = bytes.as_chunks::<64>();
+        for block in blocks {
             self.compress(block);
         }
-        self.tail.extend_from_slice(blocks.remainder());
+        self.tail.extend_from_slice(rest);
     }
 
     pub(crate) fn hex(mut self) -> String {
@@ -177,8 +177,8 @@ pub(crate) fn hex(bytes: impl Iterator<Item = u8>) -> String {
 
 fn words<const N: usize>(block: &[u8]) -> [u32; N] {
     let mut words = [0; N];
-    for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
     words
 }
@@ -225,7 +225,8 @@ fn sha256_block(state: &mut [u32], block: &[u8]) {
     // rounds every name is back in its place.
     let mut v = [0_u32; 8];
     v.copy_from_slice(state);
-    for (words, rounds) in w.chunks_exact(8).zip(SHA256_ROUNDS.chunks_exact(8)) {
+    let rounds = SHA256_ROUNDS.as_chunks::<8>().0;
+    for (words, rounds) in w.as_chunks::<8>().0.iter().zip(rounds) {
         for turn in 0..8 {
             let at = |name: usize| (name + 8 - turn) & 7;
             let (a, b, c, d) = (at(0), at(1), at(2), at(3));

@@ -1756,7 +1756,7 @@ values = [value for value in range(120) if value != 13]
         assert_eq!(results, items);
         assert_eq!(most.load(Ordering::SeqCst), 3);
         assert_eq!(run_in_order(&items, 1, |&item| item), items);
-        assert!(run_in_order(&[], 4, |&item: &u64| item).is_empty());
+        assert_eq!(run_in_order(&[], 4, |&item: &u64| item).len(), 0);
     }
 
     #[test]
