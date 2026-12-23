@@ -3,6 +3,7 @@
 
 mod lean_support;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -47,7 +48,11 @@ impl Project {
 
     /// Puts `model` and `theorems` into the module, and lists the theorems for the audit.
     fn fill(&self, model: &str, theorems: &str) -> String {
-        let path = self.root().join("formal/Specs/Lease.lean");
+        self.fill_module("Lease", model, theorems)
+    }
+
+    fn fill_module(&self, module: &str, model: &str, theorems: &str) -> String {
+        let path = self.root().join(format!("formal/Specs/{module}.lean"));
         let source = fs::read_to_string(&path).expect("module");
         let types_end = "-- END GENERATED TYPES\n";
         let examples_end = "-- END GENERATED EXAMPLES\n";
@@ -55,7 +60,7 @@ impl Project {
         let start = source.find("-- BEGIN GENERATED WIRE").expect("wire");
         let end = source.find(examples_end).expect("examples");
         let source = format!(
-            "{types}{types_end}\n{model}\n{}{examples_end}\n{theorems}\nend Specs.Lease\n",
+            "{types}{types_end}\n{model}\n{}{examples_end}\n{theorems}\nend Specs.{module}\n",
             &source[start..end]
         );
         write(&path, &source);
@@ -110,6 +115,56 @@ fn theorems_that_say_nothing_about_a_command_are_refused() {
     }
     assert_eq!(problems, Vec::<String>::new(), "{log}");
     assert_eq!(report["decision"], "failed", "{report:#}");
+}
+
+/// Lean derives other code to compare the values of a type with ten constructors or more.
+#[test]
+fn sixteen_commands_and_a_state_that_is_a_number_are_proved() {
+    let project = Project::new();
+    let mut commands = String::new();
+    let mut handlers = String::new();
+    for index in 0..16 {
+        let sum = index * (index + 1) / 2;
+        let _ = writeln!(
+            commands,
+            "      When add{index}: x is {index}\n      Then sum is {sum}"
+        );
+        let _ = writeln!(
+            handlers,
+            "def onAdd{index} (state : State) (args : Add{index}Args) : State × Add{index}Result :=\n  (state + args.x, {{ sum := state + args.x }})"
+        );
+    }
+    let many = format!(
+        "@slug(03-many)\n@stateful\nFeature: Many\n\n  Rule: Each command adds\n\n    Scenario: All\n{commands}"
+    );
+    let count = "@slug(04-count)\n@stateful\nFeature: Count\n\n  Rule: It stays full\n\n    Scenario: One\n      Given limit is 1\n      When hit\n      Then ok is true\n      When hit\n      Then ok is false\n";
+    write(&project.root().join("specs/03-many.feature"), &many);
+    write(&project.root().join("specs/04-count.feature"), count);
+    project.compile();
+    project.fill(MODEL, RULES);
+    let state = "abbrev State := Nat\n\ndef init : State := 0\n\n";
+    let rule = "theorem rule_1_each_command_adds (state : State) (_h : Reachable state) (args : Add3Args) :\n    (onAdd3 state args).2.sum = state + args.x := rfl\n";
+    project.fill_module("Many", &format!("{state}{handlers}"), rule);
+    let model = "def State := Nat
+  deriving Repr, DecidableEq
+
+def init (_setup : Setup) : State := (0 : Nat)
+
+def onHit (setup : Setup) (state : State) : State × HitResult :=
+  if Nat.blt state setup.limit then (Nat.succ state, { ok := true }) else (state, { ok := false })
+";
+    let rule =
+        "theorem rule_1_it_stays_full (setup : Setup) (state : State) (_h : Reachable setup state)
+    (full : (onHit setup state).2.ok = false) :
+    (onHit setup (onHit setup state).1).2.ok = false := by
+  have same : (onHit setup state).1 = state := by unfold onHit at full ⊢; split at full <;> simp_all
+  rw [same]; exact full
+";
+    project.fill_module("Count", model, rule);
+    let Some((report, log)) = project.verify() else {
+        return;
+    };
+    assert_eq!(report["decision"], "not_checked", "{report:#}\n{log}");
 }
 
 /// Each of these compiles, or fails to, but none may count as proved.

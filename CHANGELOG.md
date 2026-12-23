@@ -279,6 +279,8 @@ Files and toolchain:
 
 ### Fixed
 
+- A type with ten constructors or more can derive `DecidableEq`, `BEq` and `Ord` in a model. The
+  Axiom Audit refused the function that Lean adds for them.
 - Ctrl-C and SIGTERM remove the temporary directories of `verify`.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
