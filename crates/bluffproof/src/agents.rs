@@ -175,40 +175,14 @@ pub(crate) fn plan_install(root: &Path) -> Result<Installation, String> {
     };
     let mut files = Vec::new();
     for (name, header, title) in docs {
-        let path = root.join(name);
-        let source = read_optional(&path)?;
-        let pointer = if name == "CLAUDE.md" {
-            "See `.claude/rules/bluffproof.md` for the project rules.\n\n"
-        } else {
-            ""
-        };
-        let body = if name.ends_with("SKILL.md") {
-            SKILL_BODY
-        } else {
-            RULES
-        };
-        let managed = format!("{BEGIN}\n\n## {title}\n\n{pointer}{body}{openspec}\n{END}");
-        let updated = merge_markdown(source.as_deref(), header, &managed)
-            .map_err(|message| format!("{name}: {message}"))?;
-        files.push((path, source.as_deref() != Some(&updated), updated));
+        files.push(planned_doc(root, name, header, title, openspec)?);
     }
     for (name, agent) in [
         (".claude/settings.json", Agent::Claude),
         (".codex/hooks.json", Agent::Codex),
         (".agents/hooks.json", Agent::Antigravity),
     ] {
-        let path = root.join(name);
-        let source = read_optional(&path)?;
-        let mut settings: Value = match source {
-            Some(source) => {
-                serde_json::from_str(&source).map_err(|err| format!("{name}: {err}"))?
-            }
-            None => json!({}),
-        };
-        let changed =
-            merge_hooks(&mut settings, agent).map_err(|message| format!("{name}: {message}"))?;
-        let updated = serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())?;
-        files.push((path, changed, format!("{updated}\n")));
+        files.push(planned_hooks(root, name, agent)?);
     }
 
     let wrapper = root.join(WRAPPER_PATH);
@@ -220,6 +194,46 @@ pub(crate) fn plan_install(root: &Path) -> Result<Installation, String> {
         wrapper,
         executable,
     })
+}
+
+/// The rules or skill file `name` as it should read, and whether that differs from what is there.
+fn planned_doc(
+    root: &Path,
+    name: &str,
+    header: &str,
+    title: &str,
+    openspec: &str,
+) -> Result<(PathBuf, bool, String), String> {
+    let path = root.join(name);
+    let source = read_optional(&path)?;
+    let pointer = if name == "CLAUDE.md" {
+        "See `.claude/rules/bluffproof.md` for the project rules.\n\n"
+    } else {
+        ""
+    };
+    let body = if name.ends_with("SKILL.md") {
+        SKILL_BODY
+    } else {
+        RULES
+    };
+    let managed = format!("{BEGIN}\n\n## {title}\n\n{pointer}{body}{openspec}\n{END}");
+    let updated = merge_markdown(source.as_deref(), header, &managed)
+        .map_err(|message| format!("{name}: {message}"))?;
+    Ok((path, source.as_deref() != Some(&updated), updated))
+}
+
+/// The settings file `name` with the hooks of `agent` merged in, and whether they changed it.
+fn planned_hooks(root: &Path, name: &str, agent: Agent) -> Result<(PathBuf, bool, String), String> {
+    let path = root.join(name);
+    let source = read_optional(&path)?;
+    let mut settings: Value = match source {
+        Some(source) => serde_json::from_str(&source).map_err(|err| format!("{name}: {err}"))?,
+        None => json!({}),
+    };
+    let changed =
+        merge_hooks(&mut settings, agent).map_err(|message| format!("{name}: {message}"))?;
+    let updated = serde_json::to_string_pretty(&settings).map_err(|err| err.to_string())?;
+    Ok((path, changed, format!("{updated}\n")))
 }
 
 impl Installation {

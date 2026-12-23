@@ -1433,3 +1433,118 @@ fn outer_input_binder_stays_live_through_let_initializers_and_if_let_else() {
         assert!(!arm_uses_outer_input_json(rhs, 0), "{rhs}");
     }
 }
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("name")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_replacement_whose_backup_fails_removes_the_staged_file() {
+    let dir = tempfile::tempdir().expect("backup failure dir");
+    let target = dir.path().join("missing.rs");
+    let staged = dir.path().join("staged.rs");
+    fs::write(&staged, "new").expect("write");
+    let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
+    let err = tx.replace_with(&target, &staged).expect_err("no backup");
+    assert!(err.starts_with("backing up "), "{err}");
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+    assert!(tx.seen.is_empty() && tx.ops.is_empty());
+}
+
+#[test]
+fn a_replacement_that_cannot_be_moved_leaves_the_original_and_no_backup() {
+    let dir = tempfile::tempdir().expect("rename failure dir");
+    let target = dir.path().join("kept.rs");
+    fs::write(&target, "old").expect("write");
+    let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
+    let err = tx
+        .replace_with(&target, &dir.path().join("never-staged.rs"))
+        .expect_err("nothing to move");
+    assert!(err.starts_with("writing "), "{err}");
+    assert_eq!(fs::read_to_string(&target).expect("kept"), "old");
+    assert_eq!(entries(dir.path()), ["kept.rs"]);
+    assert!(tx.seen.is_empty() && tx.ops.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+mod copying_xattrs {
+    use super::*;
+    use rustix::fs::{Mode, OFlags, XattrFlags};
+    use std::os::unix::fs::PermissionsExt;
+
+    const NAME: &str = "user.bluffproof.owner";
+
+    fn tagged(path: &Path) -> Option<fs::File> {
+        fs::write(path, "old").expect("write");
+        match rustix::fs::setxattr(path, NAME, b"parity", XattrFlags::empty()) {
+            Ok(()) => Some(fs::File::open(path).expect("open")),
+            Err(err) => {
+                eprintln!("skipping xattr regression: setting {NAME} failed: {err}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn attributes_that_cannot_be_listed_stop_the_copy() {
+        let dir = tempfile::tempdir().expect("list failure dir");
+        let path = dir.path().join("source");
+        fs::write(&path, "old").expect("write");
+        // A descriptor opened only for the path refuses every attribute call.
+        let source = fs::File::from(
+            rustix::fs::open(&path, OFlags::PATH, Mode::empty()).expect("open path"),
+        );
+        let staged = fs::File::open(&path).expect("staged");
+        let err = copy_xattrs(&source, &staged).expect_err("no list");
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert!(
+            err.to_string()
+                .starts_with("cannot list its extended attributes ("),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_attribute_that_cannot_be_set_stops_the_copy() {
+        let dir = tempfile::tempdir().expect("set failure dir");
+        let Some(source) = tagged(&dir.path().join("source")) else {
+            return;
+        };
+        // Character devices take no `user.` attributes, not even as root.
+        let device = fs::File::open("/dev/null").expect("open device");
+        let err = copy_xattrs(&source, &device).expect_err("refused");
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert!(
+            err.to_string().starts_with(&format!(
+                "extended attribute {NAME} cannot be copied to the regenerated file ("
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_attribute_the_staged_file_already_holds_is_accepted() {
+        let dir = tempfile::tempdir().expect("same value dir");
+        let Some(source) = tagged(&dir.path().join("source")) else {
+            return;
+        };
+        let path = dir.path().join("staged");
+        let Some(staged) = tagged(&path) else {
+            return;
+        };
+        // Without write permission setting the attribute fails, except for root.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("read only");
+        copy_xattrs(&source, &staged).expect("same value");
+    }
+}

@@ -548,6 +548,31 @@ struct Scope {
     extra_config: Option<RepoPath>,
 }
 
+/// Adds the files of the committed toolchain in `dir` as the objects a commit would hold.
+fn add_toolchain(
+    repository: &Repository,
+    dir: &RepoPath,
+    head: &CommitFiles,
+    snapshot: &mut Snapshot,
+) -> Result<(), String> {
+    // The names of a commit's objects tell which hash the repository uses.
+    let algorithm = head
+        .values()
+        .next()
+        .map_or(Ok(Algorithm::Sha1), |(entry, _)| algorithm(&entry.oid))?;
+    for (path, node) in walk_all(repository, [dir], &|_| false)? {
+        let content = match node.kind {
+            NodeKind::Dir => continue,
+            NodeKind::File { .. } => repository.read(&path, &node)?,
+            NodeKind::Link { .. } => repository.read_link(&path)?,
+            NodeKind::Special => SPECIAL.to_vec(),
+        };
+        let entry = Entry::object(&object_id(algorithm, "blob", &content));
+        snapshot.insert(path, entry);
+    }
+    Ok(())
+}
+
 impl Scope {
     fn new(package: &[u8]) -> Self {
         let within = |name: &[u8]| join(package, name);
@@ -739,21 +764,7 @@ impl Scope {
                 snapshot.insert(dir.clone(), Entry::Pointer(UNCOMMITTED.to_vec()));
                 continue;
             }
-            // The names of a commit's objects tell which hash the repository uses.
-            let algorithm = head
-                .values()
-                .next()
-                .map_or(Ok(Algorithm::Sha1), |(entry, _)| algorithm(&entry.oid))?;
-            for (path, node) in walk_all(repository, [dir], &|_| false)? {
-                let content = match node.kind {
-                    NodeKind::Dir => continue,
-                    NodeKind::File { .. } => repository.read(&path, &node)?,
-                    NodeKind::Link { .. } => repository.read_link(&path)?,
-                    NodeKind::Special => SPECIAL.to_vec(),
-                };
-                let entry = Entry::object(&object_id(algorithm, "blob", &content));
-                snapshot.insert(path, entry);
-            }
+            add_toolchain(repository, dir, head, snapshot)?;
         }
         Ok(())
     }

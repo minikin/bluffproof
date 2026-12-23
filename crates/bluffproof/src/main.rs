@@ -282,18 +282,30 @@ fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<(CompileOptions, boo
     Ok(ParseOutcome::Ready((options, json)))
 }
 
+/// Reads the value of a `diff` flag that takes one, and refuses any other argument.
+fn set_diff_value(
+    options: &mut DiffOptions,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<(), String> {
+    match flag {
+        "--base" => options.base = next_value(args, flag)?.into(),
+        "--head" => options.head = Some(next_value(args, flag)?.into()),
+        "--config" => options.config = Some(next_value(args, flag)?.into()),
+        "--format" => options.format = next_value(args, flag)?.parse()?,
+        other => return Err(help::unknown_argument("diff", other)),
+    }
+    Ok(())
+}
+
 fn parse_diff_args(args: &[&str]) -> Result<ParseOutcome<DiffOptions>, String> {
     let mut options = DiffOptions::default();
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
         match flag {
-            "--base" => options.base = next_value(&mut args, flag)?.into(),
-            "--head" => options.head = Some(next_value(&mut args, flag)?.into()),
-            "--config" => options.config = Some(next_value(&mut args, flag)?.into()),
-            "--format" => options.format = next_value(&mut args, flag)?.parse()?,
             "--fail-on-weakening" => options.fail_on_weakening = true,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
-            other => return Err(help::unknown_argument("diff", other)),
+            other => set_diff_value(&mut options, other, &mut args)?,
         }
     }
     if options.base.is_empty() {

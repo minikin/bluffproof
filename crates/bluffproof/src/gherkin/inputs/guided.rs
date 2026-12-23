@@ -512,19 +512,25 @@ impl<'a> Guide<'a> {
                 let Some(base) = leaf.put(base, choice) else {
                     continue;
                 };
-                for other in self.fields.iter().filter(|other| other.path != leaf.path) {
-                    if let KnownWireType::Array(element) = other.ty {
-                        for items in self.lists(element, base.pointer(&other.path)) {
-                            if let Some(copy) = other.put(&base, Value::Array(items)) {
-                                emit(copy)?;
-                            }
-                        }
+                self.vary_others(&leaf.path, &base, emit)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Emits `base` once for each value of each field other than the one at `kept`.
+    fn vary_others(&self, kept: &str, base: &Value, emit: &mut Emit<'_>) -> Flow {
+        for other in self.fields.iter().filter(|other| other.path != kept) {
+            if let KnownWireType::Array(element) = other.ty {
+                for items in self.lists(element, base.pointer(&other.path)) {
+                    if let Some(copy) = other.put(base, Value::Array(items)) {
+                        emit(copy)?;
                     }
-                    for value in self.few_values(other, &self.near_core) {
-                        if let Some(copy) = other.put(&base, value) {
-                            emit(copy)?;
-                        }
-                    }
+                }
+            }
+            for value in self.few_values(other, &self.near_core) {
+                if let Some(copy) = other.put(base, value) {
+                    emit(copy)?;
                 }
             }
         }

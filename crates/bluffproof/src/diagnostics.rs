@@ -174,24 +174,29 @@ pub(crate) enum Stage {
     ProofCache,
 }
 
+/// The stages that the other report formats name, with those names.
+const STAGE_LABELS: [(&str, Stage); 12] = [
+    ("Config", Stage::Config),
+    ("Toolchain", Stage::Toolchain),
+    ("Spec Discovery", Stage::SpecDiscovery),
+    ("Forbidden Scan", Stage::ForbiddenScan),
+    ("Lake Build", Stage::LakeBuild),
+    ("Kernel Check", Stage::KernelCheck),
+    ("Axiom Audit", Stage::AxiomAudit),
+    ("Corpus", Stage::BddScenarios),
+    ("Oracle Parity", Stage::OracleParity),
+    ("Output", Stage::Output),
+    ("Stamp", Stage::Stamp),
+    ("Proof Cache", Stage::ProofCache),
+];
+
 impl Stage {
     /// The stage behind the name that the other report formats show.
     fn from_label(label: &str) -> Option<Self> {
-        Some(match label {
-            "Config" => Self::Config,
-            "Toolchain" => Self::Toolchain,
-            "Spec Discovery" => Self::SpecDiscovery,
-            "Forbidden Scan" => Self::ForbiddenScan,
-            "Lake Build" => Self::LakeBuild,
-            "Kernel Check" => Self::KernelCheck,
-            "Axiom Audit" => Self::AxiomAudit,
-            "Corpus" => Self::BddScenarios,
-            "Oracle Parity" => Self::OracleParity,
-            "Output" => Self::Output,
-            "Stamp" => Self::Stamp,
-            "Proof Cache" => Self::ProofCache,
-            _ => return None,
-        })
+        STAGE_LABELS
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|&(_, stage)| stage)
     }
 
     /// The code of an error the stage does not describe further.

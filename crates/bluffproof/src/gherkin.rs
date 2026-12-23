@@ -896,6 +896,22 @@ fn parse_markdown_fence<'a>(
     Ok(())
 }
 
+/// Whether the line is a thematic break, not the separator a table is waiting for.
+fn ends_at_thematic_break(block: &Block<'_>, top_block: bool, text: &str) -> bool {
+    top_block && is_thematic_break(text) && !awaits_table_separator(block)
+}
+
+/// Tags belong above the Feature heading.
+fn read_markdown_tag_line<'a>(
+    feature: &mut Feature<'a>,
+    (line, text): Line<'a>,
+) -> Result<(), String> {
+    if feature.title.is_some() {
+        return Err(error(line, "tags must appear before the Feature heading"));
+    }
+    parse_markdown_tags(feature, (line, text))
+}
+
 fn parse_markdown_line<'a>(
     feature: &mut Feature<'a>,
     block: &mut Block<'a>,
@@ -912,17 +928,14 @@ fn parse_markdown_line<'a>(
         text,
     } = line_item;
     if top_block && is_markdown_tag_position(feature, text) {
-        if feature.title.is_some() {
-            return Err(error(line, "tags must appear before the Feature heading"));
-        }
-        parse_markdown_tags(feature, (line, text))?;
+        read_markdown_tag_line(feature, (line, text))?;
         return Ok(None);
     }
     if top_block && let Some(heading) = atx_heading(text) {
         return markdown_heading_clause(block, feature.title.is_some(), (line, heading));
     }
     check_markdown_body_line(feature.title.is_some(), (line, text))?;
-    if top_block && is_thematic_break(text) && !awaits_table_separator(block) {
+    if ends_at_thematic_break(block, top_block, text) {
         close_at_thematic_break(block, attachment_closed);
         return Ok(None);
     }
@@ -1484,39 +1497,10 @@ fn start_block<'a>(
     dialect: Dialect,
 ) -> Result<Option<Block<'a>>, String> {
     if let Some(name) = text.strip_prefix("Rule:") {
-        finish_block(
-            feature,
-            std::mem::replace(block, Block::Description),
-            dialect,
-        )?;
-        check_unused_rule_background(feature)?;
-        feature
-            .rules
-            .push(heading_title(line, name, dialect)?.to_owned());
-        feature.rule_lines.push(line);
-        feature.rule_background.clear();
-        feature.rule_background_line = None;
-        feature.rule_has_case = false;
-        return Ok(Some(Block::Description));
+        return start_rule(feature, block, (line, name), dialect).map(Some);
     }
     if text.starts_with("Background:") {
-        finish_block(
-            feature,
-            std::mem::replace(block, Block::Description),
-            dialect,
-        )?;
-        let has_background = if feature.rules.is_empty() {
-            !feature.background.is_empty()
-        } else {
-            !feature.rule_background.is_empty()
-        };
-        if feature.rule_has_case || has_background {
-            return Err(error(
-                line,
-                "Background must precede scenarios and occur once per scope",
-            ));
-        }
-        return Ok(Some(Block::Background(line, Vec::new())));
+        return start_background(feature, block, line, dialect).map(Some);
     }
     for (prefix, outline) in [
         ("Scenario:", false),
@@ -1524,23 +1508,81 @@ fn start_block<'a>(
         ("Scenario Template:", true),
     ] {
         if let Some(name) = text.strip_prefix(prefix) {
-            finish_block(
-                feature,
-                std::mem::replace(block, Block::Description),
-                dialect,
-            )?;
-            feature.rule_has_case = true;
-            return Ok(Some(Block::Scenario(Case {
-                title: heading_title(line, name, dialect)?,
-                line,
-                outline,
-                steps: Vec::new(),
-                examples: Vec::new(),
-                examples_closed: None,
-            })));
+            return start_scenario(feature, block, (line, name), outline, dialect).map(Some);
         }
     }
     Ok(None)
+}
+
+/// Finishes the open block, which leaves the reader in a description.
+fn close_block<'a>(
+    feature: &mut Feature<'a>,
+    block: &mut Block<'a>,
+    dialect: Dialect,
+) -> Result<(), String> {
+    finish_block(
+        feature,
+        std::mem::replace(block, Block::Description),
+        dialect,
+    )
+}
+
+fn start_rule<'a>(
+    feature: &mut Feature<'a>,
+    block: &mut Block<'a>,
+    (line, name): Line<'a>,
+    dialect: Dialect,
+) -> Result<Block<'a>, String> {
+    close_block(feature, block, dialect)?;
+    check_unused_rule_background(feature)?;
+    feature
+        .rules
+        .push(heading_title(line, name, dialect)?.to_owned());
+    feature.rule_lines.push(line);
+    feature.rule_background.clear();
+    feature.rule_background_line = None;
+    feature.rule_has_case = false;
+    Ok(Block::Description)
+}
+
+fn start_background<'a>(
+    feature: &mut Feature<'a>,
+    block: &mut Block<'a>,
+    line: usize,
+    dialect: Dialect,
+) -> Result<Block<'a>, String> {
+    close_block(feature, block, dialect)?;
+    let has_background = if feature.rules.is_empty() {
+        !feature.background.is_empty()
+    } else {
+        !feature.rule_background.is_empty()
+    };
+    if feature.rule_has_case || has_background {
+        return Err(error(
+            line,
+            "Background must precede scenarios and occur once per scope",
+        ));
+    }
+    Ok(Block::Background(line, Vec::new()))
+}
+
+fn start_scenario<'a>(
+    feature: &mut Feature<'a>,
+    block: &mut Block<'a>,
+    (line, name): Line<'a>,
+    outline: bool,
+    dialect: Dialect,
+) -> Result<Block<'a>, String> {
+    close_block(feature, block, dialect)?;
+    feature.rule_has_case = true;
+    Ok(Block::Scenario(Case {
+        title: heading_title(line, name, dialect)?,
+        line,
+        outline,
+        steps: Vec::new(),
+        examples: Vec::new(),
+        examples_closed: None,
+    }))
 }
 
 fn parse_json_docstring<'a>(
@@ -2139,6 +2181,49 @@ fn push_cell(
     Ok(())
 }
 
+/// A When step is prose: it takes no attachment and no value.
+fn check_when_step(
+    step: &Step<'_>,
+    values: Option<&Columns>,
+    dialect: Dialect,
+) -> Result<(), String> {
+    if !matches!(step.attachment, Attachment::None) {
+        return Err(error(
+            step.text.0,
+            "When steps do not take DataTable or JSON attachments",
+        ));
+    }
+    let text = substitute(step.text.1, values, step.text.0, Site::Text, dialect)?;
+    if let Some(lost) = dropped_value(&text, false) {
+        return Err(error(
+            step.text.0,
+            format!(
+                "`{lost}` reads as a value, but When text is not checked; move it to a Given step. If it is not a value, reword it, as in `When the {lost}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Fails for a bare word used as a value that is also the name of a field.
+fn check_field_words(
+    words: Vec<(usize, String, String)>,
+    input: &Bindings,
+    output: &Bindings,
+) -> Result<(), String> {
+    for (line, key, word) in words {
+        if input.contains_key(&word) || output.contains_key(&word) {
+            return Err(error(
+                line,
+                format!(
+                    "`{key} is {word}` reads as the value of the field {word:?}, but a scenario needs the value itself; write it out, or quote the text: `\"{word}\"`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn scenario<'a>(
     line: usize,
     name: &str,
@@ -2159,21 +2244,7 @@ fn scenario<'a>(
             Clause::Given => &mut input,
             Clause::Then => &mut output,
             Clause::When => {
-                if !matches!(step.attachment, Attachment::None) {
-                    return Err(error(
-                        step.text.0,
-                        "When steps do not take DataTable or JSON attachments",
-                    ));
-                }
-                let text = substitute(step.text.1, values, step.text.0, Site::Text, dialect)?;
-                if let Some(lost) = dropped_value(&text, false) {
-                    return Err(error(
-                        step.text.0,
-                        format!(
-                            "`{lost}` reads as a value, but When text is not checked; move it to a Given step. If it is not a value, reword it, as in `When the {lost}`"
-                        ),
-                    ));
-                }
+                check_when_step(step, values, dialect)?;
                 continue;
             }
         };
@@ -2182,16 +2253,7 @@ fn scenario<'a>(
     if output.is_empty() {
         return Err(error(line, "scenario requires at least one Then binding"));
     }
-    for (line, key, word) in words {
-        if input.contains_key(&word) || output.contains_key(&word) {
-            return Err(error(
-                line,
-                format!(
-                    "`{key} is {word}` reads as the value of the field {word:?}, but a scenario needs the value itself; write it out, or quote the text: `\"{word}\"`"
-                ),
-            ));
-        }
-    }
+    check_field_words(words, &input, &output)?;
     Ok(Scenario {
         line,
         title,

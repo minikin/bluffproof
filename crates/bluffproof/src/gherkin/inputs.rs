@@ -306,6 +306,16 @@ fn check_object(fields: &Fields, value: &Value, at: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn check_items(element: &KnownWireType, value: &Value, at: &str) -> Result<(), String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| format!("{at} is not an array"))?;
+    for (index, item) in items.iter().enumerate() {
+        check_value(element, item, &format!("{at}[{index}]"))?;
+    }
+    Ok(())
+}
+
 fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String> {
     let (matches, wanted) = match ty {
         KnownWireType::Nat => (
@@ -327,15 +337,7 @@ fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String
             "one of the enum values",
         ),
         KnownWireType::Object { fields, .. } => return check_object(fields, value, at),
-        KnownWireType::Array(element) => {
-            let items = value
-                .as_array()
-                .ok_or_else(|| format!("{at} is not an array"))?;
-            for (index, item) in items.iter().enumerate() {
-                check_value(element, item, &format!("{at}[{index}]"))?;
-            }
-            return Ok(());
-        }
+        KnownWireType::Array(element) => return check_items(element, value, at),
     };
     if matches {
         Ok(())

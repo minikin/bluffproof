@@ -696,22 +696,19 @@ pub(super) fn parse_main(
     read_main(source, base).map_err(|message| sources.locate(&message))
 }
 
-fn read_main(source: &str, base: usize) -> Result<Spec, String> {
-    let lines = scan(source, base)?;
-    check_setext(&lines)?;
-    let (preamble, sections) = sections(&lines);
-    preamble.iter().try_for_each(check_prose)?;
-    let mut spec = Spec {
-        at: base + 1,
-        ..Spec::default()
-    };
-    let mut context: Vec<&Line> = preamble.iter().collect();
+/// Reads the `## ` sections into `spec` and `context`, and returns the lines of the `Purpose` and
+/// `Requirements` headers.
+fn read_main_sections<'a>(
+    sections: Vec<Section<'a>>,
+    spec: &mut Spec,
+    context: &mut Vec<&'a Line>,
+) -> Result<[Option<usize>; 2], String> {
     let mut purpose = None;
     let mut requirements = None;
     for (header, name, body) in sections {
         let seen = match name.to_ascii_lowercase().as_str() {
             "purpose" => {
-                read_purpose(body, &mut spec.tags, &mut context)?;
+                read_purpose(body, &mut spec.tags, context)?;
                 &mut purpose
             }
             "requirements" => {
@@ -729,6 +726,20 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
         };
         check_first(seen.replace(header.at), header, name)?;
     }
+    Ok([purpose, requirements])
+}
+
+fn read_main(source: &str, base: usize) -> Result<Spec, String> {
+    let lines = scan(source, base)?;
+    check_setext(&lines)?;
+    let (preamble, sections) = sections(&lines);
+    preamble.iter().try_for_each(check_prose)?;
+    let mut spec = Spec {
+        at: base + 1,
+        ..Spec::default()
+    };
+    let mut context: Vec<&Line> = preamble.iter().collect();
+    let [purpose, requirements] = read_main_sections(sections, &mut spec, &mut context)?;
     spec.context = visible(context);
     check_present(base, [("Purpose", purpose), ("Requirements", requirements)])?;
     check_unique_names(&spec.requirements)?;

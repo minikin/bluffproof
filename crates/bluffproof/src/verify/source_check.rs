@@ -227,12 +227,11 @@ fn read_records(
     unparsed: &mut String,
     theorems: &mut Vec<ParsedTheorem>,
 ) -> Result<Vec<usize>, String> {
-    let unfinished = || String::from("the source check did not finish: its records are incomplete");
     let mut examples = BTreeMap::new();
     let mut complete = None;
     for line in output.lines() {
         if complete.is_some() {
-            return Err(unfinished());
+            return Err(unfinished_records());
         }
         match serde_json::from_str(line)
             .map_err(|err| format!("malformed source check line: {line} ({err})"))?
@@ -242,19 +241,9 @@ fn read_records(
                 line,
                 construct,
                 fix,
-            } => {
-                let path = &files.get(file).ok_or_else(unfinished)?.path;
-                let fix = fix.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-                let entry = format!(
-                    "{}:{line}: {construct} is not allowed in a project's Lean file. {fix}\n",
-                    path.display()
-                );
-                if !refused.contains(&entry) {
-                    refused.push_str(&entry);
-                }
-            }
+            } => add_refusal(refused, record_file(files, file)?, line, &construct, &fix),
             Record::Unparsed { file, line, error } => {
-                let path = &files.get(file).ok_or_else(unfinished)?.path;
+                let path = &record_file(files, file)?.path;
                 let _ = writeln!(unparsed, "{}:{line}: {error}", path.display());
             }
             Record::File {
@@ -269,7 +258,7 @@ fn read_records(
                 name,
                 private,
             } => {
-                files.get(file).ok_or_else(unfinished)?;
+                record_file(files, file)?;
                 theorems.push(ParsedTheorem {
                     file,
                     line,
@@ -280,8 +269,38 @@ fn read_records(
             Record::Complete { files } => complete = Some(files),
         }
     }
-    if complete != Some(files.len()) || !examples.keys().copied().eq(0..files.len()) {
-        return Err(unfinished());
+    counts_of_every_file(files.len(), complete, examples)
+}
+
+fn unfinished_records() -> String {
+    String::from("the source check did not finish: its records are incomplete")
+}
+
+/// The file a record points at.
+fn record_file(files: &[SourceFile], index: usize) -> Result<&SourceFile, String> {
+    files.get(index).ok_or_else(unfinished_records)
+}
+
+/// Lists a refused construct once.
+fn add_refusal(refused: &mut String, file: &SourceFile, line: usize, construct: &str, fix: &str) {
+    let fix = fix.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    let entry = format!(
+        "{}:{line}: {construct} is not allowed in a project's Lean file. {fix}\n",
+        file.path.display()
+    );
+    if !refused.contains(&entry) {
+        refused.push_str(&entry);
+    }
+}
+
+/// The example counts in file order, when the check says it read all `files` and counted each.
+fn counts_of_every_file(
+    files: usize,
+    complete: Option<usize>,
+    examples: BTreeMap<usize, usize>,
+) -> Result<Vec<usize>, String> {
+    if complete != Some(files) || !examples.keys().copied().eq(0..files) {
+        return Err(unfinished_records());
     }
     Ok(examples.into_values().collect())
 }

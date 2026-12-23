@@ -177,19 +177,7 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
     let base = repository.commit("--base", &options.base)?;
     let mut changes = Changes::default();
     let tree = changes.since(&repository, &base, b"", 0)?;
-    let mut found = packages(changes.present.iter());
-    found.extend(packages(tree.keys()));
-    let mut subjects = Vec::new();
-    for package in &found {
-        if let Some(subject) = Subject::load(&repository, &tree, &mut changes, package)? {
-            subjects.push(subject);
-        }
-    }
-    if subjects.is_empty() {
-        return Err(
-            "found no Bluffproof package, neither at the base nor in the working tree".into(),
-        );
-    }
+    let subjects = load_subjects(&repository, &tree, &mut changes)?;
     changes.drop_build_output(&tree, &subjects);
 
     let mut references = References::new(&repository, &changes.present, &changes.links);
@@ -216,20 +204,7 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
         .filter(|path| !used.contains(*path))
         .map(|path| shown(path))
         .collect();
-    let reason = match decision {
-        Decision::NotNeeded if changes.changed.is_empty() => {
-            "nothing changed since the base".to_owned()
-        }
-        Decision::NotNeeded => format!(
-            "no package depends on the {} changed files",
-            irrelevant.len()
-        ),
-        _ => packages
-            .iter()
-            .find(|package| package.decision == decision)
-            .map(|package| format!("package {}: {}", package.path, package.reason))
-            .unwrap_or_default(),
-    };
+    let reason = overall_reason(decision, &packages, &changes, irrelevant.len());
     let mut notes = NOTES.to_vec();
     if !changes.changed.is_empty() && lacks_base(&repository, &options.base, &base) {
         notes.push(BASE_MOVED);
@@ -250,6 +225,50 @@ fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
         irrelevant_changes: irrelevant.into_iter().take(MAX_LISTED).collect(),
         notes,
     })
+}
+
+/// The packages at the base or in the working tree. There has to be at least one.
+fn load_subjects(
+    repository: &Repository,
+    tree: &TreeFiles,
+    changes: &mut Changes,
+) -> Result<Vec<Subject>, String> {
+    let mut found = packages(changes.present.iter());
+    found.extend(packages(tree.keys()));
+    let mut subjects = Vec::new();
+    for package in &found {
+        if let Some(subject) = Subject::load(repository, tree, changes, package)? {
+            subjects.push(subject);
+        }
+    }
+    if subjects.is_empty() {
+        return Err(
+            "found no Bluffproof package, neither at the base nor in the working tree".into(),
+        );
+    }
+    Ok(subjects)
+}
+
+/// Why the whole comparison came to `decision`.
+fn overall_reason(
+    decision: Decision,
+    packages: &[PackagePlan],
+    changes: &Changes,
+    irrelevant: usize,
+) -> String {
+    match decision {
+        Decision::NotNeeded if changes.changed.is_empty() => {
+            "nothing changed since the base".to_owned()
+        }
+        Decision::NotNeeded => {
+            format!("no package depends on the {irrelevant} changed files")
+        }
+        _ => packages
+            .iter()
+            .find(|package| package.decision == decision)
+            .map(|package| format!("package {}: {}", package.path, package.reason))
+            .unwrap_or_default(),
+    }
 }
 
 /// Whether `HEAD` is known not to contain the base commit. This only explains the result.

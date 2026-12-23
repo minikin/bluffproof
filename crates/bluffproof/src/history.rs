@@ -265,16 +265,22 @@ fn steps(mut text: &str) -> Option<Vec<(char, usize)>> {
     Some(steps)
 }
 
+/// Refuses a name that Git could read as an option, or that does not print.
+fn check_revision_name(flag: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
+        return Err(format!(
+            "{flag} must name a branch, tag or commit, not {:?}",
+            sanitize(name)
+        ));
+    }
+    Ok(())
+}
+
 impl Repository {
     /// The commit `name` stands for. Where a branch or tag points is taken from the repository.
     /// A full hash names its commit whatever the repository says.
     pub(crate) fn commit(&self, flag: &str, name: &str) -> Result<String, String> {
-        if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
-            return Err(format!(
-                "{flag} must name a branch, tag or commit, not {:?}",
-                sanitize(name)
-            ));
-        }
+        check_revision_name(flag, name)?;
         let missing = |shallow| {
             format!(
                 "cannot find the commit of {flag} {:?}. Fetch it with:\n  {}",

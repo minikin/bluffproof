@@ -626,14 +626,7 @@ impl Shrink for VerifyReport {
                 *text = clip_line(text, bytes);
             }
         }
-        self.suites.sort_by_key(|suite| suite.passed);
-        self.suites.truncate(items);
-        let failed = self.suites.iter().filter(|suite| !suite.passed).count();
-        for suite in &mut self.suites {
-            suite.language = clip_line(&suite.language, bytes.min(200));
-            suite.command = clip_line(&suite.command, bytes.min(400));
-            suite.detail = excerpt(&suite.detail, bytes / failed.clamp(1, 3));
-        }
+        self.shrink_suites(bytes, items);
         for names in [
             &mut self.not_run.specs,
             &mut self.not_run.suites,
@@ -644,6 +637,24 @@ impl Shrink for VerifyReport {
                 *name = clip_line(name, bytes);
             }
         }
+        self.shrink_openspec(bytes, items);
+    }
+}
+
+impl VerifyReport {
+    /// Keeps the failing suites first and divides the output budget among them.
+    fn shrink_suites(&mut self, bytes: usize, items: usize) {
+        self.suites.sort_by_key(|suite| suite.passed);
+        self.suites.truncate(items);
+        let failed = self.suites.iter().filter(|suite| !suite.passed).count();
+        for suite in &mut self.suites {
+            suite.language = clip_line(&suite.language, bytes.min(200));
+            suite.command = clip_line(&suite.command, bytes.min(400));
+            suite.detail = excerpt(&suite.detail, bytes / failed.clamp(1, 3));
+        }
+    }
+
+    fn shrink_openspec(&mut self, bytes: usize, items: usize) {
         if let Some(openspec) = &mut self.openspec {
             for names in [
                 &mut openspec.capabilities,

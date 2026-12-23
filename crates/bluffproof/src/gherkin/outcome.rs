@@ -145,11 +145,8 @@ impl Outcome {
         Ok(())
     }
 
-    /// Prints the summary and returns the exit code, which says whether edited code is stale.
-    pub(crate) fn print(&self, root: &Path) -> i32 {
-        let Some(next) = &self.next else {
-            return 0;
-        };
+    /// Lists the files this run wrote.
+    fn print_written(&self, root: &Path) {
         for (label, paths) in [
             ("Created", &self.created),
             ("Updated", &self.updated),
@@ -170,6 +167,14 @@ impl Outcome {
             1 => println!("Installed or updated 1 agent file."),
             count => println!("Installed or updated {count} agent files."),
         }
+    }
+
+    /// Prints the summary and returns the exit code, which says whether edited code is stale.
+    pub(crate) fn print(&self, root: &Path) -> i32 {
+        let Some(next) = &self.next else {
+            return 0;
+        };
+        self.print_written(root);
         if !self.features.is_empty() {
             println!("Fields read from the scenarios, input => output:");
             for feature in &self.features {

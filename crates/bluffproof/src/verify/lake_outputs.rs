@@ -29,26 +29,16 @@ pub(super) fn lake_outputs(
     }
     let [lean_lib_dir, native_lib_dir, bin_dir, ir_dir] = lake_output_dirs(&build, &package)?;
     let mut source_roots = lake_source_roots(&formal_dir, lakefile)?;
-    for output in [&lean_lib_dir, &native_lib_dir, &bin_dir, &ir_dir] {
-        let around_sources = formal_dir.starts_with(output)
-            || source_roots.iter().any(|dir| dir.starts_with(output));
-        if around_sources || holds_lean_files(output)? {
-            return Err(format!(
-                "the package buildDir `{raw}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
-            ));
-        }
-    }
+    let outputs = [&lean_lib_dir, &native_lib_dir, &bin_dir, &ir_dir];
+    refuse_sources_in(outputs, &formal_dir, &source_roots, &raw)?;
     let mut files = lake_executables(lakefile, &bin_dir)?;
     files.extend(lake_native_libraries(lakefile, &native_lib_dir)?);
     let mut dirs = [build, lean_lib_dir, ir_dir, bin_dir, native_lib_dir];
     // Everything is under `formal/`, because `push_relative` refuses to leave it.
-    let paths = dirs.iter_mut().chain(&mut source_roots).chain(&mut files);
-    for path in paths {
-        *path = path
-            .strip_prefix(root)
-            .map_err(|_| format!("the Lake output {} is outside the project", path.display()))?
-            .to_path_buf();
-    }
+    make_relative(
+        root,
+        dirs.iter_mut().chain(&mut source_roots).chain(&mut files),
+    )?;
     let [build_dir, lean_lib_dir, ir_dir, bin_dir, native_lib_dir] = dirs;
     Ok(Some(LakeOutputs {
         build_dir,
@@ -59,6 +49,39 @@ pub(super) fn lake_outputs(
         source_roots,
         files,
     }))
+}
+
+/// Fails when an output directory holds the package or some of its sources.
+fn refuse_sources_in(
+    outputs: [&PathBuf; 4],
+    formal_dir: &Path,
+    source_roots: &[PathBuf],
+    build_dir: &str,
+) -> Result<(), String> {
+    for output in outputs {
+        let around_sources = formal_dir.starts_with(output)
+            || source_roots.iter().any(|dir| dir.starts_with(output));
+        if around_sources || holds_lean_files(output)? {
+            return Err(format!(
+                "the package buildDir `{build_dir}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites each path relative to the project `root`.
+fn make_relative<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a mut PathBuf>,
+) -> Result<(), String> {
+    for path in paths {
+        *path = path
+            .strip_prefix(root)
+            .map_err(|_| format!("the Lake output {} is outside the project", path.display()))?
+            .to_path_buf();
+    }
+    Ok(())
 }
 
 /// The directories of `.olean` files, native libraries, executables and C code in `build`.

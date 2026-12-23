@@ -640,6 +640,27 @@ impl<'a> Scope<'a> {
         self.class(path).unwrap_or(Class::Rules)
     }
 
+    /// Adds what the links to directories that the scan did not follow hide to `changes`, and
+    /// returns those that are only excluded.
+    fn unfollowed_links(
+        &self,
+        expected: &BTreeMap<&RepoPath, &TreeEntry>,
+        scan: &Scan,
+        changes: &mut BTreeSet<Change>,
+    ) -> Result<BTreeSet<Exclusion>, String> {
+        let mut links = BTreeSet::new();
+        for (path, to_dir) in &scan.links {
+            let reported = expected.keys().any(|file| within(file, path));
+            if *to_dir && !reported && !scan.found.contains_key(path) {
+                match self.unfollowed(path, expected)? {
+                    Ok(change) => changes.insert(change),
+                    Err(exclusion) => links.insert(exclusion),
+                };
+            }
+        }
+        Ok(links)
+    }
+
     fn compare(self) -> Result<PackageReport, String> {
         let expected: BTreeMap<&RepoPath, &TreeEntry> = self
             .tree
@@ -651,16 +672,7 @@ impl<'a> Scope<'a> {
         let mut scan = self.scan()?;
         let mut changes = self.changed_files(&expected, &scan, &contents)?;
         changes.extend(self.added_files(&expected, &scan));
-        let mut links = BTreeSet::new();
-        for (path, to_dir) in &scan.links {
-            let reported = expected.keys().any(|file| within(file, path));
-            if *to_dir && !reported && !scan.found.contains_key(path) {
-                match self.unfollowed(path, &expected)? {
-                    Ok(change) => changes.insert(change),
-                    Err(exclusion) => links.insert(exclusion),
-                };
-            }
-        }
+        let links = self.unfollowed_links(&expected, &scan, &mut changes)?;
         // Everything above holds only if nothing moved in the meantime.
         if self.scan()? != scan {
             return Err(format!(
@@ -1026,8 +1038,14 @@ impl SuiteTests {
                 }
             }
         }
-        for dir in &bases[1..] {
-            let relative = dir.strip_prefix(&cwd[..]).unwrap_or(dir);
+        self.add_test_dirs(&cwd, &bases[1..], name);
+        self.add_cargo_tests(tree, &cwd, name, &suite.command);
+    }
+
+    /// Protects the named directories that hold tests, and notes the others.
+    fn add_test_dirs(&mut self, cwd: &[u8], dirs: &[RepoPath], name: &str) {
+        for dir in dirs {
+            let relative = dir.strip_prefix(cwd).unwrap_or(dir);
             let holds_tests = relative
                 .split(|&byte| byte == b'/')
                 .any(|part| matches!(part, b"test" | b"tests" | b"__tests__"));
@@ -1040,13 +1058,17 @@ impl SuiteTests {
                 ));
             }
         }
-        for target in cargo_tests(&suite.command) {
+    }
+
+    /// Protects the files of the Cargo test targets that `command` names.
+    fn add_cargo_tests(&mut self, tree: &TreeFiles, cwd: &[u8], name: &str, command: &[String]) {
+        for target in cargo_tests(command) {
             let file = format!("tests/{target}.rs").into_bytes();
             let dir = format!("tests/{target}/").into_bytes();
             let matches: Vec<RepoPath> = tree
                 .keys()
                 .filter(|path| {
-                    within(path, &cwd)
+                    within(path, cwd)
                         && (path.ends_with(&file)
                             || path.windows(dir.len()).any(|part| part == dir))
                 })

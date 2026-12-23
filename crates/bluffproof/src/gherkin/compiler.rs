@@ -1211,28 +1211,38 @@ fn staged_replaced(staged: &Path) -> std::io::Error {
 /// Failures are `ErrorKind::Other`, so a refused attribute never falls back to an in-place write.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_xattrs(source: &fs::File, staged: &fs::File) -> Result<(), std::io::Error> {
+    let names = listed_xattrs(source)?;
+    for name in names.split(|&b| b == 0).filter(|name| !name.is_empty()) {
+        copy_xattr(source, staged, name)?;
+    }
+    Ok(())
+}
+
+/// The names of the attributes of `source`, none where its file system has no attributes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn listed_xattrs(source: &fs::File) -> Result<Vec<u8>, std::io::Error> {
+    match xattr_names(source) {
+        Ok(names) => Ok(names),
+        Err(rustix::io::Errno::NOTSUP) => Ok(Vec::new()),
+        Err(err) => Err(std::io::Error::other(format!(
+            "cannot list its extended attributes ({err})"
+        ))),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_xattr(source: &fs::File, staged: &fs::File, name: &[u8]) -> Result<(), std::io::Error> {
     use rustix::fs::{XattrFlags, fsetxattr};
     let refuse = |what: String| std::io::Error::other(what);
-    let names = match xattr_names(source) {
-        Ok(names) => names,
-        Err(rustix::io::Errno::NOTSUP) => return Ok(()),
-        Err(err) => {
-            return Err(refuse(format!(
-                "cannot list its extended attributes ({err})"
-            )));
-        }
-    };
-    for name in names.split(|&b| b == 0).filter(|name| !name.is_empty()) {
-        let label = String::from_utf8_lossy(name);
-        let value = xattr_value(source, name)
-            .map_err(|err| refuse(format!("cannot read extended attribute {label} ({err})")))?;
-        if let Err(err) = fsetxattr(staged, name, &value, XattrFlags::empty())
-            && xattr_value(staged, name).ok().as_deref() != Some(value.as_slice())
-        {
-            return Err(refuse(format!(
-                "extended attribute {label} cannot be copied to the regenerated file ({err}). Remove the attribute, run the command again, then restore it."
-            )));
-        }
+    let label = String::from_utf8_lossy(name);
+    let value = xattr_value(source, name)
+        .map_err(|err| refuse(format!("cannot read extended attribute {label} ({err})")))?;
+    if let Err(err) = fsetxattr(staged, name, &value, XattrFlags::empty())
+        && xattr_value(staged, name).ok().as_deref() != Some(value.as_slice())
+    {
+        return Err(refuse(format!(
+            "extended attribute {label} cannot be copied to the regenerated file ({err}). Remove the attribute, run the command again, then restore it."
+        )));
     }
     Ok(())
 }
@@ -1524,28 +1534,17 @@ impl WriteTransaction {
 
     /// Moves the staged file to `path`, keeping what stood there for a rollback.
     fn replace_with(&mut self, path: &Path, staged_new: &Path) -> Result<(), String> {
-        let first = self.seen.insert(path.to_path_buf());
-        let backup = if first {
-            match self.backup_original(path) {
-                Ok(backup) => Some(backup),
-                Err(err) => {
-                    let _ = self.project.remove_file(staged_new);
-                    self.seen.remove(path);
-                    return Err(describe("backing up", path, &err));
-                }
+        let backup = match self.back_up_if_first(path) {
+            Ok(backup) => backup,
+            Err(err) => {
+                let _ = self.project.remove_file(staged_new);
+                return Err(err);
             }
-        } else {
-            None
         };
         if let Err(err) = self.project.rename(staged_new, path) {
             let _ = self.project.remove_file(staged_new);
-            if let Some((staged, hardlinked)) = backup {
-                let _ = if hardlinked {
-                    self.project.remove_file(&staged)
-                } else {
-                    self.project.rename(&staged, path)
-                };
-                self.seen.remove(path);
+            if let Some(backup) = backup {
+                self.put_back(path, backup);
             }
             return Err(writing(path)(err));
         }
@@ -1556,6 +1555,27 @@ impl WriteTransaction {
             });
         }
         Ok(())
+    }
+
+    /// Backs `path` up unless this transaction already did.
+    fn back_up_if_first(&mut self, path: &Path) -> Result<Option<(PathBuf, bool)>, String> {
+        if !self.seen.insert(path.to_path_buf()) {
+            return Ok(None);
+        }
+        self.backup_original(path).map(Some).map_err(|err| {
+            self.seen.remove(path);
+            describe("backing up", path, &err)
+        })
+    }
+
+    /// Undoes the backup of a `path` that was not replaced after all.
+    fn put_back(&mut self, path: &Path, (staged, hardlinked): (PathBuf, bool)) {
+        let _ = if hardlinked {
+            self.project.remove_file(&staged)
+        } else {
+            self.project.rename(&staged, path)
+        };
+        self.seen.remove(path);
     }
 
     fn backup_original(&mut self, path: &Path) -> std::io::Result<(PathBuf, bool)> {
@@ -2675,9 +2695,7 @@ fn check_main_imports(
         &BTreeSet::new(),
         main,
     )?;
-    if reachable.all.contains("OracleWire") && !specs_root.join("OracleWire.lean").is_file() {
-        return Err(out_of_sync(&specs_root.join("OracleWire.lean")));
-    }
+    check_oracle_wire_file(specs_root, &reachable.all)?;
     check_eval_wire_refs(
         &main_raw,
         &main_code,
@@ -2687,18 +2705,47 @@ fn check_main_imports(
         main,
     )?;
     if !modules.is_empty() {
-        let dispatch = main_dispatch(&main_raw, spec_sources, specs_entry, modules)
-            .ok_or_else(|| unrouted(main, spec_sources, modules))?;
-        if dispatch
-            .spec_imports
-            .iter()
-            .filter_map(|imp| imp.spec.as_ref())
-            .any(|spec| !specs_module_file(specs_root, &spec.fs_stem).is_file())
-        {
-            return Err(out_of_sync(main));
-        }
+        check_main_routes(
+            main,
+            &main_raw,
+            specs_root,
+            spec_sources,
+            specs_entry,
+            modules,
+        )?;
     } else if is_generated_bdd_main(&main_raw)? {
         check_zero_feature_bdd_main(&main_raw, &main_code, main)?;
+    }
+    Ok(())
+}
+
+/// Fails when `OracleWire` is reached and its file is missing.
+fn check_oracle_wire_file(specs_root: &Path, reachable: &BTreeSet<String>) -> Result<(), String> {
+    let file = specs_root.join("OracleWire.lean");
+    if reachable.contains("OracleWire") && !file.is_file() {
+        return Err(out_of_sync(&file));
+    }
+    Ok(())
+}
+
+/// Fails unless `main` routes every module to a spec whose file is there.
+fn check_main_routes(
+    main: &Path,
+    main_raw: &str,
+    specs_root: &Path,
+    spec_sources: &[SpecSource],
+    specs_entry: Option<&SpecsEntry>,
+    modules: &BTreeSet<String>,
+) -> Result<(), String> {
+    let dispatch = main_dispatch(main_raw, spec_sources, specs_entry, modules)
+        .ok_or_else(|| unrouted(main, spec_sources, modules))?;
+    if dispatch
+        .spec_imports
+        .iter()
+        .filter_map(|imp| imp.spec.as_ref())
+        .any(|spec| !specs_module_file(specs_root, &spec.fs_stem).is_file())
+    {
+        return Err(out_of_sync(main));
     }
     Ok(())
 }
@@ -6213,25 +6260,42 @@ fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2
     };
 
     let stripped = strip_lean_comments_and_literals(&source)?;
-    let positions = regions(&source).ok_or_else(|| out_of_sync(&path))?;
-    if !blocks_are_live(&source, &stripped, &positions)?
-        || !blocks_in_namespace(&source, &stripped, &feature.module)
+    check_live_regions(&path, feature, &source, &stripped)?;
+    let check = axiom_check(feature, &source, &stripped)?;
+    let check_path = check_path(root, feature);
+    // Preflight readability of any existing check file before returning planned writes.
+    read_optional(&check_path)?;
+    Ok([(path, source), (check_path, check)])
+}
+
+/// Fails unless Lean reads the generated regions of `source` as code of the feature's namespace.
+fn check_live_regions(
+    path: &Path,
+    feature: &FeatureSpec,
+    source: &str,
+    stripped: &str,
+) -> Result<(), String> {
+    let positions = regions(source).ok_or_else(|| out_of_sync(path))?;
+    if !blocks_are_live(source, stripped, &positions)?
+        || !blocks_in_namespace(source, stripped, &feature.module)
     {
         return Err(format!(
             "{} has generated regions inside a Lean comment, literal, or unexpected scope",
             path.display()
         ));
     }
-    let decl_code = restore_escaped_idents(&source, &stripped);
+    Ok(())
+}
+
+/// The file that prints the axioms of every theorem in `source`.
+fn axiom_check(feature: &FeatureSpec, source: &str, stripped: &str) -> Result<String, String> {
+    let decl_code = restore_escaped_idents(source, stripped);
     let (theorems, _) = extract_theorems_and_examples(&decl_code)?;
     let mut check = format!("import Specs.{}\n\n", feature.module);
     for theorem in theorems {
         let _ = writeln!(check, "#print axioms {theorem}");
     }
-    let check_path = check_path(root, feature);
-    // Preflight readability of any existing check file before returning planned writes.
-    read_optional(&check_path)?;
-    Ok([(path, source), (check_path, check)])
+    Ok(check)
 }
 
 /// `existing` with new generated regions, and with the model and proofs around them kept.
