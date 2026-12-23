@@ -226,22 +226,7 @@ impl SuitePlan {
             None => (None, Config::default()),
         };
 
-        if !options.names.is_empty() {
-            let configured = config
-                .suites
-                .as_ref()
-                .filter(|suites| !suites.is_empty())
-                .ok_or("--suite requires at least one configured suite")?;
-            for name in &options.names {
-                if !configured.contains_key(name) {
-                    return Err(format!(
-                        "unknown suite {name:?}; configured suites: {}",
-                        configured.keys().cloned().collect::<Vec<_>>().join(", ")
-                    ));
-                }
-            }
-        }
-
+        check_suite_names(&config, &options.names)?;
         let left_out = match &config.suites {
             Some(configured) if !options.names.is_empty() => configured
                 .keys()
@@ -294,6 +279,26 @@ impl SuitePlan {
             strength: config.strength.unwrap_or_default(),
         })
     }
+}
+
+fn check_suite_names(config: &Config, names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let configured = config
+        .suites
+        .as_ref()
+        .filter(|suites| !suites.is_empty())
+        .ok_or("--suite requires at least one configured suite")?;
+    for name in names {
+        if !configured.contains_key(name) {
+            return Err(format!(
+                "unknown suite {name:?}; configured suites: {}",
+                configured.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Half the cores, at least one. Test runners use several threads each, and a suite starved of
