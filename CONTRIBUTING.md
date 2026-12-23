@@ -73,7 +73,7 @@ runs `cargo test --workspace --locked`, and then runs `verify-examples`. In a pu
 tests run as part of the [CRAP check](#complex-code-needs-tests). On macOS, CI verifies
 the Rust example and runs a part of the Rust tests with
 [scripts/test-part.sh](scripts/test-part.sh): a pull request runs `system`, the tests that depend
-on the operating system, and `main` runs all of them. Start the CI workflow by hand on a branch to
+on the operating system, on an Intel Mac, and `main` runs all of them on ARM. Start the CI workflow by hand on a branch to
 run all of them there. When GitHub finds no macOS machine, the Retry workflow starts the job again,
 up to three times. Another job runs `just deny`, which needs
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and fails on a dependency with a known
