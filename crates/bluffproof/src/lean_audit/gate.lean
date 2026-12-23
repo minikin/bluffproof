@@ -57,7 +57,12 @@ unsafe def main (args : List String) : IO UInt32 := do
       file.header.input.fileMap.toPosition (stx.getPos?.getD 0) |>.line
     let examples ← IO.mkRef 0
     let loops ← IO.mkRef 0
-    let error? ← Source.forCommands file.header env {} fun _ command => do
+    let error? ← Source.forCommands file.header env {} fun state command => do
+      Source.forDeclarations state file.header command fun state command => do
+        if command[1].isOfKind ``Parser.Command.theorem then
+          let name := Source.fullName state.scopes.head! command[1][1][0].getId
+          emit "theorem" [("file", position), ("line", lineAt command[1]), ("name", jsonName name),
+            ("private", Source.isPrivate command)]
       examples.modify (· + Source.examples command)
       if file.isEntry && (command.find? (·.isOfKind ``Parser.Command.partial)).isSome then
         loops.modify (· + 1)

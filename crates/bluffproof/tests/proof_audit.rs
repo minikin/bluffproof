@@ -445,3 +445,64 @@ fn the_oracle_may_answer_only_from_the_decoders_of_the_specs() {
         &["the oracle's `main` uses 'Specs.Basic.reply'"],
     );
 }
+
+/// Whatever stands in for the oracle in the build directory is linked again and never run.
+#[cfg(unix)]
+#[test]
+fn a_replaced_oracle_is_never_run() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    let oracle = root.join("formal/.lake/build/bin/bluffproof-oracle");
+    let linked = std::fs::read(&oracle).expect("read oracle");
+    std::fs::remove_file(&oracle).expect("remove oracle");
+    let marker = root.join("planted-ran");
+    write(
+        &oracle,
+        &format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    );
+    std::fs::set_permissions(&oracle, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make the oracle executable");
+    for args in [&["--no-cache"][..], &[]] {
+        let output = bluffproof(root)
+            .expect("Lean remains available")
+            .args(["verify", "--proof-only"])
+            .args(args)
+            .output()
+            .expect("run verify");
+        assert!(output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "{output:?}");
+        if !args.is_empty() {
+            let same = std::fs::read(&oracle).expect("read oracle") == linked;
+            assert!(same, "the oracle was not linked again");
+        }
+    }
+}
+
+/// A compiled module that differs from Lake's record of it is built again, with a warning.
+#[test]
+fn a_changed_compiled_module_is_built_again() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    let module = root.join("formal/.lake/build/lib/lean/Specs/Basic.olean");
+    let built = std::fs::read(&module).expect("read module");
+    std::fs::remove_file(&module).expect("remove module");
+    std::fs::write(&module, &built[..built.len() / 2]).expect("damage module");
+    let output = bluffproof(root)
+        .expect("Lean remains available")
+        .args(["verify", "--proof-only", "--no-cache"])
+        .output()
+        .expect("run verify");
+    assert!(output.status.success(), "{output:?}");
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(warning.contains("differ from Lake's record"), "{warning}");
+    let same = std::fs::read(&module).expect("read module") == built;
+    assert!(same, "the module was not built again");
+}

@@ -303,12 +303,15 @@ def main (args : List String) : IO UInt32 := do
   for { module, .. } in input.specs, position in [0:input.specs.size] do
     let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
     let data := env.header.moduleData[index.toNat]!
+    let instances := (Meta.instanceExtension.ext.getModuleEntries env index).foldl (init := {})
+      fun (instances : NameSet) entry => match entry with
+        | .global entry | .scoped _ entry => (entry.globalName?.map instances.insert).getD instances
     for name in data.constNames, info in data.constants do
       let .thmInfo info := info | continue
       theorems := theorems + 1
       emit "theorem" [("spec", position), ("name", jsonName name),
         ("user", jsonName ((privateToUserName? name).getD name)), ("private", isPrivateName name),
-        ("generated", isGeneratedTheorem env name), ("trivial", isTrivial info.type),
+        ("generated", isDerivedTheorem env instances data.constNames name), ("trivial", isTrivial info.type),
         ("axioms", .arr ((axiomsOf name).map jsonName))]
   emit "complete" [("modules", modules), ("specs", input.specs.size), ("theorems", theorems)]
   return 0

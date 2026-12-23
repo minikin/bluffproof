@@ -27,8 +27,10 @@ A bug in one of these checks could let a false pass through. They are ordinary c
   other ways to run code or skip a proof. Then Lean's own parser reads each file and refuses every
   command that is not on a [short list](../reference/stages.md#forbidden-scan).
 - **The text means what it says.** Statements are elaborated again and compared with the compiled
-  theorems, and `100`, `≤`, `min` and `true` keep Lean's meaning. Functions, types, instances and coercions that
-  the project declares for its own types mean what their definitions say, so read those too.
+  theorems, and `100`, `≤`, `min` and `true` keep Lean's meaning. No declaration or function variable may
+  share a name with something of Lean that a reader could take it for. Functions, types, instances and
+  coercions that the project declares for its own types mean what their definitions say, so read
+  those too: with `instance : LE Money`, the project decides what `≤` means for money.
 - **No escape hatches in the compiled modules.** The audit is a separate Lean program that
   imports only the toolchain and reads the compiled modules as data. No project code runs in
   it, so a spec cannot change what the audit reports about it. Two further checks do load the
@@ -70,7 +72,7 @@ inputs. It does not judge whether they reach the interesting cases. Read the gen
 | JSON decoding and routing in `OracleWire.lean` and `Main.lean`, beyond the replayed scenarios | The oracle answers a different question |
 | Lean's kernel, compiler, runtime, `leanchecker`, Lake and the C toolchain | A proof or the oracle is wrong |
 | The `bluffproof` binary, the GitHub Action, elan and the Lean download | Any result |
-| Restored build caches, see [below](#build-caches) | The oracle may not be the one your sources describe |
+| Restored build caches, see [below](#build-caches) | The proofs and the oracle may not be those of your sources |
 | The computer that runs `verify`, and everything else on it | Any result |
 
 `BLUFFPROOF_ORACLE_BIN` replaces the built oracle with another program. `verify` prints a
@@ -110,11 +112,13 @@ command reads the production code or the programs that run your tests.
 
 ## Build caches
 
-Lake reuses what it built before. It does not check that a stored file was built from the
-sources recorded beside it. Someone who can write to `formal/.lake` can leave a compiled oracle
-or module there that does not match your sources. `leanchecker` still rejects an invalid proof
-in it, but it cannot see that a valid proof belongs to a different source, and it says nothing
-about the oracle binary.
+Lake reuses what it built before. `verify` links the oracle again in every run that builds, and compares each other
+file in the build directory with the hash that Lake recorded when it wrote the file. That finds a
+file that was replaced or damaged. It does not find one that was replaced together with its record:
+Lake would have to build everything again to notice. So someone who can write to `formal/.lake` can still leave
+a compiled module or object file there that does not match your sources, and the oracle would be
+linked from it. `leanchecker` still rejects an invalid proof in it, but it cannot see that a valid
+proof belongs to a different source.
 
 When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
 builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).

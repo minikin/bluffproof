@@ -315,7 +315,10 @@ fn mangle_name(parts: &[String], prefix: &str) -> String {
 
 /// Every file under `dir`, without following symlinks, in the directories that `enter` accepts.
 /// A directory that does not exist holds none, and one that cannot be read is an error.
-fn files_under(dir: &Path, enter: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
+pub(super) fn files_under(
+    dir: &Path,
+    enter: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(current) = pending.pop() {

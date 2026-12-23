@@ -5863,6 +5863,11 @@ pub(crate) struct GeneratedBlocks {
 }
 
 impl GeneratedBlocks {
+    /// The first and last line of the block of examples.
+    pub(crate) fn examples(&self) -> (usize, usize) {
+        self.examples
+    }
+
     pub(crate) fn find(source: &str, scenarios: usize) -> Option<Self> {
         let [types, wire, examples] = regions(source)?.map(|region| {
             let start = source[..region.start].lines().count() + 1;
@@ -8032,7 +8037,7 @@ pub(super) fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
         let output = render_object(&feature.output, &scenario.output, "SpecOutput")?;
         let _ = write!(
             out,
-            "-- Scenario: {}\nexample : evaluate ({input}) = {output} := by\n  first | decide | (simp [evaluate]; done) | rfl\n\n",
+            "-- Scenario: {}\nexample : evaluate ({input}) = {output} := by\n  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)\n\n",
             scenario.title
         );
     }

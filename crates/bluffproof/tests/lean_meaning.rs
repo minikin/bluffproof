@@ -69,11 +69,11 @@ def Color.isRed (c : Color) : Bool := c == .red
 class Sized (α : Type) where size : α → Nat
 instance : Sized Tree := ⟨fun _ => 1⟩
 instance : Sized Nat := ⟨id⟩
-abbrev Id := Nat
-structure Task where id : Id
+abbrev JobId := Nat
+structure Job where id : JobId
 def State.size (s : State) : Nat := s.count
-def insert (s : State) (n : Nat) : State := { s with count := s.count + n }
-def get (s : State) : Nat := s.count
+def put (s : State) (n : Nat) : State := { s with count := s.count + n }
+def total (s : State) : Nat := s.count
 instance : Add State := ⟨fun a b => ⟨a.count + b.count, a.tags⟩⟩
 instance : LE State := ⟨fun a b => a.count ≤ b.count⟩
 instance (a b : State) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.count ≤ b.count))
@@ -92,6 +92,21 @@ end Lists
 theorem use (n : Nat) (_ : Sized.size n = n) : twice n = n + n := by unfold twice; omega
 private theorem hidden (a b : Nat) : a + b = b + a := by omega
 theorem le_total (a b : State) : a ≤ b ∨ b ≤ a := Nat.le_total _ _
+def join (a b : State) : State := ⟨max a.count b.count, []⟩
+instance : Std.Commutative join := ⟨fun a b => by simp [join, Nat.max_comm]⟩
+instance : Std.Associative join := ⟨fun a b c => by simp [join, Nat.max_assoc]⟩
+inductive Shade where | dark | light deriving Nonempty
+class Priced (α : Type) extends LT α where price : α → Nat
+instance : Priced State := { lt := fun a b => a.count < b.count, price := State.count }
+def State.max (a b : State) : State := if a.count < b.count then b else a
+private def bump (n : Nat) : Nat := match n with | 0 => 1 | n + 1 => n
+def countUp (n : Nat) : Nat := go n 0
+where go : Nat → Nat → Nat | 0, found => found | n + 1, found => go n (found + 1)
+def Nat.half (n : Nat) : Nat := n / 2
+def capped (min max n : Nat) : Bool := decide (min ≤ n) && decide (n ≤ max)
+theorem capped_id (id : Nat) (h : id ≤ 9) : capped 0 9 id = true := by simp [capped, h]
+theorem flags (f : Bool → Bool) (h : ∀ b, f b = !b) : f true = false := h true
+structure Holder where [add : Add Nat]
 ";
 
 fn edit(path: &Path, from: &str, to: &str) {
@@ -536,6 +551,107 @@ const DECLARATIONS: &[(&str, &str, &str)] = &[
         NAME,
         "def List.length (_ : List Nat) : Nat := 0",
     ),
+    (
+        "WhereFunction",
+        NAME,
+        "def f (b : Bool) : Bool := not b\nwhere not (b : Bool) : Bool := b",
+    ),
+    (
+        "LetRecFunction",
+        NAME,
+        "def f (b : Bool) : Bool :=\n  let rec not (b : Bool) : Bool := b\n  not b",
+    ),
+    (
+        "LetVariable",
+        NAME,
+        "theorem t : (let not := fun (b : Bool) => b; not true) = true := rfl",
+    ),
+    (
+        "FunctionVariable",
+        NAME,
+        "theorem t (not : Bool → Bool) (h : ∀ b, not b = b) : not true = true := h _",
+    ),
+    (
+        "ProjectVariable",
+        NAME,
+        "def f (n : Nat) : Nat := n\ntheorem t (f : Nat → Nat) (h : ∀ n, f n = 0) : f 1 = 0 := h 1",
+    ),
+    (
+        "TypeVariable",
+        NAME,
+        "theorem t (Nat : Type) (h : ∀ a b : Nat, a = b) (x y : Nat) (_ : x ≠ y) : x = y := h x y",
+    ),
+    (
+        "StatementInstance",
+        INSTANCE,
+        "theorem t : (letI : Add Nat := ⟨fun a _ => a⟩; 1 + 2 = 1) := rfl",
+    ),
+    (
+        "InstanceArgument",
+        INSTANCE,
+        "theorem t [Add Nat] (h : ∀ a b : Nat, a + b = a) : (1 : Nat) + 2 = 1 := h _ _",
+    ),
+    ("AfterValue", NAME, "def true.and (a _ : Bool) : Bool := a"),
+    (
+        "NatNamespace",
+        NAME,
+        "namespace Nat\ndef add (a _ : Nat) : Nat := a\nend Nat",
+    ),
+    (
+        "AfterOption",
+        NAME,
+        "def Option.get! (_ : Option Nat) : Nat := 0",
+    ),
+    (
+        "AfterAbbreviation",
+        NAME,
+        "abbrev Names := List String\ndef Names.length (_ : Names) : Nat := 0\ntheorem t (n : Names) : n.length = 0 := rfl",
+    ),
+    (
+        "AfterParent",
+        NAME,
+        "structure Base where n : Nat\ndef Base.twice (b : Base) : Nat := b.n + b.n\nstructure Kid extends Base\ndef Kid.twice (_ : Kid) : Nat := 0\ntheorem t (k : Kid) : k.twice = 0 := rfl",
+    ),
+    (
+        "OpenedVariant",
+        NAME,
+        "inductive W where | true | false\nopen W\ntheorem t : (true : W) ≠ W.false := nofun",
+    ),
+    (
+        "PrivateNested",
+        NAME,
+        "namespace Deep\nprivate def f (n : Nat) : Nat := n\nend Deep\ndef f (n : Nat) : Nat := n + 1",
+    ),
+    (
+        "OptionalParameter",
+        NAME,
+        "def not (b : Bool) (_n : Nat := 0) : Bool := b\ntheorem t : not true = true := rfl",
+    ),
+    (
+        "AutomaticParameter",
+        NAME,
+        "def not (b : Bool) (_h : 0 < 1 := by decide) : Bool := b\ntheorem t : not true = true := rfl",
+    ),
+    (
+        "CoercedValue",
+        NAME,
+        "structure Flag where v : Bool\ninstance : Coe Flag Bool := ⟨Flag.v⟩\nnamespace Rules\ndef true : Flag := ⟨false⟩\nend Rules\nopen Rules in\ntheorem t : (Rules.true : Bool) = .false := rfl",
+    ),
+    (
+        "TextCoercion",
+        INSTANCE,
+        "instance : Coe Nat String := ⟨fun _ => \"x\"⟩",
+    ),
+    (
+        "AbbreviatedOrder",
+        INSTANCE,
+        "abbrev Pair := Nat × Nat\ninstance : LE Pair := ⟨fun _ _ => True⟩",
+    ),
+    (
+        "IfThenElse",
+        NAME,
+        "def ite (_ : Bool) (a _ : Nat) : Nat := a",
+    ),
 ];
 
 /// Ordinary declarations that give the same text another meaning. They build, and their theorems
@@ -645,4 +761,132 @@ fn a_hand_written_decoder_uses_the_model() {
         "{log}"
     );
     assert!(!log.contains("Specs.Good:"), "{log}");
+}
+
+/// A theorem counts as one by its declaration, and never by a name that Lean could have made up.
+#[test]
+fn a_rule_is_audited_whatever_its_theorem_is_called() {
+    let project = access_project();
+    let root = project.path();
+    let access = root.join("formal/Specs/Access.lean");
+    let check = root.join("formal/Specs/AccessCheck.lean");
+    let honest = fs::read_to_string(&access).expect("read fixture");
+    let listed = fs::read_to_string(&check).expect("read fixture");
+    for name in ["SpecInput.confirmed_is_needed", "eq_1", "_hidden"] {
+        let theorem = format!(
+            "-- Rule 1: Only a confirmed write is issued\ntheorem {name} (input : SpecInput) (h : input.scope = .write)\n    (never : input.scope ≠ .write) : (evaluate input).issued = true := absurd h never\n"
+        );
+        let source = honest.replacen(RULE, &theorem, 1);
+        fs::write(&access, source).expect("edit fixture");
+        let edited = listed.replace("rule_1_only_a_confirmed_write_is_issued", name);
+        fs::write(&check, edited).expect("edit fixture");
+        let Some((code, json)) = verify(root) else {
+            return;
+        };
+        assert_ne!(code, Some(0), "{name}: {json:#}");
+        let log = failure_log(root);
+        assert!(
+            log.contains(&format!("{name}:contradictory hypothesis")),
+            "{name}: {log}"
+        );
+    }
+}
+
+const MERGE: &str = "\
+`@slug(01-merge)`
+# Feature: Merge
+
+## Rule: Merging keeps every element
+
+### Scenario: Two lists
+
+- Given the input:
+  ```json
+  {\"left\": [1, 3], \"right\": [2, 4], \"name\": \"ADA\", \"depth\": 2}
+  ```
+- When merged
+- Then the result is:
+  ```json
+  {\"merged\": [1, 2, 3, 4], \"lower\": \"ada\", \"power\": 7}
+  ```
+";
+
+/// Recursion that Lean proves to end by a measure, which `decide` alone does not compute.
+const MERGE_MODEL: &str = r"
+def merge : List Nat → List Nat → List Nat
+  | [], ys => ys
+  | xs, [] => xs
+  | x :: xs, y :: ys => if x ≤ y then x :: merge xs (y :: ys) else y :: merge (x :: xs) ys
+termination_by xs ys => xs.length + ys.length
+
+def ack : Nat → Nat → Nat
+  | 0, n => n + 1
+  | m + 1, 0 => ack m 1
+  | m + 1, n + 1 => ack m (ack (m + 1) n)
+termination_by m n => (m, n)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { merged := merge input.left input.right, lower := input.name.toLower, power := 7 }
+
+";
+
+const MERGE_RULE: &str = r"theorem rule_1_merging_keeps_every_element (input : SpecInput) :
+    (evaluate input).merged.Perm (input.left ++ input.right) := by
+  show (merge input.left input.right).Perm _
+  fun_induction merge input.left input.right with
+  | case1 ys => simp
+  | case2 xs => simp
+  | case3 x xs y ys h ih => exact ih.cons x
+  | case4 x xs y ys h ih => exact (ih.cons y).trans List.perm_middle.symm
+
+end Specs.Merge
+";
+
+/// The examples hold for models that only the kernel computes. When they do not, the message
+/// tells a wrong result from one that Lean cannot compute.
+#[test]
+fn examples_of_recursive_models_are_proved_or_explained() {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/01-merge.feature.md"), MERGE);
+    compile(root);
+    let path = root.join("formal/Specs/Merge.lean");
+    let source = fs::read_to_string(&path).expect("read compiled spec");
+    let (before, rest) = source.split_once("  def evaluate ").expect("model stub");
+    let (_, rest) = rest.split_once("-- BEGIN GENERATED WIRE").expect("wire");
+    let (rest, _) = rest.split_once("theorem rule_1").expect("rule stub");
+    let source = format!("{before}{MERGE_MODEL}-- BEGIN GENERATED WIRE{rest}{MERGE_RULE}");
+    fs::write(&path, source).expect("write model");
+    let Some((code, json)) = verify(root) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{json:#}");
+
+    edit(&path, "power := 7", "power := 8");
+    let (code, json) = verify(root).expect("Lean remains available");
+    assert_ne!(code, Some(0), "{json:#}");
+    let found = &json["diagnostics"][0];
+    assert_eq!(found["code"], "BP211", "{json:#}");
+    assert_eq!(found["counterexample"]["actual"]["power"], 8, "{json:#}");
+    assert_eq!(found["counterexample"]["expected"]["power"], 7, "{json:#}");
+
+    edit(&path, "power := 8", "power := ack input.depth input.depth");
+    let (code, json) = verify(root).expect("Lean remains available");
+    assert_ne!(code, Some(0), "{json:#}");
+    let found = &json["diagnostics"][0];
+    assert_eq!(found["code"], "BP202", "{json:#}");
+    let message = found["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("the model returns the expected"),
+        "{json:#}"
+    );
+
+    // What the hint says to do.
+    edit(
+        &path,
+        "-- BEGIN GENERATED WIRE",
+        "attribute [simp] merge ack\n\n-- BEGIN GENERATED WIRE",
+    );
+    let (code, json) = verify(root).expect("Lean remains available");
+    assert_eq!(code, Some(0), "{json:#}");
 }

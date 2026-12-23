@@ -311,17 +311,18 @@ Tell the human, in plain words and without Lean:
 |---|---|
 | `is out of sync` | Run `bluffproof compile` |
 | `If you mean that exact text, quote it` | Write one exact value, or put text in double quotes |
-| `NAME:`, `INSTANCE:` or `is not allowed in a project's Lean file` | Rename or rewrite it as the message says |
-| ``missing `#print axioms`` | You added a theorem. Run `bluffproof compile`, or mark a helper `private` |
+| `NAME:`, `INSTANCE:` or `is not allowed in a project's Lean file` | Do what the message says |
+| ``missing `#print axioms`` | Run `bluffproof compile`, or mark a helper `private` |
 | `missing a distinct public theorem for Rule` | Restore the theorem's name or the `-- Rule <n>: <title>` comment above it |
-| `has a tautological conclusion`, `VACUOUS_THM` | The theorem says nothing. State what the rule promises about `evaluate input` |
-| `unused variable` or another Lean warning | Remove what it names. Warnings are errors |
+| `has a tautological conclusion`, `VACUOUS_THM` | State what the rule promises about `evaluate input` |
+| `unused variable` or another Lean warning | Remove what it names |
 | `omega could not prove the goal` | Split the `if` first, or the statement is false. It does not multiply two variables |
-| A failing `example` | The model gets that scenario wrong. If the scenario itself contradicts an approved rule, show the human the corrected one and ask |
+| `Lean cannot compute scenario` | Put `attribute [simp] f` above the examples for recursive `f` |
+| A failing `example` | The model gets that scenario wrong. If the scenario contradicts an approved rule, show the human the corrected one and ask |
 | `uses the scaffolded SCENARIOS lookup` | Step 6 is missing |
 | `Expected` shows an `error` | The model's result is above 9007199254740991. Agree on a rule that limits the inputs |
 | `no differential test suites were selected` | Run in the directory with the manifest and `tests/`. `bluffproof doctor` lists the suites |
-| `The process ended with signal: 9` | Too little memory. Run one `verify` at a time |
+| `The process ended with signal: 9` | Run one `verify` at a time |
 | `cannot create the lock file` (Cargo) | Run `cargo generate-lockfile`. The Rust suite uses `--locked` |
 | A hook asks or refuses | It protects the rules and generated files. Do what its message says, not a workaround. If a feature edit is refused although the human agreed, ask them to make that edit |
 

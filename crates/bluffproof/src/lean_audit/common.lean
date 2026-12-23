@@ -81,25 +81,16 @@ def emit (kind : String) (fields : List (String × Json)) : IO Unit :=
 
 def jsonName (name : Name) : Json := .str (toString name)
 
-/-- Theorems Lean generates for a declaration, which no source line states. They are exempt from the
-source listing, not from the axiom check. -/
-def isGeneratedTheorem (env : Environment) (name : Name) : Bool :=
-  let isInductive (name : Name) := match env.find? name with
-    | some (.inductInfo _) | some (.ctorInfo _) => true
-    | _ => false
-  let isDefinition := match env.find? name.getPrefix with
-    | some (.defnInfo _) => true
-    | _ => false
-  let user := (privateToUserName? name).getD name
-  let isMatcher := user.getPrefix.componentsRev.any fun
-    | .str _ part => part.startsWith "match_" && (part.drop 6).all Char.isDigit
-    | _ => false
-  user.isInternalDetail || isInductive name.getPrefix || isMatcher || match user with
-    | .str _ "eq" => isInductive name.getPrefix.getPrefix
-    | .str _ leaf => leaf.startsWith "eq_" || leaf.startsWith "_" ||
-      (isDefinition && ["induct", "induct_unfolding", "mutual_induct", "mutual_induct_unfolding",
-        "fun_cases", "fun_cases_unfolding", "congr_simp"].contains leaf) ||
-      -- `grind` adds these for functions of other modules too, so the namespace is any constant.
-      -- Lean reserves the name: a source file cannot declare it.
-      (env.contains name.getPrefix && leaf.startsWith "hcongr_" && (leaf.drop 7).isNat)
-    | _ => true
+/-- Whether Lean made a theorem while it read another declaration, so that no `theorem` command
+states it: it has no place in the source, it is an instance, or its place is inside that of another
+declaration, as for the projections of a structure and a helper after `where`. The name plays no
+part. Such a theorem is exempt from the source listing, not from the axiom check, and it cannot
+count for a rule. The caller also compares the listing with the `theorem` commands Lean parses. -/
+def isDerivedTheorem (env : Environment) (instances : NameSet) (siblings : Array Name) (name : Name) :
+    Bool :=
+  let range? (name : Name) := (declRangeExt.find? (level := .server) env name).map (·.range)
+  match range? name with
+  | none => true
+  | some own => instances.contains name || siblings.any fun other =>
+    other != name && (range? other).any fun range =>
+      range != own && !own.pos.lt range.pos && !range.endPos.lt own.endPos

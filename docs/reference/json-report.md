@@ -38,11 +38,16 @@ def evaluate (input : SpecInput) : SpecOutput :=
     {
       "code": "BP211",
       "stage": "lakeBuild",
-      "message": "scenario \"Large order\" fails in the Lean model: evaluate must return {\"fee\":0} for {\"total\":2500}.",
+      "message": "scenario \"Large order\" fails in the Lean model: evaluate returns {\"fee\":7} for {\"total\":2500}, but the scenario expects {\"fee\":0}.",
       "scenario": "Large order",
       "spec": { "file": "specs/01-shipping.feature.md", "line": 5 },
       "lean": { "file": "formal/Specs/Shipping.lean", "line": 40 },
-      "hint": "Correct `evaluate` in the Lean model."
+      "hint": "Correct `evaluate` in the Lean model.",
+      "counterexample": {
+        "input": { "total": 2500 },
+        "expected": { "fee": 0 },
+        "actual": { "fee": 7 }
+      }
     }
   ],
   "nextAction": "Correct `evaluate` in the Lean model. Then run `bluffproof verify --proof-only --spec Shipping`.",
@@ -140,7 +145,7 @@ one counts.
 | `BP103` | 10 | A model or theorem you wrote no longer fits the feature |
 | `BP104` | 10 | Agent files are missing or out of date |
 | `BP201` | 11 | A Lean file or a Lake setting could weaken the proofs |
-| `BP202` | 11 | Lean reports an error or a warning outside a scenario or rule |
+| `BP202` | 11 | Lean reports an error or a warning, or cannot compute a scenario |
 | `BP203` | 11 | The theorem of a rule is not proved |
 | `BP204` | 11 | A rule has no theorem of its own, or a theorem says nothing |
 | `BP205` | 11 | The Lean kernel rejected a module |

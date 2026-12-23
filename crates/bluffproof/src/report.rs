@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::diagnostics::{
-    self, Counterexample, Diagnostic, Failure, MAX_OUTPUT, SCHEMA_VERSION, Shrink, SuiteFacts,
-    parse_value,
+    self, Counterexample, Diagnostic, Failure, MAX_OUTPUT, ModelValue, SCHEMA_VERSION, Shrink,
+    SuiteFacts, parse_value,
 };
 
 use crate::proof_cache::Source;
@@ -483,6 +483,9 @@ pub(crate) struct VerifyReport {
     /// By suite name.
     #[serde(skip)]
     pub(crate) suite_facts: BTreeMap<String, SuiteFacts>,
+    /// What the models return for scenarios whose examples do not build.
+    #[serde(skip)]
+    pub(crate) model_values: Vec<ModelValue>,
 }
 
 /// The specs and suites a narrowed run left out.

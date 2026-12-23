@@ -480,8 +480,8 @@ root and every capability listed under [`[openspec]`](config.md#keys), or parses
 - rewrites the `-- BEGIN GENERATED TYPES`, `-- BEGIN GENERATED WIRE` and
   `-- BEGIN GENERATED EXAMPLES` blocks of `formal/Specs/<Module>.lean`, or creates the
   module with a stub `evaluate` between the types and wire blocks. Each `example` is proved
-  by `first | decide | (simp [evaluate]; done) | rfl`. A module from an earlier release,
-  with one `TYPES AND WIRE` block and `evaluate` in a `mutual` block, moves to this layout.
+  by `first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)`.
+  A module from an earlier release, with one `TYPES AND WIRE` block and `evaluate` in a `mutual` block, moves to this layout.
 - appends a `rule_<n>_<title>` theorem stub, proved by `sorry`, for each `Rule:` without a
   matching theorem, one named `rule_<n>_<title>` or placed right under a
   `-- Rule <n>: <title>` comment

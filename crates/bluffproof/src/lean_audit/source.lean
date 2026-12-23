@@ -206,6 +206,25 @@ partial def enterScope (input : Parser.InputContext) (state : Command.State) (co
       run (command.setArg 1 (body.setArg position (mkNullNode #[name]))) state
   | _ => return state
 
+/-- Calls `visit` with every declaration in `command` and the scope it stands in. -/
+partial def forDeclarations (state : Command.State) (header : Header) (command : Syntax)
+    (visit : Command.State → Syntax → IO Unit) : IO Unit := do
+  match command.getKind with
+  | ``Parser.Command.declaration => visit state command
+  | ``Parser.Command.mutual =>
+    for command in command[1].getArgs do forDeclarations state header command visit
+  | ``Parser.Command.in =>
+    forDeclarations (← enterScope header.input state command[0]) header command[2] visit
+  | _ => pure ()
+
+/-- The full name of a declaration that is written as `name` in `scope`. -/
+def fullName (scope : Command.Scope) (name : Name) : Name :=
+  if (`_root_).isPrefixOf name then name.replacePrefix `_root_ .anonymous
+  else scope.currNamespace ++ name
+
+def isPrivate (command : Syntax) : Bool :=
+  (command[0].find? (·.isOfKind ``Parser.Command.private)).isSome
+
 /-- Parses the commands of a file and calls `visit` with each one and the scope it stands in.
 Returns the place and text of the first parse error. -/
 partial def forCommands (header : Header) (env : Environment) (options : Options)

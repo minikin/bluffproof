@@ -819,6 +819,13 @@ impl Subject {
                 format!("{} ({}){more}", cause.path, cause.reason)
             },
         );
+        if self.now.is_some() {
+            let root = repository.top.join(OsStr::from_bytes(&self.package));
+            // Git ignores the file, so no change shows it.
+            if let Err(err) = lake_policy::check_no_overrides(&root.join("formal")) {
+                unsure.get_or_insert(err);
+            }
+        }
         let proof_key = match package_key(repository, &self.package) {
             Ok(key) => Some(key),
             Err(err) => {

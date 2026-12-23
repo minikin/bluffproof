@@ -1141,7 +1141,7 @@ fn is_unicode_blank(ch: char) -> bool {
 
 /// A `Default_Ignorable_Code_Point` or format (Cf) character that is not whitespace. The match
 /// arm lists the Cf characters of Unicode 17 that `is_unicode_blank` does not already cover.
-fn is_invisible(ch: char) -> bool {
+pub(crate) fn is_invisible(ch: char) -> bool {
     (is_unicode_blank(ch) && !ch.is_whitespace())
         || matches!(
             ch,

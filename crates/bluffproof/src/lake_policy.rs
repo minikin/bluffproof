@@ -83,6 +83,8 @@ pub(crate) struct LakePackage {
     pub(crate) dir: PathBuf,
     /// Where Lake writes the package's `.olean` files.
     pub(crate) lib_dir: PathBuf,
+    /// Where Lake writes the package's C code and object files.
+    pub(crate) ir_dir: PathBuf,
 }
 
 /// Reads `formal/lakefile.toml` and checks it, the Lake manifest and every dependency's
@@ -123,7 +125,8 @@ fn resolve_packages(root: &Path, lakefile: &toml::Table) -> Result<Vec<LakePacka
     let root = canonical(root, "the project root")?;
     let formal = root.join("formal");
     let mut packages = vec![LakePackage {
-        lib_dir: lib_dir(&formal, lakefile),
+        lib_dir: output_dir(&formal, lakefile, "leanLibDir", "lib/lean"),
+        ir_dir: output_dir(&formal, lakefile, "irDir", "ir"),
         dir: formal,
     }];
     let mut configs = vec![(String::from("formal/lakefile.toml"), lakefile.clone())];
@@ -141,7 +144,8 @@ fn resolve_packages(root: &Path, lakefile: &toml::Table) -> Result<Vec<LakePacka
             let shown = relative.display().to_string();
             let (config_label, config) = read_dependency(&dir, &shown)?;
             packages.push(LakePackage {
-                lib_dir: lib_dir(&dir, &config),
+                lib_dir: output_dir(&dir, &config, "leanLibDir", "lib/lean"),
+                ir_dir: output_dir(&dir, &config, "irDir", "ir"),
                 dir,
             });
             configs.push((config_label, config));
@@ -204,7 +208,7 @@ fn read_dependency(dir: &Path, shown: &str) -> Result<(String, toml::Table), Str
     Ok((label, config))
 }
 
-fn lib_dir(dir: &Path, lakefile: &toml::Table) -> PathBuf {
+fn output_dir(dir: &Path, lakefile: &toml::Table, key: &str, default: &str) -> PathBuf {
     let setting = |key: &str, default: &str| {
         lakefile
             .get(key)
@@ -213,7 +217,7 @@ fn lib_dir(dir: &Path, lakefile: &toml::Table) -> PathBuf {
             .to_owned()
     };
     dir.join(setting("buildDir", ".lake/build"))
-        .join(setting("leanLibDir", "lib/lean"))
+        .join(setting(key, default))
 }
 
 fn unsupported_dependency(owner: &str) -> String {
@@ -468,15 +472,21 @@ fn check_module_root(module: &str, owner: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses the file that lets Lake build other packages than the configuration names.
+pub(crate) fn check_no_overrides(formal: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(formal.join(".lake/package-overrides.json")).is_err() {
+        return Ok(());
+    }
+    Err(String::from(
+        "formal/.lake/package-overrides.json replaces the packages Lake builds. Delete it.",
+    ))
+}
+
 /// Lake builds dependencies from its manifest, not from the configuration, so both must name the
 /// same directories.
 fn check_manifest(formal: &Path, dependencies: &[LakePackage]) -> Result<(), String> {
     const LABEL: &str = "formal/lake-manifest.json";
-    if fs::symlink_metadata(formal.join(".lake/package-overrides.json")).is_ok() {
-        return Err(String::from(
-            "formal/.lake/package-overrides.json replaces the packages Lake builds. Delete it.",
-        ));
-    }
+    check_no_overrides(formal)?;
     let path = formal.join("lake-manifest.json");
     if fs::symlink_metadata(&path).is_err() {
         return Ok(());
