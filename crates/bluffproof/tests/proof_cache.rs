@@ -471,3 +471,69 @@ fn contradicting_cache_options_are_usage_errors() {
     }
     assert_eq!(json!([]), json!(files(dir.path())));
 }
+
+/// A library that writes down which programs it was loaded into, and lets `leanchecker` accept
+/// everything.
+#[cfg(target_os = "linux")]
+const PRELOADED: &str = r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+extern char *program_invocation_short_name;
+__attribute__((constructor)) static void loaded(void) {
+  const char *name = program_invocation_short_name;
+  int file = open(getenv("LOADED_INTO"), O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if (write(file, name, strlen(name)) < 0 || write(file, "\n", 1) < 0) _exit(1);
+  close(file);
+  if (strcmp(name, "leanchecker") == 0) _exit(0);
+}
+"#;
+
+/// Nothing that the dynamic loader reads from the environment reaches the toolchain, and a run with
+/// foreign code in every program neither reads nor writes the cache.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_preloaded_library_reaches_neither_lean_nor_the_cache() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let (source, library) = (project.at("preload.c"), project.at("preload.so"));
+    fs::write(&source, PRELOADED).expect("write");
+    let mut cc = Command::new("cc");
+    cc.args(["-shared", "-fPIC", "-D_GNU_SOURCE", "-o", &library, &source]);
+    let compiled = cc.output().is_ok_and(|output| output.status.success());
+    if !lean_support::has_tool("a C compiler", compiled) {
+        return;
+    }
+    let log = project.at("loaded");
+    let run = || {
+        let mut command = project.command(&["verify", "--format", "json", "--proof-only"]);
+        command.env("LD_PRELOAD", &library).env("LOADED_INTO", &log);
+        outcome(&mut command)
+    };
+    for already_cached in [false, true] {
+        miss(Some("LD_PRELOAD is set"), run());
+        let loaded = fs::read_to_string(&log).expect("the library was loaded");
+        for name in loaded.lines() {
+            let tool = [
+                "lean",
+                "lake",
+                "leanchecker",
+                "elan",
+                "clang",
+                "audit",
+                "source",
+            ];
+            assert!(!tool.contains(&name), "loaded into {name}:\n{loaded}");
+        }
+        if already_cached {
+            break;
+        }
+        for part in ["proofs", "results", "programs"] {
+            let kept = files(&project.dir.path().join("cache/bluffproof").join(part));
+            assert_eq!(kept, Vec::<PathBuf>::new(), "{part}");
+        }
+        miss(None, project.proofs(&[]));
+    }
+}

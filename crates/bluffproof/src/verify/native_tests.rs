@@ -220,7 +220,7 @@ fn without_a_c_compiler_lean_interprets_and_the_reason_is_told_once() {
     let programs = programs(None);
     assert_eq!(programs.path(&sysroot, &HELLO), None);
     assert!(programs.told.load(Ordering::Relaxed));
-    let error = check_compiler(&sysroot, dir.path());
+    let error = programs.check_compiler(&sysroot, dir.path());
     assert!(error.expect_err("no compiler").contains("leanc"));
     // Another toolchain than the first one of the run is never mixed with it.
     assert_eq!(programs.path(&real, &HELLO), None);
@@ -245,7 +245,7 @@ fn programs_are_prepared_in_the_background_and_by_parallel_runs() {
             scope.spawn(|| {
                 let programs = Arc::new(programs(Some(Store::at(&dir))));
                 let first = programs.path(&sysroot, &HELLO).expect("compiled");
-                drop(Preparation::start(&programs, &[&SECOND]));
+                Preparation::start(&programs, &[&SECOND]).finish();
                 let ready = programs.ready.lock().expect("programs")["second"]
                     .get()
                     .cloned();
@@ -255,6 +255,70 @@ fn programs_are_prepared_in_the_background_and_by_parallel_runs() {
     });
     let kept = fs::read_dir(&dir).expect("cache").flatten();
     assert_eq!(kept.count(), 2, "one file for each program");
+}
+
+/// The programs with a variable or argument that names `dir`.
+#[cfg(target_os = "linux")]
+fn running_in(dir: &Path) -> Vec<String> {
+    let dir = dir.display().to_string();
+    let processes = fs::read_dir("/proc").expect("processes").flatten();
+    processes
+        .filter_map(|process| {
+            let environment = fs::read(process.path().join("environ")).ok()?;
+            let command = fs::read(process.path().join("cmdline")).ok()?;
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            // A program that was killed has neither.
+            (text(&environment).contains(&dir) || text(&command).contains(&dir))
+                .then(|| text(&command))
+        })
+        .collect()
+}
+
+/// A run that failed does not wait for programs that nobody needs, and leaves nothing behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_that_stops_early_stops_the_compiler() {
+    let Some(sysroot) = toolchain() else {
+        return;
+    };
+    let cache = tempfile::tempdir().expect("cache");
+    let store = cache.path().join("programs");
+    // Stopped while Lean compiles, and while the C compiler or the linker runs.
+    for step in ["bin/lean\0", "clang"] {
+        let programs = Arc::new(programs(Some(Store::at(&store))));
+        programs.path(&sysroot, &HELLO).expect("compiled");
+        let dir = programs.dir.get().expect("private directory");
+        let dir = dir
+            .as_ref()
+            .expect("private directory")
+            .path()
+            .to_path_buf();
+        let preparation = Preparation::start(&programs, &[&MEANING, &AUDIT, &SOURCE]);
+        while !running_in(&dir)
+            .iter()
+            .any(|command| command.contains(step))
+        {
+            assert!(!preparation.threads[0].is_finished(), "{step} did not run");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let start = std::time::Instant::now();
+        drop(preparation);
+        let took = start.elapsed();
+        assert_eq!(running_in(&dir), Vec::<String>::new(), "{step}");
+        let kept = fs::read_dir(&store).expect("cache").flatten();
+        let kept: Vec<_> = kept.map(|entry| entry.file_name()).collect();
+        assert!(
+            kept.len() < 4,
+            "all programs were finished: {kept:?} {took:?}"
+        );
+        for name in kept {
+            let name = name.to_string_lossy().into_owned();
+            let whole = name.strip_suffix(".program").expect("a finished program");
+            assert!(Store::at(&store).program(whole).is_some(), "{name}");
+        }
+        drop(programs);
+        assert!(!dir.exists(), "{step} left {}", dir.display());
+    }
 }
 
 const HONEST: &str = "import Specs.Limit\nnamespace Specs.Order\ndef evaluate (amount : Nat) : Bool := amount ≤ Specs.Limit.limit\ntheorem small (amount : Nat) (h : amount ≤ 7) : evaluate amount = true := by\n  simp [evaluate, Specs.Limit.limit, h]\nend Specs.Order\n";

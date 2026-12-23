@@ -31,6 +31,14 @@ const TOOL_OVERRIDES: [&str; 10] = [
     "LEAN_SYSROOT",
 ];
 
+/// These load a library into every program, Bluffproof included, so nothing vouches for what a run
+/// with one of them finds. Other variables of the loader are kept from the tools of the toolchain.
+pub(super) const PRELOADS: [&str; 3] = ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"];
+
+pub(super) fn is_set(name: &&str) -> bool {
+    env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
 /// The axioms each spec depends on, by module.
 pub(super) type SpecAxioms = BTreeMap<String, Vec<String>>;
 
@@ -200,15 +208,13 @@ impl ProofCache {
         Ok(Some(Hit { axioms, tools }))
     }
 
-    /// Notes what Lake just built, before it is checked.
+    /// Notes what Lake just built, before it is checked. Also a run without a cache needs it, to
+    /// know that nothing changed while the checks ran.
     pub(super) fn built(
         &mut self,
         packages: &[LakePackage],
         oracle: &Result<OracleTarget, String>,
     ) {
-        if self.key.is_none() {
-            return;
-        }
         let oracle = oracle.as_ref().ok().map(|target| target.binary.as_path());
         match Build::read(packages, oracle) {
             Ok(build) => {
@@ -217,6 +223,16 @@ impl ProofCache {
             }
             Err(reason) => self.note(reason),
         }
+    }
+
+    /// Fails when a compiled module is not the one that Lake built and that the checks read.
+    pub(super) fn build_unchanged(&self) -> Result<(), String> {
+        let Some(build) = &self.build else {
+            return Ok(());
+        };
+        build.modules_unchanged().map_err(|reason| {
+            format!("{reason}, so nothing is proved. Something else wrote to the build directory, such as an editor that builds the project. Run `verify` again when it is done.")
+        })
     }
 
     /// The directory for the results of single checks. There is none when this run has no key, as
@@ -248,6 +264,7 @@ impl ProofCache {
         let (reused, pending): (Vec<&str>, Vec<&str>) =
             (selected.iter()).partition(|module| known.passed().contains(*module));
         tools.check_kernel(&pending)?;
+        self.build_unchanged()?;
         let kept = known.keep(&pending);
         if let Some(report) = &mut self.report {
             report.modules_reused = reused.len();
@@ -345,6 +362,24 @@ impl ProofCache {
     }
 }
 
+#[cfg(test)]
+impl ProofCache {
+    /// A run that found nothing in `store` and has built `packages`.
+    pub(super) fn after_build(store: Option<Store>, packages: &[LakePackage]) -> Self {
+        let mut cache = Self {
+            key: store.as_ref().map(|_| "key".to_owned()),
+            store,
+            save: None,
+            build: None,
+            packages: Vec::new(),
+            report: None,
+            unpacked: None,
+        };
+        cache.built(packages, &Err("no oracle".into()));
+        cache
+    }
+}
+
 /// The key that the result of this run counts for.
 fn stored_key(key: &str, check: &LeanCheck<'_>) -> String {
     if check.filtered {
@@ -376,11 +411,13 @@ fn selection_key(key: &str, check: &LeanCheck<'_>) -> String {
 
 /// The key of the project at `root`, or why its proofs cannot be cached.
 fn cacheable(root: &Path, config_path: Option<&Path>) -> Result<String, String> {
-    if let Some(name) = TOOL_OVERRIDES
-        .into_iter()
-        .find(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
-    {
+    if let Some(name) = TOOL_OVERRIDES.into_iter().find(is_set) {
         return Err(format!("{name} is set, which can replace a part of Lean"));
+    }
+    if let Some(name) = PRELOADS.into_iter().find(is_set) {
+        return Err(format!(
+            "{name} is set, which puts other code into each program"
+        ));
     }
     if config_path.is_some() {
         // The key reads the project's own file.

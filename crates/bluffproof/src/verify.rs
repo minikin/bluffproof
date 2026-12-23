@@ -2432,7 +2432,7 @@ fn run_lean_gates(
     let tool_env = (path_env, elan_home);
     let proofs = reuse_or_check_proofs(&check, opts, tool_env, &mut oracle, cache, report)?;
 
-    replay_scenarios(&formal_dir, &oracle, &checked.features, report)?;
+    replay_checked_build(&formal_dir, &oracle, &checked.features, cache, report)?;
     if let Err(err) = cache.keep(&check, opts, &proofs.0, &proofs.1) {
         return save_proofs_failed(report, &err);
     }
@@ -2446,6 +2446,23 @@ fn run_lean_gates(
         oracle,
         report,
     ))
+}
+
+/// Replays the scenarios, and fails when the modules are not those that were checked.
+fn replay_checked_build(
+    formal_dir: &Path,
+    oracle: &Result<OracleTarget, String>,
+    features: &[FeatureSpec],
+    cache: &ProofCache,
+    report: &mut VerifyReport,
+) -> Option<()> {
+    replay_scenarios(formal_dir, oracle, features, report)?;
+    if let Err(err) = cache.build_unchanged() {
+        report.lake_build = GateStatus::Failed;
+        report.failure_excerpt = Some(err);
+        return None;
+    }
+    Some(())
 }
 
 /// Scans the project and its dependencies for forbidden Lean, and records the result.
@@ -2531,10 +2548,11 @@ fn reuse_or_check_proofs(
     if !opts.proof_only && !check.features.is_empty() {
         needed.push(&native::CONSTANTS);
     }
-    let _preparation = Preparation::start(&check.programs, &needed);
+    let preparation = Preparation::start(&check.programs, &needed);
     let binary = oracle.as_ref().ok().map(|target| target.binary.as_path());
     let built = build_modules(check, binary, path_env, elan_home);
     if let Err(err) = built {
+        drop(preparation);
         report.lake_build = GateStatus::Failed;
         report.model_values = model_values::read(check, &err, path_env, elan_home);
         report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
@@ -2542,7 +2560,9 @@ fn reuse_or_check_proofs(
     }
     report.lake_build = GateStatus::Passed;
     cache.built(check.packages, oracle);
-    run_proof_checks(check, &sources, path_env, elan_home, cache, report)
+    let proofs = run_proof_checks(check, &sources, path_env, elan_home, cache, report)?;
+    preparation.finish();
+    Some(proofs)
 }
 
 fn build_modules(

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
+use super::cached::{PRELOADS, is_set};
 use super::lean_tools::{CHECK_TIMEOUT, failure_text};
 use super::{TempDirGuard, suite_process};
 use crate::digest::{Algorithm, Digest};
@@ -109,12 +110,15 @@ pub(super) struct Programs {
     compiler: OnceLock<Result<(), String>>,
     ready: Mutex<BTreeMap<&'static str, Arc<OnceLock<Option<PathBuf>>>>>,
     told: AtomicBool,
+    /// Set when no program is needed any more.
+    stopped: AtomicBool,
 }
 
 impl Programs {
     pub(super) fn new(cache: &CacheOptions, fresh: bool, root: &Path) -> Self {
         let compiled = Compiled::from_switch(env::var_os(SWITCH_VAR).as_deref());
-        Self::with(compiled, Store::programs(cache, fresh, root))
+        let preloaded = PRELOADS.iter().any(is_set);
+        Self::with(compiled, Store::programs(cache, fresh || preloaded, root))
     }
 
     fn with(compiled: Compiled, store: Option<Store>) -> Self {
@@ -127,6 +131,7 @@ impl Programs {
             compiler: OnceLock::new(),
             ready: Mutex::default(),
             told: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -163,7 +168,7 @@ impl Programs {
 
     /// Says once in a run why it is slower than it could be.
     fn tell(&self, what: &str, reason: &str) {
-        if !self.told.swap(true, Ordering::Relaxed) {
+        if !self.stopped.load(Ordering::Relaxed) && !self.told.swap(true, Ordering::Relaxed) {
             let reason = reason.lines().next().unwrap_or_default();
             eprintln!("note: Bluffproof's checks could not be {what}: {reason}");
         }
@@ -210,7 +215,7 @@ impl Programs {
     ) -> Result<(), String> {
         // Where the C compiler does not work, nobody should wait for the long first step.
         self.compiler
-            .get_or_init(|| check_compiler(sysroot, dir))
+            .get_or_init(|| self.check_compiler(sysroot, dir))
             .clone()?;
         let work = dir.join(format!("{}.build", program.name));
         fs::create_dir(&work).map_err(|err| format!("cannot create {}: {err}", work.display()))?;
@@ -219,43 +224,49 @@ impl Programs {
             .map_err(|err| format!("cannot write {}: {err}", source.display()))?;
         let mut lean = isolated(sysroot, "lean", &work);
         lean.args(["-c", "program.c", "program.lean"]);
-        finish(lean, "`lean -c`")?;
-        link(sysroot, &work, "program.c", to)
+        self.finish(lean, "`lean -c`")?;
+        self.link(sysroot, &work, "program.c", to)
+    }
+
+    /// Compiles and starts an empty program.
+    fn check_compiler(&self, sysroot: &Path, dir: &Path) -> Result<(), String> {
+        let work = dir.join("empty.build");
+        fs::create_dir(&work).map_err(|err| format!("cannot create {}: {err}", work.display()))?;
+        let source = work.join("empty.c");
+        fs::write(&source, "int main(void) { return 0; }\n")
+            .map_err(|err| format!("cannot write {}: {err}", source.display()))?;
+        let empty = work.join("empty");
+        self.link(sysroot, &work, "empty.c", &empty)?;
+        self.finish(clean(&empty, &work), "a compiled program")
+    }
+
+    fn link(&self, sysroot: &Path, work: &Path, source: &str, to: &Path) -> Result<(), String> {
+        let mut leanc = isolated(sysroot, "leanc", work);
+        leanc.args(COMPILER_FLAGS).arg("-o").arg(to).arg(source);
+        leanc.args(linker_flags(sysroot));
+        self.finish(leanc, "`leanc`")
+    }
+
+    fn finish(&self, cmd: Command, what: &str) -> Result<(), String> {
+        let output = suite_process::tool_output(cmd, CHECK_TIMEOUT, what, Some(&self.stopped))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let text = failure_text(&output);
+            Err(format!("{what} failed: {}", text.trim()))
+        }
     }
 }
 
-/// Compiles and starts an empty program.
-fn check_compiler(sysroot: &Path, dir: &Path) -> Result<(), String> {
-    let work = dir.join("empty.build");
-    fs::create_dir(&work).map_err(|err| format!("cannot create {}: {err}", work.display()))?;
-    let source = work.join("empty.c");
-    fs::write(&source, "int main(void) { return 0; }\n")
-        .map_err(|err| format!("cannot write {}: {err}", source.display()))?;
-    let empty = work.join("empty");
-    link(sysroot, &work, "empty.c", &empty)?;
-    finish(clean(&empty, &work), "a compiled program")
-}
+type Queue = Arc<Mutex<Vec<&'static Program>>>;
 
-fn link(sysroot: &Path, work: &Path, source: &str, to: &Path) -> Result<(), String> {
-    let mut leanc = isolated(sysroot, "leanc", work);
-    leanc.args(COMPILER_FLAGS).arg("-o").arg(to).arg(source);
-    leanc.args(linker_flags(sysroot));
-    finish(leanc, "`leanc`")
+/// Compiles programs while the run does something else. A run that stops early drops this, which
+/// stops the compiler at once. What was finished until then stays in the cache.
+pub(super) struct Preparation {
+    programs: Arc<Programs>,
+    queue: Queue,
+    threads: Vec<thread::JoinHandle<()>>,
 }
-
-fn finish(cmd: Command, what: &str) -> Result<(), String> {
-    let output = suite_process::tool_output(cmd, CHECK_TIMEOUT, what)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let text = failure_text(&output);
-        Err(format!("{what} failed: {}", text.trim()))
-    }
-}
-
-/// Compiles programs while the run does something else. Waits for them when it is dropped, so that
-/// the next run finds them.
-pub(super) struct Preparation(Vec<thread::JoinHandle<()>>);
 
 /// Lean needs about 1 GB of memory to compile a program.
 const COMPILED_AT_ONCE: usize = 2;
@@ -265,8 +276,8 @@ impl Preparation {
     /// this run compiles nothing.
     pub(super) fn start(programs: &Arc<Programs>, needed: &[&'static Program]) -> Self {
         let mut threads = Vec::new();
+        let queue = Arc::new(Mutex::new(needed.to_vec()));
         if let Some(sysroot) = programs.sysroot.get() {
-            let queue = Arc::new(Mutex::new(needed.to_vec()));
             for _ in 0..COMPILED_AT_ONCE {
                 let (programs, queue) = (Arc::clone(programs), Arc::clone(&queue));
                 let sysroot = sysroot.clone();
@@ -277,15 +288,33 @@ impl Preparation {
                 }));
             }
         }
-        Self(threads)
+        Self {
+            programs: Arc::clone(programs),
+            queue,
+            threads,
+        }
+    }
+
+    /// Waits for all programs, so that this run or the next one finds them.
+    pub(super) fn finish(mut self) {
+        self.join();
+    }
+
+    fn join(&mut self) {
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
 impl Drop for Preparation {
     fn drop(&mut self) {
-        for thread in self.0.drain(..) {
-            let _ = thread.join();
+        if self.threads.is_empty() {
+            return;
         }
+        self.queue.lock().expect("programs to compile").clear();
+        self.programs.stopped.store(true, Ordering::Relaxed);
+        self.join();
     }
 }
 

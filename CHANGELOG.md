@@ -263,6 +263,9 @@ Files and toolchain:
   `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
   that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
   `formal/.lake` came from a cache.
+- `verify` fails when a compiled module changes, appears or goes away while the checks run. It
+  passes no variable that starts with `LD_` or `DYLD_` to Lean's tools, so a library in `LD_PRELOAD`
+  cannot make `leanchecker` accept a proof.
 - No command passes escape sequences from the project to the terminal.
 - The GitHub Action puts `human` and `json` reports into a code block, so text printed by a test
   cannot render as Markdown there. It refuses a toolchain that is not an official Lean release, and

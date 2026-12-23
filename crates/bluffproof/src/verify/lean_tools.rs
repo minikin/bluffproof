@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -43,7 +43,7 @@ fn timeout(default: Duration) -> Result<Duration, String> {
 }
 
 fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, String> {
-    suite_process::tool_output(cmd, timeout(default_timeout)?, what).map_err(|err| {
+    suite_process::tool_output(cmd, timeout(default_timeout)?, what, None).map_err(|err| {
         if err.contains("timed out") {
             format!("{err}\nSet {TIMEOUT_VAR} to a number of seconds to allow more time.")
         } else {
@@ -105,6 +105,24 @@ fn damaged_modules(text: &str) -> String {
     )
 }
 
+/// The dynamic loader reads these, and some of them put other code into a program.
+const LOADER_PREFIXES: [&[u8]; 2] = [b"LD_", b"DYLD_"];
+
+/// Keeps the variables of the dynamic loader from a tool of the toolchain. An official release
+/// finds its own libraries without them.
+fn without_loader_variables(cmd: &mut Command, set: impl IntoIterator<Item = OsString>) {
+    for name in set {
+        let read_by_loader = |prefix: &&[u8]| name.as_encoded_bytes().starts_with(prefix);
+        if LOADER_PREFIXES.iter().any(read_by_loader) {
+            cmd.env_remove(&name);
+        }
+    }
+}
+
+fn variables() -> impl Iterator<Item = OsString> {
+    env::vars_os().map(|(name, _)| name)
+}
+
 fn elan_command(
     program: &str,
     formal_dir: &Path,
@@ -116,6 +134,7 @@ fn elan_command(
     if let Some(home) = elan_home {
         cmd.env("ELAN_HOME", home);
     }
+    without_loader_variables(&mut cmd, variables());
     cmd
 }
 
@@ -289,6 +308,7 @@ impl LeanTools {
             .env("LEAN_PATH", modules)
             .env("LEAN_SYSROOT", &self.sysroot)
             .env_remove("LEAN_SRC_PATH");
+        without_loader_variables(cmd, variables());
         Ok(())
     }
 
@@ -366,13 +386,6 @@ impl LeanTools {
         let dir = TempDirGuard::new("bluffproof-lean")?;
         let mut cmd = Command::new(compiled);
         self.set_environment(&mut cmd)?;
-        // The program finds Lean's libraries without them.
-        for (name, _) in env::vars_os() {
-            let name_bytes = name.as_encoded_bytes();
-            if name_bytes.starts_with(b"LD_") || name_bytes.starts_with(b"DYLD_") {
-                cmd.env_remove(&name);
-            }
-        }
         cmd.current_dir(dir.path());
         Ok((cmd, dir))
     }

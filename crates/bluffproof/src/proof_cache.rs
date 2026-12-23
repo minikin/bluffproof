@@ -222,6 +222,9 @@ fn build_id(modules: &[BuiltFile], oracle: Option<&BuiltOracle>) -> String {
 pub(crate) struct Build {
     pub(crate) modules: Vec<BuiltFile>,
     pub(crate) oracle: Option<BuiltOracle>,
+    /// The directories of the modules.
+    dirs: Vec<PathBuf>,
+    /// The files of the modules, then the oracle.
     paths: Vec<PathBuf>,
     stamps: Vec<Stamp>,
 }
@@ -244,15 +247,12 @@ fn stamp(meta: &Metadata) -> Stamp {
 impl Build {
     /// Hashes the compiled modules of `packages` and, when it is given, the oracle.
     pub(crate) fn read(packages: &[LakePackage], oracle: Option<&Path>) -> Result<Self, String> {
-        let mut found = Vec::new();
-        for (index, package) in packages.iter().enumerate() {
-            let mut files = Vec::new();
-            built_files(&package.lib_dir, "", &mut files)?;
-            files.sort();
-            for path in files {
-                found.push((package.lib_dir.join(&path), Some((index, path))));
-            }
-        }
+        let dirs: Vec<_> = (packages.iter())
+            .map(|package| package.lib_dir.clone())
+            .collect();
+        let mut found: Vec<_> = (module_files(&dirs)?.into_iter())
+            .map(|(index, path)| (dirs[index].join(&path), Some((index, path))))
+            .collect();
         found.extend(oracle.map(|oracle| (oracle.to_path_buf(), None)));
 
         let stamps = stamps(found.iter().map(|(path, _)| path))?;
@@ -266,6 +266,7 @@ impl Build {
         let mut build = Self {
             modules: Vec::new(),
             oracle: None,
+            dirs,
             paths: Vec::new(),
             stamps,
         };
@@ -286,14 +287,46 @@ impl Build {
         Ok(build)
     }
 
-    /// Fails when a file is no longer the one that was hashed.
+    /// Fails when a file is no longer the one that was hashed, or when there are other modules.
     pub(crate) fn unchanged(&self) -> Result<(), String> {
-        if stamps(self.paths.iter())? == self.stamps {
+        self.modules_unchanged()?;
+        let oracle = self.modules.len()..;
+        if stamps(self.paths[oracle.clone()].iter())? == self.stamps[oracle] {
             Ok(())
         } else {
-            Err("the build output changed during the run".into())
+            Err(BUILD_CHANGED.into())
         }
     }
+
+    /// Like `unchanged` without the oracle, which another run links again with the same content.
+    pub(crate) fn modules_unchanged(&self) -> Result<(), String> {
+        let count = self.modules.len();
+        let known = self.modules.iter().map(|file| (file.package, &file.path));
+        let same = module_files(&self.dirs)?
+            .iter()
+            .map(|(package, path)| (*package, path))
+            .eq(known)
+            && stamps(self.paths[..count].iter())? == self.stamps[..count];
+        if same {
+            Ok(())
+        } else {
+            Err(BUILD_CHANGED.into())
+        }
+    }
+}
+
+const BUILD_CHANGED: &str = "the build output changed during the run";
+
+/// Every file that Lean can load from `dirs`, with the index of its directory, in a fixed order.
+fn module_files(dirs: &[PathBuf]) -> Result<Vec<(usize, String)>, String> {
+    let mut found = Vec::new();
+    for (index, dir) in dirs.iter().enumerate() {
+        let mut files = Vec::new();
+        built_files(dir, "", &mut files)?;
+        files.sort();
+        found.extend(files.into_iter().map(|path| (index, path)));
+    }
+    Ok(found)
 }
 
 fn stamps<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Result<Vec<Stamp>, String> {

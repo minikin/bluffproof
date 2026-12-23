@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use super::super::cached::ProofCache;
 use super::super::native::Programs;
 use super::*;
 use crate::proof_cache::CacheOptions;
@@ -255,4 +257,37 @@ fn constants_are_read_again_when_a_module_the_question_or_lean_changed() {
     assert_eq!(answer.expect("answer"), "wrong");
     fixture.write("formal/lib/Specs/A.olean", "formal/lib/Specs/A.olean");
     assert_eq!(ask(&["Specs.A"]), "answer 6");
+}
+
+/// A run must not pass when the checks may have read other files than Lake built.
+#[test]
+fn a_build_that_changes_while_the_kernel_checks_it_fails() {
+    for (change, passes) in [
+        ("true", true),
+        ("echo changed > \"$1/Specs/A.olean\"", false),
+        ("echo added > \"$1/Specs/A.olean.private\"", false),
+        ("rm -f \"$1/Specs/B.olean\"", false),
+    ] {
+        for cached in [true, false] {
+            let fixture = Fixture::new();
+            let lib = fixture.packages[0].lib_dir.display().to_string();
+            let script = format!("#!/bin/sh\nset -- '{lib}'\n{change}\n");
+            fixture.write("lean/bin/leanchecker", &script);
+            let program = fixture.at("lean/bin/leanchecker");
+            let mode = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(program, mode).expect("make it a program");
+            let store = cached.then(|| Store::at(&fixture.at("cache/proofs")));
+            let mut cache = ProofCache::after_build(store, &fixture.packages);
+            let checked = cache
+                .check_kernel(&fixture.modules, false, &fixture.tools())
+                .and_then(|()| cache.build_unchanged());
+            assert_eq!(checked.is_ok(), passes, "{change} {cached}: {checked:?}");
+            if let Err(reason) = checked {
+                assert!(reason.contains("changed during the run"), "{reason}");
+                assert!(!fixture.at("cache/results").exists(), "{change}");
+            } else {
+                assert_eq!(fixture.at("cache/results").exists(), cached);
+            }
+        }
+    }
 }

@@ -103,7 +103,10 @@ An entry is written after the four stages and the replay passed, and only if the
 same meanwhile. A run with `--spec` writes one that counts only for the same selection again, never
 for all specs. Suites do not matter for it, because they say nothing about the proofs.
 There is no key when a proof input is a symlink, when a Lean file uses `include_str`, or when a
-variable such as `LEAN_CC` replaces a part of the toolchain.
+variable such as `LEAN_CC` replaces a part of the toolchain. `LD_PRELOAD`, `LD_AUDIT` and
+`DYLD_INSERT_LIBRARIES` put other code into every program, `bluffproof` included, so with one of
+them `verify` reads and writes no cache and says so. No variable that starts with `LD_` or `DYLD_`
+reaches a tool of the Lean toolchain, which finds its own libraries without them.
 
 ### After a change
 
@@ -112,6 +115,10 @@ again. Its answer about a module depends on that module, on all it imports and o
 is kept under a hash of exactly these: every compiled file of the module and of all modules it
 imports, the installed toolchain and the build of `bluffproof`. The hashes are taken from the files in
 the build directory in each run. `modulesReused` in the report counts the results that were used.
+
+The parts of a compiled `module` must name the same imports, or the Axiom Audit fails before the
+kernel check. A run also fails when a compiled module changed, appeared or went away while the
+checks ran, with and without the cache.
 
 The Forbidden Scan, the Axiom Audit and its check of what each statement means are never reused for a
 part of the project, because an instance, a name or an axiom in one module can change what another one
@@ -135,7 +142,7 @@ The source check, the Axiom Audit and the search for constants are Lean programs
 Bluffproof. Lean can interpret them, but then it reads thousands of lines again in every run. So
 `verify` compiles each of them with the C compiler of the pinned toolchain and keeps the result in
 `programs`, next to the proof cache, for later runs and other projects. The first run with a toolchain
-does this while Lake builds.
+does this while Lake builds. It stops the compiler when the build or a check fails.
 
 - The compiler runs in a private directory and gets no variable of yours, so nothing in the project
   and nothing in the environment takes part. Your own Lean files are not compiled this way.

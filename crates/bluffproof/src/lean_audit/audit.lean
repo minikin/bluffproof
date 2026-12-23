@@ -237,7 +237,8 @@ private def axiomUsers (env : Environment) (roots : Array Name) :
     marks := marks.push (names[ax]!, marked)
   return (ids, marks)
 
-/-- The modules outside the toolchain that `data` imports itself. -/
+/-- The modules outside the toolchain that `data` imports itself. `checkParts` has made sure that
+each part of the module names the same ones, because `leanchecker` reads those of another part. -/
 private def projectImports (env : Environment) (fromToolchain : Array Bool) (data : ModuleData) :
     Json :=
   .arr <| data.imports.filterMap fun used => match env.getModuleIdx? used.module with

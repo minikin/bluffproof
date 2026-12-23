@@ -215,6 +215,10 @@ If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of sec
 The operating system stopped Lean, so `verify` exits 1 and says nothing about the proofs. Close other programs, avoid running several `verify` commands at
 the same time, or use a machine with more memory. Then run the command again.
 
+**`the build output changed during the run, so nothing is proved. ...`** Something wrote to
+`formal/.lake/build` while the checks read it, for example an editor that builds the project after
+you save a file. Run `verify` again when it is done.
+
 **`Lean could not read the compiled modules, so nothing is proved. ...`** A file in
 `formal/.lake/build` is damaged. Run `lake clean` in `formal/`, or `bluffproof verify --fresh`.
 
