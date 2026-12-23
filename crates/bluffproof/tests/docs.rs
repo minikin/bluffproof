@@ -1,5 +1,8 @@
 #[path = "../src/config.rs"]
 mod config;
+#[path = "../src/project_fs.rs"]
+#[allow(dead_code)]
+mod project_fs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

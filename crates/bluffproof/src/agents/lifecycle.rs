@@ -2,11 +2,12 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
@@ -15,6 +16,9 @@ use super::guard::{self, Guard, Scope};
 use super::{fingerprint, ignored_path, session_baseline, stamp_matches, write_session};
 use crate::gherkin::compiler::{exists_or_symlink, has_generated_markers, protected_blocks};
 use crate::gherkin::openspec;
+use crate::plan::compare_entry;
+use crate::repository::{Repository, TreeKind, join, within};
+use crate::spec_diff::{git_failure, records};
 use crate::verify::{canonical_target, find_repo_root, parity_suites_exist};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,20 +67,105 @@ impl std::str::FromStr for Event {
     }
 }
 
-pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
+fn read_payload() -> Result<Value, String> {
     let mut stdin = String::new();
-    if let Err(err) = io::stdin().read_to_string(&mut stdin) {
-        eprintln!("error: reading hook input: {err}");
-        return 2;
-    }
-    let payload: Value = match serde_json::from_str(if stdin.trim().is_empty() {
+    io::stdin()
+        .read_to_string(&mut stdin)
+        .map_err(|err| format!("reading hook input: {err}"))?;
+    let text = if stdin.trim().is_empty() {
         "{}"
     } else {
         &stdin
-    }) {
-        Ok(value) => value,
+    };
+    serde_json::from_str(text).map_err(|err| format!("invalid hook input: {err}"))
+}
+
+/// One event for a project.
+struct Call<'p> {
+    root: &'p Path,
+    /// Where the agent works, which may be below the root.
+    directory: &'p Path,
+    agent: Agent,
+    payload: &'p Value,
+}
+
+impl<'p> Call<'p> {
+    fn key(&self) -> &'p str {
+        session_key(self.payload)
+    }
+
+    /// Whether the session has a baseline, so that a missing guard record was lost.
+    fn known(&self) -> bool {
+        matches!(session_baseline(self.root, self.key()), Ok(Some(_)))
+    }
+
+    fn guard(&self, lost: bool) -> Option<Guard<'p>> {
+        let approved = spec_edits_approved();
+        Guard::open(self.root, self.payload, self.key(), approved, lost)
+    }
+
+    fn session_start(&self) {
+        let source = string_at(self.payload, &["source"]);
+        let known = self.known();
+        if let Err(error) = write_session(self.root, self.key(), source) {
+            eprintln!("warning: could not record Bluffproof session: {error}");
+        }
+        guard::prune(self.root);
+        if let Some(mut guard) = self.guard(known) {
+            if self.key() == NO_SESSION && source == Some("startup") {
+                guard.restart();
+            }
+            guard.save();
+        }
+        println!("{{}}");
+    }
+
+    /// `guarded` is false for a directory with only the wrapper, which has no project to keep a
+    /// record in.
+    fn before_tool(&self, guarded: bool) -> i32 {
+        let known = self.known();
+        let mut guard = guarded.then(|| self.guard(known)).flatten();
+        if let Some(guard) = &mut guard {
+            guard.settle();
+        }
+        let action = pre_tool(self.root, self.directory, self.agent, self.payload);
+        if let Some(mut guard) = guard {
+            if let HookAction::Ask(_, scope) = &action {
+                guard.expect(scope.clone());
+            }
+            guard.save();
+        }
+        match action {
+            HookAction::Json(response) | HookAction::Ask(response, _) => {
+                println!("{response}");
+                0
+            }
+            HookAction::DenyCodex(reason) => {
+                eprintln!("{reason}");
+                2
+            }
+        }
+    }
+
+    fn after_tool(&self) {
+        // PreToolUse starts a record, so a call without one lost it on the way.
+        let guard = self.guard(true);
+        let response = post_tool(self.root, self.directory, self.agent, self.payload, guard);
+        println!("{response}");
+    }
+}
+
+fn has_spec_project(root: &Path) -> bool {
+    crate::verify::has_formal_lakefile(root)
+        || root.join("specs").is_dir()
+        || !matches!(openspec::configured(root), Ok(None))
+}
+
+pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
+    let payload = match read_payload() {
+        Ok(payload) => payload,
         Err(err) => {
-            eprintln!("error: invalid hook input: {err}");
+            eprintln!("error: {err}");
             return 2;
         }
     };
@@ -89,10 +178,10 @@ pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
         .map_or_else(|| cwd.to_path_buf(), |path| cwd.join(path));
     let directory = fs::canonicalize(&directory).unwrap_or(directory);
     let root = find_repo_root(&directory);
-    let has_spec_project = crate::verify::has_formal_lakefile(&root)
-        || root.join("specs").is_dir()
-        || !matches!(openspec::configured(&root), Ok(None));
-    let wrapper_root = if !has_spec_project && event == Some(Event::PreToolUse) {
+    let has_project = has_spec_project(&root);
+    let root = if has_project {
+        Some(root)
+    } else if event == Some(Event::PreToolUse) {
         directory
             .ancestors()
             .find(|dir| dir.join(super::WRAPPER_PATH).is_file())
@@ -100,58 +189,20 @@ pub(crate) fn run_hook(cwd: &Path, agent: Agent, event: Option<Event>) -> i32 {
     } else {
         None
     };
-    if !has_spec_project && wrapper_root.is_none() {
+    let Some(root) = root else {
         println!("{}", allow_output(agent, event));
         return 0;
-    }
-    let root = wrapper_root.unwrap_or(root);
-    let key = session_key(&payload);
+    };
+    let call = Call {
+        root: &root,
+        directory: &directory,
+        agent,
+        payload: &payload,
+    };
     match event {
-        Some(Event::SessionStart) => {
-            let source = string_at(&payload, &["source"]);
-            let known = matches!(session_baseline(&root, key), Ok(Some(_)));
-            if let Err(error) = write_session(&root, key, source) {
-                eprintln!("warning: could not record Bluffproof session: {error}");
-            }
-            guard::prune(&root);
-            if let Some(mut guard) = Guard::open(&root, &payload, key, spec_edits_approved(), known)
-            {
-                if key == NO_SESSION && source == Some("startup") {
-                    guard.restart();
-                }
-                guard.save();
-            }
-            println!("{{}}");
-        }
-        Some(Event::PreToolUse) => {
-            let known = matches!(session_baseline(&root, key), Ok(Some(_)));
-            // A directory with only the wrapper has no project to keep a record in.
-            let mut guard = has_spec_project
-                .then(|| Guard::open(&root, &payload, key, spec_edits_approved(), known))
-                .flatten();
-            if let Some(guard) = &mut guard {
-                guard.settle();
-            }
-            let action = pre_tool(&root, &directory, agent, &payload);
-            if let Some(mut guard) = guard {
-                if let HookAction::Ask(_, scope) = &action {
-                    guard.expect(scope.clone());
-                }
-                guard.save();
-            }
-            match action {
-                HookAction::Json(response) | HookAction::Ask(response, _) => println!("{response}"),
-                HookAction::DenyCodex(reason) => {
-                    eprintln!("{reason}");
-                    return 2;
-                }
-            }
-        }
-        Some(Event::PostToolUse) => {
-            // PreToolUse starts a record, so a call without one lost it on the way.
-            let guard = Guard::open(&root, &payload, key, spec_edits_approved(), true);
-            println!("{}", post_tool(&root, &directory, agent, &payload, guard));
-        }
+        Some(Event::SessionStart) => call.session_start(),
+        Some(Event::PreToolUse) => return call.before_tool(has_project),
+        Some(Event::PostToolUse) => call.after_tool(),
         Some(Event::Stop) => return stop(&root, agent, &payload),
         None => println!("{{}}"),
     }
@@ -637,6 +688,20 @@ fn classify_path(root: &Path, relative: &Path) -> Option<Kind> {
 }
 
 fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
+    if is_hook_file(relative) {
+        Some(Kind::Hook)
+    } else if relative == Path::new(".bluffproof.toml") {
+        Some(Kind::Config)
+    } else if is_entrypoint(root, relative) {
+        Some(Kind::Entrypoint)
+    } else if guard::is_in_feature_dir(relative) || openspec::is_verified_spec(root, relative) {
+        Some(Kind::Feature)
+    } else {
+        lean_kind(relative)
+    }
+}
+
+fn is_hook_file(relative: &Path) -> bool {
     const HOOK_ENDS_WITH: [&str; 5] = [
         super::WRAPPER_PATH,
         ".claude/settings.json",
@@ -652,54 +717,31 @@ fn classify_folded_path(root: &Path, relative: &Path) -> Option<Kind> {
         super::SESSION,
         super::SESSION_LOCK,
     ];
-    if relative.starts_with(guard::GUARD_DIR)
-        || HOOK_ENDS_WITH
-            .iter()
-            .any(|name| relative == Path::new(name) || relative.ends_with(name))
+    relative.starts_with(guard::GUARD_DIR)
+        || HOOK_ENDS_WITH.iter().any(|name| relative.ends_with(name))
         || EXTRA_HOOK_EXACT
             .iter()
             .any(|name| relative == Path::new(name))
-    {
-        return Some(Kind::Hook);
-    }
-    if relative == Path::new(".bluffproof.toml") {
-        return Some(Kind::Config);
-    }
-    if [
+}
+
+fn is_entrypoint(root: &Path, relative: &Path) -> bool {
+    use crate::gherkin::compiler::{SpecsDirState, specs_dir_state};
+    [
         "formal/main.lean",
         "formal/specs.lean",
         "formal/lakefile.toml",
     ]
     .iter()
     .any(|name| relative == Path::new(name))
-        && crate::gherkin::compiler::specs_dir_state(root)
-            != crate::gherkin::compiler::SpecsDirState::Empty
-    {
-        return Some(Kind::Entrypoint);
+        && specs_dir_state(root) != SpecsDirState::Empty
+}
+
+fn lean_kind(relative: &Path) -> Option<Kind> {
+    if relative == Path::new("formal/specs/oraclewire.lean") {
+        return Some(Kind::Wire);
     }
-    match relative.file_name()?.to_str()? {
-        _ if relative.parent() == Some(Path::new("specs"))
-            && crate::gherkin::feature_stem(relative).is_some() =>
-        {
-            Some(Kind::Feature)
-        }
-        // A saved counterexample guards against the bug it found, so removing one needs approval.
-        _ if relative.parent() == Some(Path::new("specs/corpus"))
-            && relative.extension().is_some_and(|ext| ext == "jsonl") =>
-        {
-            Some(Kind::Feature)
-        }
-        "spec.md" if openspec::is_verified_spec(root, relative) => Some(Kind::Feature),
-        "oraclewire.lean" if relative.parent() == Some(Path::new("formal/specs")) => {
-            Some(Kind::Wire)
-        }
-        _ if relative.extension().is_some_and(|ext| ext == "lean")
-            && relative.starts_with("formal/specs") =>
-        {
-            Some(Kind::Lean)
-        }
-        _ => None,
-    }
+    let is_lean = relative.extension().is_some_and(|ext| ext == "lean");
+    (is_lean && relative.starts_with("formal/specs")).then_some(Kind::Lean)
 }
 
 fn protected_lean(path: &Path) -> bool {
@@ -842,75 +884,91 @@ fn extend_patch_kinds(kinds: &mut Vec<Kind>, root: &Path, cwd: &Path, patch: &st
     );
 }
 
+fn allow(agent: Agent) -> HookAction {
+    HookAction::Json(allow_output(agent, Some(Event::PreToolUse)))
+}
+
 fn pre_tool(root: &Path, cwd: &Path, agent: Agent, payload: &Value) -> HookAction {
     let input = tool_input(payload);
     let approved = spec_edits_approved();
     let is_apply_patch = is_apply_patch_payload(payload);
     let patches = native_patches(payload);
-    if !patches.is_empty() {
-        for patch in patches {
-            if let Some(result) = patch_decision(root, cwd, agent, patch, approved) {
-                return result;
-            }
-        }
-        if direct_target(input).is_none() && (is_apply_patch || command(input).is_none()) {
-            return HookAction::Json(allow_output(agent, Some(Event::PreToolUse)));
-        }
+    let has_patches = !patches.is_empty();
+    if let Some(result) = patches
+        .into_iter()
+        .find_map(|patch| patch_decision(root, cwd, agent, patch, approved))
+    {
+        return result;
     }
     let shell_cmd = command(input);
+    if has_patches && direct_target(input).is_none() && (is_apply_patch || shell_cmd.is_none()) {
+        return allow(agent);
+    }
     let analysis = shell_cmd.map(|cmd| analyze_shell(root, cwd, cmd));
     let mut doubt = Doubt::default();
-    if let Some(ref analyzed) = analysis {
-        for patch in &analyzed.patches {
-            if let Some(result) = patch_decision(root, &patch.dir, agent, &patch.text, approved) {
-                if !patch.uncertain {
-                    return result;
-                }
-                doubt.forced = true;
+    for patch in analysis.iter().flat_map(|analyzed| &analyzed.patches) {
+        if let Some(result) = patch_decision(root, &patch.dir, agent, &patch.text, approved) {
+            if !patch.uncertain {
+                return result;
             }
+            doubt.forced = true;
         }
     }
-    if let Some(target) = direct_target(input).and_then(|path| direct_path_kind(root, cwd, path))
-        && (exists_or_symlink(&target.path)
-            || matches!(
-                target.kind,
-                Kind::Hook | Kind::Wire | Kind::Entrypoint | Kind::Config
-            ))
+    if let Some(result) = direct_target(input)
+        .and_then(|path| direct_path_kind(root, cwd, path))
+        .and_then(|target| direct_edit_decision(root, agent, &target, input, approved))
     {
-        return match target.kind {
-            Kind::Hook => decision(agent, "deny", HOOK_EDIT),
-            Kind::Wire => decision(agent, "deny", WIRE_EDIT),
-            Kind::Entrypoint => decision(agent, "deny", ENTRYPOINT_EDIT),
-            Kind::Config => config_edit_decision(agent),
-            Kind::Lean if !direct_edit_preserves_generated(&target.path, input) => {
-                decision(agent, "deny", GENERATED_EDIT)
-            }
-            Kind::Feature if !approved => feature_file_decision(root, agent, &target),
-            Kind::Lean | Kind::Feature => {
-                HookAction::Json(allow_output(agent, Some(Event::PreToolUse)))
-            }
-        };
+        return result;
     }
-    let (Some(analyzed), Some(cmd)) = (analysis, shell_cmd) else {
-        return HookAction::Json(allow_output(agent, Some(Event::PreToolUse)));
-    };
-    if is_apply_patch {
-        return HookAction::Json(allow_output(agent, Some(Event::PreToolUse)));
+    match (analysis, shell_cmd) {
+        (Some(analyzed), Some(cmd)) if !is_apply_patch => {
+            let shell = ShellContext {
+                root,
+                cwd,
+                agent,
+                approved,
+            };
+            shell_decision(&shell, cmd, &analyzed, doubt)
+        }
+        _ => allow(agent),
     }
-    let shell = ShellContext {
-        root,
-        cwd,
-        agent,
-        approved,
-    };
-    shell_decision(&shell, cmd, &analyzed, doubt)
+}
+
+/// The answer for a file tool that writes `target`, or `None` when it creates a file that needs
+/// no approval.
+fn direct_edit_decision(
+    root: &Path,
+    agent: Agent,
+    target: &ClassifiedTarget,
+    input: &Value,
+    approved: bool,
+) -> Option<HookAction> {
+    let new = !exists_or_symlink(&target.path);
+    Some(match target.kind {
+        Kind::Hook => decision(agent, "deny", HOOK_EDIT),
+        Kind::Wire => decision(agent, "deny", WIRE_EDIT),
+        Kind::Entrypoint => decision(agent, "deny", ENTRYPOINT_EDIT),
+        Kind::Config => config_edit_decision(agent),
+        Kind::Lean | Kind::Feature if new => return None,
+        Kind::Lean if !direct_edit_preserves_generated(&target.path, input) => {
+            decision(agent, "deny", GENERATED_EDIT)
+        }
+        Kind::Feature if !approved => feature_file_decision(root, agent, target),
+        Kind::Lean | Kind::Feature => allow(agent),
+    })
 }
 
 /// Why a shell command may need a question rather than an answer.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is a separate doubt"
+)]
 struct Doubt {
     /// It edits an existing feature spec.
     feature: bool,
+    /// It edits the configuration.
+    config: bool,
     /// The hook lost track of a path that may be protected, whatever the command mentions.
     forced: bool,
     /// The command does something the hook does not model. It only matters when the command
@@ -933,24 +991,55 @@ fn shell_decision(
     analyzed: &ShellAnalysis<'_>,
     mut doubt: Doubt,
 ) -> HookAction {
-    let ShellContext {
-        root,
-        cwd,
-        agent,
-        approved,
-    } = *shell;
+    let agent = shell.agent;
     doubt.gated |= analyzed.runs_script || analyzed.unseen_code;
     doubt.forced |= analyzed.lost;
-    let mut config_edit = false;
-    let mut seen = std::collections::HashSet::new();
+    let denied = statement_verdicts(shell, analyzed, &mut doubt)
+        .or_else(|| heredoc_program_verdicts(shell.root, analyzed, shell.approved, &mut doubt));
+    if let Some(reason) = denied {
+        return decision(agent, "deny", reason);
+    }
+    if doubt.feature {
+        feature_edit_decision(agent)
+    } else if doubt.config || (mentions_config(command) && (doubt.forced || doubt.gated)) {
+        config_edit_decision(agent)
+    } else if doubt.forced || (doubt.gated && reaches_protected(shell, command, analyzed)) {
+        unsure_decision(shell.root, agent)
+    } else {
+        allow(agent)
+    }
+}
+
+/// Whether a command that does something the hook does not model could reach a protected file.
+fn reaches_protected(
+    shell: &ShellContext<'_>,
+    command: &str,
+    analyzed: &ShellAnalysis<'_>,
+) -> bool {
+    mentions_strongly(command)
+        || (analyzed.runs_script && mentions_protected(command))
+        || inside_protected_tree(shell.root, shell.cwd)
+        || analyzed.statements.iter().enumerate().any(|(at, stmt)| {
+            let feeds_pipe = analyzed
+                .statements
+                .get(at + 1)
+                .is_some_and(|next| next.piped && statement_acts(&next.words));
+            inside_protected_tree(shell.root, &stmt.dir) || weakly_reaches(&stmt.words, feeds_pipe)
+        })
+}
+
+/// Why a statement is denied, or `None` after noting in `doubt` what may need a question.
+fn statement_verdicts(
+    shell: &ShellContext<'_>,
+    analyzed: &ShellAnalysis<'_>,
+    doubt: &mut Doubt,
+) -> Option<&'static str> {
+    let (root, approved) = (shell.root, shell.approved);
+    let mut seen = HashSet::new();
     let assigned = assigned_vars(&analyzed.statements);
     for stmt in &analyzed.statements {
         if bypasses_hooks(&stmt.words) {
-            return decision(
-                agent,
-                "deny",
-                "Keep the Bluffproof lifecycle hook installed and enabled.",
-            );
+            return Some("Keep the Bluffproof lifecycle hook installed and enabled.");
         }
         doubt.gated |= if stmt.inlined {
             // The code was expanded with the hook's environment, not the command's assignments.
@@ -969,9 +1058,6 @@ fn shell_decision(
                 || std::iter::once(operand.raw)
                     .chain(operand.sources.iter().copied())
                     .any(|raw| uses_var(raw, &assigned));
-            let plain = operand.sources.is_empty()
-                && operand.bases.is_none()
-                && operand.op != ShellOp::Unseen;
             let key = (
                 stmt.dir.clone(),
                 stmt.uncertain,
@@ -979,7 +1065,7 @@ fn shell_decision(
                 operand.op,
                 (operand.recursive, operand.soft, operand.literal),
             );
-            if plain && !seen.insert(key) {
+            if is_plain(&operand) && !seen.insert(key) {
                 continue;
             }
             let resolved = match dir {
@@ -989,46 +1075,39 @@ fn shell_decision(
                 None if operand.op == ShellOp::Unseen => Resolved::forced(),
                 None => Resolved::unknown(),
             };
-            doubt.gated |= resolved.unknown;
-            doubt.forced |= resolved.forced;
-            let firm = !resolved.approximate && !operand.soft;
-            for target in &resolved.targets {
-                match shell_verdict(root, operand.op, target, approved) {
-                    Some(Verdict::Deny(reason)) if firm => return decision(agent, "deny", reason),
-                    Some(Verdict::Deny(_)) => doubt.forced = true,
-                    Some(Verdict::Feature) => doubt.feature = true,
-                    Some(Verdict::Config) => config_edit = true,
-                    None => {}
-                }
+            let denied = operand_verdict(shell, &operand, &resolved, doubt);
+            if denied.is_some() {
+                return denied;
             }
         }
     }
-    if let Some(reason) =
-        heredoc_program_verdicts(root, analyzed, approved, &mut doubt, &mut config_edit)
-    {
-        return decision(agent, "deny", reason);
+    None
+}
+
+/// Whether the same words always resolve to the same files.
+fn is_plain(operand: &Operand<'_>) -> bool {
+    operand.sources.is_empty() && operand.bases.is_none() && operand.op != ShellOp::Unseen
+}
+
+fn operand_verdict(
+    shell: &ShellContext<'_>,
+    operand: &Operand<'_>,
+    resolved: &Resolved,
+    doubt: &mut Doubt,
+) -> Option<&'static str> {
+    doubt.gated |= resolved.unknown;
+    doubt.forced |= resolved.forced;
+    let firm = !resolved.approximate && !operand.soft;
+    for target in &resolved.targets {
+        match shell_verdict(shell.root, operand.op, target, shell.approved) {
+            Some(Verdict::Deny(reason)) if firm => return Some(reason),
+            Some(Verdict::Deny(_)) => doubt.forced = true,
+            Some(Verdict::Feature) => doubt.feature = true,
+            Some(Verdict::Config) => doubt.config = true,
+            None => {}
+        }
     }
-    let reachable = || {
-        mentions_strongly(command)
-            || (analyzed.runs_script && mentions_protected(command))
-            || inside_protected_tree(root, cwd)
-            || analyzed.statements.iter().enumerate().any(|(at, stmt)| {
-                let feeds_pipe = analyzed
-                    .statements
-                    .get(at + 1)
-                    .is_some_and(|next| next.piped && statement_acts(&next.words));
-                inside_protected_tree(root, &stmt.dir) || weakly_reaches(&stmt.words, feeds_pipe)
-            })
-    };
-    if doubt.feature {
-        feature_edit_decision(agent)
-    } else if config_edit || (mentions_config(command) && (doubt.forced || doubt.gated)) {
-        config_edit_decision(agent)
-    } else if doubt.forced || (doubt.gated && reachable()) {
-        unsure_decision(root, agent)
-    } else {
-        HookAction::Json(allow_output(agent, Some(Event::PreToolUse)))
-    }
+    None
 }
 
 /// Weighs the literal writes found in heredoc programs. A proven one from a program read on
@@ -1038,7 +1117,6 @@ fn heredoc_program_verdicts(
     analyzed: &ShellAnalysis<'_>,
     approved: bool,
     doubt: &mut Doubt,
-    config_edit: &mut bool,
 ) -> Option<&'static str> {
     let proven = analyzed
         .stdin_code_targets
@@ -1050,7 +1128,7 @@ fn heredoc_program_verdicts(
             Some(Verdict::Deny(reason)) if firm => return Some(reason),
             Some(Verdict::Deny(_)) => doubt.forced = true,
             Some(Verdict::Feature) => doubt.feature = true,
-            Some(Verdict::Config) => *config_edit = true,
+            Some(Verdict::Config) => doubt.config = true,
             None => {}
         }
     }
@@ -7140,64 +7218,10 @@ fn post_tool(
     if agent == Agent::Antigravity {
         return json!({});
     }
-    let input = tool_input(payload);
-    let mut kinds: Vec<_> = direct_target(input)
-        .and_then(|name| direct_path_kind(root, cwd, name))
-        .map(|target| target.kind)
-        .into_iter()
-        .collect();
-    let is_apply_patch = is_apply_patch_payload(payload);
-    let native = native_patches(payload);
-    let has_native_patch = !native.is_empty();
-    for patch in native {
-        extend_patch_kinds(&mut kinds, root, cwd, patch);
-    }
-    let analysis = command(input).map(|cmd| analyze_shell(root, cwd, cmd));
-    if !has_native_patch && let Some(ref analyzed) = analysis {
-        for patch in &analyzed.patches {
-            extend_patch_kinds(&mut kinds, root, &patch.dir, &patch.text);
-        }
-    }
-    if (!has_native_patch || !is_apply_patch)
-        && let Some(analyzed) = analysis
-    {
-        kinds.extend(
-            analyzed
-                .body_targets
-                .iter()
-                .chain(&analyzed.stdin_code_targets)
-                .map(|target| target.kind),
-        );
-        for stmt in &analyzed.statements {
-            for operand in shell_operands(&stmt.words) {
-                let resolved = resolve_operand(
-                    root,
-                    &stmt.dir,
-                    stmt.uncertain,
-                    &operand,
-                    &analyzed.walk_budget,
-                );
-                kinds.extend(resolved.targets.iter().map(|target| target.kind));
-            }
-        }
-    }
-    let next_step = if kinds.contains(&Kind::Entrypoint) {
-        Some(ENTRYPOINT_EDIT)
-    } else if kinds.contains(&Kind::Feature) {
-        Some(
-            "Updated feature spec. Run 'bluffproof compile' to sync formal/Specs/ before proving or verifying.",
-        )
-    } else if kinds.contains(&Kind::Lean) || kinds.contains(&Kind::Wire) {
-        Some(
-            "Updated Lean spec. Run 'bluffproof verify --proof-only' to verify the proofs. While you work on one spec, add '--spec <Name>' to check it alone.",
-        )
-    } else {
-        None
-    };
     let context: Vec<_> = report
         .iter()
         .map(|report| report.agent.as_str())
-        .chain(next_step)
+        .chain(next_step(&changed_kinds(root, cwd, payload)))
         .collect();
     if context.is_empty() {
         return json!({});
@@ -7210,6 +7234,69 @@ fn post_tool(
         response["systemMessage"] = json!(report.user);
     }
     response
+}
+
+/// The kinds of protected files the finished tool call named as something it writes.
+fn changed_kinds(root: &Path, cwd: &Path, payload: &Value) -> Vec<Kind> {
+    let input = tool_input(payload);
+    let mut kinds: Vec<_> = direct_target(input)
+        .and_then(|name| direct_path_kind(root, cwd, name))
+        .map(|target| target.kind)
+        .into_iter()
+        .collect();
+    let native = native_patches(payload);
+    let has_native_patch = !native.is_empty();
+    for patch in native {
+        extend_patch_kinds(&mut kinds, root, cwd, patch);
+    }
+    let Some(analyzed) = command(input).map(|cmd| analyze_shell(root, cwd, cmd)) else {
+        return kinds;
+    };
+    if !has_native_patch {
+        for patch in &analyzed.patches {
+            extend_patch_kinds(&mut kinds, root, &patch.dir, &patch.text);
+        }
+    }
+    if !has_native_patch || !is_apply_patch_payload(payload) {
+        extend_shell_kinds(&mut kinds, root, &analyzed);
+    }
+    kinds
+}
+
+fn extend_shell_kinds(kinds: &mut Vec<Kind>, root: &Path, analyzed: &ShellAnalysis<'_>) {
+    let written = analyzed
+        .body_targets
+        .iter()
+        .chain(&analyzed.stdin_code_targets);
+    kinds.extend(written.map(|target| target.kind));
+    for stmt in &analyzed.statements {
+        for operand in shell_operands(&stmt.words) {
+            let resolved = resolve_operand(
+                root,
+                &stmt.dir,
+                stmt.uncertain,
+                &operand,
+                &analyzed.walk_budget,
+            );
+            kinds.extend(resolved.targets.iter().map(|target| target.kind));
+        }
+    }
+}
+
+fn next_step(kinds: &[Kind]) -> Option<&'static str> {
+    if kinds.contains(&Kind::Entrypoint) {
+        Some(ENTRYPOINT_EDIT)
+    } else if kinds.contains(&Kind::Feature) {
+        Some(
+            "Updated feature spec. Run 'bluffproof compile' to sync formal/Specs/ before proving or verifying.",
+        )
+    } else if kinds.contains(&Kind::Lean) || kinds.contains(&Kind::Wire) {
+        Some(
+            "Updated Lean spec. Run 'bluffproof verify --proof-only' to verify the proofs. While you work on one spec, add '--spec <Name>' to check it alone.",
+        )
+    } else {
+        None
+    }
 }
 
 fn stop(root: &Path, agent: Agent, payload: &Value) -> i32 {
@@ -7286,74 +7373,93 @@ fn verify_reason(root: &Path, payload: &Value) -> Option<String> {
     if stamp_matches(root, require_suites) {
         return None;
     }
-    let hooks_installed = root.join(super::WRAPPER_PATH).exists();
-    let baseline_matches = match session_baseline(root, session_key(payload)) {
-        Ok(Some(expected)) => fingerprint(root).is_ok_and(|hash| hash == expected),
-        Ok(None) => !hooks_installed,
-        Err(_) => false,
-    };
-    if clean_workspace(root) && baseline_matches {
-        return None;
-    }
     let flag = if require_suites {
         "--require-suites"
     } else {
         "--proof-only"
     };
-    Some(format!("Run `bluffproof verify {flag}` before stopping."))
+    let reason = format!("Run `bluffproof verify {flag}` before stopping.");
+    let current = match fingerprint(root) {
+        Ok(current) => current,
+        Err(err) => {
+            return Some(format!(
+                "{reason} Then tell the user that this hook cannot check whether the files are verified: {err}"
+            ));
+        }
+    };
+    let hooks_installed = root.join(super::WRAPPER_PATH).exists();
+    let unchanged = match session_baseline(root, session_key(payload)) {
+        Ok(Some(expected)) => current == expected,
+        Ok(None) => !hooks_installed,
+        Err(_) => false,
+    };
+    (!unchanged || !is_as_committed(root)).then_some(reason)
 }
 
-fn clean_workspace(root: &Path) -> bool {
-    let output = Command::new("git")
-        .current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args([
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "-z",
-            "--",
-            ".",
-        ])
-        .output();
-    let Ok(output) = output else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    // Porcelain paths use the Git worktree root even when the project is in a subdirectory.
-    let project_prefix = root
-        .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())
-        .and_then(|worktree| root.strip_prefix(worktree).ok())
-        .unwrap_or_else(|| Path::new(""));
-    let ignored = |path: &Path| ignored_path(path.strip_prefix(project_prefix).unwrap_or(path));
-    let bytes = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
-    let mut entries = bytes
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty());
-    while let Some(entry) = entries.next() {
-        let Some(path) = entry.get(3..) else {
-            return false;
-        };
-        let ignored_bytes = |path: &[u8]| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt as _;
-                ignored(Path::new(std::ffi::OsStr::from_bytes(path)))
+/// Whether the inputs are the files of the current commit, byte for byte. `git status` would run
+/// the programs the repository's own configuration names, so this compares the files itself. When
+/// anything cannot be compared, the answer is no.
+fn is_as_committed(root: &Path) -> bool {
+    let compared = Repository::find(root).and_then(|(repository, prefix)| {
+        let head = repository.commit("HEAD", "HEAD")?;
+        let is_input = |path: &[u8]| {
+            within(path, &prefix) && {
+                let start = if prefix.is_empty() {
+                    0
+                } else {
+                    prefix.len() + 1
+                };
+                let relative = path.get(start..).unwrap_or_default();
+                !ignored_path(Path::new(OsStr::from_bytes(relative)))
             }
-            #[cfg(not(unix))]
-            std::str::from_utf8(path).is_ok_and(|path| ignored(Path::new(path)))
         };
-        if !ignored_bytes(path) {
-            return false;
-        }
-        if entry[..2].iter().any(|byte| matches!(byte, b'R' | b'C'))
-            && !entries.next().is_some_and(ignored_bytes)
-        {
-            return false;
+        holds_commit(&repository, &head, &is_input, 0)
+    });
+    compared.unwrap_or(false)
+}
+
+/// Whether the files `is_input` accepts are those of `commit`, with nothing new beside them.
+fn holds_commit(
+    repository: &Repository,
+    commit: &str,
+    is_input: &dyn Fn(&[u8]) -> bool,
+    depth: usize,
+) -> Result<bool, String> {
+    const MAX_SUBMODULES: usize = 8;
+    let tree = repository.tree_files(commit)?;
+    for (path, entry) in tree.iter().filter(|(path, _)| is_input(path)) {
+        let same = if entry.kind == TreeKind::Submodule {
+            let top = repository.top.join(OsStr::from_bytes(path));
+            let below = |inner: &[u8]| is_input(&join(path, inner));
+            depth < MAX_SUBMODULES
+                && if top.join(".git").symlink_metadata().is_ok() {
+                    holds_commit(&Repository { top }, &entry.oid, &below, depth + 1)?
+                } else {
+                    // Not checked out, which leaves an empty directory.
+                    fs::read_dir(&top).is_ok_and(|mut entries| entries.next().is_none())
+                }
+        } else {
+            compare_entry(repository, path, entry)?.is_none()
+        };
+        if !same {
+            return Ok(false);
         }
     }
-    true
+    let output = repository
+        .git()
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .map_err(|err| format!("cannot run git: {err}"))?;
+    if !output.status.success() {
+        return Err(git_failure("ls-files", &output));
+    }
+    Ok(records(&output.stdout)
+        .map(|path| path.strip_suffix(b"/").unwrap_or(path))
+        .all(|path| tree.contains_key(path) || !is_input(path)))
 }

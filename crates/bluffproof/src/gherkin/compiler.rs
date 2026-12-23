@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -21,9 +21,10 @@ use crate::lean_audit::{
     runtime_initializer, split_lean_dots, strip_lean_comments, strip_lean_comments_and_literals,
     strip_lean_decl_suffix,
 };
+use crate::project_fs::{Entry, ProjectRoot, describe, is_same_file, read_regular, writing};
 use crate::verify::{
     DEFAULT_LEAN_TOOLCHAIN, EMPTY_LAKE_MANIFEST, InitLanguage, LAKEFILE_TEMPLATE,
-    ORACLE_WIRE_TEMPLATE, canonical_target, create_dir_all_for, is_valid_slug, render_dispatch_arm,
+    ORACLE_WIRE_TEMPLATE, canonical_target, is_valid_slug, render_dispatch_arm,
     render_main_lean_template, strip_numeric_prefix,
 };
 
@@ -337,12 +338,27 @@ fn plan_compile_outputs(
     })
 }
 
-fn apply_planned_compile(planned: &PlannedCompile) -> Result<(), String> {
-    ensure_writable_planned(planned)?;
+fn apply_planned_compile(root: &Path, planned: &PlannedCompile) -> Result<(), String> {
+    let project = ProjectRoot::new(root);
+    ensure_writable_planned(&project, planned)?;
     preflight_file_size_limit(planned_write_size(planned, std::iter::empty()))?;
-    let mut tx = WriteTransaction::default();
+    let mut tx = WriteTransaction::new(project);
     let res = apply_planned_compile_with_tx(&mut tx, planned);
     commit_or_rollback(tx, res)
+}
+
+/// Writes the agent files alone, for `bluffproof agents`.
+pub(crate) fn apply_installation(
+    root: &Path,
+    installation: agents::Installation,
+) -> Result<(), String> {
+    let planned = PlannedCompile {
+        files: Vec::new(),
+        removals: Vec::new(),
+        installation: Some(installation),
+        metadata_from: BTreeMap::new(),
+    };
+    apply_planned_compile(root, &planned)
 }
 
 /// Largest file a transaction writes: new contents, plus the staged copy or recovery backup of
@@ -646,7 +662,7 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
         let planned =
             plan_empty_compile(root, &all_slugs, opts).map_err(failed(Code::OutOfSync))?;
         let outcome = Outcome::planned(&planned, std::iter::empty());
-        apply_planned_compile(&planned).map_err(failed(Code::Internal))?;
+        apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
         return Ok(outcome);
     }
     let planned = plan_compile_outputs(root, &features, &siblings, &languages, opts)
@@ -654,7 +670,7 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
     let mut outcome = Outcome::planned(&planned, std::iter::empty());
     outcome.notes = placeholder::kept_models(root, &features).map_err(failed(Code::Internal))?;
     outcome.openspec_notes = notes;
-    apply_planned_compile(&planned).map_err(failed(Code::Internal))?;
+    apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
     outcome
         .finish(root, &features)
         .map_err(failed(Code::Internal))?;
@@ -786,7 +802,7 @@ pub(crate) fn init_bdd(
     let mut outcome = Outcome::planned(&planned, extra);
     outcome.notes = placeholder::kept_models(root, std::slice::from_ref(&feature))
         .map_err(failed(Code::Internal))?;
-    apply_init_write_plan(&path, pending_write, project_files, &planned)
+    apply_init_write_plan(root, &path, pending_write, project_files, &planned)
         .map_err(failed(Code::Internal))?;
     outcome
         .finish(root, std::slice::from_ref(&feature))
@@ -795,20 +811,22 @@ pub(crate) fn init_bdd(
 }
 
 fn apply_init_write_plan(
+    root: &Path,
     path: &Path,
     pending_write: Option<String>,
     project_files: Vec<(PathBuf, String)>,
     planned: &PlannedCompile,
 ) -> Result<(), String> {
+    let project = ProjectRoot::new(root);
     if pending_write.is_some() && !exists_or_symlink(path) {
-        ensure_writable_target(path)?;
+        ensure_writable_target(&project, path)?;
     }
     for (file, _) in &project_files {
         if !exists_or_symlink(file) {
-            ensure_writable_target(file)?;
+            ensure_writable_target(&project, file)?;
         }
     }
-    ensure_writable_planned(planned)?;
+    ensure_writable_planned(&project, planned)?;
     let extra = pending_write
         .as_deref()
         .map(|source| (path, source))
@@ -819,7 +837,7 @@ fn apply_init_write_plan(
                 .map(|(file, content)| (file.as_path(), content.as_str())),
         );
     preflight_file_size_limit(planned_write_size(planned, extra))?;
-    let mut tx = WriteTransaction::default();
+    let mut tx = WriteTransaction::new(project);
     let result = (|| -> Result<(), String> {
         if let Some(source) = pending_write {
             tx.write_new(path, &source)?;
@@ -832,57 +850,46 @@ fn apply_init_write_plan(
     commit_or_rollback(tx, result)
 }
 
-fn ensure_writable_planned(planned: &PlannedCompile) -> Result<(), String> {
+fn ensure_writable_planned(project: &ProjectRoot, planned: &PlannedCompile) -> Result<(), String> {
     for (path, content) in &planned.files {
         if read_optional(path)?.as_deref() != Some(content.as_str()) {
-            ensure_writable_target(path)?;
+            ensure_writable_target(project, path)?;
         }
     }
     for path in &planned.removals {
         if exists_or_symlink(path) {
-            ensure_writable_removable(path)?;
+            ensure_writable_removable(project, path)?;
         }
     }
     if let Some(installation) = &planned.installation {
         for (path, content) in installation.write_targets() {
             if read_optional(path)?.as_deref() != Some(content) {
-                ensure_writable_target(path)?;
+                ensure_writable_target(project, path)?;
             }
         }
         if let Some(wrapper) = installation.wrapper_chmod_target()
             && !exists_or_symlink(wrapper)
         {
-            ensure_writable_parent(wrapper)?;
+            ensure_writable_parent(project, wrapper)?;
         }
     }
     Ok(())
 }
 
-fn ensure_writable_removable(path: &Path) -> Result<(), String> {
-    ensure_writable_parent(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            Err(format!("{} is not a regular file", path.display()))
-        }
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+fn ensure_writable_removable(project: &ProjectRoot, path: &Path) -> Result<(), String> {
+    ensure_writable_parent(project, path)?;
+    match project.entry(path) {
+        Ok(Entry::File { .. } | Entry::Missing) => Ok(()),
+        Ok(_) => Err(format!("{} is not a regular file", path.display())),
         Err(err) => Err(format!("checking {}: {err}", path.display())),
     }
 }
 
-fn ensure_writable_target(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!("{} is not a regular file", path.display()));
-            }
-            fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map(|_| ())
-                .map_err(|err| format!("writing {}: {err}", path.display()))
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => ensure_writable_parent(path),
+fn ensure_writable_target(project: &ProjectRoot, path: &Path) -> Result<(), String> {
+    match project.entry(path) {
+        Ok(Entry::File { .. }) => project.open_to_write(path).map(drop).map_err(writing(path)),
+        Ok(Entry::Missing) => ensure_writable_parent(project, path),
+        Ok(_) => Err(format!("{} is not a regular file", path.display())),
         Err(err) => Err(format!("checking {}: {err}", path.display())),
     }
 }
@@ -891,7 +898,6 @@ struct FileBackup {
     path: PathBuf,
     bytes: Vec<u8>,
     recovery: PathBuf,
-    #[cfg(unix)]
     permissions: fs::Permissions,
 }
 
@@ -906,15 +912,15 @@ enum RollbackOp {
         original: PathBuf,
         staged: PathBuf,
     },
-    #[cfg(unix)]
     Chmod {
         path: PathBuf,
         permissions: fs::Permissions,
     },
 }
 
-#[derive(Default)]
 struct WriteTransaction {
+    /// Every path in the project is reached through this, so no write follows a link.
+    project: ProjectRoot,
     seen: BTreeSet<PathBuf>,
     created_dirs: Vec<PathBuf>,
     ops: Vec<RollbackOp>,
@@ -937,8 +943,12 @@ fn write_temp_file_raw(temp: &Path, bytes: &[u8]) -> Result<(), std::io::Error> 
 /// Refuses to replace a file that carries an access control list: the staged copy keeps mode
 /// and extended attributes, but not every platform carries the ACL over, and a silent loss of
 /// access rules is worse than an error.
-fn refuse_acl(path: &Path) -> Result<(), String> {
-    match has_acl(path) {
+fn refuse_acl(path: &Path, file: &fs::File) -> Result<(), String> {
+    acl_verdict(path, has_acl(path, file))
+}
+
+fn acl_verdict(path: &Path, found: Result<bool, String>) -> Result<(), String> {
+    match found {
         Ok(false) => Ok(()),
         Ok(true) => Err(format!(
             "{} has an access control list, which regenerating it could drop. Remove the ACL, run the command again, then restore it.",
@@ -968,7 +978,7 @@ fn ls_output(program: &str, flags: &str, path: &Path) -> Result<Vec<u8>, String>
 }
 
 #[cfg(target_os = "macos")]
-fn has_acl(path: &Path) -> Result<bool, String> {
+fn has_acl(path: &Path, _file: &fs::File) -> Result<bool, String> {
     // `ls -lde` prints one line for the file and one more per ACL entry.
     let out = ls_output("/bin/ls", "-lde", path)?;
     Ok(out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count() > 1)
@@ -977,15 +987,14 @@ fn has_acl(path: &Path) -> Result<bool, String> {
 // uutils `ls`, the default on Ubuntu 26.04, marks any extended attribute with `+`, so Linux
 // reads the attribute names the kernel stores ACLs under instead.
 #[cfg(target_os = "linux")]
-fn has_acl(path: &Path) -> Result<bool, String> {
+fn has_acl(_path: &Path, file: &fs::File) -> Result<bool, String> {
     const ACL_NAMES: [&[u8]; 4] = [
         b"system.posix_acl_access",
         b"system.posix_acl_default",
         b"system.nfs4_acl",
         b"system.richacl",
     ];
-    let file = fs::File::open(path).map_err(|err| err.to_string())?;
-    match xattr_names(&file) {
+    match xattr_names(file) {
         Ok(names) => Ok(names
             .split(|&byte| byte == 0)
             .any(|name| ACL_NAMES.contains(&name))),
@@ -995,7 +1004,7 @@ fn has_acl(path: &Path) -> Result<bool, String> {
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn has_acl(path: &Path) -> Result<bool, String> {
+fn has_acl(path: &Path, _file: &fs::File) -> Result<bool, String> {
     // `ls -ld` marks a file with an ACL by a `+` after the mode bits.
     let out = ls_output("ls", "-ld", path)?;
     match out.get(10) {
@@ -1004,31 +1013,17 @@ fn has_acl(path: &Path) -> Result<bool, String> {
     }
 }
 
-#[cfg(not(unix))]
-fn has_acl(_path: &Path) -> Result<bool, String> {
-    Ok(false)
-}
-
 /// Creates a fresh `.bluffproof-tx-*` file beside `target`. `create_new` fails on any existing
 /// entry, a symlink included, so a name another process took in the meantime is skipped rather
 /// than written through.
 fn create_staged_file(
+    project: &ProjectRoot,
     target: &Path,
     counter: &mut usize,
 ) -> Result<(PathBuf, fs::File), std::io::Error> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Without FILE_SHARE_DELETE nobody can rename or delete the staged name while this
-        // handle is open, so it cannot be swapped for a link or junction during the fill.
-        const FILE_SHARE_READ: u32 = 0x1;
-        options.share_mode(FILE_SHARE_READ);
-    }
     loop {
         let candidate = staged_name(target, counter);
-        match options.open(&candidate) {
+        match project.create_new(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
@@ -1039,9 +1034,9 @@ fn create_staged_file(
 /// Renames `from` to `to` in one call that fails with `AlreadyExists` when `to` exists, so a file
 /// another process put there is never replaced.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+fn rename_no_replace(project: &ProjectRoot, from: &Path, to: &Path) -> std::io::Result<()> {
+    project
+        .rename_no_replace(from, to)?
         .map_err(|err| no_replace_rename_error(from, err))
 }
 
@@ -1058,7 +1053,7 @@ fn no_replace_rename_error(from: &Path, err: rustix::io::Errno) -> std::io::Erro
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_no_replace(from: &Path, _to: &Path) -> std::io::Result<()> {
+fn rename_no_replace(_project: &ProjectRoot, from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(no_replace_rename_unsupported(
         from,
         "not available on this platform",
@@ -1082,15 +1077,18 @@ fn staged_name(target: &Path, counter: &mut usize) -> PathBuf {
     name
 }
 
-fn stage_new(target: &Path, counter: &mut usize, source: &str) -> Result<PathBuf, std::io::Error> {
-    let (staged, mut file) = create_staged_file(target, counter)?;
+fn stage_new(
+    project: &ProjectRoot,
+    target: &Path,
+    counter: &mut usize,
+    source: &str,
+) -> Result<PathBuf, std::io::Error> {
+    let (staged, mut file) = create_staged_file(project, target, counter)?;
     if let Err(err) = file
         .write_all(source.as_bytes())
         .and_then(|()| file.flush())
     {
-        // Windows refuses to delete a name while a handle without FILE_SHARE_DELETE is open.
-        drop(file);
-        let _ = fs::remove_file(&staged);
+        let _ = project.remove_file(&staged);
         return Err(err);
     }
     Ok(staged)
@@ -1099,15 +1097,15 @@ fn stage_new(target: &Path, counter: &mut usize, source: &str) -> Result<PathBuf
 /// Stages `source` beside `target` with the mode and extended attributes of `original`, which a
 /// plain new file would drop.
 fn stage_replacement(
-    original: &Path,
+    project: &ProjectRoot,
+    original: &fs::File,
     target: &Path,
     counter: &mut usize,
     source: &str,
-    meta: &fs::Metadata,
 ) -> Result<PathBuf, std::io::Error> {
-    let (staged, file) = create_staged_file(target, counter)?;
-    if let Err(err) = fill_replacement(original, &staged, file, source, meta, || {}) {
-        let _ = fs::remove_file(&staged);
+    let (staged, file) = create_staged_file(project, target, counter)?;
+    if let Err(err) = fill_replacement(project, original, &staged, file, source, || {}) {
+        let _ = project.remove_file(&staged);
         return Err(err);
     }
     Ok(staged)
@@ -1117,46 +1115,33 @@ fn stage_replacement(
 /// mode and extended attributes of `original` over descriptors. Nothing reopens the staged path,
 /// so a symlink swapped in there is never followed. ACLs are not copied: every caller refuses a
 /// file with an ACL first (`refuse_acl`).
-#[cfg(unix)]
 fn fill_replacement(
-    original: &Path,
+    project: &ProjectRoot,
+    original: &fs::File,
     staged: &Path,
     mut file: fs::File,
     source: &str,
-    meta: &fs::Metadata,
     created: impl FnOnce(),
 ) -> Result<(), std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
     created();
     // Narrow the umask default to the original mode before the new contents land, keeping
     // owner write until the attributes are copied.
-    let mut writable = meta.permissions();
+    let permissions = original.metadata()?.permissions();
+    let mut writable = permissions.clone();
     writable.set_mode(writable.mode() | 0o200);
     file.set_permissions(writable)?;
     file.write_all(source.as_bytes())?;
     file.flush()?;
     copy_xattrs(original, &file)?;
-    file.set_permissions(meta.permissions())?;
-    ensure_staged_identity(staged, &file)
-}
-
-/// Fails with `ErrorKind::Other`, never `PermissionDenied`, so a swapped staged path stops the
-/// transaction instead of falling back to an in-place write.
-#[cfg(unix)]
-fn ensure_staged_identity(staged: &Path, file: &fs::File) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::MetadataExt;
-    let held = file.metadata()?;
-    let on_disk = match fs::symlink_metadata(staged) {
-        Ok(meta) => Some(meta),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    if on_disk.is_some_and(|meta| {
-        meta.file_type().is_file() && meta.dev() == held.dev() && meta.ino() == held.ino()
-    }) {
-        return Ok(());
+    file.set_permissions(permissions)?;
+    // An error of another kind, never `PermissionDenied`, so a swapped staged path stops the
+    // transaction instead of falling back to an in-place write.
+    if is_same_file(project.entry(staged)?, &file.metadata()?) {
+        Ok(())
+    } else {
+        Err(staged_replaced(staged))
     }
-    Err(staged_replaced(staged))
 }
 
 fn staged_replaced(staged: &Path) -> std::io::Error {
@@ -1167,75 +1152,14 @@ fn staged_replaced(staged: &Path) -> std::io::Error {
     ))
 }
 
-/// Fills the staged file only through `file`, the handle `create_new` returned, and carries the
-/// permissions of `original` through that handle. std documents only the read-only bit of
-/// Windows permissions, so that is the only attribute this relies on carrying. Its
-/// `set_permissions` happens to write back the whole attribute word `metadata` read, so hidden,
-/// system and archive usually follow, but nothing checks that. The ACL, compression, encryption
-/// and alternate data streams of `original` are not carried. Nothing reopens the staged path for
-/// writing, so a link or junction placed there is never followed.
-#[cfg(not(unix))]
-fn fill_replacement(
-    _original: &Path,
-    staged: &Path,
-    mut file: fs::File,
-    source: &str,
-    meta: &fs::Metadata,
-    created: impl FnOnce(),
-) -> Result<(), std::io::Error> {
-    created();
-    file.write_all(source.as_bytes())?;
-    file.flush()?;
-    ensure_staged_identity(staged, &file)?;
-    file.set_permissions(meta.permissions())
-}
-
-/// Fails with `ErrorKind::Other`, never `PermissionDenied`, so a swapped staged path stops the
-/// transaction instead of falling back to an in-place write. On Windows the swap itself is
-/// prevented by the share mode `create_staged_file` opens with. `MetadataExt::file_index` is
-/// still unstable, so this check compares only creation time and size, as a second line.
-#[cfg(not(unix))]
-fn ensure_staged_identity(staged: &Path, file: &fs::File) -> Result<(), std::io::Error> {
-    let held = file.metadata()?;
-    // On Windows `symlink_metadata` opens with FILE_FLAG_OPEN_REPARSE_POINT, so a link or
-    // junction at the staged name is reported as itself, not followed.
-    let on_disk = match fs::symlink_metadata(staged) {
-        Ok(meta) => Some(meta),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    if on_disk.is_some_and(|meta| same_staged_file(&meta, &held)) {
-        return Ok(());
-    }
-    Err(staged_replaced(staged))
-}
-
-#[cfg(windows)]
-fn same_staged_file(on_disk: &fs::Metadata, held: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    on_disk.file_type().is_file()
-        && on_disk.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        && on_disk.file_size() == held.file_size()
-        && on_disk.creation_time() == held.creation_time()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn same_staged_file(on_disk: &fs::Metadata, held: &fs::Metadata) -> bool {
-    on_disk.file_type().is_file()
-        && on_disk.len() == held.len()
-        && matches!((on_disk.created(), held.created()), (Ok(a), Ok(b)) if a == b)
-}
-
 /// Copies every extended attribute of `original` to `staged`. An attribute that cannot be set is
 /// tolerated only when `staged` already holds the same value (as `security.selinux` often does).
 /// Failures are `ErrorKind::Other`, so a refused attribute never falls back to an in-place write.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error> {
+fn copy_xattrs(source: &fs::File, staged: &fs::File) -> Result<(), std::io::Error> {
     use rustix::fs::{XattrFlags, fsetxattr};
-    let refuse = |what: String| std::io::Error::other(format!("{}: {what}", original.display()));
-    let source = fs::File::open(original)?;
-    let names = match xattr_names(&source) {
+    let refuse = |what: String| std::io::Error::other(what);
+    let names = match xattr_names(source) {
         Ok(names) => names,
         Err(rustix::io::Errno::NOTSUP) => return Ok(()),
         Err(err) => {
@@ -1246,7 +1170,7 @@ fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error>
     };
     for name in names.split(|&b| b == 0).filter(|name| !name.is_empty()) {
         let label = String::from_utf8_lossy(name);
-        let value = xattr_value(&source, name)
+        let value = xattr_value(source, name)
             .map_err(|err| refuse(format!("cannot read extended attribute {label} ({err})")))?;
         if let Err(err) = fsetxattr(staged, name, &value, XattrFlags::empty())
             && xattr_value(staged, name).ok().as_deref() != Some(value.as_slice())
@@ -1262,7 +1186,7 @@ fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error>
 // rustix has no extended attribute calls on the other Unix systems, and `fs::copy` never carried
 // them there either.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn copy_xattrs(_original: &Path, _staged: &fs::File) -> Result<(), std::io::Error> {
+fn copy_xattrs(_original: &fs::File, _staged: &fs::File) -> Result<(), std::io::Error> {
     Ok(())
 }
 
@@ -1296,9 +1220,41 @@ fn xattr_value(file: &fs::File, name: &[u8]) -> rustix::io::Result<Vec<u8>> {
     }
 }
 
-fn rollback_single_op(op: RollbackOp) -> Result<(), String> {
+/// Puts the saved bytes and mode back into a file that was written in place.
+fn restore_backup(project: &ProjectRoot, backup: &FileBackup) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let kept = |err: std::io::Error| {
+        format!(
+            "restoring {} (backup preserved at {}): {err}",
+            backup.path.display(),
+            backup.recovery.display()
+        )
+    };
+    if backup.permissions.readonly() {
+        let mut writable = backup.permissions.clone();
+        writable.set_mode(writable.mode() | 0o200);
+        project
+            .open(&backup.path)
+            .and_then(|file| file.set_permissions(writable))
+            .map_err(kept)?;
+    }
+    // Overwrite before truncating so a restore that fails on its first write leaves the file as
+    // it was rather than empty.
+    let mut file = project.open_to_write(&backup.path).map_err(kept)?;
+    file.write_all(&backup.bytes)
+        .and_then(|()| file.set_len(backup.bytes.len() as u64))
+        .and_then(|()| file.flush())
+        .map_err(kept)?;
+    file.set_permissions(backup.permissions.clone())
+        .map_err(|err| format!("restoring permissions on {}: {err}", backup.path.display()))?;
+    // The recovery copy is in the system's temporary directory, not in the project.
+    let _ = fs::remove_file(&backup.recovery);
+    Ok(())
+}
+
+fn rollback_single_op(project: &ProjectRoot, op: RollbackOp) -> Result<(), String> {
     match op {
-        RollbackOp::Created(path) => match fs::remove_file(&path) {
+        RollbackOp::Created(path) => match project.remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(err) => Err(format!("removing {}: {err}", path.display())),
@@ -1307,58 +1263,17 @@ fn rollback_single_op(op: RollbackOp) -> Result<(), String> {
         | RollbackOp::StagedRemoval {
             original: target,
             staged,
-        } => fs::rename(&staged, &target).map_err(|err| {
+        } => project.rename(&staged, &target).map_err(|err| {
             format!(
                 "restoring {} from retained backup {}: {err}",
                 target.display(),
                 staged.display()
             )
         }),
-        RollbackOp::InPlaceBackup(backup) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if backup.permissions.readonly() {
-                    let mut writable = backup.permissions.clone();
-                    writable.set_mode(writable.mode() | 0o200);
-                    if let Err(err) = fs::set_permissions(&backup.path, writable) {
-                        return Err(format!(
-                            "restoring {} (backup preserved at {}): {err}",
-                            backup.path.display(),
-                            backup.recovery.display()
-                        ));
-                    }
-                }
-            }
-            // Overwrite before truncating so a restore that fails on its first write leaves the
-            // file as it was rather than empty.
-            let restored = fs::OpenOptions::new()
-                .write(true)
-                .open(&backup.path)
-                .and_then(|mut file| {
-                    file.write_all(&backup.bytes)?;
-                    file.set_len(backup.bytes.len() as u64)?;
-                    file.flush()
-                });
-            if let Err(err) = restored {
-                return Err(format!(
-                    "restoring {} (backup preserved at {}): {err}",
-                    backup.path.display(),
-                    backup.recovery.display()
-                ));
-            }
-            #[cfg(unix)]
-            if let Err(err) = fs::set_permissions(&backup.path, backup.permissions) {
-                return Err(format!(
-                    "restoring permissions on {}: {err}",
-                    backup.path.display()
-                ));
-            }
-            let _ = fs::remove_file(&backup.recovery);
-            Ok(())
-        }
-        #[cfg(unix)]
-        RollbackOp::Chmod { path, permissions } => fs::set_permissions(&path, permissions)
+        RollbackOp::InPlaceBackup(backup) => restore_backup(project, &backup),
+        RollbackOp::Chmod { path, permissions } => project
+            .open(&path)
+            .and_then(|file| file.set_permissions(permissions))
             .map_err(|err| format!("restoring permissions on {}: {err}", path.display())),
     }
 }
@@ -1375,15 +1290,26 @@ impl Drop for WriteTransaction {
 }
 
 impl WriteTransaction {
+    fn new(project: ProjectRoot) -> Self {
+        Self {
+            project,
+            seen: BTreeSet::new(),
+            created_dirs: Vec::new(),
+            ops: Vec::new(),
+            stage_counter: 0,
+            committed: false,
+        }
+    }
+
     fn rollback(&mut self) -> Vec<String> {
         let mut errs = Vec::new();
         for op in self.ops.drain(..).rev() {
-            if let Err(err) = rollback_single_op(op) {
+            if let Err(err) = rollback_single_op(&self.project, op) {
                 errs.push(err);
             }
         }
         for dir in self.created_dirs.drain(..).rev() {
-            let _ = fs::remove_dir(&dir);
+            let _ = self.project.remove_dir(&dir);
         }
         errs
     }
@@ -1402,22 +1328,11 @@ impl WriteTransaction {
     }
 
     fn create_dirs_for(&mut self, path: &Path) -> Result<(), String> {
-        let Some(parent) = path.parent() else {
-            return Ok(());
-        };
-        let mut missing = Vec::new();
-        let mut cur = parent;
-        while !cur.as_os_str().is_empty() && !cur.exists() {
-            missing.push(cur.to_path_buf());
-            let Some(next) = cur.parent() else {
-                break;
-            };
-            cur = next;
-        }
-        for dir in missing.into_iter().rev() {
-            fs::create_dir(&dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
-            self.created_dirs.push(dir);
-        }
+        let created = self
+            .project
+            .create_parents(path)
+            .map_err(|err| describe("creating the directory of", path, &err))?;
+        self.created_dirs.extend(created);
         Ok(())
     }
 
@@ -1432,16 +1347,24 @@ impl WriteTransaction {
         template: Option<&Path>,
     ) -> Result<(), String> {
         let temp_new = if let Some(template) = template {
-            refuse_acl(template)?;
-            let meta = fs::metadata(template)
-                .map_err(|err| format!("reading {}: {err}", template.display()))?;
-            stage_replacement(template, path, &mut self.stage_counter, source, &meta)
+            let original = self
+                .project
+                .open(template)
+                .map_err(|err| describe("reading", template, &err))?;
+            refuse_acl(template, &original)?;
+            stage_replacement(
+                &self.project,
+                &original,
+                path,
+                &mut self.stage_counter,
+                source,
+            )
         } else {
-            stage_new(path, &mut self.stage_counter, source)
+            stage_new(&self.project, path, &mut self.stage_counter, source)
         }
-        .map_err(|err| format!("writing {}: {err}", path.display()))?;
-        if let Err(err) = fs::rename(&temp_new, path) {
-            let _ = fs::remove_file(&temp_new);
+        .map_err(writing(path))?;
+        if let Err(err) = self.project.rename(&temp_new, path) {
+            let _ = self.project.remove_file(&temp_new);
             return Err(format!("writing {}: {err}", path.display()));
         }
         if self.seen.insert(path.to_path_buf()) {
@@ -1459,43 +1382,34 @@ impl WriteTransaction {
         Ok(true)
     }
 
+    /// Writes over a file whose directory allows no new names, after saving a copy elsewhere.
     fn write_in_place_fallback(
         &mut self,
         path: &Path,
         source: &str,
-        meta: &fs::Metadata,
+        original: &fs::File,
     ) -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 {
-                return Err(format!(
-                    "{} has other hard links and its directory is not writable, so it cannot be replaced without changing them. Make the directory writable or remove the extra links.",
-                    path.display()
-                ));
-            }
+        let meta = original.metadata().map_err(writing(path))?;
+        if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+            return Err(format!(
+                "{} has other hard links and its directory is not writable, so it cannot be replaced without changing them. Make the directory writable or remove the extra links.",
+                path.display()
+            ));
         }
-        let orig_bytes =
-            fs::read(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+        let mut orig_bytes = Vec::new();
+        let mut reader = original;
+        reader
+            .read_to_end(&mut orig_bytes)
+            .map_err(|err| describe("reading", path, &err))?;
         let recovery = self.next_recovery_path("recovery");
-        write_temp_file_raw(&recovery, &orig_bytes)
-            .map_err(|err| format!("writing {}: {err}", path.display()))?;
-        if source.len() > orig_bytes.len() {
-            let probe = self.next_recovery_path("probe");
-            let probe_res = write_temp_file_raw(&probe, source.as_bytes());
-            let _ = fs::remove_file(&probe);
-            if let Err(err) = probe_res {
-                let _ = fs::remove_file(&recovery);
-                return Err(format!("writing {}: {err}", path.display()));
-            }
-        }
-        let mut file = match fs::OpenOptions::new().write(true).open(path) {
-            Ok(file) => file,
-            Err(err) => {
-                let _ = fs::remove_file(&recovery);
-                return Err(format!("writing {}: {err}", path.display()));
-            }
-        };
+        write_temp_file_raw(&recovery, &orig_bytes).map_err(writing(path))?;
+        let opened = self
+            .probe_space(source, orig_bytes.len())
+            .and_then(|()| self.project.open_to_write(path));
+        let mut file = opened.map_err(|err| {
+            let _ = fs::remove_file(&recovery);
+            writing(path)(err)
+        })?;
         // Register the backup before the first byte changes so rollback restores the original,
         // and keeps the recovery copy whenever that restore fails.
         if self.seen.insert(path.to_path_buf()) {
@@ -1503,18 +1417,26 @@ impl WriteTransaction {
                 path: path.to_path_buf(),
                 bytes: orig_bytes,
                 recovery,
-                #[cfg(unix)]
                 permissions: meta.permissions(),
             }));
         } else {
             let _ = fs::remove_file(&recovery);
         }
-        #[cfg(not(unix))]
-        let _ = meta;
         file.write_all(source.as_bytes())
             .and_then(|()| file.set_len(source.len() as u64))
             .and_then(|()| file.flush())
-            .map_err(|err| format!("writing {}: {err}", path.display()))
+            .map_err(writing(path))
+    }
+
+    /// Fails while nothing has changed yet when a longer file could not be written.
+    fn probe_space(&mut self, source: &str, replaced: usize) -> std::io::Result<()> {
+        if source.len() <= replaced {
+            return Ok(());
+        }
+        let probe = self.next_recovery_path("probe");
+        let written = write_temp_file_raw(&probe, source.as_bytes());
+        let _ = fs::remove_file(&probe);
+        written
     }
 
     fn write_if_changed(&mut self, path: &Path, source: &str) -> Result<(), String> {
@@ -1522,59 +1444,73 @@ impl WriteTransaction {
             return Ok(());
         }
         self.create_dirs_for(path)?;
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
+        let original = match self.project.open(path) {
+            Ok(original) => original,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return self.write_new_staged(path, source);
             }
-            Err(err) => return Err(format!("checking {}: {err}", path.display())),
+            Err(err) => return Err(describe("checking", path, &err)),
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
-        }
-        refuse_acl(path)?;
-        let temp_new = match stage_replacement(path, path, &mut self.stage_counter, source, &meta) {
-            Ok(staged) => staged,
+        refuse_acl(path, &original)?;
+        let staged = stage_replacement(
+            &self.project,
+            &original,
+            path,
+            &mut self.stage_counter,
+            source,
+        );
+        match staged {
+            Ok(staged) => self.replace_with(path, &staged),
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return self.write_in_place_fallback(path, source, &meta);
+                self.write_in_place_fallback(path, source, &original)
             }
-            Err(err) => return Err(format!("writing {}: {err}", path.display())),
-        };
-        let staged_orig = if self.seen.insert(path.to_path_buf()) {
-            match self.backup_original_with(
-                path,
-                |from, to| fs::hard_link(from, to),
-                rename_no_replace,
-            ) {
-                Ok(staged) => Some(staged),
+            Err(err) => Err(writing(path)(err)),
+        }
+    }
+
+    /// Moves the staged file to `path`, keeping what stood there for a rollback.
+    fn replace_with(&mut self, path: &Path, staged_new: &Path) -> Result<(), String> {
+        let first = self.seen.insert(path.to_path_buf());
+        let backup = if first {
+            match self.backup_original(path) {
+                Ok(backup) => Some(backup),
                 Err(err) => {
-                    let _ = fs::remove_file(&temp_new);
+                    let _ = self.project.remove_file(staged_new);
                     self.seen.remove(path);
-                    return Err(format!("backing up {}: {err}", path.display()));
+                    return Err(describe("backing up", path, &err));
                 }
             }
         } else {
             None
         };
-        if let Err(err) = fs::rename(&temp_new, path) {
-            let _ = fs::remove_file(&temp_new);
-            if let Some((staged, hardlinked)) = staged_orig {
-                if hardlinked {
-                    let _ = fs::remove_file(&staged);
+        if let Err(err) = self.project.rename(staged_new, path) {
+            let _ = self.project.remove_file(staged_new);
+            if let Some((staged, hardlinked)) = backup {
+                let _ = if hardlinked {
+                    self.project.remove_file(&staged)
                 } else {
-                    let _ = fs::rename(&staged, path);
-                }
+                    self.project.rename(&staged, path)
+                };
                 self.seen.remove(path);
             }
-            return Err(format!("writing {}: {err}", path.display()));
+            return Err(writing(path)(err));
         }
-        if let Some((staged, _)) = staged_orig {
+        if let Some((staged, _)) = backup {
             self.ops.push(RollbackOp::StagedReplace {
                 target: path.to_path_buf(),
                 staged,
             });
         }
         Ok(())
+    }
+
+    fn backup_original(&mut self, path: &Path) -> std::io::Result<(PathBuf, bool)> {
+        let project = self.project.clone();
+        self.backup_original_with(
+            path,
+            |from, to| project.hard_link(from, to),
+            |from, to| rename_no_replace(&project, from, to),
+        )
     }
 
     /// Links `path` to a fresh `.bluffproof-tx-*` name beside it, and reports whether it was
@@ -1607,22 +1543,20 @@ impl WriteTransaction {
     }
 
     fn remove_file(&mut self, path: &Path) -> Result<(), String> {
-        if !exists_or_symlink(path) {
-            return Ok(());
-        }
-        let meta = fs::symlink_metadata(path)
-            .map_err(|err| format!("checking {}: {err}", path.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
+        match self.project.entry(path) {
+            Ok(Entry::File { .. }) => {}
+            Ok(Entry::Missing) => return Ok(()),
+            Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+            Err(err) => return Err(describe("checking", path, &err)),
         }
         // Stage retired files under a same-directory name that keeps the inode, so rollback
         // preserves hard links and xattrs.
         let (staged, linked) = self
-            .backup_original_with(path, |from, to| fs::hard_link(from, to), rename_no_replace)
-            .map_err(|err| format!("removing {}: {err}", path.display()))?;
-        if linked && let Err(err) = fs::remove_file(path) {
-            let _ = fs::remove_file(&staged);
-            return Err(format!("removing {}: {err}", path.display()));
+            .backup_original(path)
+            .map_err(|err| describe("removing", path, &err))?;
+        if linked && let Err(err) = self.project.remove_file(path) {
+            let _ = self.project.remove_file(&staged);
+            return Err(describe("removing", path, &err));
         }
         self.ops.push(RollbackOp::StagedRemoval {
             original: path.to_path_buf(),
@@ -1632,23 +1566,20 @@ impl WriteTransaction {
     }
 
     fn apply_installation(&mut self, installation: &agents::Installation) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
         for (path, content) in installation.write_targets() {
             self.write_if_changed(path, content)?;
         }
-        #[cfg(unix)]
         if let Some(wrapper) = installation.wrapper_chmod_target() {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = fs::symlink_metadata(wrapper)
-                .map_err(|err| format!("checking {}: {err}", wrapper.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!("{} is not a regular file", wrapper.display()));
-            }
+            let failed = |err| describe("setting permissions on", wrapper, &err);
+            let file = self.project.open(wrapper).map_err(failed)?;
+            let permissions = file.metadata().map_err(failed)?.permissions();
             self.ops.push(RollbackOp::Chmod {
                 path: wrapper.to_path_buf(),
-                permissions: meta.permissions(),
+                permissions,
             });
-            fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755))
-                .map_err(|err| format!("setting permissions on {}: {err}", wrapper.display()))?;
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .map_err(failed)?;
         }
         Ok(())
     }
@@ -1659,18 +1590,20 @@ impl WriteTransaction {
         self.committed = true;
         let mut retained = Vec::new();
         for op in self.ops.drain(..) {
-            let cleanup_path = match op {
+            let (path, removed) = match op {
                 RollbackOp::StagedRemoval { staged, .. }
-                | RollbackOp::StagedReplace { staged, .. } => Some(staged),
-                RollbackOp::InPlaceBackup(backup) => Some(backup.recovery),
-                RollbackOp::Created(_) => None,
-                #[cfg(unix)]
-                RollbackOp::Chmod { .. } => None,
+                | RollbackOp::StagedReplace { staged, .. } => {
+                    let removed = self.project.remove_file(&staged);
+                    (staged, removed)
+                }
+                RollbackOp::InPlaceBackup(backup) => {
+                    let removed = fs::remove_file(&backup.recovery);
+                    (backup.recovery, removed)
+                }
+                RollbackOp::Created(_) | RollbackOp::Chmod { .. } => continue,
             };
-            if let Some(staged) = cleanup_path
-                && let Err(err) = fs::remove_file(&staged)
-            {
-                retained.push(format!("{}: {err}", staged.display()));
+            if let Err(err) = removed {
+                retained.push(format!("{}: {err}", path.display()));
             }
         }
         if retained.is_empty() {
@@ -1684,49 +1617,30 @@ impl WriteTransaction {
     }
 }
 
-fn ensure_writable_parent(path: &Path) -> Result<(), String> {
-    let mut probe_dir = None;
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        match fs::symlink_metadata(ancestor) {
-            Ok(_) => match fs::metadata(ancestor) {
-                Ok(meta) if meta.is_dir() => {
-                    probe_dir.get_or_insert(ancestor);
-                }
-                Ok(_) => {
-                    return Err(format!(
-                        "cannot create {}: {} is not a directory",
-                        path.display(),
-                        ancestor.display()
-                    ));
-                }
-                Err(err) => return Err(format!("checking {}: {err}", ancestor.display())),
-            },
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("checking {}: {err}", ancestor.display())),
-        }
-    }
-    match probe_dir {
-        Some(dir) => probe_writable(dir, |probe| fs::remove_file(probe)),
-        None => Ok(()),
-    }
+fn ensure_writable_parent(project: &ProjectRoot, path: &Path) -> Result<(), String> {
+    let dir = project
+        .existing_parent(path)
+        .map_err(|err| describe("cannot create", path, &err))?;
+    probe_writable(
+        &dir,
+        |probe| project.create_new(probe).map(drop),
+        |probe| project.remove_file(probe),
+    )
 }
 
-fn probe_writable(dir: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<(), String> {
+fn probe_writable(
+    dir: &Path,
+    create: impl Fn(&Path) -> std::io::Result<()>,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let mut attempt = 0usize;
     loop {
         let probe = dir.join(format!(
             ".bluffproof-write-probe-{}-{attempt}",
             std::process::id()
         ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-        {
-            Ok(_) => {
+        match create(&probe) {
+            Ok(()) => {
                 return remove(&probe).map_err(|err| {
                     format!(
                         "could not remove the write probe {}: {err}",
@@ -7698,19 +7612,13 @@ fn add_import(source: &str, import: &str) -> Result<String, String> {
 }
 
 pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
+    match read_regular(path) {
+        Ok(content) => String::from_utf8(content)
+            .map(Some)
+            .map_err(|_| describe("reading", path, &"it is not UTF-8")),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("reading {}: {err}", path.display())),
+        Err(err) => Err(describe("reading", path, &err)),
     }
-}
-
-pub(crate) fn write_if_changed(path: &Path, source: &str) -> Result<(), String> {
-    if read_optional(path)?.as_deref() == Some(source) {
-        return Ok(());
-    }
-    create_dir_all_for(path)?;
-    fs::write(path, source).map_err(|err| format!("writing {}: {err}", path.display()))
 }
 
 fn lean_string(value: &str) -> String {
@@ -8064,7 +7972,8 @@ mod tests {
     #[test]
     fn an_acl_that_cannot_be_read_refuses_the_write() {
         let dir = tempfile::tempdir().expect("acl dir");
-        let err = refuse_acl(&dir.path().join("missing")).expect_err("unknown ACL is refused");
+        let err = acl_verdict(&dir.path().join("missing"), Err("no such file".into()))
+            .expect_err("unknown ACL is refused");
         assert!(err.contains("cannot tell"), "{err}");
     }
 
@@ -8080,8 +7989,9 @@ mod tests {
             .path()
             .join(format!(".bluffproof-tx-{}-0", std::process::id()));
         std::os::unix::fs::symlink(&victim, &planted).expect("plant symlink");
-        let meta = fs::metadata(&original).expect("meta");
-        let staged = stage_replacement(&original, &original, &mut 0, "new", &meta).expect("staged");
+        let project = ProjectRoot::new(dir.path());
+        let held = project.open(&original).expect("original");
+        let staged = stage_replacement(&project, &held, &original, &mut 0, "new").expect("staged");
         assert_ne!(staged, planted);
         assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
         assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
@@ -8101,11 +8011,12 @@ mod tests {
         let victim = dir.path().join("victim");
         fs::write(&original, "old").expect("harness");
         fs::write(&victim, "victim").expect("victim");
-        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
+        let project = ProjectRoot::new(dir.path());
+        let held = project.open(&original).expect("original");
+        let (staged, file) = create_staged_file(&project, &original, &mut 0).expect("staged");
         fs::remove_file(&staged).expect("unlink staged");
         std::os::unix::fs::symlink(&victim, &staged).expect("plant symlink");
-        let meta = fs::metadata(&original).expect("meta");
-        let err = fill_replacement(&original, &staged, file, "new", &meta, || {})
+        let err = fill_replacement(&project, &held, &staged, file, "new", || {})
             .expect_err("a swapped staged path is refused");
         assert_eq!(err.kind(), ErrorKind::Other, "{err}");
         assert!(err.to_string().contains("was replaced"), "{err}");
@@ -8120,69 +8031,15 @@ mod tests {
         let victim = dir.path().join("victim");
         fs::write(&original, "old").expect("harness");
         fs::write(&victim, "victim").expect("victim");
-        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
-        let meta = fs::metadata(&original).expect("meta");
-        let err = fill_replacement(&original, &staged, file, "new", &meta, || {
+        let project = ProjectRoot::new(dir.path());
+        let held = project.open(&original).expect("original");
+        let (staged, file) = create_staged_file(&project, &original, &mut 0).expect("staged");
+        let err = fill_replacement(&project, &held, &staged, file, "new", || {
             fs::remove_file(&staged).expect("unlink staged");
             std::os::unix::fs::symlink(&victim, &staged).expect("plant symlink");
         })
         .expect_err("a swapped staged path is refused");
         assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
-        assert_eq!(err.kind(), ErrorKind::Other, "{err}");
-        assert!(err.to_string().contains("was replaced"), "{err}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_staged_name_cannot_be_moved_or_removed_while_it_is_filled() {
-        let dir = tempfile::tempdir().expect("swap dir");
-        let original = dir.path().join("harness");
-        fs::write(&original, "old").expect("harness");
-        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
-        let meta = fs::metadata(&original).expect("meta");
-        let mut swapped = Vec::new();
-        fill_replacement(&original, &staged, file, "new", &meta, || {
-            swapped.push(fs::rename(&staged, dir.path().join("moved")).is_ok());
-            swapped.push(fs::remove_file(&staged).is_ok());
-        })
-        .expect("filled");
-        assert_eq!(swapped, [false, false]);
-        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "Windows only, clears the attribute so the temp dir can be removed"
-    )]
-    fn filling_a_replacement_carries_the_read_only_attribute_through_the_handle() {
-        let dir = tempfile::tempdir().expect("readonly dir");
-        let original = dir.path().join("harness");
-        fs::write(&original, "old").expect("harness");
-        let mut readonly = fs::metadata(&original).expect("meta").permissions();
-        readonly.set_readonly(true);
-        fs::set_permissions(&original, readonly).expect("set read-only");
-        let meta = fs::metadata(&original).expect("meta");
-        let staged = stage_replacement(&original, &original, &mut 0, "new", &meta).expect("staged");
-        let staged_perms = fs::metadata(&staged).expect("staged meta").permissions();
-        assert!(staged_perms.readonly());
-        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
-        for path in [&original, &staged] {
-            let mut writable = fs::metadata(path).expect("meta").permissions();
-            writable.set_readonly(false);
-            fs::set_permissions(path, writable).expect("clear read-only");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn filling_a_replacement_refuses_a_staged_name_that_is_no_longer_a_file() {
-        let dir = tempfile::tempdir().expect("swap dir");
-        let staged = dir.path().join("staged");
-        fs::create_dir(&staged).expect("directory at the staged name");
-        let other = fs::File::create(dir.path().join("other")).expect("other");
-        let err = ensure_staged_identity(&staged, &other).expect_err("a directory is refused");
         assert_eq!(err.kind(), ErrorKind::Other, "{err}");
         assert!(err.to_string().contains("was replaced"), "{err}");
     }
@@ -8197,14 +8054,14 @@ mod tests {
         let target = dir.path().join("harness");
         fs::write(&target, "old").expect("harness");
         let taken = std::cell::RefCell::new(None);
-        let mut tx = WriteTransaction::default();
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
         let (staged, hardlinked) = tx
             .backup_original_with(&target, no_hard_links, |from, to| {
                 if taken.borrow().is_none() {
                     fs::write(to, "foreign")?;
                     *taken.borrow_mut() = Some(to.to_path_buf());
                 }
-                rename_no_replace(from, to)
+                rename_no_replace(&ProjectRoot::new(dir.path()), from, to)
             })
             .expect("backup");
         let taken = taken.into_inner().expect("the race ran");
@@ -8220,7 +8077,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("nolink fail dir");
         let target = dir.path().join("harness");
         fs::write(&target, "old").expect("harness");
-        let mut tx = WriteTransaction::default();
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
         tx.backup_original_with(&target, no_hard_links, |_, _| {
             Err(std::io::Error::new(ErrorKind::Unsupported, "no rename"))
         })
@@ -8272,12 +8129,12 @@ mod tests {
         let target = dir.path().join("harness");
         fs::write(&target, "old").expect("harness");
         let taken = std::cell::RefCell::new(None);
-        let mut tx = WriteTransaction::default();
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
         let (staged, hardlinked) = tx
             .backup_original_with(
                 &target,
                 |from, to| racing_link(&taken, from, to),
-                rename_no_replace,
+                |from, to| rename_no_replace(&ProjectRoot::new(dir.path()), from, to),
             )
             .expect("backup");
         let taken = taken.into_inner().expect("the race ran");
@@ -8293,7 +8150,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("removal dir");
         let target = dir.path().join("01_example_oracle.rs");
         fs::write(&target, "old").expect("harness");
-        let mut tx = WriteTransaction::default();
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
         tx.remove_file(&target).expect("remove");
         assert!(!target.exists());
         assert_eq!(tx.rollback(), Vec::<String>::new());
@@ -8313,7 +8170,7 @@ mod tests {
         let planted = dir
             .path()
             .join(format!(".bluffproof-tx-{}-1", std::process::id()));
-        let mut tx = WriteTransaction::default();
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
         let (staged, hardlinked) = tx
             .backup_original_with(
                 &target,
@@ -8323,7 +8180,7 @@ mod tests {
                     }
                     Err(std::io::Error::new(ErrorKind::Unsupported, "no hard links"))
                 },
-                rename_no_replace,
+                |from, to| rename_no_replace(&ProjectRoot::new(dir.path()), from, to),
             )
             .expect("backup");
         assert!(!hardlinked);
@@ -8350,7 +8207,7 @@ mod tests {
         let staged = dir.path().join("staged");
         fs::write(&target, "new").expect("target");
         fs::create_dir(&staged).expect("staged dir cannot be removed as a file");
-        let mut tx = WriteTransaction::default();
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
         tx.ops.push(RollbackOp::StagedReplace {
             target: target.clone(),
             staged: staged.clone(),
@@ -8368,10 +8225,10 @@ mod tests {
         let snapshot = dir.path().join("snapshot");
         fs::write(&file, "old").expect("harness");
         fs::hard_link(&file, &snapshot).expect("link");
-        let meta = fs::metadata(&file).expect("meta");
-        let mut tx = WriteTransaction::default();
+        let held = fs::File::open(&file).expect("original");
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
         let err = tx
-            .write_in_place_fallback(&file, "new", &meta)
+            .write_in_place_fallback(&file, "new", &held)
             .expect_err("hard link refused");
         assert!(err.contains("hard links"), "{err}");
         assert_eq!(fs::read_to_string(snapshot).expect("snapshot"), "old");
@@ -8380,14 +8237,16 @@ mod tests {
     #[test]
     fn a_write_probe_that_cannot_be_removed_is_reported_with_its_path() {
         let dir = tempfile::tempdir().expect("probe dir");
-        let err = probe_writable(dir.path(), |_| Err(std::io::Error::other("busy")))
+        let create = |probe: &Path| fs::File::create_new(probe).map(drop);
+        let err = probe_writable(dir.path(), create, |_| Err(std::io::Error::other("busy")))
             .expect_err("a retained probe is an error");
         let probe = dir
             .path()
             .join(format!(".bluffproof-write-probe-{}-0", std::process::id()));
         assert!(err.contains(&probe.display().to_string()), "{err}");
         assert!(probe.is_file());
-        probe_writable(dir.path(), |probe| fs::remove_file(probe)).expect("removable probe");
+        probe_writable(dir.path(), create, |probe| fs::remove_file(probe))
+            .expect("removable probe");
     }
 
     const HEADER: &str =

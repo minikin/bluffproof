@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::project_fs::read_settings;
+
+/// Far more than any configuration needs. The hooks read the file on every event.
+const MAX_CONFIG: u64 = 1024 * 1024;
 
 #[derive(Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -225,6 +229,9 @@ pub(crate) struct SuiteConfig {
 }
 
 impl Config {
+    /// Reads `.bluffproof.toml`, or the file `--config` names. Either has to be a regular file:
+    /// a parse error quotes the line it is about, which must not be a line of a file a link
+    /// leads to.
     pub(crate) fn load(
         repo_root: &Path,
         explicit: Option<&Path>,
@@ -234,7 +241,7 @@ impl Config {
                 .map_err(|err| format!("cannot resolve config {}: {err}", path.display()))?,
             None => repo_root.join(".bluffproof.toml"),
         };
-        let content = match fs::read_to_string(&path) {
+        let content = match read_settings(&path, MAX_CONFIG) {
             Ok(content) => content,
             Err(err) if err.kind() == ErrorKind::NotFound && explicit.is_none() => return Ok(None),
             Err(err) => return Err(format!("cannot read config {}: {err}", path.display())),
@@ -300,6 +307,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -398,6 +407,36 @@ mod tests {
         let config = Config::parse("inputs = [\"a/**\"]\n[protect]\npaths = [\"b.md\"]").unwrap();
         assert_eq!(config.input_patterns().unwrap().len(), 1);
         assert_eq!(config.protect_patterns().unwrap()[0].to_string(), "b.md");
+    }
+
+    #[test]
+    fn a_config_that_is_a_link_is_refused_without_quoting_its_target() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let secret = root.path().join("credentials");
+        fs::write(&secret, "token = s3cr3t").expect("secret");
+        let config = root.path().join(".bluffproof.toml");
+        std::os::unix::fs::symlink(&secret, &config).expect("link");
+        for explicit in [None, Some(config.as_path())] {
+            let err = Config::load(root.path(), explicit).expect_err("a link is refused");
+            assert!(err.contains("symbolic link"), "{err}");
+            assert!(!err.contains("s3cr3t"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_config_must_be_a_regular_file_of_reasonable_size() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let config = root.path().join(".bluffproof.toml");
+        fs::create_dir(&config).expect("directory");
+        let err = Config::load(root.path(), None).expect_err("a directory is refused");
+        assert!(err.contains("not a regular file"), "{err}");
+        fs::remove_dir(&config).expect("remove");
+        let limit = usize::try_from(MAX_CONFIG).expect("limit");
+        fs::write(&config, "#".repeat(limit)).expect("largest config");
+        assert!(Config::load(root.path(), None).is_ok());
+        fs::write(&config, "#".repeat(limit + 1)).expect("too large");
+        let err = Config::load(root.path(), None).expect_err("too large");
+        assert!(err.contains("larger than"), "{err}");
     }
 
     #[test]
