@@ -829,6 +829,27 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     );
 
     let stages = pipeline(report);
+    render_human_stages(&mut out, report, stages);
+    render_human_settings(&mut out, report);
+    for suite in &report.suites {
+        render_human_suite(&mut out, suite);
+    }
+    if let Some(ms) = report.total_duration_ms {
+        let _ = writeln!(out, "  Duration: {}", format_duration(ms));
+    }
+    render_human_verdict(&mut out, report);
+    if !report.passed {
+        render_human_failure(&mut out, report, stages);
+        if out.len() >= MAX_OUTPUT {
+            out = truncate_bytes_utf8(&out, MAX_OUTPUT - 2).to_owned();
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The failed stage, and how the proofs, the corpus and parity went.
+fn render_human_stages(out: &mut String, report: &VerifyReport, stages: [Stage; 5]) {
     if let Some(stage) = failed_stage(report, stages) {
         let _ = writeln!(out, "Failed stage: {stage}");
     }
@@ -850,6 +871,10 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         stage_label(corpus),
         stage_label(stages[4])
     );
+}
+
+/// What the run was made with and what it left out.
+fn render_human_settings(out: &mut String, report: &VerifyReport) {
     if let Some(path) = &report.toolchain_path {
         let _ = writeln!(out, "  Lean toolchain: {}", clip_line(path, 300));
     }
@@ -872,29 +897,31 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     if let Some(left_out) = report.not_run.summary() {
         let _ = writeln!(out, "  Not run: {left_out}");
     }
-    for suite in &report.suites {
-        let icon = if suite.passed { "ok" } else { "FAIL" };
-        let mut duration = format_duration(suite.duration_ms);
-        if suite.passed {
-            if let Some(count) = suite.suite_reported_comparisons {
-                let _ = write!(
-                    duration,
-                    ", {count} suite-reported comparisons matched oracle"
-                );
-            } else if let Some(count) = suite.oracle_replies {
-                let _ = write!(duration, ", {count} oracle replies, suite-asserted");
-            }
+}
+
+fn render_human_suite(out: &mut String, suite: &SuiteReportEntry) {
+    let icon = if suite.passed { "ok" } else { "FAIL" };
+    let mut duration = format_duration(suite.duration_ms);
+    if suite.passed {
+        if let Some(count) = suite.suite_reported_comparisons {
+            let _ = write!(
+                duration,
+                ", {count} suite-reported comparisons matched oracle"
+            );
+        } else if let Some(count) = suite.oracle_replies {
+            let _ = write!(duration, ", {count} oracle replies, suite-asserted");
         }
-        let _ = writeln!(
-            out,
-            "  [{icon}] {} ({duration}): {}",
-            clip_line(&suite.language, 80),
-            clip_line(&suite.command, 200)
-        );
     }
-    if let Some(ms) = report.total_duration_ms {
-        let _ = writeln!(out, "  Duration: {}", format_duration(ms));
-    }
+    let _ = writeln!(
+        out,
+        "  [{icon}] {} ({duration}): {}",
+        clip_line(&suite.language, 80),
+        clip_line(&suite.command, 200)
+    );
+}
+
+/// Says when a passing or unchecked run shows less than it seems to.
+fn render_human_verdict(out: &mut String, report: &VerifyReport) {
     if report.passed && report.proof_only {
         let _ = writeln!(out, "{PROOF_ONLY_SUCCESS}");
     } else if report.decision == Decision::NotChecked
@@ -902,14 +929,6 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     {
         let _ = writeln!(out, "Not checked: {reason}.");
     }
-    if !report.passed {
-        render_human_failure(&mut out, report, stages);
-        if out.len() >= MAX_OUTPUT {
-            out = truncate_bytes_utf8(&out, MAX_OUTPUT - 2).to_owned();
-            out.push('\n');
-        }
-    }
-    out
 }
 
 fn render_human_failure(out: &mut String, report: &VerifyReport, stages: [Stage; 5]) {
