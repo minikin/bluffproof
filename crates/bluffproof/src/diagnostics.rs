@@ -405,7 +405,11 @@ impl Diagnostic {
 
 /// What to do about a theorem that says nothing. `None` when the theorem is missing.
 fn empty_theorem_hint(message: &str) -> Option<String> {
-    const HINTS: [(&str, &str); 6] = [
+    const HINTS: [(&str, &str); 7] = [
+        (
+            "same statement as",
+            "Prove what this rule promises. When it repeats the other rule, ask the human to remove one",
+        ),
         (
             "missing model reference",
             "State the theorem about `evaluate input`",
@@ -1584,6 +1588,7 @@ end Specs.Shipping
             ("missing model reference", "about `evaluate input`"),
             ("contradictory hypothesis", "Correct the hypotheses"),
             ("tautological conclusion", "holds for any model"),
+            ("same statement as rule_1_kept", "repeats the other rule"),
         ] {
             let failure = Failure::at(Stage::AxiomAudit, Code::RuleMissing)(format!(
                 "VACUOUS_THM:Specs.Shipping.t:{reason}"

@@ -1,0 +1,596 @@
+/-! Finds rule theorems that say nothing about the model.
+
+The test is the same for every form such a theorem can take: put an arbitrary function in the place
+of `evaluate`. What still holds then says nothing about `evaluate`. Two ways to see that it holds:
+
+1. The project's own proof. Everything that depends on `evaluate` is declared again with a function
+   nobody knows in its place, the proof too. When the kernel accepts that proof, the statement holds
+   for every model.
+2. A bounded search with Lean's automation, for a proof that uses the definition without need.
+
+Neither can refuse a statement that depends on `evaluate`. Both can miss one that does not: the
+question is undecidable, and a search that reaches its limit counts as "not found". -/
+
+namespace Vacuity
+
+open Lean Meta Elab
+
+private def reject (subject : Name) (reason : String) : IO Unit :=
+  emit "rejected" [("message", .str s!"VACUOUS_THM:{privateToUserName subject}:{reason}")]
+
+/-! ## The project with an arbitrary model -/
+
+/-- The namespace of the declarations that use an arbitrary function in the place of `evaluate`. -/
+private def anyModel : Name := `«any model»
+
+private def twinName (name : Name) : Name := anyModel ++ name
+
+private def originalName (name : Name) : Name := name.replacePrefix anyModel .anonymous
+
+structure Context where
+  model : Name
+  isProject : Name → Bool
+  /-- Whether a constant depends on `evaluate`. -/
+  depends : IO.Ref (NameMap Bool)
+  /-- Whether a constant could be declared again. The result lies in the environment. -/
+  twins : IO.Ref (NameMap Bool)
+
+/-- Most kernel work for one declaration, in thousands. A declaration that needs more counts as one
+that depends on the model. -/
+private def kernelLimit : Nat := 20000 * 1000
+
+private def Context.evaluate (ctx : Context) : Name := ctx.model ++ `evaluate
+
+private def Context.decoder (ctx : Context) : Name := ctx.model ++ `evalWireJson
+
+/-- The constant that stands for `name`: the types that one command declares, their constructors and
+their recursors depend on the model together. -/
+private def representative (env : Environment) (name : Name) : Name :=
+  let first (name : Name) : Name := match env.find? name with
+    | some (.inductInfo info) => info.all.headD name
+    | _ => name
+  match env.find? name with
+  | some (.ctorInfo info) => first info.induct
+  | some (.recInfo info) => first (info.all.headD name)
+  | _ => first name
+
+private def inductiveTypes (env : Environment) (names : List Name) : Option (List InductiveType) :=
+  names.mapM fun name => do
+    let some (.inductInfo info) := env.find? name | none
+    let ctors ← info.ctors.mapM fun ctor => return { name := ctor, type := (← env.find? ctor).type }
+    return { name, type := info.type, ctors }
+
+/-- The constants in the declaration of `name`, which is its own representative. -/
+private def usedBy (env : Environment) (name : Name) : Array Name :=
+  match env.find? name with
+  | some (.inductInfo info) => ((inductiveTypes env info.all).getD []).toArray.flatMap fun type =>
+      type.type.getUsedConstants ++ type.ctors.toArray.flatMap (·.type.getUsedConstants)
+  | some info =>
+    info.type.getUsedConstants ++ (info.value? (allowOpaque := true)).elim #[] (·.getUsedConstants)
+  | none => #[]
+
+private partial def Context.dependsOnModel (ctx : Context) (name : Name) : MetaM Bool := do
+  if name == ctx.evaluate then return true
+  unless ctx.isProject name do return false
+  let env ← getEnv
+  let name := representative env name
+  if let some known := (← ctx.depends.get).find? name then return known
+  -- Only an inductive type meets itself again.
+  ctx.depends.modify (·.insert name false)
+  let found ← (usedBy env name).anyM ctx.dependsOnModel
+  ctx.depends.modify (·.insert name found)
+  return found
+
+/-- `expr` about the arbitrary model. -/
+private partial def Context.twin (ctx : Context) (expr : Expr) : MetaM Expr := do
+  let used := expr.getUsedConstants
+  let moved ← used.filterM ctx.dependsOnModel
+  if moved.isEmpty then return expr
+  let rec go (expr : Expr) : Expr := expr.replace fun
+    | .const name levels => if moved.contains name then some (.const (twinName name) levels) else none
+    | .proj type index value =>
+      if moved.contains type then some (.proj (twinName type) index (go value)) else none
+    | _ => none
+  return go expr
+
+/-- `expr` as the project writes it. -/
+private partial def original (expr : Expr) : Expr :=
+  expr.replace fun
+    | .const name levels => some (.const (originalName name) levels)
+    | .proj type index value => some (.proj (originalName type) index (original value))
+    | _ => none
+
+/-- Declares `name` again about the arbitrary model. False when it does not hold for one, when a
+constant it uses does not, or when the kernel gives up. -/
+private partial def Context.declare (ctx : Context) (name : Name) : MetaM Bool := do
+  if name == ctx.evaluate then return true
+  unless ← ctx.dependsOnModel name do return true
+  let env ← getEnv
+  let name := representative env name
+  if let some known := (← ctx.twins.get).find? name then return known
+  -- Only an inductive type meets itself again.
+  ctx.twins.modify (·.insert name true)
+  let made ← (usedBy env name).allM ctx.declare <&&> add name
+  ctx.twins.modify (·.insert name made)
+  return made
+where
+  add (name : Name) : MetaM Bool := do
+    let twin := twinName name
+    let some info := (← getEnv).find? name | return false
+    let type ← ctx.twin info.type
+    let declaration ← match info with
+      | .defnInfo info =>
+        pure <| .defnDecl { info with name := twin, type, value := ← ctx.twin info.value, all := [twin] }
+      | .thmInfo info =>
+        pure <| .thmDecl { info with name := twin, type, value := ← ctx.twin info.value, all := [twin] }
+      | .inductInfo info =>
+        let types ← ((inductiveTypes (← getEnv) info.all).getD []).mapM fun type => return {
+          name := twinName type.name
+          type := ← ctx.twin type.type
+          ctors := ← type.ctors.mapM fun ctor =>
+            return { name := twinName ctor.name, type := ← ctx.twin ctor.type } }
+        pure <| .inductDecl info.levelParams info.numParams types info.isUnsafe
+      | _ => return false
+    let .ok env := (← getEnv).addDeclCore kernelLimit.toUSize 0 declaration none | return false
+    setEnv env
+    if let .inductInfo info := info then
+      -- The search takes assumptions apart with it.
+      discard <| info.all.allM fun type => ctx.declare (mkCasesOnName type)
+    return true
+
+/-- Prepares the arbitrary model. -/
+def Context.new (model : Name) (isProject : Name → Bool) : MetaM (Option Context) := do
+  let ctx := { model, isProject, depends := ← IO.mkRef {}, twins := ← IO.mkRef {} }
+  let some info := (← getEnv).find? ctx.evaluate | return none
+  let declaration := .axiomDecl {
+    name := twinName ctx.evaluate, levelParams := info.levelParams, type := info.type, isUnsafe := false }
+  match (← getEnv).addDeclCore 0 0 declaration none with
+  | .ok env => setEnv env; return some ctx
+  | .error _ => return none
+
+/-! ## The search -/
+
+/-- Most work of one try, in thousands of Lean's heartbeats. They count allocations and not time,
+so the answer is the same on every computer. -/
+private def searchLimit : Nat := 40000 * 1000
+
+/-- Runs `attempt` and keeps its effects only when it succeeds. An error or the limit ends this try
+and no other one. -/
+private def attempt (try_ : MetaM Bool) (limit := searchLimit) : MetaM Bool := do
+  let saved ← saveState
+  let done ← withCurrHeartbeats <| withTheReader Core.Context ({ · with maxHeartbeats := limit }) <|
+    tryCatchRuntimeEx try_ fun _ => return false
+  unless done do saved.restore
+  return done
+
+private def closedBy (goal : MVarId) (tactic : MetaM Syntax) : MetaM Bool := attempt do
+  let tactic ← tactic
+  let remaining ← Term.TermElabM.run' <| Term.withoutErrToSorry <|
+    Tactic.run goal (Tactic.withoutRecover (Tactic.evalTactic tactic))
+  return remaining.isEmpty && (← goal.isAssigned)
+
+/-- Whether the kernel accepts what the tactics made for `goal`. -/
+private def isProved (goal : MVarId) : MetaM Bool := goal.withContext do
+  let proof ← instantiateMVars (mkMVar goal)
+  -- A tactic can close a goal with a placeholder after an error.
+  if proof.hasSorry || proof.hasMVar then return false
+  match Kernel.check (← getEnv) (← getLCtx) proof with
+  | .ok type => isDefEq type (← goal.getType)
+  | .error _ => return false
+
+/-- How many values a type without data has, or 2 for `Option`. -/
+private def variants? (type : Expr) : MetaM (Option Nat) := do
+  let type ← whnf type
+  let .const name _ := type.getAppFn | return none
+  if name == ``Option then return some 2
+  let some (.inductInfo info) := (← getEnv).find? name | return none
+  if info.type.isProp || info.numIndices > 0 || info.numParams > 0 then return none
+  let env ← getEnv
+  let isEnum := info.ctors.all fun ctor => match env.find? ctor with
+    | some (.ctorInfo ctor) => ctor.numFields == 0
+    | _ => false
+  return if isEnum && info.ctors.length ≤ 12 then some info.ctors.length else none
+
+private partial def collect (select : Expr → Bool) (expr : Expr) (found : Array Expr := #[]) : Array Expr :=
+  if select expr then
+    if found.contains expr then found else found.push expr
+  else match expr with
+    | .app function argument => collect select argument (collect select function found)
+    | .lam _ type body _ | .forallE _ type body _ => collect select body (collect select type found)
+    | .letE _ type value body _ => collect select body (collect select value (collect select type found))
+    | .mdata _ inner | .proj _ _ inner => collect select inner found
+    | _ => found
+
+private def Context.isModel (ctx : Context) (expr : Expr) : Bool :=
+  [ctx.evaluate, ctx.decoder].any fun name => expr.isConstOf (twinName name)
+
+private def Context.isCall (ctx : Context) (expr : Expr) : Bool :=
+  expr.isApp && ctx.isModel expr.getAppFn
+
+/-- A variable, what the model returns, or a field of one of them. -/
+private partial def Context.isValue (ctx : Context) (env : Environment) : Expr → Bool
+  | .fvar _ => true
+  | .proj _ _ value | .mdata _ value => ctx.isValue env value
+  | expr@(.app _ value) => ctx.isCall expr ||
+      -- An operator such as `∈` is a field of its class.
+      (expr.getAppFn.constName?.any (fun name => (env.getProjectionFnInfo? name).any (!·.fromClass))
+        && ctx.isValue env value)
+  | _ => false
+
+/-- What stands in the assumptions and the conclusion of `goal`. -/
+private def statements (goal : MVarId) : MetaM (Array Expr) := goal.withContext do
+  let mut found := #[← instantiateMVars (← goal.getType)]
+  for decl in ← getLCtx do
+    if !decl.isImplementationDetail && (← isProp decl.type) then
+      found := found.push (← instantiateMVars decl.type)
+  return found
+
+/-- Closes `goal` without cases. -/
+private def closesDirectly (goal : MVarId) : MetaM Bool := do
+  for tactic in [`(tactic| trivial), `(tactic| rfl), `(tactic| omega), `(tactic| simp_all), `(tactic| decide)] do
+    if ← closedBy goal tactic then return true
+  return false
+
+private def closesOutright (goal : MVarId) : MetaM Bool :=
+  closesDirectly goal <||> closedBy goal `(tactic| grind)
+
+/-- Closes `goal` for each value of the variables, and stops at the first it cannot close. -/
+private partial def closesCases (goal : MVarId) : List Expr → MetaM Bool
+  | [] => closesOutright goal
+  | value :: rest => do
+    let cases ← goal.cases value.fvarId!
+    cases.allM fun case => closesCases case.mvarId (rest.map case.subst.apply)
+
+/-- The variables, results and fields in `goal`, those of the model first. -/
+private def Context.values (ctx : Context) (goal : MVarId) : MetaM (Array Expr) := goal.withContext do
+  let env ← getEnv
+  let select := fun expr => !expr.hasLooseBVars && ctx.isValue env expr
+  let found := (← statements goal).foldl (fun found expr => collect select expr found) #[]
+  let (model, others) := found.partition fun value => (value.find? ctx.isCall).isSome
+  return model ++ others
+
+/-- Closes `goal` by cases on at most 48 combinations of its enums, booleans and optional values. -/
+private def Context.closesByCases (ctx : Context) (goal : MVarId) : MetaM Bool := goal.withContext do
+  let mut values := #[]
+  let mut combinations := 1
+  for value in ← ctx.values goal do
+    if let some count ← variants? (← inferType value) then
+      if combinations * count ≤ 48 then
+        values := values.push value
+        combinations := combinations * count
+  if values.isEmpty then return false
+  attempt (limit := 10 * searchLimit) do
+    let lctx ← getLCtx
+    let hypotheses := lctx.getFVarIds.filter fun id => !(lctx.get! id).isImplementationDetail
+    let (variables, rest) := values.partition (·.isFVar)
+    let (_, generalized, goal) ← goal.generalizeHyp (rest.map fun expr => { expr }) hypotheses
+    closesCases goal (generalized.map mkFVar ++ variables).toList
+
+/-- Closes `goal`, whose conclusion is an inductive proposition of the project, with one of its
+constructors. -/
+private def Context.closesByConstructor (ctx : Context) (goal : MVarId) : MetaM Bool := goal.withContext do
+  let .const name levels := (← goal.getType).getAppFn | return false
+  let some (.inductInfo info) := (← getEnv).find? name | return false
+  unless ctx.isProject (originalName name) do return false
+  info.ctors.anyM fun ctor => attempt do
+    (← goal.apply (.const ctor levels)).allM closesOutright
+
+/-- Closes `goal`, which says that some value exists, with a value that stands in it. -/
+private partial def Context.closesByWitness (ctx : Context) (goal : MVarId) (depth : Nat := 2) : MetaM Bool :=
+  goal.withContext do
+    let_expr f@Exists type property := (← instantiateMVars (← goal.getType)) | return false
+    if depth == 0 then return false
+    (← ctx.values goal).anyM fun value => do
+      unless ← isDefEq (← inferType value) type do return false
+      attempt do
+        let rest ← mkFreshExprSyntheticOpaqueMVar (property.beta #[value])
+        goal.assign (mkApp4 (.const ``Exists.intro f.constLevels!) type property value rest)
+        closesOutright rest.mvarId! <||> ctx.closesByWitness rest.mvarId! (depth - 1)
+
+/-- Closes `goal`, which compares two inputs, by their fields. -/
+private def Context.closesByFields (ctx : Context) (goal : MVarId) : MetaM Bool := attempt do
+  let some goal ← goal.withContext do
+    let mut goal := goal
+    for decl in ← getLCtx do
+      if decl.type.isConstOf (ctx.model ++ `SpecInput) then
+        let #[case] ← goal.cases decl.fvarId | return none
+        goal := case.mvarId
+    return some goal | return false
+  closesOutright (← substVars goal)
+
+/-- Adds that the squares in `goal` are not negative, which Lean's arithmetic does not know. -/
+private def withSquares (goal : MVarId) : MetaM MVarId := goal.withContext do
+  let isSquare (expr : Expr) : Bool := !expr.hasLooseBVars && match_expr expr with
+    | HMul.hMul _ _ _ _ lhs rhs => lhs == rhs
+    | HPow.hPow _ _ _ _ _ exponent => exponent.nat? == some 2
+    | _ => false
+  let squares := (← statements goal).foldl (fun found expr => collect isSquare expr found) #[]
+  let mut goal := goal
+  for square in squares do
+    let root := square.getArg! 4
+    let type ← whnfR (← inferType root)
+    let fact? := if type.isConstOf ``Int then some (mkApp (mkConst ``Int.sq_nonneg) root)
+      else if type.isConstOf ``Nat then some (mkApp (mkConst ``Nat.le_mul_self) root) else none
+    if let some fact := fact? then
+      goal := (← (← goal.assert `square (← inferType fact) fact).intro1).2
+  return goal
+
+/-- Whether the search finds a proof of `goal`. -/
+private def Context.proves (ctx : Context) (goal : MVarId) : MetaM Bool := withoutModifyingState do
+  let rest ← withSquares goal
+  (closesDirectly rest <||> ctx.closesByCases rest <||> closedBy rest `(tactic| grind)
+    <||> ctx.closesByConstructor rest <||> ctx.closesByWitness rest
+    <||> ctx.closesByFields rest) <&&> attempt (isProved goal)
+
+/-! ## What a statement says -/
+
+/-- Whether the text of a definition replaces its name before the search. -/
+private def Context.unfolds (ctx : Context) (name : Name) : MetaM Bool := do
+  let env ← getEnv
+  let name := originalName name
+  let some (.defnInfo _) := env.find? name | return false
+  return ctx.isProject name && name != ctx.evaluate && name != ctx.decoder
+    && !(privateToUserName name).isInternalDetail
+    && !env.isProjectionFn name && !isInstanceCore env name && !(← isRecursiveDefinition name)
+
+private def Context.expand (ctx : Context) (type : Expr) : MetaM Expr := do
+  let mut type := type
+  -- A definition can use another one.
+  for _ in [0:20] do
+    let names ← type.getUsedConstants.filterM ctx.unfolds
+    if names.isEmpty then break
+    type ← Core.betaReduce (← deltaExpand type names.contains)
+  zetaReduce type
+
+/-- The one constructor of a structure of the project, or of an inductive type like one. -/
+private def Context.constructor? (ctx : Context) (type : Expr) : MetaM (Option ConstructorVal) := do
+  let env ← getEnv
+  let .const name _ := type.getAppFn | return none
+  let some (.inductInfo info) := env.find? name | return none
+  unless ctx.isProject (originalName name) && !info.isRec do return none
+  let [ctor] := info.ctors | return none
+  let some (.ctorInfo ctor) := env.find? ctor | return none
+  return some ctor
+
+/-- The types of the fields of a value of `type`, with the constructor's own variables. -/
+private def withFields (type : Expr) (ctor : ConstructorVal) (next : Array Expr → MetaM α) : MetaM α := do
+  let args := type.getAppArgs.extract 0 ctor.numParams
+  forallTelescope (← instantiateForall (ctor.instantiateTypeLevelParams type.getAppFn.constLevels!) args)
+    fun fields _ => next fields
+
+/-- Whether a value of `type` carries assumptions: a proof in a field, or in a field of a field. -/
+private partial def Context.carriesProofs (ctx : Context) (type : Expr) (depth : Nat := 4) : MetaM Bool := do
+  if depth == 0 then return false
+  let type ← whnfR type
+  if [``And, ``Exists, ``Subtype, ``PSigma, ``Sigma, ``Prod].any type.isAppOf then return true
+  let some ctor ← ctx.constructor? type | return false
+  if ← isProp type then return true
+  withFields type ctor fun fields => fields.anyM fun field => do
+    let type ← inferType field
+    isProp type <||> ctx.carriesProofs type (depth - 1)
+
+/-- Takes structures among the variables and assumptions apart and puts the model's result in the
+place of a variable that only names it. `none` when that shows a contradiction. -/
+private partial def Context.takeApart (ctx : Context) (goal : MVarId) : MetaM (Option MVarId) := goal.withContext do
+  for decl in ← getLCtx do
+    if decl.isImplementationDetail then continue
+    let type ← instantiateMVars decl.type
+    if ← ctx.carriesProofs type then
+      let cases? ← try pure (some (← goal.cases decl.fvarId)) catch _ => pure none
+      match cases? with
+      | some #[] => return none
+      | some #[case] => return ← ctx.takeApart case.mvarId
+      | _ => continue
+    let some (_, lhs, rhs) := type.eq? | continue
+    if (lhs.isFVar && mentions rhs) || (rhs.isFVar && mentions lhs) then
+      if let some goal ← try pure (some (← Meta.subst goal decl.fvarId)) catch _ => pure none then
+        return ← ctx.takeApart goal
+  return some goal
+where
+  mentions (expr : Expr) : Bool := (expr.find? ctx.isCall).isSome
+
+private def mentionsTwin (expr : Expr) : Bool :=
+  expr.getUsedConstants.any anyModel.isPrefixOf
+
+/-- Whether an assumption gives `value` one of finitely many written values. -/
+private partial def fixes (value : FVarId) (type : Expr) : Bool :=
+  match_expr type with
+  | Eq _ lhs rhs => (lhs == .fvar value && !rhs.hasFVar) || (rhs == .fvar value && !lhs.hasFVar)
+  | Or lhs rhs => fixes value lhs && fixes value rhs
+  | Membership.mem _ _ _ list element =>
+    element == .fvar value && !list.hasFVar && list.isAppOf ``List.cons
+  | _ => false
+
+/-- What one part of the conclusion says under the assumptions. -/
+private inductive Content where
+  /-- Neither the part with its definitions unfolded nor an assumption with content is about the model. -/
+  | noModel
+  /-- It uses the model for written inputs only. -/
+  | fixedInput
+  /-- It holds for an arbitrary model. -/
+  | anyModel
+  /-- It holds for an arbitrary model because of an assumption about every input. -/
+  | assumed (law : String)
+  /-- The search finds no proof, but the project's own proof does not use the model. -/
+  | unusedModel
+  | something
+  deriving Inhabited
+
+/-- The parts of a conclusion: the sides of `∧` and the fields of a structure of the project. -/
+private partial def Context.parts (ctx : Context) (type : Expr) : MetaM (Array Expr) := do
+  let type := type.consumeMData.headBeta
+  if type.isAppOfArity ``And 2 then
+    return (← ctx.parts type.appFn!.appArg!) ++ (← ctx.parts type.appArg!)
+  if type.isForall then
+    return ← forallTelescope type fun vars body => do (← ctx.parts body).mapM (mkForallFVars vars)
+  let .const name _ := type.getAppFn | return #[type]
+  if ← ctx.unfolds name then
+    let expanded := (← deltaExpand type (· == name)).headBeta
+    let found ← ctx.parts expanded
+    -- A definition that is one part keeps its name in messages.
+    return if found.size == 1 then #[type] else found
+  let some ctor ← ctx.constructor? type | return #[type]
+  if ctor.numFields == 0 then return #[type]
+  withFields type ctor fun fields => do
+    let types ← fields.mapM inferType
+    if types.any fun type => fields.any fun field => type.containsFVar field.fvarId! then return #[type]
+    return (← types.mapM ctx.parts).flatten
+
+/-- The goal of `statement` with its variables and assumptions taken apart. -/
+private def Context.goalOf (ctx : Context) (statement : Expr) : MetaM (Option MVarId) := withLCtx {} #[] do
+  let goal ← mkFreshExprSyntheticOpaqueMVar (← ctx.expand statement)
+  ctx.takeApart (← goal.mvarId!.intros).2
+
+/-- Assumptions of `goal` that state something about the model for every input. -/
+private def Context.laws (ctx : Context) (goal : MVarId) : MetaM (Array LocalDecl) := goal.withContext do
+  let mut found := #[]
+  for decl in ← getLCtx do
+    if !decl.isImplementationDetail && (← isProp decl.type)
+        && (decl.type.find? fun expr => ctx.isCall expr && expr.appArg!.hasLooseBVars).isSome then
+      found := found.push decl
+  return found
+
+/-- What `goal` says, as far as its form shows it. -/
+private def Context.form (ctx : Context) (goal : MVarId) : MetaM (Option Content) := goal.withContext do
+  let inputs ← (← getLCtx).getFVarIds.filterM fun id => return (← id.getType).isConstOf (ctx.model ++ `SpecInput)
+  let mut fixed := #[]
+  let mut restricted := false
+  for decl in ← getLCtx do
+    if decl.isImplementationDetail then continue
+    let type ← instantiateMVars decl.type
+    unless ← isProp type do continue
+    fixed := fixed ++ inputs.filter (fixes · type)
+    if mentionsTwin type then
+      let alone ← mkFreshExprSyntheticOpaqueMVar type
+      unless ← ctx.proves (← alone.mvarId!.tryClear decl.fvarId) do restricted := true
+  let target ← instantiateMVars (← goal.getType)
+  unless restricted || mentionsTwin target do return some .noModel
+  let values ← (← getLCtx).getFVarIds.filterM fun id => return !fixed.contains id && !(← isProof (.fvar id))
+  let varies (expr : Expr) : Bool := values.any expr.containsFVar
+  let calls := (← statements goal).foldl (fun found expr => collect ctx.isCall expr found) #[]
+  if calls.any (varies ·.appArg!) then return none
+  -- The model can also be applied to the items of a list, as in `inputs.map evaluate`. A claim that
+  -- some input exists is an example.
+  let claim := target.replace fun expr => if expr.isAppOf ``Exists then some (mkConst ``True) else none
+  let isInner (expr : Expr) : Bool := ctx.isModel expr || (ctx.isCall expr && expr.appArg!.hasLooseBVars)
+  let inner := collect (fun expr => ctx.isCall expr || ctx.isModel expr) claim |>.any isInner
+  return if inner && varies claim then none else some .fixedInput
+
+private def Context.show (ctx : Context) (expr : Expr) : MetaM String := do
+  let format ← withTheReader Core.Context ({ · with currNamespace := ctx.model }) <|
+    withOptions (pp.mvars.set · false) <| ppExpr (original expr)
+  -- Lean marks a name that the text cannot use with `✝`.
+  let words := ((format.pretty (width := 1000)).replace "✝" "").splitToList (·.isWhitespace) |>.filter (· != "")
+  let text := " ".intercalate words
+  return if text.length ≤ 160 then s!"`{text}`" else s!"`{text.take 160}...`"
+
+/-- What a statement about the arbitrary model says. `holds` when its proof was accepted. -/
+private def Context.content (ctx : Context) (statement : Expr) (holds : Bool) : MetaM Content :=
+  withoutModifyingState do
+    let some goal ← ctx.goalOf statement | return .anyModel
+    if let some form ← ctx.form goal then return form
+    let found ← ctx.proves goal
+    unless holds || found do return .something
+    let laws ← ctx.laws goal
+    if laws.isEmpty then return if found then .anyModel else .unusedModel
+    let without ← laws.foldrM (fun decl goal => goal.tryClear decl.fvarId) goal
+    if ← ctx.proves without then return .anyModel
+    return .assumed (← goal.withContext do ctx.show laws[0]!.type)
+
+/-! ## The verdict -/
+
+/-- Whether the assumptions `vars` cannot all hold, whatever the model does. -/
+private def Context.contradicts (ctx : Context) (vars : Array Expr) : MetaM Bool := withoutModifyingState do
+  let some goal ← ctx.goalOf (← mkForallFVars vars (mkConst ``False)) | return true
+  ctx.proves goal
+
+private def Context.contradiction? (ctx : Context) (vars : Array Expr) : MetaM (Option String) := do
+  let assumptions ← vars.filterM fun var => do
+    isProof var <||> ctx.carriesProofs (← ctx.expand (← inferType var))
+  if assumptions.isEmpty || !(← ctx.contradicts vars) then return none
+  let values ← vars.filterM fun var => return !assumptions.contains var
+  for var in assumptions do
+    let type ← inferType var
+    if type.hasFVar && (assumptions.any fun other => type.containsFVar other.fvarId!) then continue
+    if ← ctx.contradicts (values.push var) then
+      return some s!"{← ctx.show type} {if ← isProp type then "can never hold" else "has no value"}"
+  let shown ← assumptions.mapM fun var => do ctx.show (← inferType var)
+  return some s!"{", ".intercalate shown.toList} can never hold together"
+
+private def Context.describe (ctx : Context) (part : Expr) : Content → MetaM String
+  | .noModel => return s!"{← ctx.show part} {if mentionsTwin part then "does not depend on" else "is not about"} `evaluate`"
+  | .fixedInput => return s!"{← ctx.show part} is only about inputs that are written out"
+  | .anyModel => return s!"{← ctx.show part} holds for any model"
+  | .unusedModel => return s!"{← ctx.show part} holds for any model, because its proof never uses what `evaluate` does"
+  | .assumed law =>
+    return s!"{← ctx.show part} follows from the assumption {law}, which is itself a claim about every input"
+  | .something => return ""
+
+private def fixNoModel := "State what `evaluate input` returns"
+private def fixFixed := "State it for every `input`, with conditions on its fields. A single input belongs in a scenario"
+private def fixContradiction := "Assume only what some input can meet"
+private def fixAny := "State which result `evaluate input` gives, and when"
+
+/-- The reason to refuse the theorem `name`, if there is one. -/
+private def Context.reason? (ctx : Context) (statement : Expr) (holds : Bool) : MetaM (Option String) := do
+  forallTelescope statement fun vars body => do
+    let parts ← ctx.parts (← Core.betaReduce (← zetaReduce body))
+    let mut contents := #[]
+    for part in parts do
+      let content ← ctx.content (← mkForallFVars vars part) holds
+      if content matches .something then return none
+      contents := contents.push content
+    let said := "; ".intercalate (← (parts.zip contents).toList.mapM fun (part, content) => ctx.describe part content)
+    if contents.all (· matches .noModel) && !parts.any mentionsTwin then
+      return some s!"missing model reference: {said}, and no assumption that is needed says something about it. {fixNoModel}"
+    if contents.any (· matches .fixedInput)
+        && contents.all fun content => content matches .noModel || content matches .fixedInput then
+      return some s!"missing universal input parameter: {said}. {fixFixed}"
+    if let some text ← ctx.contradiction? vars then
+      return some s!"contradictory hypothesis: {text}. {fixContradiction}"
+    return some s!"tautological conclusion: {said}. {fixAny}"
+
+/-- A statement with each proof in its conclusion that rests on the model turned into an assumption,
+as for the index in `(evaluate input).items[0]`. -/
+private def Context.withoutProofs (ctx : Context) (statement : Expr) : MetaM Expr :=
+  forallTelescope statement fun vars body => do
+    let found ← IO.mkRef #[]
+    let visit (expr : Expr) : MetaM TransformStep := do
+      unless ← isProof expr do return .continue
+      let outer := (collectFVars {} expr).fvarIds.all fun id => vars.contains (.fvar id)
+      if outer && !(← expr.getUsedConstants.allM ctx.declare) then
+        found.modify fun found => if found.contains expr then found else found.push expr
+      return .done expr
+    discard <| Meta.transform body (pre := visit)
+    let proofs ← found.get
+    let types ← proofs.mapM inferType
+    withLocalDeclsDND (types.mapIdx fun index type => (.mkSimple s!"proof{index}", type)) fun assumed => do
+      let body := body.replace fun expr => (proofs.idxOf? expr).bind (assumed[·]?)
+      mkForallFVars (vars ++ assumed) body
+
+/-- Refuses the public theorem `name` when it says nothing about the model. -/
+def Context.checkTheorem (ctx : Context) (name : Name) (type : Expr) : MetaM Unit := do
+  let statement ← Core.betaReduce (← zetaReduce type)
+  unless [ctx.evaluate, ctx.decoder].any statement.getUsedConstants.contains do
+    reject name s!"missing model reference: it never applies `{ctx.evaluate}` itself. {fixNoModel}"
+    return
+  let holds ← ctx.declare name
+  let isDeclared (statement : Expr) := statement.getUsedConstants.allM ctx.declare
+  let statement ← if ← isDeclared statement then pure statement else ctx.withoutProofs statement
+  -- What is left out here is a statement that has no meaning for another model.
+  unless ← isDeclared statement do return
+  if let some reason ← ctx.reason? (← ctx.twin statement) holds then reject name reason
+
+/-- Refuses the second of two rules with one statement: one of them is not stated. -/
+def Context.checkRules (ctx : Context) (rules : Array Name) : MetaM Unit := do
+  let mut seen : Array (Name × Expr) := #[]
+  for name in rules do
+    let some info := (← getEnv).find? name | throwError "the theorem {name} of a rule is not in the compiled module"
+    let type ← Core.betaReduce (← zetaReduce info.type)
+    let same (other : Expr) : MetaM Bool := attempt <| withReducible <| isDefEq type other
+    match ← seen.findM? fun (_, other) => same other with
+    | some (first, _) =>
+      reject name s!"same statement as {first.replacePrefix ctx.model .anonymous}: each rule needs a theorem that states this rule. State what this rule promises, or remove the rule if it repeats the other"
+    | none => seen := seen.push (name, type)
+
+end Vacuity

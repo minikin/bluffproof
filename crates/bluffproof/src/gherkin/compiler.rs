@@ -2013,10 +2013,10 @@ pub(crate) fn verify_features(
     {
         let source =
             check_generated(root, &feature, config_path, None).map_err(failed(Code::OutOfSync))?;
-        check_bdd_theorems(&source, &feature.module, &feature.rules)
+        let rules = check_bdd_theorems(&source, &feature.module, &feature.rules)
             .map_err(|err| format!("formal/Specs/{}.lean: {err}", feature.module))
             .map_err(failed(Code::RuleMissing))?;
-        let found = GeneratedBlocks::find(&source, feature.scenarios.len())
+        let found = GeneratedBlocks::find(&source, feature.scenarios.len(), rules)
             .ok_or_else(|| out_of_sync(&spec_path(root, &feature)))
             .map_err(failed(Code::OutOfSync))?;
         blocks.insert(format!("Specs.{}", feature.module), found);
@@ -5851,12 +5851,15 @@ pub(super) fn model_and_blocks(source: &str) -> Option<(Range<usize>, [&str; 2])
     Some((types.end..wire.start, [&source[types], &source[examples]]))
 }
 
-/// The first and last line of each generated block of a Lean module, counted from one.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+/// The first and last line of each generated block of a Lean module, counted from one, and the
+/// theorems of its rules.
+#[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct GeneratedBlocks {
     types: (usize, usize),
     wire: (usize, usize),
     examples: (usize, usize),
+    /// The full name of the theorem of each rule.
+    rules: Vec<String>,
     /// How many scenarios the examples block states.
     #[serde(skip)]
     pub(crate) scenarios: usize,
@@ -5868,7 +5871,7 @@ impl GeneratedBlocks {
         self.examples
     }
 
-    pub(crate) fn find(source: &str, scenarios: usize) -> Option<Self> {
+    pub(crate) fn find(source: &str, scenarios: usize, rules: Vec<String>) -> Option<Self> {
         let [types, wire, examples] = regions(source)?.map(|region| {
             let start = source[..region.start].lines().count() + 1;
             (start, start + source[region].lines().count() - 1)
@@ -5877,6 +5880,7 @@ impl GeneratedBlocks {
             types,
             wire,
             examples,
+            rules,
             scenarios,
         })
     }

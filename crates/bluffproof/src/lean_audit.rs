@@ -2105,15 +2105,18 @@ pub(crate) fn bdd_theorem_rules(
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
     let theorems = scan_declarations(&decl_code)?.theorems;
-    Ok(matched_rules(&annotations, module, rules, &theorems))
+    Ok(matched_rules(&annotations, module, rules, &theorems)
+        .into_keys()
+        .collect())
 }
 
+/// The theorem that states each rule, by the number of the rule.
 fn matched_rules(
     annotations: &BTreeMap<usize, &str>,
     module: &str,
     rules: &[String],
     theorems: &[TheoremDecl],
-) -> BTreeSet<usize> {
+) -> BTreeMap<usize, String> {
     let prefix = format!("Specs.{module}.");
     let mut candidates = BTreeMap::<usize, BTreeSet<&str>>::new();
     for (index, title, name) in bdd_rules(rules) {
@@ -2134,7 +2137,10 @@ fn matched_rules(
     for index in candidates.keys().copied() {
         assign_rule(index, &candidates, &mut assigned, &mut BTreeSet::new());
     }
-    assigned.into_values().collect()
+    assigned
+        .into_iter()
+        .map(|(name, index)| (index, name.to_owned()))
+        .collect()
 }
 
 fn assign_rule<'a>(
@@ -2171,18 +2177,18 @@ pub(crate) fn require_bdd_rule_coverage(
     Ok(())
 }
 
+/// Fails unless each rule has a theorem of its own and no conclusion is trivial by its text.
+/// Returns the theorems of the rules in the order of the feature.
 pub(crate) fn check_bdd_theorems(
     source: &str,
     module: &str,
     rules: &[String],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
     let theorems = scan_declarations(&decl_code)?.theorems;
-    require_bdd_rule_coverage(
-        rules,
-        &matched_rules(&annotations, module, rules, &theorems),
-    )?;
+    let matched = matched_rules(&annotations, module, rules, &theorems);
+    require_bdd_rule_coverage(rules, &matched.keys().copied().collect())?;
     for theorem in theorems {
         let name = &theorem.name;
         let offset = theorem.name_offset;
@@ -2195,7 +2201,7 @@ pub(crate) fn check_bdd_theorems(
             ));
         }
     }
-    Ok(())
+    Ok(matched.into_values().collect())
 }
 
 pub(crate) fn line_offsets(source: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -2380,7 +2386,7 @@ mod tests {
             )
         };
         let source = ["TYPES", "WIRE", "EXAMPLES"].map(block).concat();
-        GeneratedBlocks::find(&source, 0).expect("three blocks")
+        GeneratedBlocks::find(&source, 0, Vec::new()).expect("three blocks")
     }
 
     fn demo_specs(theorems: &[&str]) -> Vec<DiscoveredSpec> {

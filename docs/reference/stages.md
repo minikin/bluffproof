@@ -179,22 +179,34 @@ on the compiled theorems of a Gherkin feature or an OpenSpec capability.
    `missing a distinct public theorem for Rule 2: <title> (expected rule_2_<title> or an immediately preceding rule annotation)`.
    A conclusion that is `True`, or that has the same text on both sides, fails with
    `public theorem <name> has a tautological conclusion`.
-2. **No vacuous statement.** The audit keeps `evaluate` and `evalWireJson` opaque, so no tactic
-   in the check can unfold the model. It reports `VACUOUS_THM:<theorem>:<reason>` with the
-   first reason that applies:
+2. **No vacuous statement.** The audit puts an arbitrary function in the place of `evaluate`. A
+   theorem that still holds then says nothing about the model. The audit reports
+   `VACUOUS_THM:<theorem>:<reason>`, followed by the part that is empty and what to state instead:
 
    | Reason | The statement |
    |---|---|
-   | `missing model reference` | Applies `evaluate` in no hypothesis and not in the conclusion. A copy of `evaluate` under another name does not count. |
-   | `missing universal input parameter` | Applies `evaluate` only to fixed values, as in `(evaluate { cost := 2, limit := 10, used := 8 }).allowed = true`. Scenarios belong in the feature. |
-   | `contradictory hypothesis` | Has hypotheses that `contradiction`, `trivial`, `omega` or `simp_all` turn into `False`, such as `input.cost < 0` for a `Nat`, after case splits on up to three `Option` values |
-   | `tautological conclusion` | Still holds when every model call is replaced by an arbitrary value, by `rfl`, `trivial`, `decide`, `omega` or `simp_all`, after case splits on up to three `Bool` values. `(evaluate input).remaining ≤ (evaluate input).remaining + input.cost` fails this way. Non-recursive helper definitions are unfolded first, so a helper cannot hide it. |
+   | `missing model reference` | Never applies `evaluate` itself, or only in an assumption that says nothing. A copy of `evaluate` under another name does not count. |
+   | `missing universal input parameter` | Applies `evaluate` only to inputs that are written out, as in `(evaluate { cost := 2, limit := 10, used := 8 }).allowed = true` or under `(h : input = { cost := 2, limit := 10, used := 8 })`. Scenarios belong in the feature. |
+   | `contradictory hypothesis` | Has assumptions that no input meets, such as `input.cost < 0` for a `Nat`, two fields of a structure that exclude each other, or an enum that is none of its values |
+   | `tautological conclusion` | Holds for any function in the place of `evaluate`. Examples: `(evaluate input).remaining ≤ (evaluate input).remaining + input.cost`, a conclusion that lists every value of an enum, `a = b → evaluate a = evaluate b`, or a theorem that assumes its own rule for all inputs |
+   | `same statement as <theorem>` | Is the statement of another rule of the feature, apart from the names of its variables |
+
+   The audit looks for a proof with the arbitrary function in two ways. It gives the project's own
+   proof to Lean's kernel again. Then it runs `omega`, `simp_all`, `decide` and `grind` itself, after
+   it has unfolded the non-recursive definitions of the project, taken structures apart and split up
+   to 48 combinations of enums, booleans and optional values. Each try has a fixed limit of work that
+   does not depend on the speed of the computer. A try that reaches the limit finds nothing, so it
+   never refuses a theorem.
+
+   A conclusion with several parts, joined by `∧` or the fields of a structure, passes when one part
+   says something about the model.
 
 A theorem marked `private` is a helper lemma. It is exempt from both rules and does not count
 for a rule. Its axioms are still audited.
 
-These checks reject statements that say nothing. They cannot tell whether a statement says
-everything that the rule means.
+These checks reject statements that say nothing, as far as they can find it. They cannot tell whether
+a statement says everything that the rule means. [Empty theorems a reviewer must
+find](../explanation/trust-boundary.md#empty-theorems-a-reviewer-must-find) lists what gets through.
 
 ### Meaning check
 

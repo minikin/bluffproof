@@ -68,6 +68,13 @@ Lean code and Lake settings:
   its model. A spec without one, or a public theorem such as `True` or `x = x`, fails the Axiom
   Audit. Every theorem written in a spec is checked, also one named like a theorem that Lean
   generates, such as `eq_1`.
+- **Breaking:** `verify` finds many more theorems that say nothing about the model. It puts an
+  arbitrary function in the place of `evaluate` and refuses a theorem that still holds, such as one
+  whose conclusion lists every value of an enum, whose assumptions exclude each other, or that
+  assumes the rule itself. It also refuses an input that an assumption writes out, and two rules of
+  a feature with the same statement. The message names the empty part and what to state instead.
+  The trust boundary lists
+  [what a reviewer must still find](docs/explanation/trust-boundary.md#empty-theorems-a-reviewer-must-find).
 - **Breaking:** a quoted Lean name with a letter outside ASCII, an invisible character, a space at
   an end, or the words of another name with other spaces must be a name of a feature.
 - **Breaking:** the oracle's `main` may use only its own module, `Specs.OracleWire` and the
@@ -242,6 +249,8 @@ Files and toolchain:
 
 ### Fixed
 
+- A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
+  accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default
   export nor `check`, which they used.
 - The message for a list or an object written in a step shows all of it.
