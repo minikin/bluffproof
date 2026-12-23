@@ -274,17 +274,16 @@ func evaluate(input Input) Output {
 
 /// Plays the part of `verify`: greets the test with `greeting`, sends `messages`, and returns
 /// what each was answered with, and whether the test passed.
-fn talk(root: &Path, greeting: &str, messages: &[String]) -> (Vec<Value>, bool, String) {
+fn talk(suite: &mut Command, greeting: &str, messages: &[String]) -> (Vec<Value>, bool, String) {
     let directory = tempfile::tempdir_in("/tmp").expect("socket directory");
     let address = directory.path().join("s");
     let listener = UnixListener::bind(&address).expect("listen");
-    let test = Command::new("go")
-        .args(["test", "-count=1", "-v", "./tests/01_cart_oracle"])
-        .current_dir(root)
+    let suite = suite
         .env("BLUFFPROOF_ADAPTER_SOCKET", &address)
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .expect("run go test");
+        .expect("run the test");
     let (mut socket, _) = listener.accept().expect("connection");
     let mut reader = BufReader::new(socket.try_clone().expect("clone socket"));
     let mut read = || {
@@ -294,7 +293,7 @@ fn talk(root: &Path, greeting: &str, messages: &[String]) -> (Vec<Value>, bool, 
     };
     let hello = read();
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["spec"], "01-cart");
+    assert_eq!(hello["protocols"], json!([1]));
     writeln!(socket, "{greeting}").expect("greet");
     let mut answers = Vec::new();
     for message in messages {
@@ -303,9 +302,57 @@ fn talk(root: &Path, greeting: &str, messages: &[String]) -> (Vec<Value>, bool, 
             answers.push(read());
         }
     }
-    let output = test.wait_with_output().expect("go test");
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let output = suite.wait_with_output().expect("the test");
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text).into_owned();
     (answers, output.status.success(), text)
+}
+
+fn go_test(root: &Path) -> Command {
+    let mut command = Command::new("go");
+    command
+        .args(["test", "-count=1", "-v", "./tests/01_cart_oracle"])
+        .current_dir(root);
+    command
+}
+
+/// The page promises that its program is complete.
+#[test]
+fn the_adapter_in_the_protocol_page_works() {
+    let page = lean_support::workspace_root().join("docs/reference/adapter-protocol.md");
+    let page = fs::read_to_string(page).expect("protocol page");
+    let (_, program) = page.split_once("```python\n").expect("program");
+    let (program, _) = program.split_once("```").expect("end of program");
+    let python = || {
+        let mut command = Command::new("python3");
+        command.args(["-c", program]);
+        command
+    };
+    let welcome = json!({"type": "welcome", "protocol": 1}).to_string();
+    let case = |id: u64, total: Value| {
+        json!({"type": "case", "id": id, "input": {"total": total}}).to_string()
+    };
+    let done = |passed: bool| {
+        json!({"type": "done", "passed": passed, "message": "they differ"}).to_string()
+    };
+    let id = (1 << 53) - 1;
+    let messages = [case(id, json!(100)), case(2, json!("x")), done(true)];
+    let (answers, passed, text) = talk(&mut python(), &welcome, &messages);
+    assert!(passed, "{text}");
+    assert_eq!(
+        answers[0],
+        json!({"type": "result", "id": id, "output": {"fee": 0}})
+    );
+    assert_eq!(answers[1]["type"], "panic");
+
+    let (_, passed, text) = talk(&mut python(), &welcome, &[done(false)]);
+    assert!(!passed && text.contains("they differ"), "{text}");
+    let refuse = json!({"type": "refuse", "message": "old"}).to_string();
+    let (_, passed, text) = talk(&mut python(), &refuse, &[]);
+    assert!(!passed && text.contains("old"), "{text}");
+    let skip = json!({"type": "skip", "message": "not chosen"}).to_string();
+    let (_, passed, text) = talk(&mut python(), &skip, &[]);
+    assert!(passed, "{text}");
 }
 
 #[test]
@@ -328,7 +375,7 @@ fn the_go_adapter_reports_everything_that_can_go_wrong() {
     messages.push(case(7, -9));
     messages.push(json!({"type": "done", "passed": true, "message": ""}).to_string());
     let welcome = json!({"type": "welcome", "protocol": 1}).to_string();
-    let (answers, passed, text) = talk(root, &welcome, &messages);
+    let (answers, passed, text) = talk(&mut go_test(root), &welcome, &messages);
     assert!(passed, "{text}");
     for (answer, expected) in answers.iter().zip([
         "assignment to entry in nil map at tests/01_cart_oracle/adapter_test.go:12",
@@ -350,13 +397,13 @@ fn the_go_adapter_reports_everything_that_can_go_wrong() {
     );
 
     let refuse = json!({"type": "refuse", "message": "the types are old"}).to_string();
-    let (_, passed, text) = talk(root, &refuse, &[]);
+    let (_, passed, text) = talk(&mut go_test(root), &refuse, &[]);
     assert!(!passed && text.contains("the types are old"), "{text}");
     let skip = json!({"type": "skip", "message": "not chosen"}).to_string();
-    let (_, passed, text) = talk(root, &skip, &[]);
+    let (_, passed, text) = talk(&mut go_test(root), &skip, &[]);
     assert!(passed && text.contains("SKIP: TestParity"), "{text}");
     let failed = json!({"type": "done", "passed": false, "message": "they differ"}).to_string();
-    let (_, passed, text) = talk(root, &welcome, &[failed]);
+    let (_, passed, text) = talk(&mut go_test(root), &welcome, &[failed]);
     assert!(!passed && text.contains("they differ"), "{text}");
 }
 

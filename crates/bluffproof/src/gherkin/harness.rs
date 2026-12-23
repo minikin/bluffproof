@@ -762,6 +762,18 @@ enum Span {
     Literal,
 }
 
+/// The place after the literal whose text starts at `index`.
+fn literal_end(bytes: &[u8], mut index: usize, end: &[u8], escapes: bool) -> usize {
+    while index < bytes.len() {
+        if bytes[index..].starts_with(end) {
+            return index + end.len();
+        }
+        let escape = escapes && bytes[index] == b'\\' && index + 1 < bytes.len();
+        index += if escape { 2 } else { 1 };
+    }
+    index
+}
+
 /// `bytes` with blanks for the spans that `erased` names.
 fn erase_spans(bytes: &[u8], language: InitLanguage, erased: impl Fn(Span) -> bool) -> Vec<u8> {
     let mut masked = bytes.to_vec();
@@ -782,18 +794,7 @@ fn erase_spans(bytes: &[u8], language: InitLanguage, erased: impl Fn(Span) -> bo
             span = Span::BlockComment;
         } else if let Some((opening, end, escapes)) = literal_delimiter(bytes, index, language) {
             span = Span::Literal;
-            index += opening;
-            while index < bytes.len() {
-                if bytes[index..].starts_with(&end) {
-                    index += end.len();
-                    break;
-                }
-                index += if escapes && bytes[index] == b'\\' && index + 1 < bytes.len() {
-                    2
-                } else {
-                    1
-                };
-            }
+            index = literal_end(bytes, index + opening, &end, escapes);
         } else {
             index += 1;
             continue;

@@ -329,12 +329,7 @@ fn plan_compile_outputs(
             if language == InitLanguage::Go {
                 let previous = migrated.map(|retired| retired.slug.as_str());
                 let adapter = super::go::plan_adapter(root, feature, previous, opts.force_tests)?;
-                if let (Some((path, _)), Some(slug)) = (&adapter, previous) {
-                    let old = super::go::adapter_path(root, slug);
-                    if old.is_file() {
-                        metadata_from.insert(path.clone(), old);
-                    }
-                }
+                metadata_from.extend(super::go::moved_adapter(root, adapter.as_ref(), previous));
                 files.extend(adapter);
             }
         }

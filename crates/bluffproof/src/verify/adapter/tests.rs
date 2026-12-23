@@ -315,6 +315,47 @@ a.run(ship, late)",
     }
 }
 
+/// An adapter that knew the next number could answer before it has the input.
+#[test]
+fn the_numbers_of_the_cases_cannot_be_foreseen() {
+    let project = Project::new("adapter-numbers", &[SHIP]);
+    let program = "
+ids = []
+def answer(case, output):
+    ids.append(case['id'])
+    adapter.result(case, output)
+adapter = Adapter()
+adapter.run(ship, answer)
+steps = {after - before for before, after in zip(ids, ids[1:])}
+sys.exit(len(steps) < len(ids) - 1 or max(ids) >= 2**53)";
+    let (entry, _) = project.run(program);
+    assert!(entry.passed, "{}", entry.detail);
+}
+
+/// The oracle has no output for a valid input when the model's result is too large. Repeating the
+/// error is no result either.
+#[test]
+fn an_input_without_an_output_of_the_model_agrees_with_nothing() {
+    let project = Project::new("adapter-rejected", &[SHIP]);
+    let oracle = ORACLE.replace(
+        "reply = {\"free\": total >= 5000}",
+        "reply = {\"free\": True} if total >= 5000 else {\"error\": \"too large\"}",
+    );
+    write_script(&project.root.join("oracle"), &oracle);
+    project.fails(
+        "Adapter().run(lambda value: ship(value) if value['total'] >= 5000 else {'error': 'too large'})",
+        "expected: {\"error\":\"too large\"}",
+    );
+}
+
+#[test]
+fn an_oracle_that_accepts_invalid_inputs_compares_nothing() {
+    let project = Project::new("adapter-lenient", &[SHIP]);
+    let oracle = ORACLE.replace("{\"error\": \"invalid\"}", "{\"free\": False}");
+    write_script(&project.root.join("oracle"), &oracle);
+    project.fails("Adapter().run(ship)", "accepts the invalid input");
+}
+
 #[test]
 fn an_adapter_must_introduce_itself_in_time_and_for_the_current_feature() {
     let project = Project::new("adapter-hello", &[SHIP]);

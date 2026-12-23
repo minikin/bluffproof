@@ -592,6 +592,12 @@ impl ParityLogs {
         }
         for ((slug, harness), tally) in tests {
             let name = format!("the {harness} parity test of spec {slug:?}");
+            // Its lines would make a feature count as tested in Go when no Go code ran.
+            if harness == gherkin::harness::report_tag(super::InitLanguage::Go) {
+                return Err(format!(
+                    "{name} wrote to BLUFFPROOF_PARITY_REPORT, but a generated Go test answers over BLUFFPROOF_ADAPTER_SOCKET. Leave `harness` out of the lines of a hand-written test."
+                ));
+            }
             if tally.finished < tally.started {
                 // The oracle answered for the input the code was given last, but no row has it.
                 let last = observed
@@ -842,13 +848,7 @@ pub(super) fn run_suite(
                 canonical_json(input)
             )),
         };
-        checked.map_err(|mut detail| {
-            if !combined.trim().is_empty() {
-                detail.push_str("\n\n");
-                detail.push_str(combined.trim_end());
-            }
-            detail
-        })
+        checked.map_err(|detail| with_output(detail, &combined))
     })();
     let (evidence, detail) = match result {
         Ok(mut evidence) => {
@@ -869,6 +869,15 @@ pub(super) fn run_suite(
         comparison_mode: evidence.map(|evidence| evidence.mode),
     };
     (entry, observations)
+}
+
+/// `detail`, followed by what the suite printed.
+fn with_output(mut detail: String, output: &str) -> String {
+    if !output.trim().is_empty() {
+        detail.push_str("\n\n");
+        detail.push_str(output.trim_end());
+    }
+    detail
 }
 
 /// Runs the suite with a socket for adapters.
@@ -909,12 +918,7 @@ impl AdapterResults {
         if self.problems.is_empty() {
             return None;
         }
-        let mut detail = self.problems.join("\n\n");
-        if !output.trim().is_empty() {
-            detail.push_str("\n\n");
-            detail.push_str(output.trim_end());
-        }
-        Some(detail)
+        Some(with_output(self.problems.join("\n\n"), output))
     }
 
     fn missing(&self, feature: &FeatureSpec, tests: &str) -> String {
@@ -2092,6 +2096,10 @@ values = [value for value in range(120) if value != 13]
                 ),
             ),
             (rows.clone(), Some("wrote no start record")),
+            (
+                lines(&[started, &rows, &finished(1_001)]).replace("\"rust\"", "\"go\""),
+                Some("a generated Go test answers over BLUFFPROOF_ADAPTER_SOCKET"),
+            ),
             (
                 lines(&[started, &rows, &finished(1_001), &finished(0)]),
                 Some("wrote no start record for its final record"),

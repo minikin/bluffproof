@@ -98,6 +98,17 @@ pub(super) fn plan_adapter(
     Ok(Some((path, moved.unwrap_or_else(|| ADAPTER.into()))))
 }
 
+/// Where the adapter file goes and where it was, when it moves. Its mode moves with it.
+pub(super) fn moved_adapter(
+    root: &Path,
+    planned: Option<&(PathBuf, String)>,
+    previous: Option<&str>,
+) -> Option<(PathBuf, PathBuf)> {
+    let old = adapter_path(root, previous?);
+    let (new, _) = planned?;
+    old.is_file().then(|| (new.clone(), old))
+}
+
 /// Compile moves the two files it knows. Other files of the package would stay behind.
 fn check_only_own_files(root: &Path, old: &str, new: &str) -> Result<(), String> {
     let old = directory(old);
