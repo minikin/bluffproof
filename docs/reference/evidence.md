@@ -197,6 +197,7 @@ These kinds can still pass, so look for them in review:
   between calls, and how much time or memory the code takes
 - code that is written to deceive the test. It runs in the test's process, so it can ask the
   oracle itself and copy the answers. The record that a test finished stops accidents and
+  simple tricks, not that.
 
 ## Saved failing inputs
 

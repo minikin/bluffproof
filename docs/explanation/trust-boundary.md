@@ -27,7 +27,7 @@ A bug in one of these checks could let a false pass through. They are ordinary c
   other ways to run code or skip a proof. Then Lean's own parser reads each file and refuses every
   command that is not on a [short list](../reference/stages.md#forbidden-scan).
 - **The text means what it says.** Statements are elaborated again and compared with the compiled
-  theorems, and `100`, `≤`, `min` and `true` keep Lean's meaning. Functions, types and instances that
+  theorems, and `100`, `≤`, `min` and `true` keep Lean's meaning. Functions, types, instances and coercions that
   the project declares for its own types mean what their definitions say, so read those too.
 - **No escape hatches in the compiled modules.** The audit is a separate Lean program that
   imports only the toolchain and reads the compiled modules as data. No project code runs in
