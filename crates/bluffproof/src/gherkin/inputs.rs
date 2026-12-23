@@ -604,7 +604,10 @@ Feature: Code
             assert_eq!(check_object(&feature.input, input, "input"), Ok(()));
             assert!(!known.contains(input), "{input}");
         }
-        assert!(guided::code_inputs(&feature, &Constants::default(), &known).is_empty());
+        assert_eq!(
+            guided::code_inputs(&feature, &Constants::default(), &known),
+            Vec::<Value>::new()
+        );
 
         // At the limit every scenario still has the exact constants.
         let many = Constants {
