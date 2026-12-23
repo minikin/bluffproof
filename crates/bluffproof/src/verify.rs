@@ -2627,6 +2627,11 @@ fn reuse_or_check_proofs(
     cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<(SpecAxioms, LeanTools)> {
+    if let Err(err) = toolchain::refuse_tracked_builds(check.packages, check.lakefile) {
+        report.forbidden_scan = GateStatus::Failed;
+        report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+        return None;
+    }
     match cache.find(check, opts, (path_env, elan_home), oracle) {
         Ok(Some(hit)) => {
             report.lake_build = GateStatus::Passed;
@@ -2677,6 +2682,11 @@ fn build_modules(
         eprintln!(
             "warning: {discarded} build outputs in formal/ differ from Lake's record of them. Something else changed them, so Lake builds them again."
         );
+    }
+    // The build loads modules too, and takes one of the project before one of Lean. The checks after
+    // the build report a toolchain that cannot be used.
+    if let Ok(tools) = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home) {
+        tools.check_module_roots()?;
     }
     run_lake_build(&formal_dir, path_env, elan_home, &targets)?;
     oracle.map_or(Ok(()), build_output::check_linked)
