@@ -6,6 +6,7 @@ mod markdown;
 pub(crate) mod openspec;
 mod outcome;
 mod placeholder;
+pub(crate) mod ranges;
 mod rename;
 mod values;
 
@@ -17,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::verify::{is_valid_slug, strip_numeric_prefix, to_pascal_case};
 use markdown::{FenceOrigin, MdItem, is_struck};
+use ranges::{DeclaredRange, NumberRange};
 use values::{dropped_value, scalar, split_bindings, visible};
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
@@ -64,6 +66,10 @@ enum WireType {
     Unknown,
     Nat,
     Int,
+    Ranged {
+        signed: bool,
+        range: NumberRange,
+    },
     Bool,
     String,
     Enum {
@@ -82,6 +88,11 @@ enum WireType {
 enum KnownWireType {
     Nat,
     Int,
+    /// A `Nat`, or an `Int` when `signed`, that an `@range` tag limits.
+    Ranged {
+        signed: bool,
+        range: NumberRange,
+    },
     Bool,
     String,
     Enum {
@@ -104,7 +115,12 @@ impl KnownWireType {
             || match self {
                 Self::Object { fields, .. } => fields.values().any(|ty| ty.contains(matches)),
                 Self::Array(element) | Self::Option(element) => element.contains(matches),
-                Self::Nat | Self::Int | Self::Bool | Self::String | Self::Enum { .. } => false,
+                Self::Nat
+                | Self::Int
+                | Self::Ranged { .. }
+                | Self::Bool
+                | Self::String
+                | Self::Enum { .. } => false,
             }
     }
 }
@@ -128,6 +144,8 @@ pub(crate) struct FeatureSpec {
     lines: SourceLines,
     /// Each field with an `@int` or `@optional` tag, and those tags.
     pub(crate) declared: BTreeMap<String, String>,
+    /// Each field with an `@range` tag.
+    pub(crate) ranges: BTreeMap<String, DeclaredRange>,
 }
 
 /// Each source file gets its own block of line numbers, so a line number alone can still name the
@@ -148,7 +166,12 @@ impl FeatureSpec {
     }
 
     fn uses_int(&self) -> bool {
-        self.uses(|ty| matches!(ty, KnownWireType::Int))
+        self.uses(|ty| {
+            matches!(
+                ty,
+                KnownWireType::Int | KnownWireType::Ranged { signed: true, .. }
+            )
+        })
     }
 
     fn uses_option(&self) -> bool {
@@ -230,6 +253,7 @@ struct Feature<'a> {
     ints: BTreeSet<&'a str>,
     /// Field names, with one `[]` for each array level the tag looks into.
     optionals: BTreeSet<&'a str>,
+    ranges: BTreeMap<&'a str, NumberRange>,
     title: Option<Line<'a>>,
     rules: Vec<String>,
     rule_lines: Vec<usize>,
@@ -361,7 +385,7 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
         let (kind, body) = text.split_once('(').ok_or_else(|| {
             error(
                 line,
-                "expected @slug(...), @enum(...), @int(...) or @optional(...)",
+                "expected @slug(...), @enum(...), @int(...), @optional(...) or @range(...)",
             )
         })?;
         let (body, remaining) = body
@@ -370,13 +394,26 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
         text = remaining.trim();
         match kind {
             "@slug" if feature.slug.is_none() => feature.slug = Some(body.trim()),
-            "@enum" => enum_tag(feature, line, body)?,
-            "@int" => int_tag(feature, line, body)?,
-            "@optional" => optional_tag(feature, line, body)?,
-            _ => return Err(error(line, format!("unexpected or duplicate tag {kind}"))),
+            _ => type_tag(feature, line, kind, body)?,
         }
     }
     Ok(())
+}
+
+/// A tag that says which values a field can have.
+fn type_tag<'a>(
+    feature: &mut Feature<'a>,
+    line: usize,
+    kind: &str,
+    body: &'a str,
+) -> Result<(), String> {
+    match kind {
+        "@enum" => enum_tag(feature, line, body),
+        "@int" => int_tag(feature, line, body),
+        "@optional" => optional_tag(feature, line, body),
+        "@range" => range_tag(feature, line, body),
+        _ => Err(error(line, format!("unexpected or duplicate tag {kind}"))),
+    }
 }
 
 fn is_variant_name(name: &str) -> bool {
@@ -450,6 +487,17 @@ fn optional_tag<'a>(feature: &mut Feature<'a>, line: usize, body: &'a str) -> Re
     Ok(())
 }
 
+fn range_tag<'a>(feature: &mut Feature<'a>, line: usize, body: &'a str) -> Result<(), String> {
+    let (field, range) = ranges::parse_tag(line, body)?;
+    if feature.ranges.insert(field, range).is_some() {
+        return Err(error(
+            line,
+            format!("{field:?} has two ranges; keep one @range tag for each field name"),
+        ));
+    }
+    Ok(())
+}
+
 /// The name in `field`, `field[]` or `field[][]`.
 fn field_name(path: &str) -> &str {
     let mut name = path;
@@ -517,7 +565,8 @@ fn draft_markdown_slug(slug_hint: Option<&str>, source: &str) -> Option<String> 
                 let ints = line_feature.ints.iter().map(|field| ("int", field));
                 let optionals = line_feature.optionals.iter();
                 let optionals = optionals.map(|field| ("optional", field));
-                for (kind, field) in enums.chain(ints).chain(optionals) {
+                let ranges = line_feature.ranges.keys().map(|field| ("range", field));
+                for (kind, field) in enums.chain(ints).chain(optionals).chain(ranges) {
                     if !seen_fields.insert((kind, (*field).to_owned())) {
                         return slug_hint.map(str::to_owned);
                     }
@@ -617,6 +666,7 @@ fn finish_feature(
         }
         tags.push_str(tag);
     }
+    let ranges = ranges::declared(&feature.ranges, &input, &output);
     Ok(FeatureSpec {
         slug,
         module,
@@ -630,6 +680,7 @@ fn finish_feature(
             rules: feature.rule_lines,
         },
         declared,
+        ranges,
     })
 }
 
@@ -1049,7 +1100,7 @@ pub(super) fn is_thematic_break(text: &str) -> bool {
 }
 
 fn is_tag_name(name: &str) -> bool {
-    matches!(name, "@slug" | "@enum" | "@int" | "@optional")
+    matches!(name, "@slug" | "@enum" | "@int" | "@optional" | "@range")
 }
 
 fn starts_with_tag_call(text: &str) -> bool {
@@ -1374,7 +1425,7 @@ pub(crate) fn section_heading(text: &str) -> bool {
     )
 }
 
-const UNSUPPORTED_TAG: &str = "tags on a rule, scenario or table have no effect, so they are refused; delete the tag, or move `@slug`, `@enum`, `@int` and `@optional` above the feature";
+const UNSUPPORTED_TAG: &str = "tags on a rule, scenario or table have no effect, so they are refused; delete the tag, or move `@slug`, `@enum`, `@int`, `@optional` and `@range` above the feature";
 const MARKDOWN_SYNTAX: &str = "in .feature.md, prefix headings with '#' and steps with '-' or '*'";
 const EXPECTED_MARKDOWN_CLAUSE: &str = "expected a step, attachment, or section heading";
 const UNICODE_SPACE_HEADING: &str =
@@ -2491,15 +2542,39 @@ struct SeenTags {
     enums: BTreeSet<String>,
     ints: BTreeSet<String>,
     optionals: BTreeSet<String>,
+    ranges: BTreeSet<String>,
 }
 
-fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
+/// Refuses tags that cannot hold for one field at the same time.
+fn check_tags_fit(feature: &Feature<'_>) -> Result<(), String> {
+    let line = feature.title.map_or(1, |(line, _)| line);
     if let Some(key) = (feature.ints.iter()).find(|key| feature.enums.contains_key(**key)) {
         return Err(error(
-            feature.title.map_or(1, |(line, _)| line),
+            line,
             format!("{key:?} is declared both @int and @enum; keep one of them"),
         ));
     }
+    if let Some(key) = (feature.ranges.keys()).find(|key| feature.enums.contains_key(**key)) {
+        return Err(error(
+            line,
+            format!("{key:?} is declared both @range and @enum; keep one of them"),
+        ));
+    }
+    let signed =
+        |(key, range): &(&&str, &NumberRange)| range.min < 0 && !feature.ints.contains(*key);
+    if let Some((key, range)) = feature.ranges.iter().find(signed) {
+        return Err(error(
+            line,
+            format!(
+                "the range {range} of {key:?} has negative numbers; declare the field with `@int({key})` too"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
+    check_tags_fit(feature)?;
     let mut input = WireType::Unknown;
     let mut output = WireType::Unknown;
     let mut seen = SeenTags::default();
@@ -2542,6 +2617,11 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
     }
     let input = known_fields(input, "").map_err(|message| error(line, message))?;
     let output = known_fields(output, "").map_err(|message| error(line, message))?;
+    check_tags_used(feature, &seen, line)?;
+    Ok((input, output))
+}
+
+fn check_tags_used(feature: &Feature<'_>, seen: &SeenTags, line: usize) -> Result<(), String> {
     let unused = |tag: &str, key: &str| error(line, format!("{tag} field {key:?} has no binding"));
     if let Some(key) = (feature.enums.keys()).find(|key| !seen.enums.contains(**key)) {
         return Err(unused("@enum", key));
@@ -2552,7 +2632,10 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
     if let Some(key) = (feature.optionals.iter()).find(|key| !seen.optionals.contains(**key)) {
         return Err(unused("@optional", key));
     }
-    Ok((input, output))
+    if let Some(key) = (feature.ranges.keys()).find(|key| !seen.ranges.contains(**key)) {
+        return Err(unused("@range", key));
+    }
+    Ok(())
 }
 
 type Side = fn(&Scenario) -> &Bindings;
@@ -2639,12 +2722,11 @@ fn infer_present(
     seen: &mut SeenTags,
 ) -> Result<WireType, String> {
     let key = field_name(path);
-    let tagged = !value.is_array() && !value.is_null();
-    if tagged && let Some(variants) = feature.enums.get(key) {
-        return infer_enum(value, key, name, variants, seen);
-    }
-    if tagged && feature.ints.contains(key) {
-        return infer_int(value, key, seen);
+    if !value.is_array()
+        && !value.is_null()
+        && let Some(found) = infer_tagged(value, key, name, feature, seen)
+    {
+        return found;
     }
 
     match value {
@@ -2657,6 +2739,24 @@ fn infer_present(
         )),
         Value::Object(object) => infer_object(object, name, feature, seen),
         Value::Array(values) => infer_array(values, path, name, feature, seen),
+    }
+}
+
+/// The type of a value of a field with a tag, or `None` when it has none.
+fn infer_tagged(
+    value: &Value,
+    key: &str,
+    name: &str,
+    feature: &Feature<'_>,
+    seen: &mut SeenTags,
+) -> Option<Result<WireType, String>> {
+    let signed = feature.ints.contains(key);
+    if let Some(variants) = feature.enums.get(key) {
+        Some(infer_enum(value, key, name, variants, seen))
+    } else if let Some(range) = feature.ranges.get(key) {
+        Some(infer_ranged(value, key, signed, *range, seen))
+    } else {
+        signed.then(|| infer_int(value, key, seen))
     }
 }
 
@@ -2694,6 +2794,34 @@ fn infer_int(value: &Value, key: &str, seen: &mut SeenTags) -> Result<WireType, 
     } else {
         Err(number_error(key, number))
     }
+}
+
+/// The type of a value of an `@range` field, which must be inside the range.
+fn infer_ranged(
+    value: &Value,
+    key: &str,
+    signed: bool,
+    range: NumberRange,
+    seen: &mut SeenTags,
+) -> Result<WireType, String> {
+    let Value::Number(number) = value else {
+        return Err(format!(
+            "{key:?} is declared @range, so {value} must be a whole number"
+        ));
+    };
+    if signed {
+        seen.ints.insert(key.to_owned());
+    }
+    seen.ranges.insert(key.to_owned());
+    if !is_safe_int(number) || !signed && number.as_u64().is_none() {
+        return Err(number_error(key, number));
+    }
+    if !(number.as_i64()).is_some_and(|number| range.contains(number.into())) {
+        return Err(format!(
+            "{key:?} is {number}, which is outside its range {range}. Correct the value, or ask whoever owns the rules whether the range is right"
+        ));
+    }
+    Ok(WireType::Ranged { signed, range })
 }
 
 fn infer_array(
@@ -2805,21 +2933,28 @@ fn check_known(ty: WireType, context: &str) -> Result<KnownWireType, String> {
         }
         WireType::Nat => KnownWireType::Nat,
         WireType::Int => KnownWireType::Int,
+        WireType::Ranged { signed, range } => KnownWireType::Ranged { signed, range },
         WireType::Bool => KnownWireType::Bool,
         WireType::String => KnownWireType::String,
         WireType::Enum { name, variants } => KnownWireType::Enum { name, variants },
         WireType::Array(element) => KnownWireType::Array(Box::new(check_known(*element, context)?)),
-        WireType::Option(inner) if *inner == WireType::Unknown => {
-            return Err(format!(
-                "{context}: cannot infer the type of an optional value that is null in every scenario; add a scenario where it has a value"
-            ));
-        }
-        WireType::Option(inner) => KnownWireType::Option(Box::new(check_known(*inner, context)?)),
+        WireType::Option(inner) => check_known_option(*inner, context)?,
         WireType::Object { type_name, fields } => KnownWireType::Object {
             type_name,
             fields: known_fields(fields, &format!("{context}."))?,
         },
     })
+}
+
+fn check_known_option(inner: WireType, context: &str) -> Result<KnownWireType, String> {
+    if inner == WireType::Unknown {
+        return Err(format!(
+            "{context}: cannot infer the type of an optional value that is null in every scenario; add a scenario where it has a value"
+        ));
+    }
+    Ok(KnownWireType::Option(Box::new(check_known(
+        inner, context,
+    )?)))
 }
 
 struct UniqueJson(Value);

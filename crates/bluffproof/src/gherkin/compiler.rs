@@ -7975,14 +7975,21 @@ fn lean_string(value: &str) -> String {
 /// The type of a field in the summary `compile` prints.
 pub(super) fn describe_type(ty: &KnownWireType) -> String {
     match ty {
+        KnownWireType::Ranged { range, .. } => {
+            format!("{} from {} to {}", type_name(ty), range.min, range.max)
+        }
         KnownWireType::Enum { variants, .. } => variants.join("|"),
         KnownWireType::Object { fields, .. } => format!("{{{}}}", describe_fields(fields)),
         KnownWireType::Array(element) => match &**element {
-            KnownWireType::Enum { .. } => format!("List ({})", describe_type(element)),
+            KnownWireType::Enum { .. } | KnownWireType::Ranged { .. } => {
+                format!("List ({})", describe_type(element))
+            }
             _ => format!("List {}", describe_type(element)),
         },
         KnownWireType::Option(inner) => match &**inner {
-            KnownWireType::Enum { .. } => format!("({}) or null", describe_type(inner)),
+            KnownWireType::Enum { .. } | KnownWireType::Ranged { .. } => {
+                format!("({}) or null", describe_type(inner))
+            }
             _ => format!("{} or null", describe_type(inner)),
         },
         _ => type_name(ty),
@@ -7999,8 +8006,8 @@ fn describe_fields(fields: &Fields) -> String {
 
 pub(super) fn type_name(ty: &KnownWireType) -> String {
     match ty {
-        KnownWireType::Nat => "Nat".into(),
-        KnownWireType::Int => "Int".into(),
+        KnownWireType::Nat | KnownWireType::Ranged { signed: false, .. } => "Nat".into(),
+        KnownWireType::Int | KnownWireType::Ranged { signed: true, .. } => "Int".into(),
         KnownWireType::Bool => "Bool".into(),
         KnownWireType::String => "String".into(),
         KnownWireType::Enum { name, .. }
@@ -8135,6 +8142,18 @@ fn validate_node(out: &mut String, ty: &KnownWireType, expr: &str, context: &str
                 ""
             );
         }
+        KnownWireType::Ranged { range, .. } => {
+            let _ = writeln!(
+                out,
+                "{:spaces$}let number ← Lean.fromJson? (α := {}) {expr}\n{:spaces$}unless {} ≤ number ∧ number ≤ {} do\n{:spaces$}  throw s!\"field '{context}' is {{number}}, outside its range {range}\"",
+                "",
+                type_name(ty),
+                "",
+                range.min,
+                range.max,
+                ""
+            );
+        }
         KnownWireType::Option(inner) => {
             let _ = writeln!(out, "{:spaces$}unless {expr}.isNull do", "");
             validate_node(out, inner, expr, context, spaces + 2);
@@ -8171,7 +8190,13 @@ fn render_object(fields: &Fields, value: &super::Bindings, name: &str) -> Result
 
 fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
     Ok(match (ty, value) {
-        (KnownWireType::Nat | KnownWireType::Int | KnownWireType::Bool, _) => value.to_string(),
+        (
+            KnownWireType::Nat
+            | KnownWireType::Int
+            | KnownWireType::Ranged { .. }
+            | KnownWireType::Bool,
+            _,
+        ) => value.to_string(),
         (KnownWireType::Option(_), Value::Null) => "none".into(),
         (KnownWireType::Option(inner), _) => {
             let value = render_value(inner, value)?;

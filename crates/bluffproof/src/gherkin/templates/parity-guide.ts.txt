@@ -12,6 +12,12 @@ function loadInputGuide(): InputGuide {
 @int@const clampInt = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(-MAX_SAFE_INT, value));
 const clampNat = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(0, value));
 
+@range@const isRange = (shape: Shape): shape is RangeShape =>
+@range@  typeof shape === 'object' && '$range' in shape;
+@range@/** `value`, or the end of the range closest to it. */
+@range@const fitRange = ([min, max]: [number, number], value: number): number =>
+@range@  Math.min(max, Math.max(min, value));
+@range@
 /** The runs of neighbours in `length` items, longest runs first, as [start, end]. */
 function* windows(length: number): Generator<[number, number]> {
   for (let size = length; size > 0; size = Math.floor(size / 2)) {
@@ -52,6 +58,7 @@ function plainest(shape: Shape): Json {
   if (shape === 'Bool') return false;
   if (shape === 'String') return '';
   if (Array.isArray(shape)) return [];
+@range@  if (isRange(shape)) return fitRange(shape.$range, 0);
 @option@  if ('$option' in shape) return null;
   if (Array.isArray(shape.$enum)) return shape.$enum[0]!;
   return Object.fromEntries(
@@ -86,6 +93,10 @@ function* simpler(shape: Shape, value: Json): Generator<Json> {
         yield [...items.slice(0, index), next, ...items.slice(index + 1)];
       }
     }
+@range@  } else if (isRange(shape)) {
+@range@    for (const next of simpler(shape.$of, value)) {
+@range@      if (fitRange(shape.$range, next as number) === next) yield next;
+@range@    }
 @option@  } else if ('$option' in shape) {
 @option@    if (value !== null) {
 @option@      yield null;

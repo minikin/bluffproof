@@ -17,6 +17,7 @@ use crate::diagnostics::{
     SuiteFacts, parse_value,
 };
 
+use crate::gherkin::inputs::code::CodeConstants;
 use crate::proof_cache::Source;
 
 /// Safe ceiling below GitHub's 65,536-character PR comment limit.
@@ -345,6 +346,79 @@ impl OpenSpecReport {
     }
 }
 
+/// A `@range` of a checked feature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RangeReport {
+    /// The spec module.
+    pub(crate) spec: String,
+    pub(crate) field: String,
+    pub(crate) min: i64,
+    pub(crate) max: i64,
+    /// Whether the feature has the field in its input, its output or both.
+    pub(crate) input: bool,
+    pub(crate) output: bool,
+}
+
+impl RangeReport {
+    fn summary(&self) -> String {
+        let Self {
+            spec,
+            field,
+            min,
+            max,
+            ..
+        } = self;
+        if self.input {
+            format!(
+                "{spec} compares `{field}` only from {min} to {max}; nothing outside is compared"
+            )
+        } else {
+            format!("{spec} allows the model to return `{field}` only from {min} to {max}")
+        }
+    }
+}
+
+/// The lines that name every range, with a last one for those that do not fit.
+fn range_lines(ranges: &[RangeReport]) -> Vec<String> {
+    const LISTED: usize = 50;
+    let listed = ranges.iter().take(LISTED);
+    let mut lines: Vec<_> = listed
+        .map(|range| clip_line(&range.summary(), 400))
+        .collect();
+    if ranges.len() > LISTED {
+        let more = group_digits(ranges.len() - LISTED);
+        lines.push(format!("{more} more, listed in the JSON report"));
+    }
+    lines
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    let end = if count == 1 { "" } else { "s" };
+    format!("{} {noun}{end}", group_digits(count))
+}
+
+/// One line on the constants from the code, or `None` when no spec looked for any.
+fn code_summary(specs: &[CodeConstants]) -> Option<String> {
+    let sum = |count: fn(&CodeConstants) -> usize| specs.iter().map(count).sum::<usize>();
+    let (numbers, texts) = (sum(|spec| spec.numbers), sum(|spec| spec.texts));
+    let mut out = format!(
+        "{} and {} gave {} more inputs",
+        counted(numbers, "number"),
+        counted(texts, "text"),
+        group_digits(sum(|spec| spec.inputs)),
+    );
+    for (count, label) in [
+        (sum(|spec| spec.left_out), "constant"),
+        (sum(|spec| spec.skipped_files), "file"),
+    ] {
+        if count > 0 {
+            let _ = write!(out, "; {} left out", counted(count, label));
+        }
+    }
+    (!specs.is_empty()).then_some(out)
+}
+
 /// What the proof cache did in a run that used one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -455,6 +529,12 @@ pub(crate) struct VerifyReport {
     /// Set when the project keeps `OpenSpec` specs, so the ones left out are named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) openspec: Option<OpenSpecReport>,
+    /// The number ranges of the checked features. Nothing outside them is compared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ranges: Vec<RangeReport>,
+    /// The constants of the production code that became inputs, by spec.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) code_constants: Vec<CodeConstants>,
     /// Set when the run looked for its proofs in a cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) proof_cache: Option<ProofCacheReport>,
@@ -606,6 +686,8 @@ impl Shrink for VerifyReport {
             ("specs", self.specs.len(), passed),
             ("suites", self.suites.len(), items),
             ("warnings", self.warnings.len(), items),
+            ("ranges", self.ranges.len(), items),
+            ("codeConstants", self.code_constants.len(), items),
         ] {
             if length > kept {
                 self.omitted.insert(list.to_owned(), length - kept);
@@ -627,6 +709,15 @@ impl Shrink for VerifyReport {
             }
         }
         self.shrink_suites(bytes, items);
+        self.ranges.truncate(items);
+        self.code_constants.truncate(items);
+        let ranges = self
+            .ranges
+            .iter_mut()
+            .flat_map(|range| [&mut range.spec, &mut range.field]);
+        for name in ranges.chain(self.code_constants.iter_mut().map(|code| &mut code.spec)) {
+            *name = clip_line(name, bytes);
+        }
         for names in [
             &mut self.not_run.specs,
             &mut self.not_run.suites,
@@ -924,6 +1015,12 @@ fn render_human_settings(out: &mut String, report: &VerifyReport) {
     }
     if let Some(openspec) = &report.openspec {
         let _ = writeln!(out, "  OpenSpec: {}", openspec.summary("in this run"));
+    }
+    for line in range_lines(&report.ranges) {
+        let _ = writeln!(out, "  Range: {line}");
+    }
+    if let Some(constants) = code_summary(&report.code_constants) {
+        let _ = writeln!(out, "  Constants from the code: {constants}");
     }
     if let Some(left_out) = report.not_run.summary() {
         let _ = writeln!(out, "  Not run: {left_out}");
@@ -1330,6 +1427,11 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
             "> [!NOTE]\n> OpenSpec: {}.\n",
             escape_text(&openspec.summary("in this run"))
         ));
+    }
+    if !report.ranges.is_empty() {
+        let lines = range_lines(&report.ranges);
+        let lines: Vec<_> = lines.iter().map(|line| escape_text(line)).collect();
+        body.push(&format!("> [!NOTE]\n> Ranges: {}.\n", lines.join(".<br>")));
     }
     if let Some(left_out) = report.not_run.summary() {
         body.push(&format!(

@@ -135,6 +135,15 @@ Files and toolchain:
 
 ### Added
 
+- `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
+  can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
+  refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
+  `verify` lists each range in its reports (`ranges` in JSON), and `diff` lists a new or narrower
+  one as a possible weakening. See [Number ranges](docs/reference/gherkin.md#number-ranges).
+- `verify` reads the numbers and short strings in the Rust, TypeScript, JavaScript and Python code
+  behind each parity adapter and compares the implementation at each of them, so a branch such as
+  `if minutes == 777` is found. The report says how many there were (`codeConstants` in JSON). See
+  [Constants from the code](docs/reference/evidence.md#constants-from-the-code).
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
   prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written specs,

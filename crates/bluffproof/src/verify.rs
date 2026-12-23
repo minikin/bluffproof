@@ -40,7 +40,8 @@ use crate::lean_audit::{
 use crate::project_fs::ProjectRoot;
 use crate::report::TOOLCHAIN_IN_PROJECT;
 use crate::report::{
-    GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport, suite_failure_header,
+    GateStatus, OutputFormat, RangeReport, SpecReportEntry, SuiteReportEntry, VerifyReport,
+    suite_failure_header,
 };
 use crate::repository::Repository;
 use crate::{agents, gherkin, lake_policy, proof_cache};
@@ -1492,6 +1493,7 @@ fn verify_project(
         Ok(inputs) => inputs,
         Err(err) => return parity_failed(report, err),
     };
+    report.code_constants.clone_from(&inputs.code);
     let parity_specs = ParityFeatures {
         selected: &gates.checked.features,
         inputs: &inputs,
@@ -2457,6 +2459,17 @@ fn scan_sources(
     Some(())
 }
 
+fn ranges_of(feature: &gherkin::FeatureSpec) -> impl Iterator<Item = RangeReport> {
+    feature.ranges.iter().map(|(field, declared)| RangeReport {
+        spec: feature.module.clone(),
+        field: field.clone(),
+        min: declared.range.min,
+        max: declared.range.max,
+        input: declared.input,
+        output: declared.output,
+    })
+}
+
 /// Reads the features and checks that their compiled files are current.
 fn check_features(
     repo_root: &Path,
@@ -2474,6 +2487,7 @@ fn check_features(
     match checked {
         Ok(checked) => {
             report.openspec.clone_from(&checked.openspec);
+            report.ranges = checked.features.iter().flat_map(ranges_of).collect();
             Some(checked)
         }
         Err(err) => {

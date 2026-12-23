@@ -430,13 +430,13 @@ impl Lookalike {
                 "a delta heading belongs only in openspec/changes/<change>/specs/; a main spec uses `## Requirements`"
             }
             Self::Tag => {
-                "write `@enum(field: first, second)`, `@int(field)` or `@optional(field)` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
+                "write `@enum(field: first, second)`, `@int(field)`, `@optional(field)` or `@range(field, 0..100)` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
             }
         }
     }
 }
 
-const TAG_CALLS: [&str; 4] = ["@enum(", "@slug(", "@int(", "@optional("];
+const TAG_CALLS: [&str; 5] = ["@enum(", "@slug(", "@int(", "@optional(", "@range("];
 
 /// Whether a line reads as a requirement or scenario heading once the decoration around it is
 /// ignored: indentation, quote and list markers, emphasis, HTML tags, a wrong heading level, a

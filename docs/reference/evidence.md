@@ -107,7 +107,7 @@ names another program than the oracle that the run built.
 ## Which inputs are compared
 
 A random sample rarely lands on the one value where `>` and `≥` differ. For each feature that is
-sampled, `verify` therefore reads constants from four places:
+sampled, `verify` therefore reads constants from five places:
 
 - the compiled model: `evaluate` and every definition of the project that it uses, in any
   module. A closed sum or product such as `10 * 60` counts as 600, and as 10 and 60.
@@ -115,12 +115,16 @@ sampled, `verify` therefore reads constants from four places:
   do not count.
 - the numbers and strings in the scenario rows
 - the numbers in the rule titles
+- the production code that the parity adapter reaches. See
+  [Constants from the code](#constants-from-the-code).
 
 Constants in Lean itself do not count.
 
 From these constants and the scenario rows `verify` builds the **guided inputs**. They are the
 same in every run, and a suite fails if it leaves one out:
 
+- Each number with a [`@range`](gherkin.md#number-ranges) is at both ends of it, and next to them on
+  the inside. No input has a number outside its range.
 - Each number `c` gives `c - 1`, `c` and `c + 1` in each number field, and so does `c / v`
   for every other constant `v`, so `input.minutes * 60 ≥ 3600` is compared at 59, 60 and 61
   minutes. When 100 is a constant, every whole number up to 100 is tried as well.
@@ -143,12 +147,35 @@ same in every run, and a suite fails if it leaves one out:
   field, and so are two number or string fields at a time.
 
 Every kind has its own limit. A feature with a few fields gets between a hundred and 6,000
-guided inputs, and none gets more than 20,000. When a kind has more, the first scenario row and the simplest changes come first,
+guided inputs, and none gets more than 23,000. When a kind has more, the first scenario row and the simplest changes come first,
 and pairs of fields are spread evenly over all of them. Inputs above 1,000 bytes stop at 8 MB
 per feature. With more than 16 constants, combinations use those of the model and the rules.
 Sums, products and other relations between fields use the first eight number fields by name.
 
-`verify` writes them to a JSON file that `BLUFFPROOF_PARITY_INPUTS` names for the suite:
+### Constants from the code
+
+A branch such as `if minutes == 777` on a number that no rule names is found when 777 is an input.
+So `verify` reads the whole numbers and the short strings in the code behind each adapter, and puts
+each of them, and the numbers next to it, into every field of the right type, one field at a time:
+
+- It starts at the parity test, without the generated blocks, and follows the imports that lead to
+  files of the project: relative ones in TypeScript and JavaScript; modules in the project, in
+  `src/` or next to the file in Python; and in Rust the modules of the project's own library and of
+  its `path` dependencies.
+- It reads at most 64 files for each language, none above 512 KB, and never follows a link or
+  leaves the project. It does not follow path aliases of `tsconfig.json`, `#[path]`, `include!`
+  or an import whose path is computed.
+- The first 100 numbers and 50 strings count, those closest to the adapter first, and they give at
+  most 3,000 inputs. A product such as `24 * 60` counts too. Strings have at most 64 characters.
+- These inputs come on top of the others and replace none of them.
+
+The code is read in each run, so a changed constant needs no `compile`. A file that cannot be read
+is skipped and never fails a run. The report says how many constants and inputs there were, and
+`codeConstants` in the JSON report has the numbers for each spec. **Combinations are not tried:** a
+branch on two constants of the code at once, such as `minutes == 777 && unit == "x"`, is found only
+by chance.
+
+`verify` writes the guided inputs to a JSON file that `BLUFFPROOF_PARITY_INPUTS` names for the suite:
 
 ```json
 {"01-clamp":{"inputs":[{"high":10,"low":0,"value":9}],"nats":[9,10,11],"strings":[]}}
@@ -180,13 +207,15 @@ others:
 | Case, white space, CRLF, NUL and Unicode normalization | always |
 | A boundary that is wrong for one enum value, or for two or three fields at constants at once | always |
 | Products, percentages computed with floating point, 32-bit overflow | always |
-| One value that no rule mentions, such as `amount == 777` | only by chance |
+| One value that no rule mentions, such as `amount == 777`, written as a number in the code | always, within the limits of [Constants from the code](#constants-from-the-code) |
+| Two such values at once | only by chance |
 | Large numbers with a rare remainder, such as `used % 512 == 77` above a million | only by chance |
 
 These kinds can still pass, so look for them in review:
 
 - a special case for a value or a text that is in neither the model, the theorems nor the
-  feature
+  feature, when the code computes it, reads it from data, or needs another such value with it
+- anything outside a [`@range`](gherkin.md#number-ranges). The report lists every range
 - a rare pattern in large numbers or long text, such as one remainder in many
 - a mistake that needs four or more fields at certain values at once, or three when the model
   has many constants

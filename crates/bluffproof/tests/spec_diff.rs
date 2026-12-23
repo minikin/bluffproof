@@ -349,6 +349,92 @@ fn a_type_tag_that_appears_or_goes_away_is_a_weakening() {
 }
 
 #[test]
+fn a_new_or_narrower_range_is_a_weakening() {
+    let repo = Repo::empty();
+    let path = "specs/01-timer.feature";
+    let feature = |tags: &str| {
+        format!(
+            "{tags}Feature: Timer\n  Scenario: One\n    Given minutes is 5 and note is x\n    Then left is 5\n"
+        )
+    };
+    let (none, narrow, moved, wide) = (
+        feature(""),
+        feature("@range(minutes, 0..60)\n"),
+        feature("@range(minutes, 5..90)\n"),
+        feature("@range(minutes, 0..90)\n"),
+    );
+    let output = feature("@range(left, 0..60)\n");
+    for (old, new, class, before, after) in [
+        (
+            &none,
+            &narrow,
+            "weakening",
+            "no range",
+            "0..60 for the input",
+        ),
+        (
+            &wide,
+            &narrow,
+            "weakening",
+            "0..90 for the input",
+            "0..60 for the input",
+        ),
+        (
+            &narrow,
+            &moved,
+            "weakening",
+            "0..60 for the input",
+            "5..90 for the input",
+        ),
+        (
+            &narrow,
+            &wide,
+            "other",
+            "0..60 for the input",
+            "0..90 for the input",
+        ),
+        (&narrow, &none, "other", "0..60 for the input", "no range"),
+        (
+            &none,
+            &output,
+            "weakening",
+            "no range",
+            "0..60 for the output",
+        ),
+        (
+            &output,
+            &none,
+            "weakening",
+            "0..60 for the output",
+            "no range",
+        ),
+    ] {
+        write(repo.root(), path, old);
+        repo.mark_base();
+        write(repo.root(), path, new);
+        let report = repo.json();
+        let change = &report["changes"].as_array().expect("changes").iter();
+        let change = (change.clone().find(|change| change["kind"] == "range")).expect("range");
+        assert_eq!(change["class"], class, "{before} to {after}");
+        assert_eq!(
+            (&change["before"], &change["after"]),
+            (&before.into(), &after.into())
+        );
+        assert!(change["detail"].is_string(), "{change}");
+    }
+
+    let repo = openspec_repo("[openspec]\ncapabilities = [\"shipping\"]\n");
+    repo.edit(
+        SHIPPING,
+        "Price parcels.",
+        "`@range(grams, 0..40000)`\n\nPrice parcels.",
+    );
+    let changes = repo.changes();
+    let expected = "weakening changed range grams".to_owned();
+    assert!(changes.contains(&expected), "{changes:?}");
+}
+
+#[test]
 fn a_weakened_theorem_statement_is_shown_with_both_texts() {
     let repo = Repo::new();
     let path = "formal/Specs/Access.lean";

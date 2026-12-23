@@ -1,6 +1,7 @@
 //! The inputs `bluffproof verify` makes every parity suite compare: saved failing inputs, and
-//! inputs at the constants of the Lean model, the theorem statements and the feature.
+//! inputs at the constants of the Lean model, the theorem statements, the feature and the code.
 
+pub(crate) mod code;
 mod guided;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +12,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use self::code::{CodeConstants, CodeReader};
 use super::harness::exhaustive_inputs;
+use super::ranges::NumberRange;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
 
@@ -116,6 +119,8 @@ fn numbers_in(text: &str) -> Vec<u64> {
 pub(crate) struct ParityInputs {
     guides: BTreeMap<String, Value>,
     required: BTreeMap<String, Vec<String>>,
+    /// What the production code of each feature added.
+    pub(crate) code: Vec<CodeConstants>,
 }
 
 impl ParityInputs {
@@ -139,6 +144,7 @@ impl ParityInputs {
             return Ok(planned);
         }
         let models = extract(&sampled)?;
+        let mut reader = CodeReader::new(root);
         for feature in sampled {
             let model = models.get(&feature.module).ok_or_else(|| {
                 format!("the Lean model constants of {} are missing", feature.module)
@@ -147,6 +153,11 @@ impl ParityInputs {
             constants.merge(model);
             let mut inputs = saved.remove(feature.slug.as_str()).unwrap_or_default();
             inputs.extend(guided::guided_inputs(feature, model));
+            let (code, mut report) = reader.read(root, feature, &constants);
+            let added = guided::code_inputs(feature, &code, &inputs);
+            report.inputs = added.len();
+            planned.code.push(report);
+            inputs.extend(added);
             planned.required.insert(
                 feature.slug.clone(),
                 inputs.iter().map(canonical_json).collect(),
@@ -316,6 +327,17 @@ fn check_items(element: &KnownWireType, value: &Value, at: &str) -> Result<(), S
     Ok(())
 }
 
+fn check_range(range: NumberRange, value: &Value, at: &str) -> Result<(), String> {
+    let inside = matches!(value, Value::Number(number) if super::is_safe_int(number))
+        && (value.as_i64()).is_some_and(|number| range.contains(number.into()));
+    if inside {
+        return Ok(());
+    }
+    Err(format!(
+        "{at} is not a whole number in its range {range}, both ends included"
+    ))
+}
+
 fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String> {
     let (matches, wanted) = match ty {
         KnownWireType::Nat => (
@@ -326,6 +348,7 @@ fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String
             matches!(value, Value::Number(number) if super::is_safe_int(number)),
             "a whole number from -9007199254740991 to 9007199254740991",
         ),
+        KnownWireType::Ranged { range, .. } => return check_range(*range, value, at),
         KnownWireType::Option(_) if value.is_null() => return Ok(()),
         KnownWireType::Option(inner) => return check_value(inner, value, at),
         KnownWireType::Bool => (value.is_boolean(), "true or false"),
@@ -383,6 +406,18 @@ pub(crate) fn save_failing_inputs(
     Ok(format!(
         "Saved the failing input to {name}. Commit that file: every later run compares it first."
     ))
+}
+
+#[cfg(test)]
+pub(super) fn guided_for_tests(feature: &FeatureSpec, nats: &[u64]) -> Vec<Value> {
+    let nats = nats.iter().copied().collect();
+    let strings = BTreeSet::new();
+    guided::guided_inputs(feature, &Constants { nats, strings })
+}
+
+#[cfg(test)]
+pub(super) fn check_for_tests(feature: &FeatureSpec, input: &Value) -> Result<(), String> {
+    check_object(&feature.input, input, "input")
 }
 
 #[cfg(test)]
@@ -522,6 +557,69 @@ Feature: Signed
             assert!(
                 check_object(&feature.input, &input, "input").is_err(),
                 "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn constants_from_the_code_only_add_inputs() {
+        let feature = feature(
+            r#"@int(delta) @range(delta, -800..5000)
+Feature: Code
+  Scenario: One
+    Given this value:
+      """json
+      {"delta": 1, "count": 2, "plan": "free", "tags": ["a"]}
+      """
+    Then ok is true
+  Scenario: Two
+    Given this value:
+      """json
+      {"delta": 2, "count": 7, "plan": "gold", "tags": []}
+      """
+    Then ok is true
+"#,
+        );
+        let model = Constants::of_feature(&feature);
+        let known = guided_inputs(&feature, &model);
+        let code = Constants {
+            nats: BTreeSet::from([777, 6000]),
+            strings: BTreeSet::from(["promo".to_owned()]),
+        };
+        let added = guided::code_inputs(&feature, &code, &known);
+        let row = |delta: i64, count: u64, plan: &str| json!({"delta": delta, "count": count, "plan": plan, "tags": ["a"]});
+        for expected in [
+            row(777, 2, "free"),
+            row(-777, 2, "free"),
+            row(776, 2, "free"),
+            row(-778, 2, "free"),
+            row(1, 777, "free"),
+            row(1, 6001, "free"),
+            row(1, 2, "promo"),
+            json!({"delta": 2, "count": 6000, "plan": "gold", "tags": []}),
+        ] {
+            assert!(added.contains(&expected), "{expected}");
+        }
+        for input in &added {
+            assert_eq!(check_object(&feature.input, input, "input"), Ok(()));
+            assert!(!known.contains(input), "{input}");
+        }
+        assert!(guided::code_inputs(&feature, &Constants::default(), &known).is_empty());
+
+        // At the limit every scenario still has the exact constants.
+        let many = Constants {
+            nats: (10_000..10_100).collect(),
+            strings: BTreeSet::new(),
+        };
+        let added = guided::code_inputs(&feature, &many, &known);
+        assert!(added.len() <= 3_000, "{}", added.len());
+        for number in 10_000..10_100 {
+            assert_eq!(
+                added
+                    .iter()
+                    .filter(|input| input["count"] == number)
+                    .count(),
+                2
             );
         }
     }
