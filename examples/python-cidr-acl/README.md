@@ -1,6 +1,6 @@
-# Python CIDR ACL Example
+# Python: network access rules
 
-Standalone Bluffproof example verifying a Python `netaddr` IPv4 CIDR ACL evaluator (`src/cidr_acl/__init__.py`) against a formal Lean 4 specification (`formal/Specs/CidrAcl.lean`).
+This example decides whether a list of allow and deny rules for IPv4 networks lets an address through. It checks the Python code in `src/cidr_acl/__init__.py`, which uses the `netaddr` package, against a hand-written spec and its model in `formal/Specs/CidrAcl.lean`.
 
 ## Layout
 
@@ -10,14 +10,14 @@ Standalone Bluffproof example verifying a Python `netaddr` IPv4 CIDR ACL evaluat
 | `formal/Specs/CidrAcl.lean` | Lean 4 model, `evalWireJson` validator, 3 `example` proofs, and 4 proved theorems. |
 | `formal/Specs/CidrAclCheck.lean` | Axiom audit running `#print axioms` on all four theorems. |
 | `formal/Specs/OracleWire.lean` | Shared JSON token and object-key validators. |
-| `formal/Main.lean` | NDJSON loop routing `"cidr-acl"` envelopes to `Specs.CidrAcl.evalWireJson`. |
+| `formal/Main.lean` | The oracle: reads JSON lines and routes `"cidr-acl"` to `Specs.CidrAcl.evalWireJson`. |
 | `src/cidr_acl/__init__.py` | Python `evaluate` and `normalize_rule` implementation backed by `netaddr`. |
-| `tests/test_cidr_acl_oracle.py` | Persistent-subprocess Hypothesis differential suite and boundary tests. |
+| `tests/test_cidr_acl_oracle.py` | Hypothesis tests that compare the code with one running oracle process. |
 | `pyproject.toml` | Package metadata, `netaddr` runtime dependency, and `pytest` plus `hypothesis` dev dependencies. |
 
 ## Setup and verification
 
-Create `.venv`, install the package and test dependencies, then run the full Bluffproof pipeline from this directory:
+Create `.venv`, install the package and test dependencies, then verify, from this directory:
 
 ```bash
 uv venv .venv

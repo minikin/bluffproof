@@ -21,11 +21,12 @@ use crate::verify::create_dir_all_for;
 const BEGIN: &str = "<!-- BEGIN BLUFFPROOF -->";
 const END: &str = "<!-- END BLUFFPROOF -->";
 const RULES: &str = "\
-- Get human approval before changing an existing feature in `specs/`.
+- Before your first change here, read `bluffproof guide`. It explains every step.
+- Get human approval before changing an existing feature in `specs/`. Never weaken a rule, scenario, theorem or adapter to get a pass.
 - Run `bluffproof compile` after changing a feature. Edit the model and proofs outside the generated regions.
 - Prove each rule as a property of the model. Remove every `sorry` and run `bluffproof verify --proof-only`.
 - While proving one spec, run `bluffproof verify --proof-only --spec <Name>` for a faster check. It does not replace the full verify.
-- Connect the parity harness to the production implementation and run `bluffproof verify --require-suites`.
+- Connect the parity harness to the production implementation. After your last edit, run `bluffproof verify --require-suites`.
 ";
 /// Added to the rules of a project that compiles `OpenSpec` capabilities.
 const OPENSPEC_RULES: &str = "\
@@ -35,46 +36,42 @@ const OPENSPEC_RULES: &str = "\
 const SKILL_HEADER: &str = "\
 ---
 name: bluffproof
-description: Compile Gherkin specs, prove the Lean model, and verify implementation parity.
+description: Write rules in plain language, prove a Lean model of them, and compare the real code with it. Use when adding or changing behavior that Bluffproof verifies.
 ---
 ";
 const SKILL_BODY: &str = "\
-Use this workflow when adding or changing verified behavior in a repository managed by Bluffproof.
+Read `bluffproof guide` first. It has the feature syntax, proofs that work, adapters and a table of error messages. This is the short version.
 
-### 1. Keep specifications human-owned
+### 1. The human owns the rules
 
-- Ask for explicit approval before editing an existing `.feature.md` or `.feature` file under `specs/`. Creating a new file under `specs/` is allowed without extra approval.
-- Use Markdown with Gherkin in `.feature.md` files. Write sections as headings, put steps in a bullet list, and wrap tags in backticks. Use tables or JSON code fences for attachments.
-- Use classic Gherkin in `.feature` files. Attach inputs and outputs with `Given` and `Then` clauses, DataTables, or JSON DocStrings (`\"\"\"json`). In both formats, put `@slug(<slug>)` or `@enum(<field>: a, b)` tags above the feature heading.
-- Keep integers non-negative within `0 .. 9007199254740991` unless the field has an `@int(<field>)` tag, declare a field that can be `null` with `@optional(<field>)`, write decimals in minor units such as cents, and use `camelCase` keys.
+- Draft a new `.feature.md` under `specs/`, show the rules in plain language with an example at each limit, and wait for approval before you prove anything.
+- Get explicit approval before you change an existing feature or an OpenSpec requirement that Bluffproof compiles. `bluffproof diff --base <ref>` lists what a branch removed, changed or loosened.
 
-### 2. Compile Lean scaffolding and parity harnesses
+### 2. Compile
 
-Run the compiler from the repository root after adding or updating a feature file.
+Run `bluffproof compile` after every change to a feature. It never changes a model or proof you wrote. When your code no longer fits the feature, it exits 10 and names the lines to change.
 
-```bash
-bluffproof compile
-```
+Values in a step are `true`, `false`, whole numbers, one bare word, or text in double quotes: `reason is \"over the limit\"`. Tables under a step start with `| field | value |`. Compare the field types that `compile` prints with what you meant.
 
-It refreshes the placeholder model and theorem stubs nobody has edited, and never changes a model or proof you wrote. When code you wrote no longer fits the feature, it exits 1 and names the lines to change.
+To rename a feature, keep its old name with `@slug(<old-slug>)`. Do not delete or move the generated files.
 
-Never edit `formal/Specs/OracleWire.lean` or lines inside `-- BEGIN GENERATED ... -- END GENERATED` blocks in `formal/Specs/*.lean`. Regenerate them with `bluffproof compile`.
+Never edit lines between `-- BEGIN GENERATED` and `-- END GENERATED`, `formal/Specs/OracleWire.lean` or the `*Check.lean` file of a feature.
 
-### 3. Implement the Lean model and prove every rule
+### 3. Model and prove
 
-Edit only `def evaluate` and the `theorem` section of `formal/Specs/<SpecName>.lean`:
+Edit `formal/Specs/<SpecName>.lean` with your file editing tool, not with a script:
 
-1. Write a total `evaluate` function without `partial`, `sorry`, `admit`, `axiom`, `native_decide`, or `set_option`. Use only plain declarations: `notation`, `variable`, `local`, `#guard_msgs` and similar commands are refused, an `instance` must be for a type the project declares, and a declaration must not reuse a name of Lean such as `min`.
-2. Replace every `sorry` stub with a non-vacuous theorem about `evaluate` for each `Rule:` in the feature file.
-3. Re-run `bluffproof compile` if you add public theorems so `formal/Specs/<SpecName>Check.lean` includes them in `#print axioms`.
-4. While you work, run `bluffproof verify --proof-only --spec <SpecName>` after each edit. It skips the parity suites and audits only that spec, so it answers faster. It is not enough to finish.
-5. Run `bluffproof verify --proof-only` until Forbidden Scan, Spec Discovery, Lake Build, Kernel Check, and Axiom Audit pass for every spec.
+1. Write a total `def evaluate` from the approved rules, not from the code.
+2. Use plain `def`, `theorem`, `structure` and `inductive`. `notation`, `variable`, `local`, `set_option` and most other commands are refused, an `instance` must be for a type you declare, and no name may hide one of Lean such as `min`.
+3. Replace every `sorry` stub with a theorem that states the whole rule about `evaluate`.
+4. Run `bluffproof verify --proof-only --spec <SpecName>` until it passes. It checks one spec and does not run your code.
 
-### 4. Wire parity tests and verify before stopping
+### 4. Compare the real code and finish
 
-1. Connect the generated test under `tests/` (`proptest`, `fast-check`, or `hypothesis`) to your production implementation, keeping the Lean oracle as the expected side across every input of a boolean and enum domain of at most 1,000 values, or across 1,000 or more generated inputs and every input in the file `BLUFFPROOF_PARITY_INPUTS` names otherwise, plus the wire-rejection checks.
-2. Run the full `bluffproof verify --require-suites`, without `--spec` or `--proof-only`, after your final edit so `formal/.lake/bluffproof-verified.json` records a fresh passing verification stamp.
-3. When a counterexample appears, fix the implementation divergence rather than relaxing the oracle or tests, or ask the user before revising `specs/`.
+1. Make the `evaluate` function of the generated test call the production function. Convert values there and nothing else.
+2. Run `bluffproof verify --require-suites`, without `--spec` or `--proof-only`, after your final edit. Rely on `decision` in `--format json`, not on the exit code: only `passed` means that the code was compared.
+3. When it prints a counterexample, check the input against the approved rules and fix the side that breaks them. Never relax a rule, theorem, adapter or test. If the rules do not settle it, ask the human.
+4. Report what was proved for the model, how many inputs were compared, and what the human has to trust.
 ";
 const WRAPPER: &str = include_str!("agents/hook.sh");
 pub(crate) const WRAPPER_PATH: &str = ".agents/hooks/bluffproof-hook.sh";

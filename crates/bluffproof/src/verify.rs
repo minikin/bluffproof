@@ -182,6 +182,11 @@ impl Suite {
         let program = self.program();
         if !command_in_path(&program, self.path_env(path_env), &self.cwd) {
             let hint = match self.argv[0].as_str() {
+                "./node_modules/.bin/vitest"
+                    if !gherkin::harness::npm_has_dependency(&self.cwd, "vitest") =>
+                {
+                    "; a generated parity test runs without it, so create one with `bluffproof init`, or add vitest to package.json"
+                }
                 "./node_modules/.bin/vitest" => "; run `npm ci`",
                 "pytest" => "; install pytest in PATH or .venv/bin",
                 _ => "",

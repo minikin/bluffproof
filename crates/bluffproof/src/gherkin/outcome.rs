@@ -131,10 +131,10 @@ impl Outcome {
         self.next = Some(match unfinished.as_slice() {
             [] => "Next: run `bluffproof verify --require-suites`.".into(),
             [(path, module)] => format!(
-                "Next: write evaluate and prove the rules in {path}. Check it with `bluffproof verify --proof-only --spec {module}`, then run `bluffproof verify --require-suites`."
+                "Next: write evaluate and prove the rules in {path}. Check it with `bluffproof verify --proof-only --spec {module}`, connect your code in the parity test, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step."
             ),
             _ => format!(
-                "Next: write evaluate and prove the rules in:\n{}\nCheck one with `bluffproof verify --proof-only --spec <Name>`, then run `bluffproof verify --require-suites`.",
+                "Next: write evaluate and prove the rules in:\n{}\nCheck one with `bluffproof verify --proof-only --spec <Name>`, connect your code in the parity tests, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step.",
                 unfinished
                     .iter()
                     .map(|(path, _)| format!("  {path}"))

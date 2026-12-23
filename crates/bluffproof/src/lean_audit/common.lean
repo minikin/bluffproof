@@ -98,5 +98,8 @@ def isGeneratedTheorem (env : Environment) (name : Name) : Bool :=
     | .str _ "eq" => isInductive name.getPrefix.getPrefix
     | .str _ leaf => leaf.startsWith "eq_" || leaf.startsWith "_" ||
       (isDefinition && ["induct", "induct_unfolding", "mutual_induct", "mutual_induct_unfolding",
-        "fun_cases", "fun_cases_unfolding", "congr_simp"].contains leaf)
+        "fun_cases", "fun_cases_unfolding", "congr_simp"].contains leaf) ||
+      -- `grind` adds these for functions of other modules too, so the namespace is any constant.
+      -- Lean reserves the name: a source file cannot declare it.
+      (env.contains name.getPrefix && leaf.startsWith "hcongr_" && (leaf.drop 7).isNat)
     | _ => true
