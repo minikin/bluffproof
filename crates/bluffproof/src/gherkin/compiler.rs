@@ -8211,7 +8211,7 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
     })
 }
 
-fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
+pub(super) fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
     let mut out = String::from("\n  def evaluate (input : SpecInput) : SpecOutput :=\n");
     let (fallback, cases) = feature
         .scenarios

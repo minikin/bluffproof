@@ -17,7 +17,7 @@ Each entry starts with the text `bluffproof` prints. In `human` output it follow
 
 **`no Bluffproof project here: <dir> has no formal/ directory.`** (`BP017`, exit 2) `verify`
 and `doctor` ran outside a project. Change to the project, run `bluffproof compile` when
-`specs/` already holds features, or start one with `bluffproof init <slug> --bdd`. In such a
+the project already has features or OpenSpec capabilities, or start one with `bluffproof init <slug> --bdd`. In such a
 directory `compile` writes nothing and says that there is no feature.
 
 **``'lake' not found. Install Lean 4 (leanprover/lean4:v4.36.0) with `bluffproof toolchain --local`.``**
@@ -750,19 +750,20 @@ the [tutorial](getting-started.md#5-connect-your-code).
 
 **``suite "Rust" runs `cargo test` with --locked, and there is no Cargo.lock in <dir> or above it.``**
 Run `cargo generate-lockfile` there and commit `Cargo.lock`. `verify` checks this before it
-builds the proofs.
+builds the proofs. Where an option, a variable or a Cargo configuration can put the lock file
+elsewhere, Cargo decides when the suite runs.
 
-**``the Python suite compared input {...}, for which the model's own result "result" is above 9007199254740991 ...``**
+**``the Python suite compared input {...}, for which the model's own result "result" has a magnitude above 9007199254740991 ...``**
 (`BP307`) JSON carries whole numbers exactly up to that limit, so the oracle cannot send the
 result and the code is not to blame. Say in the feature what happens for large inputs, such as
-a cap, with a rule and a scenario, and follow it in `evaluate` and in your code. No setting
-limits the inputs a suite tries.
+a cap, with a rule and a scenario, and follow it in `evaluate` and in your code.
 
 **``the Python suite: the output for {...} has other keys than the model's: missing ["fee"], not in the model ["free"]``.**
 The adapter in the parity test returns other names than the feature's output fields.
 
 **``the TypeScript suite failed: Error [ERR_MODULE_NOT_FOUND]: Cannot find module '<path>' ...``.**
-Under `node --test`, an import of a file needs its extension, as in `'../src/name.ts'`.
+Under `node --test`, an import of a file needs its full name, as in `'../src/name.ts'`. The hint
+names the files beside `<path>` that the import can mean, or says that there is no such file.
 
 **``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
 Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation

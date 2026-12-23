@@ -1837,9 +1837,11 @@ fn missing_project(root: &Path) -> Option<Failure> {
     if !formal.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
         return None;
     }
-    let step = if gherkin::compiler::specs_dir_state(root)
-        == gherkin::compiler::SpecsDirState::HasRegularFeatures
-    {
+    let features = gherkin::compiler::specs_dir_state(root)
+        == gherkin::compiler::SpecsDirState::HasRegularFeatures;
+    let step = if matches!(gherkin::openspec::configured(root), Ok(Some(_))) {
+        "`.bluffproof.toml` selects OpenSpec capabilities, so run `bluffproof compile`."
+    } else if features {
         "`specs/` holds features, so run `bluffproof compile`."
     } else {
         "Run `bluffproof init <slug> --bdd` to start one, or change to the directory of your project."
@@ -1902,7 +1904,8 @@ fn preflight_suites(
     Ok(())
 }
 
-/// `cargo test --locked` cannot write the lock file it lacks.
+/// `cargo test --locked` cannot write the lock file it lacks. Cargo decides again when the
+/// suite runs, so this refuses only a project it is sure about.
 fn check_cargo_lock(suite: &Suite) -> Result<(), String> {
     let mut args = suite.argv.iter().map(String::as_str);
     let cargo_test = args.next() == Some("cargo") && args.next() == Some("test");
@@ -1910,12 +1913,8 @@ fn check_cargo_lock(suite: &Suite) -> Result<(), String> {
     let locked = options
         .iter()
         .any(|arg| matches!(*arg, "--locked" | "--frozen"));
-    // Another manifest has its lock file elsewhere.
-    let elsewhere = options
-        .iter()
-        .any(|arg| arg.starts_with("--manifest-path") || arg.starts_with("-C"));
-    let holds = |name: &str| suite.cwd.ancestors().any(|dir| dir.join(name).is_file());
-    if cargo_test && locked && !elsewhere && holds("Cargo.toml") && !holds("Cargo.lock") {
+    if cargo_test && locked && !moves_the_lock_file(&options, suite) && lacks_lock_file(&suite.cwd)
+    {
         return Err(format!(
             "suite {:?} runs `cargo test` with --locked, and there is no Cargo.lock in {} or above it. Run `cargo generate-lockfile` there, commit Cargo.lock, then run `bluffproof verify` again.",
             suite.name,
@@ -1923,6 +1922,87 @@ fn check_cargo_lock(suite: &Suite) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether an option, a variable or a Cargo configuration can put the manifest or the lock file
+/// elsewhere.
+fn moves_the_lock_file(options: &[&str], suite: &Suite) -> bool {
+    let option = options.iter().any(|arg| {
+        ["--manifest-path", "--lockfile-path", "--config", "-C", "-Z"]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+    });
+    let moves = |name: &str| {
+        ["CARGO_RESOLVER_", "CARGO_UNSTABLE_", "__CARGO_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    };
+    let variable = suite.env.keys().any(|name| moves(name))
+        || env::vars_os().any(|(name, _)| name.to_str().is_some_and(moves));
+    option || variable || configured_elsewhere(suite)
+}
+
+fn configured_elsewhere(suite: &Suite) -> bool {
+    let home = suite
+        .env
+        .get("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("CARGO_HOME").map(PathBuf::from))
+        .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")));
+    let local = suite.cwd.ancestors().map(|dir| dir.join(".cargo"));
+    local.chain(home).any(|dir| {
+        ["config", "config.toml"].iter().any(|name| {
+            read_table(&dir.join(name)).map_or(true, |table| {
+                table.is_some_and(|table| {
+                    ["include", "resolver", "unstable"]
+                        .iter()
+                        .any(|key| table.contains_key(*key))
+                })
+            })
+        })
+    })
+}
+
+/// The TOML table in `path`. `Ok(None)` when there is no file.
+fn read_table(path: &Path) -> Result<Option<toml::Table>, ()> {
+    match fs::read_to_string(path) {
+        Ok(text) => text.parse().map(Some).map_err(|_| ()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Whether the package at `cwd` surely has no lock file: none above it, and none in the
+/// workspace its manifest names.
+fn lacks_lock_file(cwd: &Path) -> bool {
+    // Cargo sees where a link leads.
+    let Ok(cwd) = fs::canonicalize(cwd) else {
+        return false;
+    };
+    let manifests: Result<Vec<_>, ()> = cwd
+        .ancestors()
+        .map(|dir| Ok(read_table(&dir.join("Cargo.toml"))?.map(|table| (dir, table))))
+        .collect();
+    let Ok(manifests) = manifests else {
+        return false;
+    };
+    let Some((package, manifest)) = manifests.into_iter().flatten().next() else {
+        return false;
+    };
+    let named = manifest
+        .get("package")
+        .and_then(|table| table.get("workspace"));
+    let workspace = match named.map(|path| path.as_str()) {
+        None => None,
+        Some(Some(path)) => match fs::canonicalize(package.join(path)) {
+            Ok(dir) => Some(dir),
+            Err(_) => return false,
+        },
+        Some(None) => return false,
+    };
+    !cwd.ancestors()
+        .chain(workspace.iter().flat_map(|dir| dir.ancestors()))
+        .any(|dir| dir.join("Cargo.lock").exists())
 }
 
 fn empty_suite_parity(require_suites: bool, report: &mut VerifyReport) -> i32 {
@@ -3535,6 +3615,48 @@ mod tests {
         }
         fs::write(dir.path().join("Cargo.lock"), "").expect("lock file");
         assert_eq!(check(&locked), Ok(()));
+    }
+
+    #[test]
+    fn a_lock_file_that_cargo_finds_elsewhere_is_not_missed() {
+        let dir = tempfile::tempdir().expect("projects");
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            fs::write(path, text).expect("file");
+        };
+        let check = |cwd: &str| {
+            let cwd = dir.path().join(cwd);
+            check_cargo_lock(&Suite::new("Rust", &cwd, &["cargo", "test", "--locked"]))
+        };
+        write(
+            "root/Cargo.toml",
+            "[workspace]\nmembers = [\"../app\", \"member\"]\n",
+        );
+        write("root/Cargo.lock", "");
+        write("app/Cargo.toml", "[package]\nworkspace = \"../root\"\n");
+        write("root/member/Cargo.toml", "[package]\n");
+        std::os::unix::fs::symlink(dir.path().join("root/member"), dir.path().join("link"))
+            .expect("link");
+        for cwd in ["app", "root/member", "link"] {
+            assert_eq!(check(cwd), Ok(()), "{cwd}");
+        }
+        fs::remove_file(dir.path().join("root/Cargo.lock")).expect("remove lock");
+        for cwd in ["app", "root/member", "link"] {
+            assert!(check(cwd).is_err(), "{cwd}");
+        }
+        // Where it cannot tell, cargo decides.
+        write(
+            "app/.cargo/config.toml",
+            "[resolver]\nlockfile-path = \"x/Cargo.lock\"\n",
+        );
+        assert_eq!(check("app"), Ok(()));
+        write("app/.cargo/config.toml", "[build]\njobs = 1\n");
+        assert!(check("app").is_err());
+        write("root/Cargo.toml", "not toml [");
+        assert_eq!(check("root/member"), Ok(()));
+        write("app/Cargo.toml", "[package]\nworkspace = \"../gone\"\n");
+        assert_eq!(check("app"), Ok(()));
     }
 
     #[test]

@@ -1188,9 +1188,14 @@ pub(crate) fn discover_specs(
             .map(|decl| decl.name)
             .collect();
         let Some(check_path) = check_files.get(&stem) else {
+            // Beside the spec, wherever the lakefile's `srcDir` puts it.
+            let missing = path.with_file_name(format!("{stem}Check.lean"));
+            let missing =
+                Path::new("formal").join(missing.strip_prefix(formal_dir).unwrap_or(&missing));
             check_gaps.push(format!(
-                "{}: missing paired check module formal/Specs/{stem}Check.lean. Add it, with an `import` of the module and a `#print axioms` line for each public theorem.",
-                path.display()
+                "{}: missing paired check module {}. Add it, with an `import` of the module and a `#print axioms` line for each public theorem.",
+                path.display(),
+                missing.display()
             ));
             continue;
         };
@@ -2375,6 +2380,24 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn a_missing_check_module_is_named_where_the_source_directory_puts_it() {
+        let dir = tempfile::tempdir().expect("project");
+        let formal = dir.path().join("formal");
+        let specs = formal.join("lean").join("Specs");
+        fs::create_dir_all(&specs).expect("specs");
+        fs::write(
+            specs.join("Extra.lean"),
+            "namespace Specs.Extra\nend Specs.Extra\n",
+        )
+        .expect("spec");
+        let err = discover_specs(&formal, &specs, None).expect_err("no check module");
+        assert!(
+            err.contains("missing paired check module formal/lean/Specs/ExtraCheck.lean."),
+            "{err}"
+        );
+    }
 
     #[test]
     fn root_qualified_theorems_drop_the_enclosing_namespace() {

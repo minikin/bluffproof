@@ -153,6 +153,50 @@ fn a_renamed_theorem_is_not_the_feature_authors_mistake() {
 }
 
 #[test]
+fn a_missing_check_module_of_a_hand_written_spec_says_what_to_add() {
+    let project = project("(input : SpecInput)");
+    write(
+        &project.path().join("formal/Specs/Extra.lean"),
+        "namespace Specs.Extra\nend Specs.Extra\n",
+    );
+    let Some((report, first)) = failing(project.path(), &["--proof-only"], 10) else {
+        return;
+    };
+    assert_eq!(first["code"], "BP103", "{report}");
+    assert_eq!(
+        said(&first, "hint"),
+        "Add the check module that the message names.",
+        "{report}"
+    );
+}
+
+#[test]
+fn a_project_of_openspec_capabilities_is_told_to_compile() {
+    let project = tempfile::tempdir().expect("project");
+    write(
+        &project.path().join(".bluffproof.toml"),
+        "[openspec]\ncapabilities = \"all\"\n",
+    );
+    let shown = text(&run(project.path(), &["verify"]));
+    assert!(shown.contains("selects OpenSpec capabilities"), "{shown}");
+    assert!(!shown.contains("`specs/` holds"), "{shown}");
+}
+
+#[test]
+fn a_placeholder_is_not_read_into_a_model_that_computes() {
+    let project = project("(input : SpecInput)");
+    let spec = project.path().join("formal/Specs/Twice.lean");
+    replace(
+        &spec,
+        "def evaluate",
+        "-- BEGIN GENERATED WIRE",
+        "def evaluate (_input : SpecInput) : SpecOutput :=\n    { result := 2 * _input.value : SpecOutput }",
+    );
+    let output = run(project.path(), &["compile", "--check"]);
+    assert!(output.status.success(), "{}", text(&output));
+}
+
+#[test]
 fn an_unused_hypothesis_is_refused_and_the_theorem_is_not_called_unproved() {
     let project = project("(input : SpecInput) (h : input.value > 0)");
     let Some((report, first)) = failing(project.path(), &["--proof-only"], 11) else {

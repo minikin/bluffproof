@@ -282,10 +282,16 @@ Files and toolchain:
 - A renamed theorem is reported as `BP102` or `BP103` (exit 10) with the old name, not as a
   faulty feature. A proved theorem with a warning, such as an unused hypothesis, is still
   refused, as `BP202` instead of "not proved".
-- An unconnected adapter and a missing `Cargo.lock` are reported before Lean builds.
-- A model result above 9007199254740991 has its own code, `BP307`, and no longer blames the
-  implementation. A wrong output key is named, a module that Node cannot find is the headline
-  of the failure, and a number a feature cannot hold is reported at the line of its step.
+- An unconnected adapter and a missing `Cargo.lock` are reported before Lean builds. Where
+  Cargo can keep the lock file elsewhere, Cargo still decides.
+- A hand-written Lean spec without its `Check.lean` module is `BP103` (exit 10), as the other
+  missing checks are; it was `BP101` (exit 2).
+- A hand-written model that computes its result, such as `{ result := 2 * input.value :
+  SpecOutput }`, is no longer taken for a placeholder that `compile` wrote.
+- A model result with a magnitude above 9007199254740991 has its own code, `BP307`, and no
+  longer blames the implementation. A wrong output key is named, a module that Node cannot
+  find is the headline of the failure, and a number a feature cannot hold is reported at the
+  line of its step.
 
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.

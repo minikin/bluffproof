@@ -363,6 +363,7 @@ impl Diagnostic {
             file: None,
             hint: match code {
                 Code::RuleMissing => empty_theorem_hint(message.as_ref()),
+                Code::StaleEdit => check_module_hint(message.as_ref()),
                 _ => None,
             }
             .unwrap_or_else(|| format!("{}.", code.hint())),
@@ -421,6 +422,19 @@ impl Diagnostic {
         }
         out
     }
+}
+
+/// What to do about a check module out of step, which is no matter of one line. `None` for any
+/// other message.
+fn check_module_hint(message: &str) -> Option<String> {
+    let hint = if message.contains("missing paired check module") {
+        "Add the check module that the message names."
+    } else if message.contains("missing `#print axioms") {
+        "Add the line that the message names to the check module."
+    } else {
+        return None;
+    };
+    Some(hint.into())
 }
 
 /// What to do about a theorem that says nothing. `None` when the theorem is missing.
@@ -1016,10 +1030,10 @@ impl Index<'_> {
         let input = clip_line(&compact(&witness.input), 160);
         found.code = Code::Range;
         found.message = format!(
-            "the {} suite compared input {input}, for which the model's own result {field:?} is above 9007199254740991, the largest magnitude JSON carries exactly. This says nothing about your code.",
+            "the {} suite compared input {input}, for which the model's own result {field:?} has a magnitude above 9007199254740991, the largest that JSON carries exactly. This says nothing about your code.",
             witness.suite.as_deref().unwrap_or_default()
         );
-        found.hint = "Ask the user to add a rule and a scenario to the feature that say what happens for large inputs, such as a cap, then follow it in `evaluate` and in your code. No setting limits the inputs a suite tries.".into();
+        found.hint = "Ask the user to add a rule and a scenario to the feature that say what happens for large inputs, such as a cap, then follow it in `evaluate` and in your code.".into();
     }
 
     /// An output with other keys than the model's is a matter of the names the adapter returns.
@@ -1092,13 +1106,39 @@ fn explain_missing_module(found: &mut Diagnostic) {
     else {
         return;
     };
-    let path = rest.split('\'').next().unwrap_or_default();
-    found.hint = if Path::new(path).extension().is_none() {
-        "Add the file extension to that import, as in `'../src/name.ts'`: Node does not guess it."
+    let path = Path::new(rest.split('\'').next().unwrap_or_default());
+    let names: Vec<_> = modules_beside(path)
+        .iter()
+        .filter_map(|file| Some(format!("`{}`", file.file_name()?.to_str()?)))
+        .collect();
+    found.hint = if names.is_empty() {
+        "There is no such file: correct the path of that import.".to_owned()
     } else {
-        "Correct that import: no file is at the path it names."
-    }
-    .into();
+        format!(
+            "Import {} by its full name: Node does not guess an extension.",
+            names.join(" or ")
+        )
+    };
+}
+
+/// The modules that an import of `path` can have meant: `path` with an extension added, or for a
+/// JavaScript name the TypeScript source it would be built from.
+fn modules_beside(path: &Path) -> Vec<PathBuf> {
+    let added = ["ts", "mts", "cts", "js", "mjs", "cjs"].map(|extension| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(extension);
+        PathBuf::from(name)
+    });
+    let source = [("js", "ts"), ("mjs", "mts"), ("cjs", "cts")]
+        .iter()
+        .find(|(built, _)| path.extension().is_some_and(|found| found == *built))
+        .map(|(_, extension)| path.with_extension(extension));
+    added
+        .into_iter()
+        .chain(source)
+        .filter(|file| file.is_file())
+        .collect()
 }
 
 /// A theorem that only draws warnings is proved. `verify` still stops on every warning.
@@ -1935,6 +1975,8 @@ end Specs.Shipping
             found.message.contains("says nothing about your code"),
             "{found:?}"
         );
+        assert!(found.message.contains("has a magnitude above"), "{found:?}");
+        assert!(!found.hint.contains("No setting"), "{found:?}");
         assert!(
             !found.hint.starts_with("Fix the implementation"),
             "{found:?}"
@@ -1967,17 +2009,33 @@ end Specs.Shipping
 
     #[test]
     fn a_module_that_node_cannot_find_is_the_headline() {
-        let found = suite_failure(
-            "TAP version 13\n#     throw new ERR_MODULE_NOT_FOUND(\n# Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/p/src/twice' imported from /p/tests/a.ts\nnot ok 1\n  error: 'test failed'",
-        );
-        assert!(
-            found.message.contains("Cannot find module '/p/src/twice'"),
-            "{found:?}"
-        );
-        assert!(
-            found.hint.starts_with("Add the file extension"),
-            "{found:?}"
-        );
+        let project = tempfile::tempdir().expect("project");
+        let src = project.path().join("src");
+        fs::create_dir(&src).expect("src");
+        for file in ["twice.ts", "price.calc.ts"] {
+            fs::write(src.join(file), "").expect("module");
+        }
+        let failure = |import: &str| {
+            let path = src.join(import);
+            suite_failure(&format!(
+                "TAP version 13\n#     throw new ERR_MODULE_NOT_FOUND(\n# Error [ERR_MODULE_NOT_FOUND]: Cannot find module '{}' imported from /p/tests/a.ts\nnot ok 1\n  error: 'test failed'",
+                path.display()
+            ))
+        };
+        let found = failure("twice");
+        assert!(found.message.contains("Cannot find module"), "{found:?}");
+        for (import, name) in [
+            ("twice", "twice.ts"),
+            ("price.calc", "price.calc.ts"),
+            ("twice.js", "twice.ts"),
+        ] {
+            let hint = failure(import).hint;
+            assert!(hint.starts_with(&format!("Import `{name}` by")), "{hint}");
+        }
+        for import in ["gone", "gone.ts"] {
+            let hint = failure(import).hint;
+            assert!(hint.starts_with("There is no such file"), "{hint}");
+        }
     }
 
     #[test]
