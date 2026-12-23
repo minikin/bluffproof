@@ -1,5 +1,6 @@
 //! Adapters that lie, hang, crash or forge evidence. Each must fail its suite.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -62,7 +63,7 @@ class Adapter:
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.connect(os.environ["BLUFFPROOF_ADAPTER_SOCKET"])
         self.lines = self.socket.makefile("r", encoding="utf-8")
-        hello = {"type": "hello", "protocols": [1], "adapter": "fake", "spec": spec, "schema": SCHEMAS.get(spec, "")}
+        hello = {"type": "hello", "protocols": [1], "token": os.environ["BLUFFPROOF_ADAPTER_TOKEN"], "adapter": "fake", "spec": spec, "schema": SCHEMAS.get(spec, "")}
         hello.update(changes)
         self.send(hello)
         self.first = self.receive()
@@ -103,6 +104,25 @@ def ship(value):
 def flag(value):
     return {"off": not value["flag"]}
 "#;
+
+thread_local! {
+    /// What the suites of this test use. Only a test that waits for a limit sets a shorter one,
+    /// because a busy computer can need seconds for a single answer.
+    pub(super) static LIMITS: Cell<Limits> = Cell::new(Limits::default());
+}
+
+/// Runs `check` with limits of three seconds.
+fn with_short_limits<T>(check: impl FnOnce() -> T) -> T {
+    let limit = Duration::from_secs(3);
+    let product = LIMITS.replace(Limits {
+        hello: limit,
+        answer: limit,
+        ..Limits::default()
+    });
+    let result = check();
+    LIMITS.set(product);
+    result
+}
 
 struct Project {
     root: PathBuf,
@@ -267,13 +287,15 @@ a.run(ship, answer)";
         "{detail}"
     );
     let start = Instant::now();
-    let detail = project.fails(
-        "Adapter().run(lambda v: ship(v) if v['total'] < 5000 else time.sleep(50))",
-        "actual: no answer within 3s",
-    );
+    let detail = with_short_limits(|| {
+        project.fails(
+            "Adapter().run(lambda v: ship(v) if v['total'] < 5000 else time.sleep(50))",
+            "actual: no answer within 3s",
+        )
+    });
     assert!(detail.contains("This input is as it was found"), "{detail}");
     assert!(detail.contains("suite was stopped"), "{detail}");
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(start.elapsed() < Duration::from_secs(40));
 }
 
 #[test]
@@ -362,22 +384,29 @@ fn an_oracle_that_accepts_invalid_inputs_compares_nothing() {
 }
 
 #[test]
+fn an_adapter_has_ten_seconds_for_an_answer() {
+    assert_eq!(LIMITS.get().answer, Duration::from_secs(10));
+    let project = Project::new("adapter-slow", &[SHIP]);
+    let (entry, _) = project.run(
+        "wait = [4]
+def evaluate(value):
+    time.sleep(wait.pop() if wait else 0)
+    return ship(value)
+Adapter().run(evaluate)",
+    );
+    assert!(entry.passed, "{}", entry.detail);
+}
+
+#[test]
 fn an_adapter_must_introduce_itself_in_time_and_for_the_current_feature() {
     let project = Project::new("adapter-hello", &[SHIP]);
     let connect =
         "s = socket.socket(socket.AF_UNIX); s.connect(os.environ['BLUFFPROOF_ADAPTER_SOCKET'])\n";
     for (program, problem) in [
         (
-            "time.sleep(8)".to_owned(),
-            "sent no first message within 3s",
-        ),
-        // This process is still there when `verify` looks which one connected.
-        (
-            "s.shutdown(socket.SHUT_WR); s.recv(100)".to_owned(),
+            String::new(),
             "closed the connection before its first message",
         ),
-        // This one can be gone by then.
-        (String::new(), "closed the connection before "),
         (
             "s.sendall(b'{\"type\":\"result\"}\\n'); s.recv(100)".to_owned(),
             "the first message must have the type",
@@ -389,6 +418,12 @@ fn an_adapter_must_introduce_itself_in_time_and_for_the_current_feature() {
     ] {
         project.fails(&format!("{connect}{program}"), problem);
     }
+    with_short_limits(|| {
+        project.fails(
+            &format!("{connect}time.sleep(50)"),
+            "sent no first message within 3s",
+        )
+    });
     let detail = project.fails(
         "first = Adapter(schema='sha256:old').first; assert first['type'] == 'refuse', first",
         "made for other fields",
@@ -501,8 +536,67 @@ Adapter().run(evaluate)";
             "{}",
             entry.detail
         );
-        assert_eq!(observed.failing, Vec::new());
+        // The next run compares the first wrong answer and what came before it.
+        let first = entry
+            .detail
+            .split("input: ")
+            .nth(1)
+            .and_then(|text| text.lines().next());
+        let first: serde_json::Value = serde_json::from_str(first.expect("input")).expect("JSON");
+        assert_eq!(observed.failing, [("01-ship".to_owned(), first)]);
+        assert!(entry.detail.contains("The input before it: {"));
+        assert_eq!(observed.seeds["01-ship"], (7, false));
     }
+}
+
+#[test]
+fn the_input_that_breaks_every_later_answer_is_named_and_kept() {
+    let mut project = Project::new("adapter-poison", &[SHIP]);
+    for (rare, before) in [
+        // The answer to the rare input itself is wrong already.
+        ("value['total'] == RARE or state", json!({"total": 70})),
+        // Only the answers after it are wrong.
+        ("state", json!({"total": 4242})),
+    ] {
+        let program = format!(
+            "state = []
+def evaluate(value):
+    wrong = bool({rare})
+    if value['total'] == RARE: state.append(1)
+    return {{'free': 'bad'}} if wrong else ship(value)
+RARE = 4242
+Adapter().run(evaluate)"
+        );
+        project.inputs = ParityInputs::with_required(
+            "01-ship",
+            &["{\"total\":70}", "{\"total\":4242}", "{\"total\":71}"],
+        );
+        let (entry, observed) = project.run(&program);
+        let found = if rare == "state" { 71 } else { 4242 };
+        let shown = format!("counterexample input: {{\"total\":{found}}}");
+        assert!(entry.detail.contains(&shown), "{}", entry.detail);
+        assert!(entry.detail.contains("evaluate keeps state"));
+        assert_eq!(
+            observed.failing,
+            [("01-ship".to_owned(), json!({"total": found}))]
+        );
+        assert_eq!(observed.before, [("01-ship".to_owned(), before)]);
+    }
+}
+
+#[test]
+fn an_input_that_ends_the_process_is_kept() {
+    let mut project = Project::new("adapter-fatal", &[SHIP]);
+    project.inputs = ParityInputs::with_required("01-ship", &["{\"total\":4242}"]);
+    let program = "Adapter().run(lambda v: os._exit(1) if v['total'] == 4242 else ship(v))";
+    let (_, observed) = project.run(program);
+    assert_eq!(
+        observed.failing,
+        [("01-ship".to_owned(), json!({"total": 4242}))]
+    );
+    // The input before it is a scenario, which every run compares anyway.
+    assert_eq!(observed.before, Vec::new());
+    assert_eq!(observed.seeds["01-ship"], (7, false));
 }
 
 #[test]
@@ -522,7 +616,12 @@ Adapter().run(evaluate)",
         "{}",
         entry.detail
     );
-    assert_eq!(observed.failing, Vec::new());
+    // Too many cases can lie between the cause and the end, so the next run repeats all of them.
+    assert_eq!(observed.seeds["01-ship"], (7, false));
+    let (_, observed) = project.run("Adapter().run(ship); sys.exit(1)");
+    assert_eq!(observed.seeds["01-ship"], (7, false));
+    let (_, observed) = project.run("Adapter().run(ship)");
+    assert_eq!(observed.seeds["01-ship"], (7, true));
 }
 
 #[test]
@@ -543,25 +642,25 @@ Adapter().run(evaluate)",
 }
 
 #[test]
-fn only_a_process_of_the_running_suite_can_answer() {
+fn only_a_process_that_knows_the_token_of_the_suite_can_answer() {
     let project = Project::new("adapter-stranger", &[SHIP]);
+    // A test can run in a session of its own, as with `timeout` or `cargo nextest`.
     let child = "code = 'from adapter import *; Adapter().run(ship)'
 if __name__ == '__main__':
-    subprocess.run([sys.executable, '-c', code], start_new_session=DETACHED)";
-    let (entry, _) = project.run(&child.replace("DETACHED", "False"));
+    subprocess.run([sys.executable, '-c', code], start_new_session=True, env=os.environ | CHANGED)";
+    let (entry, _) = project.run(&child.replace("CHANGED", "{}"));
     assert!(entry.passed, "{}", entry.detail);
-    let (entry, observed) = project.run(&child.replace("DETACHED", "True"));
+    // What another suite left behind knows only the token of that one.
+    let other = "{'BLUFFPROOF_ADAPTER_TOKEN': '0123456789abcdef0123456789abcdef'}";
+    let (entry, observed) = project.run(&child.replace("CHANGED", other));
     assert!(!entry.passed);
-    assert!(
-        entry.detail.contains("not in the group") && entry.detail.contains("setsid"),
-        "{}",
-        entry.detail
-    );
     let problem = observed.problem.expect("a problem");
     assert!(
-        problem.starts_with("a connection was refused: process"),
+        problem.contains("is not the one of this suite"),
         "{problem}"
     );
+    let tokens: BTreeSet<_> = (0..20).map(|_| new_token()).collect();
+    assert!(tokens.len() == 20 && tokens.iter().all(|token| token.len() == 32));
 }
 
 #[test]
@@ -623,11 +722,11 @@ fn a_process_that_outlives_the_suite_fails_it() {
 if os.fork() == 0:
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2): os.dup2(null, fd)
-    time.sleep(30)
+    time.sleep(50)
 os._exit(0)",
         "still holds the connection after the suite ended",
     );
-    assert!(start.elapsed() < Duration::from_secs(25));
+    assert!(start.elapsed() < Duration::from_secs(40));
 }
 
 #[test]

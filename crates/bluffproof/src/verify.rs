@@ -1699,9 +1699,14 @@ fn empty_suite_parity(root: &Path, require_suites: bool, report: &mut VerifyRepo
         if let Some(manifest) = manifest_below(root) {
             let _ = write!(
                 message,
-                ". `verify` starts a suite by itself only for a manifest in the main folder, and found {}. Name the command that runs the tests in a [suites.<name>] table of .bluffproof.toml, with its folder as `cwd`",
+                ". `verify` starts a suite by itself only for a manifest in the main folder, and found {}. Name the command that runs the tests in a [suites.<name>] table of .bluffproof.toml",
                 manifest.display()
             );
+            if manifest.ends_with("go.mod") {
+                message.push_str(
+                    ". The generated tests need a module of their own in tests/. The section \"Other layouts\" of the Go guide shows both files: https://github.com/minikin/bluffproof/blob/main/docs/guides/go.md#other-layouts",
+                );
+            }
         }
         report.failure_excerpt = Some(message);
         return 1;
@@ -1855,6 +1860,10 @@ fn record_suites(
     report: &mut VerifyReport,
 ) -> BTreeSet<(String, String)> {
     let mut tested = BTreeSet::new();
+    let seeds = runs.iter().flat_map(|(_, observed)| &observed.seeds);
+    if let Err(err) = inputs::remember_seeds(root, seeds) {
+        eprintln!("warning: the next run cannot repeat the inputs of this one: {err}");
+    }
     for (mut entry, observed) in runs {
         report.suite_facts.insert(
             entry.language.clone(),
@@ -1864,7 +1873,10 @@ fn record_suites(
                 problem: observed.problem,
             },
         );
-        for note in save_failing_inputs(root, specs.selected, &observed.failing) {
+        // In the order in which the suite compared them.
+        let mut failing = observed.before;
+        failing.extend(observed.failing);
+        for note in save_failing_inputs(root, specs.selected, &failing) {
             entry.detail.push('\n');
             entry.detail.push_str(&note);
         }
@@ -3547,10 +3559,12 @@ command = ["broken"]
         fs::write(root.join("svc/go.mod"), "module x\n").expect("manifest");
         let hint = message();
         assert!(hint.starts_with("no differential test suites were selected"));
+        // The folder of the manifest would be the wrong `cwd`: no generated test is in it.
         assert!(
-            hint.contains("found svc/go.mod") && hint.contains("`cwd`"),
+            hint.contains("found svc/go.mod") && hint.contains("go.md#other-layouts"),
             "{hint}"
         );
+        assert!(!hint.contains("cwd"), "{hint}");
         fs::write(root.join("go.mod"), "module y\n").expect("manifest");
         assert!(!message().contains("[suites."), "{}", message());
         let _ = fs::remove_dir_all(&root);

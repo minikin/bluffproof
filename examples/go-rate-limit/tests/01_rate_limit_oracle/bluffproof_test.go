@@ -55,7 +55,8 @@ func TestParity(t *testing.T) {
 	defer socket.Close()
 	reader := bufio.NewReaderSize(socket, 1<<16)
 	paritySend(t, socket, parityMessage{
-		Type: "hello", Protocols: []int{1}, Adapter: "go", Spec: paritySlug, Schema: paritySchema,
+		Type: "hello", Protocols: []int{1}, Token: os.Getenv("BLUFFPROOF_ADAPTER_TOKEN"),
+		Adapter: "go", Spec: paritySlug, Schema: paritySchema,
 	})
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -86,6 +87,7 @@ func TestParity(t *testing.T) {
 type parityMessage struct {
 	Type      string          `json:"type"`
 	Protocols []int           `json:"protocols,omitempty"`
+	Token     string          `json:"token,omitempty"`
 	Adapter   string          `json:"adapter,omitempty"`
 	Spec      string          `json:"spec,omitempty"`
 	Schema    string          `json:"schema,omitempty"`

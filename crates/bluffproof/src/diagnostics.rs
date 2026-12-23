@@ -1036,7 +1036,7 @@ fn mismatch_hint(
         sequence_text::LEAKED.to_owned()
     } else if text.contains(KEEPS_STATE) {
         format!(
-            "Find what evaluate keeps between calls, such as a global variable or a cache. {input} alone is not the cause, because it gave the expected output at another time in this run."
+            "Find what evaluate keeps between calls, such as a global variable or a cache. {input} got the first wrong answer. That input or one before it can have changed the state."
         )
     } else if text.contains(PROCESS_ENDED) {
         format!(
@@ -1047,8 +1047,8 @@ fn mismatch_hint(
     }
 }
 
-/// Says that an input passed at one time and failed at another.
-pub(crate) const KEEPS_STATE: &str = "The same input gave the expected output at another time in this run. So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
+/// Follows the input that passed at one time and failed at another.
+pub(crate) const KEEPS_STATE: &str = "So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
 
 /// Says that an input may be innocent.
 pub(crate) const PROCESS_ENDED: &str = "The process ended during this case, so no simpler input could be tried. The cause can be an earlier case, for example a goroutine or a thread that it started and that failed later. What the suite printed can tell more.";

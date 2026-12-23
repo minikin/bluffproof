@@ -342,6 +342,10 @@ struct FailingInput {
 pub(super) struct SuiteObservations {
     /// The slug and shrunk input of each counterexample.
     pub(super) failing: Vec<(String, Value)>,
+    /// The input before a failing one that may not fail by itself, with its slug.
+    pub(super) before: Vec<(String, Value)>,
+    /// The seed of each feature that an adapter answered for, and whether all its answers agreed.
+    pub(super) seeds: BTreeMap<String, (u32, bool)>,
     /// The slug and language of each generated parity test with enough comparisons.
     pub(super) tested: BTreeSet<(String, String)>,
     /// How often a passing suite compared each oracle route.
@@ -349,6 +353,20 @@ pub(super) struct SuiteObservations {
     pub(super) exited_zero: bool,
     /// Why `verify` rejected an adapter, or what an adapter got wrong.
     pub(super) problem: Option<String>,
+}
+
+impl SuiteObservations {
+    /// `passed` says that the suite ended by itself and with success.
+    fn take_from(&mut self, adapters: &mut AdapterResults, passed: bool) {
+        self.failing.append(&mut adapters.failing);
+        self.before = std::mem::take(&mut adapters.before);
+        self.seeds = std::mem::take(&mut adapters.seeds);
+        // The inputs can also end a suite after its last answer.
+        for (_, agreed) in self.seeds.values_mut() {
+            *agreed &= passed;
+        }
+        self.problem = adapters.problems.first().cloned();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -376,6 +394,10 @@ pub(super) struct AdapterResults {
     pub(super) passed: BTreeMap<String, VerifiedComparisons>,
     /// The slug and simplest input of each counterexample.
     pub(super) failing: Vec<(String, Value)>,
+    /// The input before a failing one that may not fail by itself, with its slug.
+    pub(super) before: Vec<(String, Value)>,
+    /// The seed of each feature, and whether all answers agreed.
+    pub(super) seeds: BTreeMap<String, (u32, bool)>,
     /// Why the suite fails, whatever its exit status says.
     pub(super) problems: Vec<String>,
     /// The features that adapters named and this suite does not cover.
@@ -856,8 +878,8 @@ fn compare_suite(
     if let Ok(failing) = &failing {
         observations.failing.clone_from(failing);
     }
-    observations.failing.append(&mut adapters.failing);
-    observations.problem = adapters.problems.first().cloned();
+    let passed = out.as_ref().is_ok_and(|out| out.status.success());
+    observations.take_from(&mut adapters, passed);
     let out = out.map_err(|err| {
         let err = format!("{}: {err}", suite.program().display());
         adapters.explain(&err).unwrap_or(err)

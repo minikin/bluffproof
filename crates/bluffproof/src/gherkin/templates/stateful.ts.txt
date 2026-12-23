@@ -69,7 +69,8 @@ test('agrees with the model', async () => {
   if (!address) return;
   const socket = connect(address);
   const send = (line: string): boolean => socket.write(line + '\n');
-  const hello = { type: 'hello', protocols: [1], adapter: 'typescript', spec: SLUG, schema: SCHEMA };
+  const token = process.env.BLUFFPROOF_ADAPTER_TOKEN;
+  const hello = { type: 'hello', protocols: [1], token, adapter: 'typescript', spec: SLUG, schema: SCHEMA };
   send(JSON.stringify(hello));
   for await (const line of linesOf(socket)) {
     const message = JSON.parse(line) as Message;

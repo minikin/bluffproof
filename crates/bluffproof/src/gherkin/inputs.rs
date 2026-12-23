@@ -141,6 +141,7 @@ fn numbers_in(text: &str) -> Vec<u64> {
 pub(crate) struct ParityInputs {
     guides: BTreeMap<String, Value>,
     required: BTreeMap<String, Vec<String>>,
+    failed_seeds: BTreeMap<String, u32>,
 }
 
 impl ParityInputs {
@@ -159,7 +160,10 @@ impl ParityInputs {
             .iter()
             .filter(|feature| exhaustive_inputs(feature).is_none())
             .collect();
-        let mut planned = Self::default();
+        let mut planned = Self {
+            failed_seeds: failed_seeds(root),
+            ..Self::default()
+        };
         if sampled.is_empty() {
             return Ok(planned);
         }
@@ -205,6 +209,11 @@ impl ParityInputs {
         self.required.get(slug).map_or(&[], Vec::as_slice)
     }
 
+    /// The seed of the last run, if an adapter of the feature failed in it.
+    pub(crate) fn failed_seed(&self, slug: &str) -> Option<u32> {
+        self.failed_seeds.get(slug).copied()
+    }
+
     /// The values that random inputs of `feature` should often hold.
     pub(crate) fn favourites(&self, feature: &FeatureSpec) -> Favourites {
         let own;
@@ -215,6 +224,15 @@ impl ParityInputs {
             &own
         };
         favourites(guide)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_required(slug: &str, inputs: &[&str]) -> Self {
+        let inputs = inputs.iter().map(|input| (*input).to_owned());
+        Self {
+            required: BTreeMap::from([(slug.to_owned(), inputs.collect())]),
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
@@ -410,6 +428,37 @@ pub(super) fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result
     }
 }
 
+/// The seeds of features whose last run failed. An adapter gets the same inputs again until it
+/// passes, because a failure can depend on more inputs than the saved ones.
+const FAILED_SEEDS: &str = "formal/.lake/bluffproof/failed-seeds.json";
+
+fn failed_seeds(root: &Path) -> BTreeMap<String, u32> {
+    // Without a readable file, the next inputs are as random as those of any other run.
+    let text = fs::read(root.join(FAILED_SEEDS)).unwrap_or_default();
+    serde_json::from_slice(&text).unwrap_or_default()
+}
+
+/// Notes the seed of each feature that failed, and forgets the one of a feature that passed with it.
+pub(crate) fn remember_seeds<'a>(
+    root: &Path,
+    ran: impl Iterator<Item = (&'a String, &'a (u32, bool))> + Clone,
+) -> Result<(), String> {
+    let old = failed_seeds(root);
+    let mut seeds = old.clone();
+    for (slug, (seed, _)) in ran.clone().filter(|(_, (_, passed))| *passed) {
+        if seeds.get(slug) == Some(seed) {
+            seeds.remove(slug);
+        }
+    }
+    let failed = ran.filter(|(_, (_, passed))| !passed);
+    seeds.extend(failed.map(|(slug, (seed, _))| (slug.clone(), *seed)));
+    if seeds == old {
+        return Ok(());
+    }
+    let text = json!(seeds).to_string();
+    crate::agents::write_in_project(root, Path::new(FAILED_SEEDS), text.as_bytes())
+}
+
 /// Adds the failing `inputs` a suite reported to the feature's corpus, and returns the note for
 /// the report. Only a failed run saves inputs, so a run that passes never changes `specs/`.
 /// Existing lines are never changed or removed.
@@ -444,8 +493,12 @@ pub(crate) fn save_failing_inputs(
     crate::project_fs::ProjectRoot::new(root)
         .append(&path, added.as_bytes())
         .map_err(|err| format!("writing {name}: {err}"))?;
+    let saved = match added.trim().lines().count() {
+        1 => "the failing input".to_owned(),
+        count => format!("{count} inputs that led to the failure"),
+    };
     Ok(format!(
-        "Saved the failing input to {name}. Commit that file: every later run compares it first."
+        "Saved {saved} to {name}. Commit that file: every later run compares it first."
     ))
 }
 
@@ -474,6 +527,28 @@ Feature: Rate limit
             .iter()
             .map(|feature| (feature.module.clone(), Constants::default()))
             .collect()
+    }
+
+    #[test]
+    fn a_failed_seed_is_used_until_the_feature_passes_with_it() {
+        let directory = tempfile::tempdir().expect("project");
+        let root = directory.path();
+        fs::create_dir(root.join("formal")).expect("formal");
+        let note = |slug: &str, seed: u32, passed: bool| {
+            let ran = BTreeMap::from([(slug.to_owned(), (seed, passed))]);
+            remember_seeds(root, ran.iter()).expect("write");
+            failed_seeds(root)
+        };
+        assert_eq!(note("a", 1, true), BTreeMap::new());
+        assert!(!root.join(FAILED_SEEDS).exists());
+        let failed = BTreeMap::from([("a".to_owned(), 5)]);
+        assert_eq!(note("a", 5, false), failed);
+        // Another seed, or another feature, says nothing about this one.
+        assert_eq!(note("a", 6, true), failed);
+        assert_eq!(note("b", 5, true), failed);
+        assert_eq!(note("a", 5, true), BTreeMap::new());
+        fs::write(root.join(FAILED_SEEDS), "[").expect("damage");
+        assert_eq!(failed_seeds(root), BTreeMap::new());
     }
 
     #[test]

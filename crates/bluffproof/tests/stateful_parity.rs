@@ -238,7 +238,7 @@ fn a_mistake_that_needs_two_commands_is_found_in_every_language() {
     }
 
     // A sequence that fails by chance may have another cause, and the corpus does not keep it.
-    let (passed, report) = verify(root, "random", &[]).expect("Lean toolchain");
+    let (passed, report) = verify(root, "chance", &[]).expect("Lean toolchain");
     assert!(!passed, "{report:#}");
     let found = found(&report, "Python");
     let hint = found["hint"].as_str().expect("hint");
@@ -329,7 +329,7 @@ def send(**message):
     stream.flush()
 
 
-send(type="hello", protocols=[1], adapter="own", spec="02-lease", schema=schema)
+send(type="hello", protocols=[1], token=os.environ["BLUFFPROOF_ADAPTER_TOKEN"], adapter="own", spec="02-lease", schema=schema)
 for line in stream:
     message = json.loads(line)
     if message["type"] == "done":

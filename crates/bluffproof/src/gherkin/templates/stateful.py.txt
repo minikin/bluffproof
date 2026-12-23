@@ -62,7 +62,8 @@ class ModelParity(unittest.TestCase):
                 stream.write(line.encode() + b"\n")
                 stream.flush()
 
-            send(json.dumps({"type": "hello", "protocols": [1], "adapter": "python",
+            send(json.dumps({"type": "hello", "protocols": [1],
+                             "token": os.environ.get("BLUFFPROOF_ADAPTER_TOKEN"), "adapter": "python",
                              "spec": SLUG, "schema": SCHEMA}))
             for line in stream:
                 message = json.loads(line)

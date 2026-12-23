@@ -21,7 +21,14 @@ fn active() -> MutexGuard<'static, Vec<PathBuf>> {
 #[cfg(unix)]
 pub(super) fn remove_all() -> MutexGuard<'static, Vec<PathBuf>> {
     let directories = active();
-    for directory in directories.iter() {
+    remove_each(&directories);
+    directories
+}
+
+/// Removes what it can. A directory that stays does not keep the others.
+#[cfg(unix)]
+fn remove_each(directories: &[PathBuf]) {
+    for directory in directories {
         // A program that was killed just now can still finish writing a file.
         for _ in 0..20 {
             match fs::remove_dir_all(directory) {
@@ -32,7 +39,6 @@ pub(super) fn remove_all() -> MutexGuard<'static, Vec<PathBuf>> {
             }
         }
     }
-    directories
 }
 
 pub(crate) struct TempDirGuard {
@@ -88,6 +94,19 @@ impl Drop for TempDirGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_removed_does_not_keep_the_others() {
+        let base = tempfile::tempdir().expect("directory");
+        let [gone, stays, full] = ["gone", "stays", "full"].map(|name| base.path().join(name));
+        // Nobody can remove a file as a directory, not even root.
+        fs::write(&stays, "text").expect("file");
+        fs::create_dir_all(full.join("inner")).expect("directory");
+        fs::write(full.join("inner/file"), "text").expect("file");
+        remove_each(&[gone.clone(), stays.clone(), full.clone()]);
+        assert!(!gone.exists() && stays.exists() && !full.exists());
+    }
 
     #[test]
     fn directories_of_a_killed_run_are_passed_over() {

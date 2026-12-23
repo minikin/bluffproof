@@ -112,8 +112,9 @@ fn agrees_with_the_model() {
     let mut socket = std::os::unix::net::UnixStream::connect(address)
         .expect("connect to bluffproof verify");
     let reader = BufReader::new(socket.try_clone().expect("read from bluffproof verify"));
+    let token = quote(&std::env::var("BLUFFPROOF_ADAPTER_TOKEN").unwrap_or_default());
     let hello = format!(
-        "{{\"type\":\"hello\",\"protocols\":[1],\"adapter\":\"rust\",\"spec\":\"{SLUG}\",\"schema\":\"{SCHEMA}\"}}\n"
+        "{{\"type\":\"hello\",\"protocols\":[1],\"token\":{token},\"adapter\":\"rust\",\"spec\":\"{SLUG}\",\"schema\":\"{SCHEMA}\"}}\n"
     );
     socket.write_all(hello.as_bytes()).expect("write to bluffproof verify");
     for line in reader.lines() {

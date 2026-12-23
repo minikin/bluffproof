@@ -64,7 +64,7 @@ come from the test:
   has now.
 - The adapter never sees the expected output, also not in the message about a failure.
 - The suite fails when anything in it asks the oracle about a spec that an adapter answers for.
-- Only a process in the process group of the running suite can connect.
+- The adapter must repeat a token that `verify` gives only to the running suite.
 - A spec with a generated Go test, for which no adapter connects, fails the suite. So does a suite that
   exits with an error after a good session, and a process that keeps the connection open after the
   suite has ended.
@@ -196,7 +196,8 @@ After the guided inputs, the generated test draws 1,000 more, with proptest, fas
 Hypothesis when the project depends on it. Numbers are drawn by size first, so small,
 medium and large ones are equally likely, or taken from the constants and from other fields
 of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
-A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run.
+A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run. When an
+[adapter](#adapters) failed, the next run on the same computer uses the seed again.
 
 For a `@stateful` feature, `verify` builds
 [sequences of commands](../guides/stateful.md#5-verify) instead.

@@ -143,8 +143,9 @@ Files and toolchain:
   The [Go guide](docs/guides/go.md) and [examples/go-rate-limit](examples/go-rate-limit) show it.
 - The [adapter protocol](docs/reference/adapter-protocol.md) connects a test in any language. The test
   answers inputs that `verify` sends over a local socket. `verify` picks the inputs, compares the
-  outputs and finds the simplest failing input. Only a process in the suite's own process group can
-  connect. In JSON reports these suites have the `comparisonMode` `runner`.
+  outputs and finds the simplest failing input. Each suite gets a token that the test has to
+  repeat. After a failure, the next run on the same computer sends the same inputs again. In JSON
+  reports these suites have the `comparisonMode` `runner`.
 - When no suite is selected, `verify` names a manifest in a subfolder and the `[suites]` table that
   it needs.
 - `@stateful` features describe a sequence of commands, such as acquiring and releasing a lock. Lean

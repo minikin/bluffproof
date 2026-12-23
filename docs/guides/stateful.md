@@ -154,7 +154,7 @@ class Adapter:
 Each sequence gets a new adapter. Create everything there that the commands change. When code keeps
 its state in a global variable or a database, clear it at the start. `verify` runs some sequences
 twice, and fails when an earlier one left something behind, or when the clock or a random number
-changes an answer.
+changes an answer. A sequence that fails only by chance does not go into `specs/corpus/`.
 
 ## 5. Verify
 
