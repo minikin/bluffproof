@@ -126,6 +126,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `doctor` runs no program from the repository. It ran `.elan/bin/elan` and tools in `.venv/bin`
+  of a clone nobody had reviewed. It now reports them as `in the project, not run` and checks an
+  elan home in the project by its files. No command takes `elan`, `lean` or `lake` from a virtual
+  environment.
+- **Breaking:** `toolchain --local` refuses a `.elan` that Git tracks, that is a link, or that already
+  exists outside a Git repository. Such a directory took the place of the download that is
+  checked against its SHA-256.
+- **Breaking:** `verify` refuses a Lean toolchain in the project that Git tracks. One that Git
+  ignores still works, with a warning.
+- **Breaking:** `init`, `compile`, `agents` and the hooks write, replace and delete nothing through
+  a symbolic link between the project root and the file, also when the link stays in the
+  repository. A committed link could change files in your home directory. Replace the link with a real
+  directory, or use `--no-agents` for linked agent directories.
+- The `SessionStart` hook deletes only its own records. With a link in place of its directory it
+  deleted old files elsewhere.
+- The `Stop` hook compares the files with the commit itself. It ran `git status`, which starts the
+  file monitor and filters that a repository configures.
+- The hooks and `verify` walk each directory once however many links lead to it. What a link says is
+  always part of the fingerprint. A very large place outside the project is not read,
+  `verify` names it, and the hooks have a limit on files and bytes.
+- **Breaking:** `.bluffproof.toml` and the `--config` file must be regular files of at most 1 MiB.
+  Through a link, the error message showed a line of the file it led to.
+- [Which commands are safe on code you have not reviewed](SECURITY.md#commands-on-code-you-have-not-reviewed)
+  is documented.
 - Code under test that ends the process with status 0 partway, such as `process::exit(0)`,
   `process.exit(0)` or `os._exit(0)`, no longer passes. Each generated parity test records that
   it finished, bound to the run through `BLUFFPROOF_PARITY_RUN`, and `verify` requires that
@@ -182,6 +206,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent hooks report saved failing inputs in `specs/corpus/` that a script deleted or
+  shortened. Before, only a command that named the file was noticed.
+- `compile --check` and `verify` read the features and shared Lean files once instead of once for
+  each feature.
 - An `Examples:` column that no step uses is an error. Before, rows that expected `false` could
   compile as `true`. A placeholder can have any column name, such as `<max.a>` or `<größe>`,
   instead of staying in the text, and an unknown one is an error.

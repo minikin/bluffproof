@@ -5,7 +5,8 @@
 holds `formal/lakefile.toml`, a `specs/` directory with a `.feature` or `.feature.md` file,
 a `.bluffproof.toml` with an `[openspec]` table, or `.git`. `compile` reads the `[openspec]`
 table of the same file. `--config <path>` reads another file instead. The
-file is optional: without it, suites are detected from manifests.
+file is optional: without it, suites are detected from manifests. It has to be a regular file of at
+most 1 MiB, not a symbolic link.
 
 A command-line flag overrides the file, and the file overrides the built-in default.
 Unknown keys are rejected, so a misspelt key fails the run with exit 2 instead of being

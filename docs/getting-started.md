@@ -498,7 +498,7 @@ records for that session in `formal/.lake/bluffproof-sessions.json`, so edits th
 commits mid-session still count. The fingerprint hashes the content and the three execute bits
 of every file under the project root apart from build output, `docs/`, files such as
 `README.md` and `LICENSE`, and the agent files. For a symbolic link it hashes both the link
-target and the content it resolves to.
+target and the content it resolves to, unless that is a very large place outside the project.
 It also covers suite directories and programs outside the root that `.bluffproof.toml`
 names in a suite's `cwd` or `command[0]`. Without a baseline for the session, the agent
 stops only after a passing `verify`.

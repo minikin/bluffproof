@@ -213,7 +213,7 @@ passing verification stamp matches the current files.
 
 The `Stop` hook compares the project against the session's baseline, so an agent that
 edits files and commits them during the session is still sent back to run `verify`, even
-though `git status` is clean again.
+though the commit left nothing changed.
 
 ### PreToolUse
 
@@ -475,14 +475,15 @@ them. So `PostToolUse` and `Stop` look at the files themselves. They compare the
 session's record in `formal/.lake/bluffproof-guard/`:
 
 - every existing feature in `specs/`, for a change, a deletion or a rename
+- the saved failing inputs in `specs/corpus/*.jsonl`, for a deleted file or a line that is gone.
+  A failed `verify` adds lines, so new ones are accepted.
 - every verified [OpenSpec](openspec.md) spec, for a change or a deletion. Archiving a listed
   change is accepted when the verified requirements stay the same.
 - `.bluffproof.toml`, for those and for its creation
 - the Bluffproof entries and `disableAllHooks` in the four hook settings files, and the hook
   wrapper. Other settings, such as saved permissions, may change.
 
-Generated Lean is not compared, because `verify` checks it against the features. Saved
-failing inputs in `specs/corpus/` are not compared either, because `verify` adds to them.
+Generated Lean is not compared, because `verify` checks it against the features.
 
 An edit you approved in the prompt counts as approved, in every open session of the project.
 So does every feature edit under `BLUFFPROOF_ALLOW_SPEC_EDIT=1`, a new feature, a file that is
@@ -503,7 +504,9 @@ was yours.
 When the session's record is missing or damaged, the hook says so to the agent and to you, and
 starts a new one from the current files. Earlier changes are then unchecked, so review
 `git diff`. The `Stop` hook sends the agent back for this when the session's baseline shows
-that there was a record. Records that no session wrote for 30 days are deleted.
+that there was a record. Records that no session wrote for 30 days are deleted. When `formal`,
+`formal/.lake` or the record directory is a symbolic link, the hook writes and deletes nothing
+there and warns on stderr. Replace the link with a real directory.
 
 ### Stop
 
@@ -516,15 +519,23 @@ agent stop when one of these holds:
 - `formal/.lake/bluffproof-verified.json` holds a complete stamp whose fingerprint matches
   the current inputs. When the project has parity suites, the stamp must also come from a
   run with suites, `"mode": "require_suites"`.
-- `git status` shows no change to the inputs, and they still match the session's
-  `SessionStart` baseline. A session without a baseline passes this check only while the
+- The inputs are byte for byte the files of the current commit, with no new file beside them
+  that Git does not ignore, and they still match the session's `SessionStart` baseline. A session without a baseline passes this check only while the
   hook wrapper is not installed. With `.agents/hooks/bluffproof-hook.sh` in place, such a
-  session can stop only on a matching stamp.
+  session can stop only on a matching stamp. The hook reads the files itself instead of
+  running `git status`, which can start programs that the repository configures. So a file that Git
+  changes on checkout, with Git LFS, a filter or CRLF conversion, counts as changed, and such a
+  project needs one `verify` per session.
 
 Otherwise it sends the agent back with the reason
 ``Run `bluffproof verify --require-suites` before stopping.``, or `--proof-only` in place
 of `--require-suites` when the project has no parity suite. The loop guard lets the next
 stop through whatever the result, so the hook is a reminder to verify, not a lock.
+
+The hook runs on every event, also in a repository you have just cloned, so it looks at no more than
+200,000 files and directories and reads no more than 2 GiB. Above that it cannot tell whether the
+files are verified, and the reason says so. Put generated data in a directory the
+[stamp skips](#the-verification-stamp), such as `target/`.
 
 | Agent | Stop allowed | Stop blocked |
 |---|---|---|
@@ -566,7 +577,12 @@ hashes the file itself when it lies outside the root. For every file it hashes t
 path, the content and, on Unix, the three execute bits (`mode & 0o111`), so `chmod +x`, or
 a change from `0755` to `0655`, counts as an edit. For a symbolic link it hashes the link target as written and, when that
 resolves to a file, the content and mode of the file it points to, so a link that leaves
-the project still counts.
+the project still counts. The content of a linked directory counts too. Each directory is walked
+once, at its own path when it is in the project, however many links lead to it. A link to a place outside
+the project with more than 5,000 files and directories or 128 MiB, such as a data set, counts only
+with its target as written, and so do further links once those before them led to 50,000 files.
+`verify` names each of these links in a warning: after a change behind one, run `verify` again
+yourself.
 
 When a run will write a stamp, `verify` fingerprints the project before its first stage
 and again after the last one.
