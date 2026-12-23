@@ -278,7 +278,8 @@ EXIT CODES
   1   Unexpected error, such as a file that changed meanwhile or cannot be written
   2   Invalid arguments, config or feature, or missing Lean tools
   10  Generated files are out of date
-  11  A theorem is false or not proved, or a Lean file does not build
+  11  A theorem is false, not proved or says nothing, `verify` lacks something else, or a Lean
+      file does not build
   12  The model disagrees with a scenario";
 
 const AGENTS: &str = "\

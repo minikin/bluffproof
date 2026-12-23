@@ -1,15 +1,16 @@
 //! What `prove` tells people and programs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::Target;
-use super::program::{Found, Help, Record, Standing, Theorem};
+use super::program::{Found, Help, Phase, Record, Standing, Theorem};
+use super::progress::Progress;
 use super::write::is_new;
+use super::{Done, Target};
 use crate::diagnostics::{self, Code, Diagnostic, Failure, SCHEMA_VERSION};
 
 const NOT_VERIFIED: &str =
@@ -31,6 +32,10 @@ enum Status {
     Unproved,
     /// The theorem says nothing yet.
     Unstated,
+    /// It holds, but `verify` refuses it because it says nothing about the model.
+    Empty,
+    /// Lean stopped before it came to this theorem.
+    NotExamined,
 }
 
 impl Status {
@@ -41,6 +46,8 @@ impl Status {
             Self::False => "FALSE",
             Self::Unproved => "unproved",
             Self::Unstated => "unstated",
+            Self::Empty => "empty",
+            Self::NotExamined => "skipped",
         }
     }
 }
@@ -85,6 +92,9 @@ struct Rule {
     /// Why the rule has no proof.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Whether an input that was tried meets the conditions of the rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conditions_met: Option<bool>,
     /// What the search for a counterexample covered.
     #[serde(skip_serializing_if = "Option::is_none")]
     search: Option<String>,
@@ -110,6 +120,8 @@ struct Spec {
     rules: Vec<Rule>,
     /// What keeps Lean from reading the file to its end, or an example that does not build.
     problems: Vec<String>,
+    /// What `verify` asks for besides the proofs.
+    missing: Vec<String>,
     /// Whether the model is still the one `compile` wrote.
     placeholder_model: bool,
 }
@@ -140,6 +152,9 @@ fn clip(text: &str) -> String {
 /// Why a theorem has no proof.
 fn reason(found: &Theorem) -> Option<String> {
     let message = clip(found.message.as_deref().unwrap_or_default());
+    if let Some(judgement) = &found.judgement {
+        return Some(format!("{judgement}."));
+    }
     let place = (found.line.filter(|&line| line > 0))
         .map_or_else(String::new, |line| format!(" in line {line}"));
     Some(match found.standing {
@@ -165,21 +180,31 @@ fn why_not_proved(found: &Theorem) -> String {
             "`{proof}` proves it, but `verify` refuses its warning: {}",
             clip(warning)
         ),
+        (Help::Found, Some(proof), _) => {
+            format!("`{proof}` proves it alone, but Lean refuses it in the whole file.")
+        }
         _ => "No tactic of `prove` proves it.".into(),
     }
 }
 
-fn search(found: &Theorem) -> Option<String> {
+/// What the search covered. `is_proof` when the rule has a proof.
+fn search(found: &Theorem, is_proof: bool) -> Option<String> {
     if found.help == Help::Unmodeled {
         return None;
     }
-    if let Some(reason) = &found.unsearched {
+    if let Some(reason) = found.unsearched.as_ref().filter(|_| !is_proof) {
         return Some(format!(
             "Not searched for a counterexample: {}.",
             clip(reason)
         ));
     }
     let tried = found.tried?;
+    if is_proof {
+        let text = format!(
+            "None of the {tried} inputs tried meets the conditions of the rule, so the proof may say nothing about real inputs."
+        );
+        return (found.matched == Some(0)).then_some(text);
+    }
     Some(if found.matched == Some(0) {
         format!("None of the {tried} inputs tried meets the conditions of the rule. {NOT_EVIDENCE}")
     } else {
@@ -203,8 +228,11 @@ fn counterexample(found: &Theorem) -> Option<Counterexample> {
 /// `kept` holds the found proofs that Lean accepts in the whole file, when that is known, and
 /// `writes` says whether they go into the file.
 fn status(found: &Theorem, kept: Option<&BTreeSet<String>>, writes: bool) -> Status {
-    if found.standing == Standing::Proved {
-        return Status::Proved;
+    match (found.standing, found.help) {
+        (_, Help::Empty) => return Status::Empty,
+        (_, Help::Unjudged) => return Status::Unproved,
+        (Standing::Proved, _) => return Status::Proved,
+        _ => {}
     }
     let is_kept = is_new(found) && kept.is_none_or(|kept| kept.contains(&found.name));
     match found.help {
@@ -227,15 +255,18 @@ fn rule(target: &Target, found: &Theorem, kept: Option<&BTreeSet<String>>, write
         proof: proof.filter(|_| found.help == Help::Found),
         counterexample: counterexample(found),
         reason: match status {
-            Status::Unproved => reason(found),
+            Status::Unproved | Status::Empty => reason(found),
             // The input says enough, except about a proof that is there and fails.
             Status::False if found.standing != Standing::Sorry => reason(found),
             Status::Unstated => Some("The theorem does not state the rule yet.".into()),
             _ => None,
         },
-        search: (status == Status::Unproved)
-            .then(|| search(found))
-            .flatten(),
+        conditions_met: found.matched.map(|matched| matched > 0),
+        search: match status {
+            Status::Unproved => search(found, false),
+            Status::Proved | Status::Written | Status::Found => search(found, true),
+            _ => None,
+        },
     }
 }
 
@@ -263,6 +294,7 @@ fn spec(target: &Target, found: &Found, kept: &BTreeSet<String>, wrote: bool) ->
         mismatches: Vec::new(),
         rules: Vec::new(),
         problems: Vec::new(),
+        missing: target.missing.clone(),
         placeholder_model: target.unmodeled,
     };
     let mut examples = Vec::new();
@@ -281,6 +313,9 @@ fn spec(target: &Target, found: &Found, kept: &BTreeSet<String>, wrote: bool) ->
             _ => {}
         }
     }
+    if !found.is_complete() {
+        spec.rules.extend(not_examined(target, &spec.rules));
+    }
     // An example that a wrong model breaks is the mismatch itself.
     if let (true, Some(first)) = (spec.mismatches.is_empty(), examples.first()) {
         let message = clip(&first.text);
@@ -296,34 +331,53 @@ fn spec(target: &Target, found: &Found, kept: &BTreeSet<String>, wrote: bool) ->
     spec
 }
 
-/// Writes a line for each record when it comes.
+/// The theorems that Lean did not come to.
+fn not_examined(target: &Target, examined: &[Rule]) -> Vec<Rule> {
+    (target.theorems.iter())
+        .filter(|(name, _)| examined.iter().all(|rule| rule.theorem != *name))
+        .map(|(name, line)| Rule {
+            theorem: name.clone(),
+            title: target.titles.get(name).cloned(),
+            line: *line,
+            status: Status::NotExamined,
+            proof: None,
+            counterexample: None,
+            reason: Some("Not examined: Lean stopped before it came to this rule.".into()),
+            conditions_met: None,
+            search: None,
+        })
+        .collect()
+}
+
+/// Writes a line for each record when it comes. No proof is in a file yet.
 pub(super) struct Live<'a> {
     targets: &'a [Target],
     json: bool,
-    /// Whether the proofs it finds go into the files.
-    writes: bool,
+    progress: &'a Progress,
     shown: BTreeSet<String>,
     current: Option<String>,
 }
 
 impl<'a> Live<'a> {
-    pub(super) fn new(targets: &'a [Target], json: bool, writes: bool) -> Self {
+    pub(super) fn new(targets: &'a [Target], json: bool, progress: &'a Progress) -> Self {
         Self {
             targets,
             json,
-            writes,
+            progress,
             shown: BTreeSet::new(),
             current: None,
         }
     }
 
     pub(super) fn show(&mut self, record: &Record) {
+        self.announce(record);
         if self.json {
             return;
         }
         let (module, key) = match record {
             Record::Scenarios { module, .. } => (module, module.clone()),
             Record::Theorem(found) => (&found.module, found.name.clone()),
+            Record::Empty(found) => (&found.module, format!("{} is empty", found.theorem)),
             _ => return,
         };
         let Some(target) = self.targets.iter().find(|target| target.module == *module) else {
@@ -333,19 +387,51 @@ impl<'a> Live<'a> {
         if !self.shown.insert(key) {
             return;
         }
-        if self.current.as_ref() != Some(module) {
-            println!("{} ({})", target.module, target.file);
-            self.current = Some(module.clone());
-        }
-        match record {
+        let is_new = self.current.as_ref() != Some(module);
+        self.current = Some(module.clone());
+        let text = match record {
             Record::Scenarios { results, .. } => {
-                print!("{}", scenario_lines(target, &mismatches(target, results)));
+                scenario_lines(target, &mismatches(target, results))
             }
-            Record::Theorem(found) => {
-                print!("{}", rule_lines(&rule(target, found, None, self.writes)));
+            Record::Theorem(found) => rule_lines(&rule(target, found, None, false)),
+            Record::Empty(found) => {
+                let name = short(&found.theorem);
+                format!("  empty      {name}\n    {}.\n", clip(&found.message))
             }
-            _ => {}
-        }
+            _ => String::new(),
+        };
+        self.progress.print(|| {
+            if is_new {
+                println!("{} ({})", target.module, target.file);
+            }
+            print!("{text}");
+        });
+    }
+
+    /// Says in the terminal what the program begins with.
+    fn announce(&self, record: &Record) {
+        let Record::Begin {
+            module,
+            theorem,
+            phase,
+        } = record
+        else {
+            return;
+        };
+        let at = (self.targets.iter()).position(|target| target.module == *module);
+        let what = match phase {
+            Phase::Scenarios => "comparing scenarios",
+            Phase::Search => "searching an input for",
+            Phase::Tactics => "trying proofs of",
+            Phase::Meaning => "reading the statement of",
+        };
+        let name = theorem.as_deref().map(|name| format!(" {}", short(name)));
+        let count = self.targets.len();
+        (self.progress).step(format!(
+            "{module} ({} of {count}): {what}{}",
+            at.unwrap_or_default() + 1,
+            name.unwrap_or_default()
+        ));
     }
 }
 
@@ -373,8 +459,13 @@ fn scenario_lines(target: &Target, mismatches: &[Mismatch]) -> String {
     text
 }
 
+/// The last part of the name of a theorem.
+fn short(theorem: &str) -> &str {
+    theorem.rsplit('.').next().unwrap_or(theorem)
+}
+
 fn rule_lines(rule: &Rule) -> String {
-    let name = rule.theorem.rsplit('.').next().unwrap_or(&rule.theorem);
+    let name = short(&rule.theorem);
     let mut text = format!("  {:<9}  {name} (line {})", rule.status.word(), rule.line);
     let is_proof = matches!(rule.status, Status::Written | Status::Found);
     if let Some(proof) = rule.proof.as_ref().filter(|_| is_proof) {
@@ -416,15 +507,6 @@ fn rule_lines(rule: &Rule) -> String {
 
 /// What to do next, for the first of these that applies.
 fn next_action(specs: &[Spec]) -> (i32, String) {
-    let first = |status: Status| {
-        (specs.iter())
-            .flat_map(|spec| spec.rules.iter().map(move |rule| (spec, rule)))
-            .find(|(_, rule)| rule.status == status)
-            .map(|(spec, rule)| {
-                let name = rule.theorem.rsplit('.').next().unwrap_or(&rule.theorem);
-                (format!("{}:{}", spec.file, rule.line), name.to_owned())
-            })
-    };
     let unproved = Code::RuleUnproved.exit_code();
     if let Some(spec) = specs.iter().find(|spec| spec.placeholder_model) {
         let text = format!("Write `evaluate` in {}. Then state each rule.", spec.file);
@@ -440,38 +522,72 @@ fn next_action(specs: &[Spec]) -> (i32, String) {
     if let Some(problem) = specs.iter().find_map(|spec| spec.problems.first()) {
         return (unproved, format!("Fix {problem}"));
     }
-    if let Some((place, name)) = first(Status::False) {
-        let text =
-            format!("Fix the model, or ask the user about the rule: {name} ({place}) is false.");
+    let open = [
+        Status::False,
+        Status::Unstated,
+        Status::Empty,
+        Status::Unproved,
+        Status::NotExamined,
+    ];
+    if let Some(text) = open.into_iter().find_map(|status| next_rule(specs, status)) {
         return (unproved, text);
     }
-    if let Some((place, name)) = first(Status::Unstated) {
-        let text = format!("State the rule in {name} ({place}) for every input.");
-        return (unproved, text);
+    if let Some(missing) = specs.iter().find_map(|spec| spec.missing.first()) {
+        return (unproved, format!("Complete what `verify` needs: {missing}"));
     }
-    if let Some((place, name)) = first(Status::Unproved) {
-        let text = format!(
-            "Prove {name} ({place}) by hand. `bluffproof guide` shows proofs that work. If it does not hold, fix the model, or ask the user about the rule."
-        );
-        return (unproved, text);
-    }
-    if first(Status::Found).is_some() {
+    let mut rules = specs.iter().flat_map(|spec| &spec.rules);
+    if rules.clone().any(|rule| rule.status == Status::Found) {
         let text = "Run `bluffproof prove` without --check to write the proofs.";
         return (unproved, text.into());
     }
-    (0, "Run `bluffproof verify --require-suites`.".into())
+    let first = (rules.find(|rule| rule.conditions_met == Some(false))).map_or_else(
+        || "Run".to_owned(),
+        |rule| {
+            format!(
+                "Check that an input can meet the conditions of {}, or ask the user about the rule. Then run",
+                short(&rule.theorem)
+            )
+        },
+    );
+    (0, format!("{first} `bluffproof verify --require-suites`."))
+}
+
+/// What to do about the first rule with this status.
+fn next_rule(specs: &[Spec], status: Status) -> Option<String> {
+    let (spec, rule) = (specs.iter())
+        .flat_map(|spec| spec.rules.iter().map(move |rule| (spec, rule)))
+        .find(|(_, rule)| rule.status == status)?;
+    let name = format!("{} ({}:{})", short(&rule.theorem), spec.file, rule.line);
+    Some(match status {
+        Status::False => format!("Fix the model, or ask the user about the rule: {name} is false."),
+        Status::Unstated => format!("State the rule in {name} for every input."),
+        Status::Empty => {
+            let helper = if rule.title.is_none() {
+                " If it only helps another proof, write `private theorem`."
+            } else {
+                ""
+            };
+            format!(
+                "Say in {name} what the rule promises about `evaluate`, or ask the user about the rule.{helper}"
+            )
+        }
+        Status::NotExamined => format!("Run `bluffproof prove` again for {name}."),
+        _ => format!(
+            "Prove {name} by hand. `bluffproof guide` shows proofs that work. If it does not hold, fix the model, or ask the user about the rule."
+        ),
+    })
 }
 
 /// Prints the end of the report and returns the exit code.
-pub(super) fn finish(
-    targets: &[Target],
-    found: &[Found],
-    kept: &BTreeMap<String, BTreeSet<String>>,
-    written: Vec<String>,
-    json: bool,
-) -> i32 {
+pub(super) fn finish(done: Done, json: bool) -> i32 {
+    let Done {
+        targets,
+        found,
+        kept,
+        written,
+    } = done;
     let none = BTreeSet::new();
-    let specs: Vec<Spec> = (targets.iter().zip(found))
+    let specs: Vec<Spec> = (targets.iter().zip(&found))
         .map(|(target, found)| {
             let kept = kept.get(&target.module).unwrap_or(&none);
             spec(target, found, kept, written.contains(&target.file))
@@ -492,8 +608,18 @@ pub(super) fn finish(
         println!("{}", diagnostics::to_json(&report));
         return code;
     }
-    for problem in specs.iter().flat_map(|spec| &spec.problems) {
-        println!("  error      {problem}");
+    for spec in &specs {
+        for problem in &spec.problems {
+            println!("  error      {problem}");
+        }
+        for rule in &spec.rules {
+            if rule.status == Status::NotExamined {
+                print!("{}", rule_lines(rule));
+            }
+        }
+        for missing in &spec.missing {
+            println!("  missing    {missing}");
+        }
     }
     let count = |wanted: &[Status]| {
         let rules = specs.iter().flat_map(|spec| &spec.rules);
@@ -505,7 +631,7 @@ pub(super) fn finish(
         "{} of {total} theorems proved, {} false, {} open.",
         count(&[Status::Proved, Status::Written]),
         count(&[Status::False]),
-        count(&[Status::Found, Status::Unproved, Status::Unstated]),
+        total - count(&[Status::Proved, Status::Written, Status::False]),
     );
     if !written.is_empty() {
         let proofs = count(&[Status::Written]);

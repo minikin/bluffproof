@@ -117,24 +117,26 @@ above. It has no `passed` and no `decision`, because it decides nothing.
 | Field | Meaning |
 |---|---|
 | `verification` | Always `false` |
-| `result` | `proved` when every theorem has a proof and the model matches every scenario, `incomplete` when not, and `error` when `diagnostics` says why nothing was looked at |
+| `result` | `proved` when every theorem has a proof, `missing` is empty and the model matches every scenario, `incomplete` when not, and `error` when `diagnostics` says why nothing was looked at |
 | `written` | The files that got new proofs |
 | `specs` | One entry per spec, with `module` and `file` |
 | `specs[].scenarios`, `scenariosCompared` | How many scenarios the feature has, and for how many the model was run |
 | `specs[].mismatches` | `scenario`, `input`, `expected` and `actual` of each scenario that the model gets wrong |
 | `specs[].rules` | One entry per theorem, see below |
 | `specs[].problems` | What keeps Lean from reading the file, and examples that do not build |
+| `specs[].missing` | What `verify` asks for besides the proofs, such as a check module |
 | `specs[].placeholderModel` | Whether the model is still the one that `compile` wrote |
 
 | Field of a rule | Meaning |
 |---|---|
 | `theorem`, `line` | The full name and the line in `file` |
 | `rule` | The title of the rule in the feature |
-| `status` | `proved` before this run, `written` by it, `found` and not written, `false`, `unproved` or `unstated` |
+| `status` | `proved` before this run, `written` by it, `found` and not written, `false`, `unproved`, `unstated`, `empty` when it says nothing about the model, or `notExamined` when Lean stopped before it |
 | `proof` | The proof that `prove` found. With `unproved`, it would take the place of the one in the file. |
 | `counterexample` | With `false`: `values` of the variables, `input` and what the `model` gives for it, the `part` of the conclusion that is false with its `left` and `right` side, and `confirmedBy`: `kernel` or `evaluation` |
 | `reason` | Why there is no proof |
-| `search` | What the search for an input covered. Finding none is not evidence. |
+| `conditionsMet` | Whether an input that was tried meets the conditions of the rule. Left out when nothing was tried or the rule has no conditions. |
+| `search` | What the search for an input covered. Finding none is not evidence. For a proved rule, only that no input tried meets its conditions. |
 
 ## Fields of a diagnostic
 

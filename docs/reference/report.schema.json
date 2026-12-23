@@ -1134,6 +1134,7 @@
               "mismatches",
               "rules",
               "problems",
+              "missing",
               "placeholderModel"
             ],
             "properties": {
@@ -1197,7 +1198,9 @@
                         "found",
                         "false",
                         "unproved",
-                        "unstated"
+                        "unstated",
+                        "empty",
+                        "notExamined"
                       ]
                     },
                     "proof": {
@@ -1237,6 +1240,9 @@
                     "reason": {
                       "type": "string"
                     },
+                    "conditionsMet": {
+                      "type": "boolean"
+                    },
                     "search": {
                       "type": "string"
                     }
@@ -1244,6 +1250,12 @@
                 }
               },
               "problems": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "missing": {
                 "type": "array",
                 "items": {
                   "type": "string"

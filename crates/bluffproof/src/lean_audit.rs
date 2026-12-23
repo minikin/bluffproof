@@ -2207,6 +2207,19 @@ pub(crate) fn rule_theorems(
     Ok(matched.into_values().collect())
 }
 
+/// The public theorems, each with its line.
+pub(crate) fn public_theorems(source: &str) -> Result<Vec<(String, usize)>, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let decl_code = restore_escaped_idents(source, &stripped);
+    let theorems = scan_declarations(&decl_code)?.theorems.into_iter();
+    Ok(theorems
+        .map(|theorem| {
+            let line = source[..theorem.name_offset].matches('\n').count() + 1;
+            (theorem.name, line)
+        })
+        .collect())
+}
+
 /// The public theorems whose conclusion is trivial by its text, such as the ones `compile` writes.
 pub(crate) fn trivial_theorems(source: &str) -> Result<Vec<String>, String> {
     let stripped = strip_lean_comments_and_literals(source)?;

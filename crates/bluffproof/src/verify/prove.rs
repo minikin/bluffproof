@@ -6,6 +6,7 @@
 //! it makes the same checks of the toolchain and the sources first as `verify`.
 
 mod program;
+mod progress;
 mod report;
 mod write;
 
@@ -16,10 +17,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::lean_tools::run_open_lake_build;
 use super::{
     LeanCheck, LeanTools, TempDirGuard, build_output, lean_environment, one_source_per_module,
-    preflight_specs_dir, read_toolchain, resolve_oracle_target, run_lake_build, source_check,
-    specs_source_dir,
+    preflight_specs_dir, read_toolchain, resolve_oracle_target, source_check, specs_source_dir,
+    suite_process,
 };
 use crate::diagnostics::{Code, Failure, Stage};
 use crate::gherkin::FeatureSpec;
@@ -29,11 +31,13 @@ use crate::gherkin::compiler::{
 use crate::gherkin::inputs::{Samples, samples};
 use crate::lake_policy::{self, LakePackage};
 use crate::lean_audit::{
-    collect_lean_files, format_spec_module_name, scan_forbidden_tokens_with_main,
-    strip_lean_comments, strip_lean_comments_and_literals, trivial_theorems,
+    collect_lean_files, discover_specs, format_spec_module_name, public_theorems,
+    scan_forbidden_tokens_with_main, strip_lean_comments, strip_lean_comments_and_literals,
+    trivial_theorems,
 };
 use crate::report::VerifyReport;
 use program::{Found, Record};
+use progress::Progress;
 use write::is_new;
 
 #[derive(Debug, Default)]
@@ -57,6 +61,10 @@ struct Target {
     blocks: Option<GeneratedBlocks>,
     /// The title of the rule that a theorem states.
     titles: BTreeMap<String, String>,
+    /// The public theorems with their lines.
+    theorems: Vec<(String, usize)>,
+    /// What `verify` asks for besides the proofs.
+    missing: Vec<String>,
     /// The theorems whose conclusion says nothing.
     unstated: Vec<String>,
     /// Whether the model is the one `compile` wrote.
@@ -78,30 +86,45 @@ struct Project {
 }
 
 pub(crate) fn run_prove(repo_root: &Path, opts: &ProveOptions) -> i32 {
-    if !opts.json {
+    let progress = Progress::new(!opts.json);
+    if !opts.json && !progress.is_shown() {
         eprintln!("Reading the specs and building what they import...");
     }
-    match prove(repo_root, opts) {
-        Ok(code) => code,
+    let ended = prove(repo_root, opts, &progress);
+    drop(progress);
+    match ended {
+        Ok(done) => report::finish(done, opts.json),
         Err(failure) => report::fail(repo_root, &failure, opts.json),
     }
 }
 
-fn prove(root: &Path, opts: &ProveOptions) -> Result<i32, Failure> {
-    let project = check_project(root, opts)?;
+/// What a run found out.
+struct Done {
+    targets: Vec<Target>,
+    found: Vec<Found>,
+    /// The names of the found proofs that Lean accepts in the whole file, by module.
+    kept: BTreeMap<String, BTreeSet<String>>,
+    written: Vec<String>,
+}
+
+fn prove(root: &Path, opts: &ProveOptions, progress: &Progress) -> Result<Done, Failure> {
     let internal = Failure::at::<String>(Stage::LakeBuild, Code::Internal);
-    let mut project = project;
+    suite_process::handle_termination().map_err(&internal)?;
+    progress.step("Checking the Lean sources");
+    let mut project = check_project(root, opts)?;
     let checked = std::mem::replace(&mut project.checked, no_features());
-    let targets = targets(root, &project, checked, opts.spec_filter.as_deref())?;
-    let mut found = build_imports(root, &project, &targets)?;
+    let mut targets = targets(root, &project, checked, opts.spec_filter.as_deref())?;
+    name_missing(root, &project, &mut targets, opts.spec_filter.as_deref());
+    let mut found = build_imports(root, &project, &targets, progress)?;
     unchanged(&project).map_err(&internal)?;
 
     let options = lake_policy::lean_options(&project.lakefile);
     let ready: Vec<usize> = (0..targets.len())
         .filter(|&at| found[at].records.is_empty())
         .collect();
-    let mut live = report::Live::new(&targets, opts.json, !opts.check);
+    let mut live = report::Live::new(&targets, opts.json, progress);
     if !ready.is_empty() {
+        progress.step("Starting Lean");
         let selected: Vec<&Target> = ready.iter().map(|&at| &targets[at]).collect();
         let mut show = |record: &Record| live.show(record);
         let results =
@@ -110,13 +133,46 @@ fn prove(root: &Path, opts: &ProveOptions) -> Result<i32, Failure> {
             found[at] = result;
         }
     }
-    let (kept, files) = keep(&project.tools, &options, &targets, &found);
+    let (kept, files) = keep(&project.tools, &options, (&targets, &found), progress);
     let written = if opts.check {
         Vec::new()
     } else {
         write::write(root, files).map_err(&internal)?
     };
-    Ok(report::finish(&targets, &found, &kept, written, opts.json))
+    Ok(Done {
+        targets,
+        found,
+        kept,
+        written,
+    })
+}
+
+/// Makes the checks with which `verify` finds the specs, and gives each target what it lacks.
+fn name_missing(root: &Path, project: &Project, targets: &mut [Target], filter: Option<&str>) {
+    for target in targets
+        .iter_mut()
+        .filter(|target| target.theorems.is_empty())
+    {
+        target.missing.push(format!(
+            "{} has no public theorem. It needs at least one about its model.",
+            target.file
+        ));
+    }
+    let Err(gaps) = discover_specs(&root.join("formal"), &project.specs_root, filter) else {
+        return;
+    };
+    let inside = format!("{}/", root.display());
+    for gap in gaps.lines() {
+        let gap = gap.replace(&inside, "");
+        let own = targets.iter().position(|target| {
+            let stem = target.file.trim_end_matches(".lean");
+            [format!("{stem}.lean:"), format!("{stem}Check.lean:")]
+                .iter()
+                .any(|start| gap.starts_with(start))
+        });
+        // Something else that stops `verify` stands with the first spec.
+        targets[own.unwrap_or(0)].missing.push(gap);
+    }
 }
 
 fn no_features() -> CheckedFeatures {
@@ -135,8 +191,8 @@ fn no_features() -> CheckedFeatures {
 fn keep<'t>(
     tools: &LeanTools,
     options: &Map<String, Value>,
-    targets: &'t [Target],
-    found: &[Found],
+    (targets, found): (&'t [Target], &[Found]),
+    progress: &Progress,
 ) -> (
     BTreeMap<String, BTreeSet<String>>,
     Vec<(&'t Target, String)>,
@@ -153,19 +209,18 @@ fn keep<'t>(
         if theorems.is_empty() {
             continue;
         }
-        match write::confirmed(tools, options, target, &theorems) {
+        progress.step(format!("{}: checking the whole file", target.module));
+        let warn = |text: &str| progress.print(|| eprintln!("warning: {text}"));
+        match write::confirmed(tools, options, target, &theorems, &warn) {
             Ok((text, names)) if !names.is_empty() => {
                 kept.insert(target.module.clone(), names.into_iter().collect());
                 files.push((target, text));
             }
-            Ok(_) => eprintln!(
-                "warning: Lean does not accept the proofs found for {} in the whole file, so none is kept.",
+            Ok(_) => {}
+            Err(err) => warn(&format!(
+                "the proofs found for {} are not kept: {err}",
                 target.file
-            ),
-            Err(err) => eprintln!(
-                "warning: the proofs found for {} are not kept: {err}",
-                target.file
-            ),
+            )),
         }
     }
     (kept, files)
@@ -389,6 +444,8 @@ fn target(
             .unwrap_or(&path)
             .display()
             .to_string(),
+        theorems: public_theorems(&source)?,
+        missing: Vec::new(),
         unstated: trivial_theorems(&source).unwrap_or_default(),
         samples: samples(root, feature.as_ref(), &own.join("\n"))?,
         module,
@@ -407,16 +464,20 @@ fn build_imports(
     root: &Path,
     project: &Project,
     targets: &[Target],
+    progress: &Progress,
 ) -> Result<Vec<Found>, Failure> {
     let formal_dir = root.join("formal");
     let failed = Failure::at::<String>(Stage::LakeBuild, Code::Build);
     one_source_per_module(&formal_dir, &project.lakefile).map_err(&failed)?;
+    build_output::refuse_links(&project.packages).map_err(&failed)?;
     build_output::discard_unrecorded(&formal_dir, &project.packages, None).map_err(&failed)?;
     let build = |modules: &[&Target]| {
+        let directories = (project.packages.iter()).map(|package| package.lib_dir.clone());
+        progress.build("Building what the specs import", directories.collect());
         let wanted: Vec<String> = (modules.iter())
             .map(|target| format!("+{}:deps", target.module))
             .collect();
-        run_lake_build(
+        run_open_lake_build(
             &formal_dir,
             &project.path_env,
             project.elan_home.as_deref(),

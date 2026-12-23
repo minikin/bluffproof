@@ -376,7 +376,8 @@ EXIT CODES
   1   Unexpected error, such as a file that changed meanwhile or cannot be written
   2   Invalid arguments, config or feature, or missing Lean tools
   10  Generated files are out of date
-  11  A theorem is false or not proved, or a Lean file does not build
+  11  A theorem is false, not proved or says nothing, `verify` lacks something else, or a Lean
+      file does not build
   12  The model disagrees with a scenario
 ```
 
@@ -386,16 +387,19 @@ also while others still hold a `sorry`, in compiled features and in hand-written
 | It prints | Meaning |
 |---|---|
 | `scenarios` | Whether the model gives the expected output of each scenario, and what it gives instead |
-| `proved` | The file holds a proof, or `prove` wrote one, which it shows |
-| `provable` | `prove` found a proof and did not write it, because of `--check` |
+| `proved` | The file holds a proof |
+| `provable` | `prove` found the proof that it shows. The end of the report says which files got their proofs |
 | `FALSE` | An input on which the rule is false, what the model gives for it, and which part of the statement fails. Fix the model, or ask the person who owns the rule. |
 | `unproved` | Neither a proof nor an input was found, and why |
+| `empty` | The theorem holds, but `verify` refuses it because it says nothing about the model: its conditions can never hold, or it would hold for any model. It gets no proof. |
 | `unstated` | The theorem is still the stub from `compile`, or says nothing |
+| `skipped` | Lean stopped before it came to the theorem |
+| `missing` | What `verify` asks for besides the proofs, such as a `#print axioms` line for a public helper |
 
 ```text
 Specs.Parking (formal/Specs/Parking.lean)
   scenarios  the model matches all 3
-  proved     rule_1_the_first_ten_minutes_are_free (line 53) by `grind [evaluate]`
+  provable   rule_1_the_first_ten_minutes_are_free (line 53) by `grind [evaluate]`
   FALSE      rule_2_a_fee_is_never_above_20 (line 58)
     Input:  {"minutes":501}
     Model:  {"fee":21}
@@ -404,7 +408,8 @@ Specs.Parking (formal/Specs/Parking.lean)
 ```
 
 **What it writes.** Only a `sorry` that is the whole proof of a theorem is replaced, and only when
-Lean accepts the proof without a warning in the complete file. The proof is one line of standard
+Lean accepts the proof without a warning in the complete file. One that Lean refuses there is left
+out, and the others are kept. The proof is one line of standard
 tactics: `simp`, `grind`, `simp_all`, a case split, or an induction. `prove` never changes a
 statement, a model, a feature, a generated block or a proof that is there. For a proof that fails it
 only shows a line that would work. It replaces a file as `compile` does: complete or not at all, not
@@ -419,14 +424,24 @@ evidence that the rule holds. In a hand-written spec, the search needs variables
 from JSON and values to try, which it has for numbers, booleans and strings. Otherwise the report
 says why it did not search.
 
+A proof does not show that a rule matters. For a proved rule with conditions, `prove` therefore
+looks for an input that meets them. When none of the inputs tried does, it says so below the rule,
+and the next step asks you to check the conditions. `verify` accepts such a rule.
+
 **Limits.** A tactic gets 10 seconds, a theorem 30, a search 3, and one evaluation of the model 5.
 On Linux, Lean also stops at 3 GB of memory. When a rule does not finish, `prove` starts
 again and gives that rule smaller inputs. `BLUFFPROOF_LEAN_TIMEOUT` limits each Lean process as in
-`verify`.
+`verify`. At that limit, `prove` keeps the proofs found so far and lists the other theorems as
+`skipped`.
+
+A spec may import one that still holds a `sorry`. A theorem that uses the open one counts as not
+proved. In a terminal, a line on stderr shows what `prove` does now. A pipe or a file does not get
+it.
 
 **It is not a verification.** It writes no stamp and no cache entry, and `verify` checks a proof that
 `prove` wrote like any other. Because `prove` runs the project's Lean code, it first checks the
-toolchain and scans the sources as `verify` does. A proof shows only what the theorem says, so read
+toolchain and scans the sources as `verify` does, and builds nothing through a symbolic link. A
+proof shows only what the theorem says, so read
 each statement against its rule. The JSON report is described in
 [JSON reports](json-report.md#prove).
 

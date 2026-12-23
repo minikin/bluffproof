@@ -38,6 +38,27 @@ pub(super) fn discard_unrecorded(
     Ok(discarded)
 }
 
+/// Fails when Lake would write a module of `packages` through a link, so to a place that is not the
+/// one its path names.
+pub(super) fn refuse_links(packages: &[LakePackage]) -> Result<(), String> {
+    for package in packages {
+        let project = ProjectRoot::new(&package.dir);
+        for dir in [&package.lib_dir, &package.ir_dir] {
+            (project.existing_parent(&dir.join("module")))
+                .map_err(|err| format!("cannot build in {}: {err}", dir.display()))?;
+            if let Some(link) =
+                (files_under(dir, |_| true)?.iter()).find(|path| path.is_symlink() && path.is_dir())
+            {
+                return Err(format!(
+                    "cannot build in {}: it is a symbolic link. Replace it with a real directory.",
+                    link.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn discard_modules(package: &LakePackage) -> Result<usize, String> {
     let mut discarded = 0;
     for path in files_under(&package.lib_dir, |_| true)? {
@@ -295,6 +316,26 @@ mod tests {
                 discard_unrecorded(root.path(), &packages, None).expect("readable output");
             assert_eq!(discarded, 1, "{path}");
             assert!(!exists(removed) && !exists(path), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_anywhere_in_the_output_is_refused() {
+        for place in ["build", "build/ir", "build/lib/Specs"] {
+            let root = tempfile::tempdir().expect("project");
+            let elsewhere = tempfile::tempdir().expect("another directory");
+            let packages = [LakePackage {
+                dir: root.path().to_path_buf(),
+                lib_dir: root.path().join("build/lib"),
+                ir_dir: root.path().join("build/ir"),
+            }];
+            assert_eq!(refuse_links(&packages), Ok(()));
+            let link = root.path().join(place);
+            fs::create_dir_all(link.parent().expect("parent")).expect("directories");
+            std::os::unix::fs::symlink(elsewhere.path(), &link).expect("link");
+            let error = refuse_links(&packages).expect_err(place);
+            assert!(error.contains("symbolic link"), "{error}");
         }
     }
 

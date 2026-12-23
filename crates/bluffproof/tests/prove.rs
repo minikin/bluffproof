@@ -466,6 +466,9 @@ fn a_linked_file_is_not_replaced() {
         return;
     };
     assert!(!output.status.success());
+    // It found a proof, and does not claim that the file holds it.
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("  proved "), "{text}");
     assert_eq!(fs::read(&target).expect("target"), before, "{output:?}");
     assert!(root.join(SPEC).is_symlink());
 }
@@ -490,4 +493,325 @@ fn wrong_arguments_and_projects_say_what_is_wrong() {
     );
     let report = proved(root, &[], 10).expect("Lean was there");
     assert_eq!(report["diagnostics"][0]["code"], "BP102", "{report:#}");
+}
+
+/// `MODEL` with the limit that the second rule asks for.
+fn capped() -> String {
+    MODEL.replace(
+        "(input.minutes + 24) / 25",
+        "min 20 ((input.minutes + 24) / 25)",
+    )
+}
+
+/// `RULES` with another statement for the second rule.
+fn second_rule(statement: &str) -> String {
+    let own = "(input : SpecInput) :\n    (evaluate input).fee ≤ 20";
+    assert!(RULES.contains(own));
+    RULES.replace(own, statement)
+}
+
+fn rule<'r>(report: &'r Value, name: &str) -> &'r Value {
+    (report["specs"].as_array().expect("specs").iter())
+        .flat_map(|spec| spec["rules"].as_array().expect("rules"))
+        .find(|rule| {
+            let theorem = rule["theorem"].as_str().expect("theorem");
+            theorem.rsplit('.').next() == Some(name)
+        })
+        .unwrap_or_else(|| panic!("{name}: {report:#}"))
+}
+
+const SECOND: &str = "rule_2_a_fee_is_never_above_20";
+
+#[test]
+fn a_rule_that_verify_refuses_as_empty_is_not_called_proved() {
+    let rules =
+        second_rule("(input : SpecInput) (h : input.minutes < 0) :\n    (evaluate input).fee ≤ 20")
+            + "
+
+theorem apart (input : SpecInput) (h : input.minutes < 5) (g : 9 < input.minutes) :
+    (evaluate input).fee ≤ 20 := by
+  sorry
+
+theorem not_negative (input : SpecInput) : 0 ≤ (evaluate input).fee := by
+  sorry
+
+theorem some_fee (input : SpecInput) : ∃ x, x = (evaluate input).fee := by
+  sorry";
+    let project = project(&capped(), &rules);
+    let root = project.path();
+    let Some(report) = proved(root, &[], 11) else {
+        return;
+    };
+    assert_eq!(
+        rule(&report, "rule_1_the_first_ten_minutes_are_free")["status"],
+        "written"
+    );
+    let source = read(root);
+    for (name, said) in [
+        (SECOND, "can never hold"),
+        ("apart", "can never hold together"),
+        ("not_negative", "holds for any model"),
+        ("some_fee", "holds for any model"),
+    ] {
+        let rule = rule(&report, name);
+        assert_eq!(rule["status"], "empty", "{rule:#}");
+        let reason = rule["reason"].as_str().expect("reason");
+        assert!(reason.contains(said), "{reason}");
+    }
+    assert_eq!(source.matches("  sorry").count(), 4, "{source}");
+    let next = report["nextAction"].as_str().expect("next action");
+    assert!(
+        next.contains(SECOND) && next.contains("ask the user"),
+        "{next}"
+    );
+}
+
+#[test]
+fn an_empty_rule_with_a_proof_of_its_own_is_named_too() {
+    let rules = second_rule("(input : SpecInput) :\n    0 ≤ (evaluate input).fee")
+        .replace("  sorry -- to do", "  simp [evaluate, h]")
+        .replace("  sorry", "  exact Nat.zero_le _");
+    let project = project(&capped(), &rules);
+    let root = project.path();
+    let Some(report) = proved(root, &["--check"], 11) else {
+        return;
+    };
+    assert_eq!(rule(&report, SECOND)["status"], "empty", "{report:#}");
+    let refused = verify(root, &[]);
+    assert_eq!(refused.status.code(), Some(11), "{refused:?}");
+}
+
+#[test]
+fn two_rules_with_one_statement_are_not_both_proved() {
+    let same = "(input : SpecInput) (h : input.minutes ≤ 10) :\n    (evaluate input).fee = 0";
+    let project = project(&capped(), &second_rule(same));
+    let Some(report) = proved(project.path(), &[], 11) else {
+        return;
+    };
+    let rule = rule(&report, SECOND);
+    assert_eq!(rule["status"], "empty", "{rule:#}");
+    assert!(
+        rule["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("same statement as")
+    );
+    assert_eq!(read(project.path()).matches("  sorry").count(), 1);
+}
+
+#[test]
+fn a_proved_rule_whose_conditions_no_input_meets_says_so() {
+    let rules = second_rule(
+        "(input : SpecInput) (h : (evaluate input).fee = 21) :\n    (evaluate input).fee ≤ 20",
+    );
+    let project = project(&capped(), &rules);
+    let root = project.path();
+    let Some(report) = proved(root, &[], 0) else {
+        return;
+    };
+    let first = rule(&report, "rule_1_the_first_ten_minutes_are_free");
+    assert_eq!(first["conditionsMet"], true, "{first:#}");
+    assert_eq!(rule(&report, SECOND)["status"], "written", "{report:#}");
+    assert_eq!(rule(&report, SECOND)["conditionsMet"], false, "{report:#}");
+    // The proof is in the file now.
+    let text = String::from_utf8(prove(root, &[]).expect("Lean").stdout).expect("text");
+    assert!(
+        text.contains("proved") && text.contains("inputs tried meets the conditions"),
+        "{text}"
+    );
+    let next = text.lines().find(|line| line.starts_with("Next: "));
+    assert!(next.expect("next").contains(SECOND), "{text}");
+}
+
+#[test]
+fn what_verify_needs_besides_the_proofs_is_named() {
+    let rules = format!(
+        "theorem helper (input : SpecInput) : (evaluate input).fee ≤ 30 := by\n  sorry\n\n{RULES}"
+    );
+    let project = project(&capped(), &rules);
+    let root = project.path();
+    let Some(report) = proved(root, &["--spec", "Parking"], 11) else {
+        return;
+    };
+    assert_eq!(rule(&report, SECOND)["status"], "written", "{report:#}");
+    let next = report["nextAction"].as_str().expect("next action");
+    assert!(
+        next.contains("#print axioms Specs.Parking.helper") && next.contains("private theorem"),
+        "{next}"
+    );
+
+    write(
+        &root.join("formal/Specs/Hand.lean"),
+        "namespace Specs.Hand\ntheorem small (n : Nat) (h : n < 3) : n < 4 := by\n  sorry\nend Specs.Hand\n",
+    );
+    let report = proved(root, &["--spec", "Hand"], 11).expect("Lean was there");
+    assert_eq!(rule(&report, "small")["status"], "written", "{report:#}");
+    let next = report["nextAction"].as_str().expect("next action");
+    assert!(next.contains("HandCheck.lean"), "{next}");
+}
+
+#[test]
+fn a_time_limit_keeps_what_was_found() {
+    let hard = |name: &str| {
+        format!(
+            "\n\ntheorem {name} (a b c : Nat) (h : a * a * a + b * b * b = c * c * c) (hc : 0 < c) :\n    a * b = 0 := by\n  sorry"
+        )
+    };
+    // One takes about half a second.
+    let hards: String = (1..=300).map(|at| hard(&format!("hard{at}"))).collect();
+    let project = project(&capped(), &format!("{RULES}{hards}"));
+    let root = project.path();
+    let Some(mut command) = bluffproof(root) else {
+        return;
+    };
+    let output = command
+        .args(["prove", "--format", "json"])
+        .env("BLUFFPROOF_LEAN_TIMEOUT", "40")
+        .output()
+        .expect("run prove");
+    let report = report(&output);
+    assert_eq!(output.status.code(), Some(11), "{report:#}");
+    assert_eq!(report["result"], "incomplete", "{report:#}");
+    assert_eq!(rule(&report, SECOND)["status"], "written", "{report:#}");
+    assert_eq!(
+        rule(&report, "hard300")["status"],
+        "notExamined",
+        "{report:#}"
+    );
+    assert_eq!(read(root).matches("  sorry").count(), 300);
+}
+
+#[test]
+fn line_ends_of_windows_stay() {
+    // `compile` writes its blocks with other line ends, so a compiled file has both.
+    let project = project(&capped(), &RULES.replace('\n', "\r\n"));
+    let root = project.path();
+    let hand = root.join("formal/Specs/Hand.lean");
+    let text = "namespace Specs.Hand\n\ntheorem small (n : Nat) (h : n < 3) : n < 4 := by\n  sorry\n\nend Specs.Hand\n";
+    write(&hand, &text.replace('\n', "\r\n"));
+    let sources =
+        || [root.join(SPEC), hand.clone()].map(|path| fs::read_to_string(path).expect("read"));
+    let before = sources();
+    let Some(output) = prove(root, &[]) else {
+        return;
+    };
+    for (before, after) in before.iter().zip(sources()) {
+        assert!(!after.contains("sorry"), "{output:?}\n{after}");
+        let ends = |text: &str| -> Vec<bool> {
+            text.split_inclusive('\n')
+                .map(|line| line.ends_with("\r\n"))
+                .collect()
+        };
+        assert!(before.contains("\r\n"));
+        assert_eq!(ends(before), ends(&after));
+    }
+}
+
+#[test]
+fn linked_build_output_is_refused_before_the_build() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    fs::create_dir_all(root.join("formal/.lake")).expect("lake");
+    std::os::unix::fs::symlink(elsewhere.path(), root.join("formal/.lake/build")).expect("link");
+    let Some(output) = prove(root, &["--check"]) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success() && text.contains("symbolic link"),
+        "{text}"
+    );
+    assert_eq!(fs::read_dir(elsewhere.path()).expect("read").count(), 0);
+}
+
+#[test]
+fn a_spec_that_imports_an_open_one_is_examined() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    let spec = |name: &str, import: &str, body: &str| {
+        let text = format!(
+            "{import}import Specs.OracleWire\n\nnamespace Specs.{name}\n\n{body}\n\nend Specs.{name}\n"
+        );
+        write(&root.join(format!("formal/Specs/{name}.lean")), &text);
+    };
+    spec(
+        "Low",
+        "",
+        "def f (n : Nat) : Nat := n + 1\n\ntheorem low (n : Nat) : 0 < f n := by\n  sorry",
+    );
+    spec(
+        "Top",
+        "import Specs.Low\n",
+        "theorem top (n : Nat) : 0 < Specs.Low.f n := Specs.Low.low n\n\ntheorem small (n : Nat) : Specs.Low.f n ≤ 5 := by\n  sorry",
+    );
+    let Some(report) = proved(root, &["--spec", "Top", "--check"], 11) else {
+        return;
+    };
+    assert_eq!(report["specs"][0]["problems"], json!([]), "{report:#}");
+    assert_eq!(rule(&report, "small")["status"], "false");
+    let top = rule(&report, "top");
+    assert_eq!(top["status"], "unproved");
+    assert!(top["reason"].as_str().expect("reason").contains("no proof"));
+}
+
+#[test]
+fn an_open_rule_on_the_same_line_discards_no_proof() {
+    let rules = format!(
+        "{RULES}\n\ntheorem x (input : SpecInput) : (evaluate input).fee ≤ 40 := by sorry theorem y (input : SpecInput) : (evaluate input).fee < 19 := by sorry"
+    );
+    let project = project(&capped(), &rules);
+    let root = project.path();
+    let Some(report) = proved(root, &[], 11) else {
+        return;
+    };
+    for name in [SECOND, "x"] {
+        assert_eq!(rule(&report, name)["status"], "written", "{report:#}");
+    }
+    assert_eq!(read(root).matches("sorry").count(), 1);
+}
+
+#[test]
+fn a_signal_leaves_no_temporary_directory() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    let temporary = tempfile::tempdir().expect("temporary");
+    let Some(mut command) = bluffproof(root) else {
+        return;
+    };
+    let mut child = command
+        .args(["prove", "--check"])
+        .env("TMPDIR", temporary.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run prove");
+    let names = || -> Vec<String> {
+        (fs::read_dir(temporary.path()).expect("read"))
+            .map(|entry| entry.expect("entry").file_name().display().to_string())
+            .collect()
+    };
+    while !names()
+        .iter()
+        .any(|name| name.starts_with("bluffproof-prove-"))
+    {
+        assert!(child.try_wait().expect("wait").is_none(), "it ended early");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let killed = Command::new("kill").arg(child.id().to_string()).status();
+    assert!(killed.expect("kill").success());
+    assert!(!child.wait().expect("wait").success());
+    assert_eq!(names(), Vec::<String>::new());
+}
+
+#[test]
+fn a_pipe_gets_one_line_about_what_happens() {
+    let project = project(&capped(), RULES);
+    let Some(output) = prove(project.path(), &["--check"]) else {
+        return;
+    };
+    assert_eq!(
+        String::from_utf8(output.stderr).expect("text"),
+        "Reading the specs and building what they import...\n"
+    );
 }

@@ -6,7 +6,7 @@
 //! this one, so `println!` is safe to use as it is.
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether something written to stdout did not arrive.
@@ -62,6 +62,23 @@ pub(crate) fn stdout(text: &str) {
 )]
 pub(crate) fn stderr(text: &str) {
     let _ = io::stderr().write_all(visible(text).as_bytes());
+}
+
+/// Whether a person reads both stdout and stderr in a terminal that can erase a line.
+#[allow(clippy::disallowed_methods, reason = "it writes nothing")]
+pub(crate) fn is_terminal() -> bool {
+    std::env::var_os("TERM").is_some_and(|term| term != "dumb")
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+}
+
+/// Puts `text` in place of the last line of the terminal, which has no line end yet.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the escape sequence is one of this program"
+)]
+pub(crate) fn replace_line(text: &str) {
+    let _ = io::stderr().write_all(format!("\r\x1b[K{}", visible(text)).as_bytes());
 }
 
 /// The exit code of a command that ends with `code`: 2 when its output did not arrive.

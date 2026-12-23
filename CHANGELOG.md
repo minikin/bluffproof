@@ -137,8 +137,9 @@ Files and toolchain:
 
 - `bluffproof prove` helps with the proofs. For each rule it says whether it is proved, and
   otherwise writes a simple proof in place of the `sorry` or shows an input on which the rule is
-  false. It also says which scenarios the model gets wrong. `--check` writes nothing. It is not a
-  verification. See [prove](docs/reference/cli.md#prove).
+  false. It also names the scenarios that the model gets wrong, the rules that `verify` refuses
+  because they say nothing about the model, and what else `verify` needs. `--check` writes nothing.
+  It is not a verification. See [prove](docs/reference/cli.md#prove).
 - After a pass, `verify` makes small faults in copies of the model and reports how many of them the
   compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
   names the change and an input that catches it. The JSON report has them in `strength`. The score is
@@ -280,6 +281,7 @@ Files and toolchain:
 
 ### Fixed
 
+- Ctrl-C and SIGTERM remove the temporary directories of `verify`.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

@@ -4,7 +4,7 @@
 //! on a model that recurses too deeply. Then it is started again for the specs that are left, with
 //! less to do for the one it stopped in.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,8 @@ pub(super) enum Record {
         results: Vec<Value>,
     },
     Theorem(Box<Theorem>),
+    /// `verify` refuses what a theorem says, which only the whole file shows.
+    Empty(Refusal),
     /// A command other than a theorem or an example that Lean refuses. The program reads no further.
     Broken(Message),
     Example(Message),
@@ -53,6 +55,15 @@ pub(super) enum Phase {
     Scenarios,
     Search,
     Tactics,
+    /// Checks whether a theorem says anything about the model.
+    Meaning,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Refusal {
+    pub(super) module: String,
+    pub(super) theorem: String,
+    pub(super) message: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -90,6 +101,10 @@ pub(super) enum Help {
     Stopped,
     Found,
     Warned,
+    /// It has a proof, but says nothing about the model, so `verify` refuses it.
+    Empty,
+    /// It has a proof, and what it says could not be checked.
+    Unjudged,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -106,7 +121,10 @@ pub(super) struct Theorem {
     pub(super) message: Option<String>,
     pub(super) proof: Option<String>,
     pub(super) proof_line: Option<usize>,
-    /// The bytes that the proof replaces, and whether `by` stands before them.
+    /// Why it is `Empty` or `Unjudged`.
+    pub(super) judgement: Option<String>,
+    /// The bytes that the proof replaces in the source that the program got, and whether `by`
+    /// stands before them.
     pub(super) start: Option<usize>,
     pub(super) stop: Option<usize>,
     #[serde(default)]
@@ -134,6 +152,7 @@ impl Record {
                 Some(module)
             }
             Self::Theorem(theorem) => Some(&theorem.module),
+            Self::Empty(refusal) => Some(&refusal.module),
             Self::Broken(found) | Self::Example(found) | Self::Warning(found) => {
                 Some(&found.module)
             }
@@ -152,6 +171,32 @@ pub(super) struct Found {
     pub(super) records: Vec<Record>,
     /// Why the program did not read the spec to its end.
     pub(super) stopped: Option<String>,
+}
+
+impl Found {
+    /// Whether the program looked at every theorem.
+    pub(super) fn is_complete(&self) -> bool {
+        (self.records.iter()).any(|record| matches!(record, Record::Done { .. }))
+    }
+
+    /// Takes the proofs away from the theorems that the end of the run refused.
+    fn refuse_empty(&mut self) {
+        let refused: BTreeMap<String, String> = (self.records.iter())
+            .filter_map(|record| match record {
+                Record::Empty(refusal) => Some((refusal.theorem.clone(), refusal.message.clone())),
+                _ => None,
+            })
+            .collect();
+        for record in &mut self.records {
+            if let Record::Theorem(theorem) = record
+                && let Some(reason) = refused.get(&theorem.name)
+                && theorem.help != Help::False
+            {
+                theorem.help = Help::Empty;
+                theorem.judgement = Some(reason.clone());
+            }
+        }
+    }
 }
 
 /// Which inputs the search may use, for a model that did not finish on the larger ones.
@@ -185,6 +230,7 @@ struct Job<'a> {
     search: Search,
     limited: BTreeMap<String, Search>,
     skip: Vec<String>,
+    unjudged: Vec<String>,
     /// What earlier runs said about theorems they finished.
     known: Vec<Theorem>,
 }
@@ -196,6 +242,7 @@ impl<'a> Job<'a> {
             search: Search::All,
             limited: BTreeMap::new(),
             skip: Vec::new(),
+            unjudged: Vec::new(),
             known: Vec::new(),
         }
     }
@@ -206,6 +253,11 @@ impl<'a> Job<'a> {
             (Phase::Tactics, Some(theorem)) => {
                 let is_new = !self.skip.contains(&theorem);
                 self.skip.push(theorem);
+                is_new
+            }
+            (Phase::Meaning, Some(theorem)) => {
+                let is_new = !self.unjudged.contains(&theorem);
+                self.unjudged.push(theorem);
                 is_new
             }
             (Phase::Search, Some(theorem)) => {
@@ -223,36 +275,37 @@ impl<'a> Job<'a> {
     }
 
     /// Adds the theorems that a run finished, so that the next one does not start over with them.
+    /// A run that only repeats a proof does not search again.
     fn learn(&mut self, records: &[Record]) {
         for record in records {
-            if let Record::Theorem(theorem) = record {
-                self.known.retain(|known| known.name != theorem.name);
-                self.known.push(Theorem::clone(theorem));
+            let Record::Theorem(theorem) = record else {
+                continue;
+            };
+            let mut theorem = Theorem::clone(theorem);
+            if let Some(at) = (self.known.iter()).position(|known| known.name == theorem.name) {
+                let known = self.known.remove(at);
+                theorem.tried = theorem.tried.or(known.tried);
+                theorem.matched = theorem.matched.or(known.matched);
             }
+            self.known.push(theorem);
         }
     }
 
-    /// The records of the last run, with those of theorems that only earlier runs reported.
-    fn complete(&self, mut records: Vec<Record>) -> Vec<Record> {
-        let reported: BTreeSet<String> = (records.iter())
-            .filter_map(|record| match record {
-                Record::Theorem(theorem) => Some(theorem.name.clone()),
-                _ => None,
-            })
-            .collect();
-        // The place of a new proof counts from the text of the run that found it.
-        let earlier = (self.known.iter())
-            .filter(|known| !super::write::is_new(known) && !reported.contains(&known.name));
-        records.extend(
-            earlier
-                .cloned()
-                .map(|known| Record::Theorem(Box::new(known))),
-        );
-        records.sort_by_key(|record| match record {
-            Record::Theorem(theorem) => theorem.at,
-            _ => 0,
-        });
-        records
+    /// The records of the last run, with what each run said about the theorems and `earlier` said
+    /// about the scenarios.
+    fn complete(&self, records: Vec<Record>, earlier: Vec<Record>) -> Vec<Record> {
+        let is_scenarios = |record: &Record| matches!(record, Record::Scenarios { .. });
+        let repeated = records.iter().any(is_scenarios);
+        let others = (earlier.into_iter())
+            .filter(|record| !repeated && is_scenarios(record))
+            .chain(records)
+            .filter(|record| !matches!(record, Record::Theorem(_)));
+        let mut known: Vec<&Theorem> = self.known.iter().collect();
+        known.sort_by_key(|theorem| theorem.at);
+        let theorems = known
+            .into_iter()
+            .map(|known| Record::Theorem(Box::new(known.clone())));
+        others.chain(theorems).collect()
     }
 
     fn input(&self) -> Value {
@@ -261,13 +314,17 @@ impl<'a> Job<'a> {
         json!({
             "module": target.module,
             "file": target.file,
-            "source": target.source,
+            // Lean counts a line end as one byte. `write` finds the place in the file again.
+            "source": target.source.replace("\r\n", "\n"),
             "scenarios": scenarios.map(|scenario| &scenario.input).collect::<Vec<_>>(),
             "inputs": target.samples.inputs,
             "nats": target.samples.nats,
             "strings": target.samples.strings,
             "unstated": target.unstated,
             "unmodeled": target.unmodeled,
+            "compiled": target.blocks.is_some(),
+            "rules": (target.blocks.as_ref()).map_or(&[][..], |blocks| blocks.rules()),
+            "unjudged": self.unjudged,
             "search": self.search.name(),
             "skip": self.skip,
             "limited": (self.limited.iter())
@@ -288,6 +345,8 @@ struct Ended {
     records: Vec<Record>,
     /// What Lean printed, when the program did not reach its end.
     failure: Option<String>,
+    /// Whether it took all the time that one Lean process has. Another run would do the same.
+    out_of_time: bool,
 }
 
 /// Runs the program until it has read every target. Calls `show` for each record when it comes.
@@ -312,13 +371,20 @@ pub(super) fn run(
                 .collect();
             let done = own.last().is_some_and(Record::ends_module);
             if !own.is_empty() {
-                found[*at].records = job.complete(own.clone());
                 job.learn(&own);
+                let earlier = std::mem::take(&mut found[*at].records);
+                found[*at].records = job.complete(own, earlier);
             }
             progress |= done;
             !done
         });
         let Some(failure) = ended.failure else { break };
+        if ended.out_of_time {
+            for (at, _) in left {
+                found[at].stopped = Some(failure.clone());
+            }
+            break;
+        }
         let eased = ease_open(&mut left, &ended.records);
         if !eased && !progress {
             // Nothing says where it stopped, so the first spec that is left gets the blame.
@@ -326,6 +392,7 @@ pub(super) fn run(
             found[at].stopped = Some(failure);
         }
     }
+    found.iter_mut().for_each(Found::refuse_empty);
     Ok(found)
 }
 
@@ -370,13 +437,19 @@ fn run_once(
             tail.read(&mut records, show)?;
             thread::sleep(Duration::from_millis(50));
         }
-        program
-            .join()
-            .map_err(|_| "the prover thread panicked".to_owned())?
+        (program.join()).map_err(|_| "the prover thread panicked".to_owned())
     })?;
+    // What it wrote before the time was up stays.
     tail.read(&mut records, show)?;
-    let failure = failure(&records, &ended);
-    Ok(Ended { records, failure })
+    let failure = match &ended {
+        Ok(ended) => failure(&records, ended),
+        Err(err) => Some(err.clone()),
+    };
+    Ok(Ended {
+        records,
+        failure,
+        out_of_time: ended.is_err(),
+    })
 }
 
 /// Why the program did not reach its end, if it did not.

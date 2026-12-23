@@ -29,6 +29,7 @@ const TIMEOUT_VAR: &str = "BLUFFPROOF_LEAN_TIMEOUT";
 
 const AUDIT_PROGRAM: &str = concat!(
     include_str!("../lean_audit/common.lean"),
+    include_str!("../lean_audit/trivial.lean"),
     include_str!("../lean_audit/audit.lean")
 );
 const SOURCE_PROGRAM: &str = concat!(
@@ -45,7 +46,9 @@ const MEANING_PROGRAM: &str = concat!(
 
 const PROVE_PROGRAM: &str = concat!(
     include_str!("../lean_audit/common.lean"),
+    include_str!("../lean_audit/trivial.lean"),
     include_str!("../lean_audit/statement.lean"),
+    include_str!("../lean_audit/vacuity.lean"),
     include_str!("../lean_audit/prove.lean")
 );
 
@@ -144,8 +147,28 @@ pub(super) fn run_lake_build(
     elan_home: Option<&Path>,
     targets: &[String],
 ) -> Result<(), String> {
+    lake_build(formal_dir, (path_env, elan_home), &["--wfail"], targets)
+}
+
+/// Builds modules for `prove`, in which a `sorry` may stand. Lake repeats the warning about it in
+/// the build of `verify`.
+pub(super) fn run_open_lake_build(
+    formal_dir: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    targets: &[String],
+) -> Result<(), String> {
+    lake_build(formal_dir, (path_env, elan_home), &[], targets)
+}
+
+fn lake_build(
+    formal_dir: &Path,
+    (path_env, elan_home): (&OsStr, Option<&Path>),
+    flags: &[&str],
+    targets: &[String],
+) -> Result<(), String> {
     let mut cmd = elan_command("lake", formal_dir, path_env, elan_home);
-    cmd.args(["build", "--wfail"]).args(targets);
+    cmd.arg("build").args(flags).args(targets);
     // Lake's shared artifact cache holds build files that this run did not make.
     cmd.env("LAKE_ARTIFACT_CACHE", "false")
         .env("LAKE_NO_CACHE", "true")

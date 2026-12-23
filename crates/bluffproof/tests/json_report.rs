@@ -841,6 +841,11 @@ fn every_kind_of_prove_report_matches_the_schema() {
         (sorry(6), "false", 11),
         (RULE.to_owned(), "proved", 0),
         (String::new(), "unstated", 11),
+        (
+            sorry(7).replace("(evaluate input).fee ≤ 7", "0 ≤ (evaluate input).fee"),
+            "empty",
+            11,
+        ),
     ] {
         let project = project(FEATURE, MODEL, &rule);
         let Some(mut prove) = bluffproof(project.path()) else {

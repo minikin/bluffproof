@@ -44,6 +44,11 @@ structure Spec where
   unstated : Array Name
   /-- Whether the model is still the one `compile` wrote, which knows only the scenarios. -/
   unmodeled : Bool
+  /-- Whether `compile` made the spec, so that each of its theorems has to say something about
+  `evaluate`. -/
+  compiled : Bool
+  /-- The theorem of each rule, in the order of the feature. -/
+  rules : Array Name
   search : Search
   /-- Theorems for which an earlier run of this program ended while it tried tactics. -/
   skip : Array Name
@@ -51,6 +56,8 @@ structure Spec where
   limited : Array (Name × Search)
   /-- Theorems that an earlier run finished, and the proof it found. -/
   known : Array (Name × Option String)
+  /-- Theorems for which an earlier run ended while it looked at what they say. -/
+  unjudged : Array Name
 
 structure Input where
   toolchainLib : System.FilePath
@@ -87,7 +94,10 @@ private def readSpec (json : Json) : Except String Spec := do
     search := ← readSearch (← json.getObjVal? "search")
     skip := ← names json "skip"
     limited := ← pairs json "limited" readSearch
-    known := ← pairs json "known" fun proof => return proof.getStr?.toOption }
+    known := ← pairs json "known" fun proof => return proof.getStr?.toOption
+    compiled := ← (← json.getObjVal? "compiled").getBool?
+    rules := ← names json "rules"
+    unjudged := ← names json "unjudged" }
 
 def readInput (path : System.FilePath) : IO Input := do
   let text ← IO.FS.readFile path
@@ -306,9 +316,10 @@ partial def shrink (watch : Watch) (check : Array Json → Verdict) (values : Ar
     return values
   go values maxShrinks
 
-/-- Looks for values for which the statement is false. -/
-def search (watch : Watch) (check : Array Json → Verdict) (pools : Array (Array Json)) :
-    IO (Option (Array Json) × Nat × Nat) := do
+/-- Looks for values for which the statement is false. With `untilMet`, only for values that meet its
+conditions. -/
+def search (watch : Watch) (check : Array Json → Verdict) (pools : Array (Array Json))
+    (untilMet := false) : IO (Option (Array Json) × Nat × Nat) := do
   let stop := (← IO.monoMsNow) + searchLimit
   let mut matched := 0
   let mut tried := 0
@@ -323,6 +334,7 @@ def search (watch : Watch) (check : Array Json → Verdict) (pools : Array (Arra
     | .holds =>
       tried := tried + 1
       matched := matched + 1
+      if untilMet then break
     | .fails => return (some (← shrink watch check values), tried + 1, matched + 1)
   return (none, tried, matched)
 
@@ -519,6 +531,54 @@ unsafe def searchFor (watch : Watch) (spec : Spec) (options : Options) (state : 
   let kernel ← refutes watch state name written
   return .false (("kernel", kernel) :: fields)
 
+/-! ## What a proved theorem says -/
+
+/-- What `verify` says about a theorem whose proof holds. -/
+inductive Judgement where
+  | fine
+  | empty (reason : String)
+  | unknown (reason : String)
+
+/-- The part of the message of the vacuity check after the name of the theorem `name`, or `none` for
+a line about another one. -/
+private def reasonFor? (name : Name) (line : String) : Option String := do
+  let json ← (Json.parse line).toOption
+  let text ← (← (json.getObjVal? "message").toOption).getStr?.toOption
+  (text.dropPrefix? s!"VACUOUS_THM:{name}:").map (·.toString)
+
+/-- Runs `check` of the vacuity check of `verify`, which prints what it refuses, and returns the lines.
+`lemmas` are the theorems before this one in the file that have a proof. -/
+def refusals (state : Command.State) (options : Options) (isProject : Environment → Name → Bool)
+    (module : Name) (lemmas : Array Name) (check : Vacuity.Context → MetaM Unit) :
+    IO (Except String (List String)) := do
+  let env := state.env
+  let said ← IO.mkRef ({} : IO.FS.Stream.Buffer)
+  let before ← IO.setStdout (IO.FS.Stream.ofBuffer said)
+  let ended ← try
+      inScope state options <| withTheReader Core.Context
+          ({ · with maxHeartbeats := 0, currNamespace := .anonymous, openDecls := [] }) do
+        let some context ← Vacuity.Context.new module (fun name => env.contains name && isProject env name)
+          | throwError "no arbitrary function can take the place of `evaluate`"
+        -- An imported theorem without a proof is no reason for anything.
+        let imported ← context.lemmas.filterM fun name => return !(← axiomsOf env name).contains ``sorryAx
+        check { context with lemmas := imported ++ lemmas }
+    finally discard <| IO.setStdout before
+  let lines := (String.fromUTF8? (← said.get).data).getD "" |>.splitOn "\n"
+  return ended.map fun _ => lines
+
+/-- Whether a theorem mentions a function that recurses. The vacuity check uses such theorems. -/
+def isLemma (state : Command.State) (options : Options) (isProject : Name → Bool) (name : Name) : IO Bool := do
+  let some info := state.env.find? name | return false
+  let found ← inScope state options <| info.type.getUsedConstants.anyM fun used =>
+    pure (isProject used) <&&> isRecursiveDefinition used
+  return found matches .ok true
+
+/-- Whether a condition stands among the variables of `type`. -/
+partial def hasCondition (type : Expr) : MetaM Bool := do
+  let .forallE name domain body _ := type.consumeMData | return false
+  if ← isProp domain then return true
+  withLocalDeclD name domain fun var => hasCondition (body.instantiate1 var)
+
 /-- What one `theorem` command holds now. -/
 inductive Standing where
   | proved | sorry | incomplete | broken (line : Nat) (error : String) | depends | warned (line : Nat) (warning : String)
@@ -558,10 +618,87 @@ structure Reader where
   options : Options
   isProject : Environment → Name → Bool
 
+def Reader.begin (reader : Reader) (name : Name) (phase : String) : IO Unit :=
+  reader.watch.emit "begin" [("module", .str reader.spec.module.toString),
+    ("theorem", .str name.toString), ("phase", .str phase)]
+
+/-- What the search may use for `name`. -/
+def Reader.limits (reader : Reader) (name : Name) : Spec :=
+  match reader.spec.limited.find? (·.1 == name) with
+  | some (_, search) => { reader.spec with search }
+  | none => reader.spec
+
+/-- Whether `verify` accepts what the public theorem `name` says. The proof has to be in `state`, and
+must not rest on a `sorry`. -/
+def Reader.judge (reader : Reader) (state : Command.State) (lemmas : Array Name) (name : Name) :
+    IO Judgement := do
+  let { spec, options, isProject, .. } := reader
+  -- A private theorem is a helper, and `verify` lets it say anything.
+  let some info := state.env.find? name | return .fine
+  if isTrivial info.type then
+    return .empty "its conclusion holds by its form alone, such as `True` or `x = x`"
+  unless spec.compiled do return .fine
+  let unknown (reason : String) := Judgement.unknown s!"Bluffproof could not check what it says: {reason}"
+  if spec.unjudged.contains name then return unknown "the memory limit was reached"
+  reader.begin name "meaning"
+  match ← refusals state options isProject spec.module lemmas (·.checkTheorem name info.type) with
+  | .error reason => return unknown reason
+  | .ok lines => return match lines.findSome? (reasonFor? name) with
+    | some reason => .empty reason
+    | none => .fine
+
+/-- For a theorem with a proof: how many inputs were tried until one met its conditions. -/
+unsafe def Reader.conditions (reader : Reader) (state : Command.State) (name : Name) (type : Expr) :
+    IO (List (String × Json)) := do
+  let { watch, options, .. } := reader
+  let spec := reader.limits name
+  if spec.search == .none then return []
+  unless (← inScope state options (hasCondition type)) matches .ok true do return []
+  reader.begin name "search"
+  let .ok (.ok (check, types)) ← inScope state options (compile type).run | return []
+  let (_, tried, matched) ← search watch check (types.map (pool spec)) (untilMet := true)
+  return if tried == 0 then [] else [("tried", tried), ("matched", matched)]
+
+private def Judgement.fields : Judgement → List (String × Json)
+  | .fine => []
+  | .empty reason => [helped "empty", ("judgement", .str reason)]
+  | .unknown reason => [helped "unjudged", ("judgement", .str reason)]
+
+/-- Reports a theorem with a proof in the file. -/
+unsafe def Reader.accept (reader : Reader) (state : Command.State) (lemmas : Array Name) (name : Name)
+    (base : List (String × Json)) : IO Unit := do
+  -- The caller still has what an earlier run said about it.
+  if reader.spec.known.any (·.1 == name) then return
+  let fields ← match declared? state.env name >>= state.env.find? with
+    | none => pure []
+    | some info => match ← reader.judge state lemmas name with
+      | .fine => reader.conditions state name info.type
+      | judgement => pure judgement.fields
+  let help := if fields.any (·.1 == "help") then [] else [helped "none"]
+  reader.watch.emit "theorem" (base ++ help ++ fields)
+
+/-- Looks again at the rules, once every theorem of the file is known: two may say the same, and the
+vacuity check of `verify` may use a theorem that stands after the one it looks at. `accepted` holds
+the theorems with a proof, and how many of `lemmas` stood before each. -/
+def Reader.settle (reader : Reader) (state : Command.State) (lemmas : Array Name)
+    (accepted : Array (Name × Nat)) : IO Unit := do
+  let { watch, spec, options, isProject } := reader
+  unless spec.compiled && !spec.unmodeled do return
+  let refuse (name : Name) (reason : String) := watch.emit "empty"
+    [("module", .str spec.module.toString), ("theorem", .str name.toString), ("message", .str reason)]
+  let late ← (lemmas.zipIdx).filterM fun (name, _) => isLemma state options (isProject state.env) name
+  for (name, count) in accepted do
+    if late.any (·.2 ≥ count) then
+      if let .empty reason ← reader.judge state lemmas name then refuse name reason
+  let rules := spec.rules.filter fun name => state.env.contains name && !spec.unstated.contains name
+  if let .ok lines ← refusals state options isProject spec.module #[] (·.checkRules rules) then
+    for name in rules do
+      if let some reason := lines.findSome? (reasonFor? name) then refuse name reason
+
 /-- Helps with a theorem that has no proof. Returns the source with the proof it found, and the state
 after it. -/
 unsafe def Reader.help (reader : Reader) (goal : Goal) (declaration : Syntax) (now : Step)
-    (standing : Standing) : IO (Option (String × Step)) := do
+    (standing : Standing) (lemmas : Array Name) (moved : Nat → Nat) : IO (Option (String × Step)) := do
   let { watch, spec, options, isProject } := reader
   let base := [("module", .str spec.module.toString), ("theorem", .str goal.name.toString),
     ("at", ((goal.input.fileMap.toPosition (declaration[1].getPos?.getD 0)).line : Json))] ++ standing.fields
@@ -573,18 +710,16 @@ unsafe def Reader.help (reader : Reader) (goal : Goal) (declaration : Syntax) (n
   let some info := now.after.env.find? name | do report [helped "none"]; return none
   let line := (goal.input.fileMap.toPosition goal.start).line
   let found (text : String) (step : Step) (known : List (String × Json)) := do
-    report ([helped "found", ("proof", .str text), ("proofLine", line), ("start", goal.start.byteIdx),
-      ("stop", goal.stop.byteIdx), ("by", goal.hasBy)] ++ known)
+    report ([helped "found", ("proof", .str text), ("proofLine", line), ("start", moved goal.start.byteIdx),
+      ("stop", moved goal.stop.byteIdx), ("by", goal.hasBy)] ++ known)
     return some (goal.replaced text, step)
   -- The caller still has what an earlier run said about this theorem.
   if let some (_, proof?) := spec.known.find? (·.1 == goal.name) then
     let some text := proof? | return none
     let .proved step ← goal.attempt text tacticLimit | report [helped "none"]; return none
     return ← found text step []
-  let spec := match spec.limited.find? (·.1 == goal.name) with
-    | some (_, search) => { spec with search }
-    | none => spec
-  watch.emit "begin" [("module", .str spec.module.toString), ("theorem", .str goal.name.toString), ("phase", "search")]
+  let spec := reader.limits goal.name
+  reader.begin goal.name "search"
   let searched ← searchFor watch spec options now.after name info.type
   let known := match searched with
     | .false fields => fields
@@ -596,7 +731,7 @@ unsafe def Reader.help (reader : Reader) (goal : Goal) (declaration : Syntax) (n
   if spec.skip.contains goal.name then
     report (helped "stopped" :: known)
     return none
-  watch.emit "begin" [("module", .str spec.module.toString), ("theorem", .str goal.name.toString), ("phase", "tactics")]
+  reader.begin goal.name "tactics"
   let reached ← inScope now.after options do
     (← definitions (isProject now.after.env) info.type).toList.mapM fun name =>
       return (toString (← unresolveNameGlobal name), ← isRecursiveDefinition name)
@@ -607,7 +742,12 @@ unsafe def Reader.help (reader : Reader) (goal : Goal) (declaration : Syntax) (n
   let variables := (← inScope now.after options (stepwise info.type count)).toOption.getD []
   let more := info.type.getForallBinderNames.length > count
   match ← goal.prove names recursive (variables.take 3) more with
-  | (some (text, step), _) => found text step known
+  | (some (text, step), _) =>
+    match ← reader.judge step.after lemmas goal.name with
+    | .fine => found text step known
+    | judgement =>
+      report (judgement.fields ++ known)
+      return none
   | (none, some (text, warning)) =>
     report ([helped "warned", ("proof", .str text), ("warning", .str warning)] ++ known)
     return none
@@ -638,6 +778,11 @@ unsafe def Reader.run (reader : Reader) (input : Parser.InputContext) (state : C
   let mut state := state
   let mut parser := parser
   let mut compared := false
+  let mut lemmas := #[]
+  let mut accepted := #[]
+  -- The bytes that proofs added to the text so far, and the bytes they took out of it.
+  let mut added := 0
+  let mut removed := 0
   repeat
     let now ← step input state parser
     let command := now.command
@@ -651,7 +796,11 @@ unsafe def Reader.run (reader : Reader) (input : Parser.InputContext) (state : C
       let lonely := lonelySorry? declaration
       let standing ← standing now lonely.isSome name
       let line : String × Json := ("at", (input.fileMap.toPosition (declaration[1].getPos?.getD 0)).line)
-      if standing matches .proved | .warned .. | .depends then
+      if standing matches .proved then
+        reader.accept now.after lemmas name ([module, ("theorem", .str name.toString), line] ++ standing.fields)
+        accepted := accepted.push (name, lemmas.size)
+        lemmas := lemmas ++ (declared? now.after.env name).toArray
+      else if standing matches .warned .. | .depends then
         watch.emit "theorem" ([module, ("theorem", .str name.toString), line, helped "none"] ++ standing.fields)
       else if spec.unmodeled then
         watch.emit "theorem" ([module, ("theorem", .str name.toString), line, helped "unmodeled"] ++ standing.fields)
@@ -665,8 +814,13 @@ unsafe def Reader.run (reader : Reader) (input : Parser.InputContext) (state : C
         let goal := if isWhole then goal else { goal with
           -- Only to try a proof in place of the one that does not hold. The caller does not write it.
           start := declaration[1][3][1].getPos?.getD 0, stop := declaration[1][3].getTailPos?.getD 0 }
-        if let some (text, step) ← reader.help goal declaration now standing then
+        let (more, less) := (added, removed)
+        if let some (text, step) ← reader.help goal declaration now standing lemmas (· + less - more) then
           if isWhole then
+            accepted := accepted.push (name, lemmas.size)
+            lemmas := lemmas ++ (declared? step.after.env name).toArray
+            added := added + text.utf8ByteSize
+            removed := removed + source.utf8ByteSize
             source := text
             input := Parser.mkInputContext source input.fileName
             state := step.after
@@ -685,6 +839,7 @@ unsafe def Reader.run (reader : Reader) (input : Parser.InputContext) (state : C
     if Parser.isTerminalCommand command then break
     state := now.after
     parser := now.parser
+  reader.settle state lemmas accepted
   watch.emit "done" [module]
 
 /-- The modules that the last spec imported. Most specs import the same ones, and Lean does not give
