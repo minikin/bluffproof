@@ -99,10 +99,28 @@ count. It is used only when all of this holds:
 The oracle is hashed before the scenario replay and the suites use it. `--proof-only` without
 Gherkin features does not run the oracle and does not hash it.
 
-An entry is written after the four stages and the replay passed for all specs, and only if the files
-stayed the same meanwhile. Suites do not matter for it, because they say nothing about the proofs.
+An entry is written after the four stages and the replay passed, and only if the files stayed the
+same meanwhile. A run with `--spec` writes one that counts only for the same selection again, never
+for all specs. Suites do not matter for it, because they say nothing about the proofs.
 There is no key when a proof input is a symlink, when a Lean file uses `include_str`, or when a
 variable such as `LEAN_CC` replaces a part of the toolchain.
+
+### After a change
+
+When the project changed, `verify` runs the stages again, but the kernel does not check every module
+again. Its answer about a module depends on that module, on all it imports and on Lean, so a result
+is kept under a hash of exactly these: every compiled file of the module and of all modules it
+imports, the installed toolchain and the build of `bluffproof`. The hashes are taken from the files in
+the build directory in each run. `modulesReused` in the report counts the results that were used.
+
+The Forbidden Scan, the Axiom Audit and its check of what each statement means are never reused for a
+part of the project, because an instance, a name or an axiom in one module can change what another one
+says. They read every module that the run is about.
+
+The constants of the model, which parity needs to choose its inputs, are kept in the same way, for
+the hash of all compiled modules.
+
+### What the cache is worth
 
 The cache is a convenience, not evidence for others. It is outside the project, private to your user
 account, and entries that others own or can write to are ignored. But every program that runs as you
@@ -116,7 +134,8 @@ untrusted code, and mount it read-only.
 The source check, the Axiom Audit and the search for constants are Lean programs that come with
 Bluffproof. Lean can interpret them, but then it reads thousands of lines again in every run. So
 `verify` compiles each of them with the C compiler of the pinned toolchain and keeps the result in
-`programs`, next to the proof cache, for later runs and other projects.
+`programs`, next to the proof cache, for later runs and other projects. The first run with a toolchain
+does this while Lake builds.
 
 - The compiler runs in a private directory and gets no variable of yours, so nothing in the project
   and nothing in the environment takes part. Your own Lean files are not compiled this way.

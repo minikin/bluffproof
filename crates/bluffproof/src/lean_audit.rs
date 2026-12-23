@@ -162,6 +162,8 @@ pub(crate) struct AuditedModule {
     pub(crate) proves: bool,
     /// How many constants the module declares.
     pub(crate) declarations: usize,
+    /// The modules outside the toolchain that it imports itself.
+    pub(crate) imports: Vec<String>,
 }
 
 /// One line the audit programs print.
