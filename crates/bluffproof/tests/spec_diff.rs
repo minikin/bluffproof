@@ -402,7 +402,7 @@ fn a_weakened_theorem_statement_is_shown_with_both_texts() {
 }
 
 #[test]
-fn proofs_and_definitions_are_other_changes_and_comments_are_none() {
+fn proofs_definitions_and_comments_are_other_changes() {
     let repo = Repo::new();
     let path = "formal/Specs/Access.lean";
     for (from, to) in [("simpa using h", "exact h"), ("Nat := 10", "Nat := 99")] {
@@ -415,7 +415,10 @@ fn proofs_and_definitions_are_other_changes_and_comments_are_none() {
         path,
         respaced.replace("(h : x", "\n    (h : x"),
     );
-    assert_eq!(repo.changes(), Vec::<String>::new());
+    let report = repo.json();
+    assert_eq!(lines(&report), [format!("other changed lean {path}")]);
+    let detail = report["changes"][0]["detail"].as_str().expect("detail");
+    assert!(detail.starts_with("only comments"), "{detail}");
     write(repo.root(), path, LEAN.replace("a := b", "a  := b"));
     assert_eq!(
         repo.changes()[0],
@@ -715,6 +718,27 @@ fn spaces_and_non_ascii_names_survive() {
     );
 }
 
+/// The text of all code spans. Outside of them, nothing of the repository may be there.
+#[track_caller]
+fn code_spans(markdown: &str) -> String {
+    let mut spans = String::new();
+    for event in pulldown_cmark::Parser::new_ext(markdown, pulldown_cmark::Options::all()) {
+        use pulldown_cmark::{Event, Tag};
+        match event {
+            Event::Code(text) => spans.push_str(&text),
+            Event::Text(text) => assert!(!text.contains('@'), "{text}"),
+            Event::Html(html) | Event::InlineHtml(html) => {
+                assert!(!html.contains("img") && !html.contains("<!--"), "{html}");
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => {
+                panic!("injected {event:?} in {markdown}")
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
 #[test]
 fn spec_text_cannot_inject_markdown_or_terminal_codes() {
     let hostile = "``` @octocat </details><img src=x> [a](https://e.example) <!-- bluffproof-report --> \u{202e}#1";
@@ -734,21 +758,7 @@ fn spec_text_cannot_inject_markdown_or_terminal_codes() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let markdown = String::from_utf8(output.stdout).expect("UTF-8");
     assert!(markdown.contains("\\u{202e}"), "{markdown}");
-    let mut spans = String::new();
-    for event in pulldown_cmark::Parser::new_ext(&markdown, pulldown_cmark::Options::all()) {
-        use pulldown_cmark::{Event, Tag};
-        match event {
-            Event::Code(text) => spans.push_str(&text),
-            Event::Text(text) => assert!(!text.contains('@'), "{text}"),
-            Event::Html(html) | Event::InlineHtml(html) => {
-                assert!(!html.contains("img") && !html.contains("<!--"), "{html}");
-            }
-            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => {
-                panic!("injected {event:?} in {markdown}")
-            }
-            _ => {}
-        }
-    }
+    let spans = code_spans(&markdown);
     assert!(spans.contains("@octocat </details><img"), "{markdown}");
 
     let human = diff_in(root, &["--base", "base"]);
@@ -1280,4 +1290,212 @@ fn a_symlinked_parent_is_shown_and_not_followed() {
     ] {
         assert!(changes.iter().any(|c| c == expected), "{changes:#?}");
     }
+}
+
+#[test]
+fn a_string_after_a_quote_character_is_compared() {
+    let repo = Repo::new();
+    let path = "formal/Specs/Access.lean";
+    // `'\\"'` is a character. Read as the start of a string, it hides the real one after it.
+    let lean =
+        |text: &str| format!("def quote (c : Char) := if c = '\\\"' then \"{text}\" else \"\"\n");
+    write(repo.root(), path, lean("deny  all"));
+    repo.mark_base();
+    write(repo.root(), path, lean("deny all"));
+    let report = repo.json();
+    assert_eq!(lines(&report), [format!("other changed lean {path}")]);
+    let detail = report["changes"][0]["detail"].as_str().expect("detail");
+    assert!(detail.starts_with("definitions"), "{detail}");
+}
+
+#[test]
+fn every_file_with_other_bytes_is_listed() {
+    let repo = Repo::new();
+    for (path, kind) in [
+        (".bluffproof.toml", "config"),
+        ("specs/01-access.feature.md", "feature"),
+        ("formal/lakefile.toml", "lakefile"),
+        ("openspec/specs/access/spec.md", "openspec"),
+    ] {
+        let text = fs::read_to_string(repo.root().join(path)).expect("read file");
+        write(repo.root(), path, format!("\n\n{text}"));
+        let changes = repo.changes();
+        assert!(
+            matches!(&changes[..], [only] if only.ends_with(&format!("changed {kind} {path}"))),
+            "{changes:?}"
+        );
+        write(repo.root(), path, text);
+    }
+}
+
+#[test]
+fn directory_names_cannot_inject_markdown_through_a_note() {
+    let repo = Repo::new();
+    let name = "a <img src=x onerror=y> [click](www.example.com) `@team`";
+    write(repo.root(), &format!("{name}/formal/lean-toolchain"), "x\n");
+    write(repo.root(), &format!("{name}/specs/01-a.md"), "# A\n");
+    write(
+        repo.root(),
+        &format!("{name}/formal/lakefile.toml"),
+        "name = \n",
+    );
+    write(repo.root(), &format!("{name}/.bluffproof.toml"), "");
+    commit(repo.root());
+    let project = repo.root().join(name);
+    let note = |format: &str| {
+        let output = diff_in(&project, &["--base", "base", "--format", format]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let markdown = note("github");
+    assert!(markdown.contains("may be missing here: ``"), "{markdown}");
+    assert!(code_spans(&markdown).contains("<img src=x"), "{markdown}");
+    // The other formats show the name as it is.
+    let human = note("human");
+    let expected = format!("missing here: {name}/formal");
+    assert!(human.contains(&expected), "{human}");
+    let report: Value = serde_json::from_str(&note("json")).expect("JSON");
+    let first = report["notes"][0].as_str().expect("a note is text");
+    assert!(first.contains(&expected), "{first}");
+}
+
+#[test]
+fn a_lean_toolchain_in_the_project_is_a_weakening() {
+    let repo = Repo::new();
+    let root = repo.root();
+    let blocked = |args: &[&str]| {
+        let args = [&["--base", "base", "--fail-on-weakening"], args].concat();
+        let output = diff_in(root, &args);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    // Installed locally and not in a commit: listed, but no reason to fail.
+    write(root, ".gitignore", ".elan/\n");
+    write(root, ".elan/bin/lean", "#!/bin/sh\n");
+    let (code, text) = blocked(&[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("0 possible weakenings, 1 other"), "{text}");
+    assert_eq!(repo.changes(), ["other added toolchain .elan"]);
+
+    git(root, &["add", "-f", ".elan"]);
+    commit(root);
+    for args in [&[][..], &["--head", "HEAD"]] {
+        let (code, text) = blocked(args);
+        assert_eq!(code, Some(14), "{text}");
+        assert!(text.contains("Added toolchain .elan/bin/lean"), "{text}");
+    }
+
+    // The same toolchain on both sides is no change, and another file in it is one.
+    git(root, &["branch", "-f", "base"]);
+    assert_eq!(repo.changes(), Vec::<String>::new());
+    write(root, ".elan/bin/lake", "#!/bin/sh\n");
+    write(root, ".elan/bin/lean", "#!/bin/sh\nexit 0\n");
+    assert_eq!(
+        repo.changes(),
+        [
+            "weakening changed toolchain .elan/bin/lean",
+            "weakening added toolchain .elan/bin/lake",
+        ]
+    );
+    fs::remove_dir_all(root.join(".elan")).expect("remove toolchain");
+    assert_eq!(repo.changes(), ["other removed toolchain .elan/bin/lean"]);
+}
+
+#[test]
+fn a_toolchain_above_the_project_counts() {
+    let repo = Repo::new();
+    write(repo.root(), "app/specs/01-a.md", "# A\n");
+    write(repo.root(), "app/formal/lean-toolchain", "x\n");
+    write(repo.root(), "app/formal/lakefile.toml", "name = \"a\"\n");
+    repo.mark_base();
+    write(repo.root(), ".elan/bin/lean", "#!/bin/sh\n");
+    commit(repo.root());
+    let output = diff_in(
+        &repo.root().join("app"),
+        &["--base", "base", "--fail-on-weakening"],
+    );
+    assert_eq!(output.status.code(), Some(14), "{output:?}");
+}
+
+/// Commits a tree in which every name on each of `levels` levels leads to the same directory.
+fn commit_bomb(root: &Path, levels: usize) {
+    let blob = git(root, &["hash-object", "-w", "specs/02-clamp.md"]);
+    let mut entry = format!("100644 blob {blob}");
+    for _ in 0..levels {
+        let lines: Vec<String> = (0..10).map(|n| format!("{entry}\t{n}\n")).collect();
+        let tree = lines.concat();
+        write(root, "tree.txt", tree);
+        let input = fs::File::open(root.join("tree.txt")).expect("open");
+        let output = Command::new("git")
+            .current_dir(root)
+            .arg("mktree")
+            .stdin(input)
+            .output()
+            .expect("git mktree");
+        let tree = String::from_utf8(output.stdout).expect("UTF-8");
+        entry = format!("040000 tree {}", tree.trim());
+    }
+    let tree = entry.rsplit(' ').next().expect("tree");
+    let commit = git(root, &["commit-tree", tree, "-p", "base", "-m", "x"]);
+    git(root, &["branch", "-f", "bomb", &commit]);
+}
+
+#[test]
+fn a_small_commit_that_expands_without_end_is_refused() {
+    let repo = Repo::new();
+    commit_bomb(repo.root(), 30);
+    let bomb = git(repo.root(), &["rev-parse", "bomb"]);
+    for args in [
+        &["diff", "--base", "base", "--head", "bomb"][..],
+        &["plan", "--base", "bomb"],
+        &["check-approved", "--commit", &bomb],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+            .current_dir(repo.root())
+            .args(args)
+            .output()
+            .expect("run bluffproof");
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("too many files"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn nested_namespaces_do_not_make_a_small_file_slow() {
+    let repo = Repo::new();
+    let path = "formal/Specs/Access.lean";
+    let nested: Vec<String> = (0..20_000)
+        .map(|n| format!("namespace N{n}\ntheorem t : True := trivial\n"))
+        .collect();
+    write(repo.root(), path, nested.concat());
+    let started = std::time::Instant::now();
+    let report = repo.json();
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    assert_eq!(lines(&report), [format!("weakening changed lean {path}")]);
+    let error = report["changes"][0]["error"].as_str().expect("error");
+    assert!(error.contains("nested too deeply"), "{error}");
+}
+
+#[test]
+fn many_equal_scenarios_are_compared_quickly() {
+    let repo = Repo::new();
+    let path = "formal/Specs/Access.lean";
+    let theorems = |text: &str| -> String {
+        let lines: Vec<String> = (0..20_000)
+            .map(|n| format!("theorem t : {text}{n} := x\n"))
+            .collect();
+        lines.concat()
+    };
+    write(repo.root(), path, theorems("a"));
+    repo.mark_base();
+    let same_last = theorems("b") + "theorem t : a7 := x\n";
+    write(repo.root(), path, same_last);
+    let started = std::time::Instant::now();
+    let report = repo.json();
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    // 19,999 pairs, one theorem more on the new side, and the file.
+    assert_eq!(lines(&report).len(), 20_001);
 }

@@ -54,7 +54,9 @@ gh attestation verify <archive>.tar.gz --repo minikin/bluffproof \
 ```
 
 `SHA256SUMS` comes from the same place as the archive, so it detects a damaged download,
-not a replaced one. The attestation is signed separately.
+not a replaced one. The attestation is signed separately. The GitHub Action makes this check
+itself when it downloads a release and the runner has a logged-in GitHub CLI 2.49 or later, as
+the runners of GitHub do. Without one it says that the provenance was not checked.
 
 For release `v0.1.0`, this picks the target from `uname`, downloads its archive and
 `SHA256SUMS`, checks the archive against its line in `SHA256SUMS` with `sha256sum` or

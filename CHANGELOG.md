@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Generated parity tests wait up to 30 seconds for one oracle answer instead of 5, which a busy
-  build machine could exceed. Run `bluffproof compile` to update them.
+  build machine could exceed. Run `bluffproof compile` to update them. `verify` waits as long when
+  it checks the scenarios against the compiled oracle, and so does the template it suggests for
+  a Rust suite.
 - `doctor` no longer sends you to `npm ci` for Vitest when `package.json` does not name it. It says
   that a generated parity test runs without it.
 - `compile` prints the type of every field in one line per feature, and lists them under
@@ -223,6 +225,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No command passes escape sequences from the project to the terminal, for example from a suite
   name, a command, a toolchain name or a configuration error. They are shown as `\u001b`, which
   in a JSON report is the same character as before.
+- `bluffproof diff` quotes the names of directories in its notes, so a name in a pull request
+  can no longer put links, images or HTML into the comment and the job summary.
+- `bluffproof diff` lists a Lean toolchain in `.elan/`. Adding or changing one in a commit is a
+  weakening, because `verify` runs it.
+- A commit whose directories repeat each other without end, which takes 2 KB, no longer hangs
+  `diff`, `plan` and `check-approved`. They read at most 1,000,000 files and directories and
+  256 MiB of content, and exit 2 past that.
+- The scan for forbidden words reads a `'` at the end of a Lean name as part of the name. After
+  `a'"`, it took code for a comment and the other way round.
+- `bluffproof verify --fresh` no longer copies build output from a directory such as `.LAKE`, which
+  is `.lake` on a file system that ignores case. It refuses such a spelling.
+- `bluffproof verify` fails when it cannot read a directory of Lean sources. It used to skip the
+  directory.
+- The Action stops before it installs Lean when `formal/lean-toolchain` does not name an official
+  Lean release. elan would download and run a toolchain from any URL in that file.
+- The Action checks the build provenance attestation of the release it downloads when the GitHub
+  CLI can, and does not install an archive without a valid one.
+- Release archives are uploaded before anything runs them, so a test cannot change what is
+  attested and published.
+- `serde_json` 1.0.157, which no longer overflows the stack on deeply nested JSON.
 
 ### Fixed
 
@@ -297,8 +319,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in for a missing cell, and repeating one scenario cannot cover the others.
 - The GitHub Action keeps its caches when verification fails. The proof cache is saved
   before the parity suites run, and caches saved by earlier versions are not reused.
-- A closed stdout, as in `bluffproof verify | head -1`, ends every command with an error message
-  and exit code 2. `verify`, `doctor` and `help` panicked with exit code 101.
+- A closed stdout, as in `bluffproof verify | head -1`, ends every command except `guide` with an
+  error message and exit code 2. `verify`, `doctor` and `help` panicked with exit code 101.
+- `bluffproof diff` compares strings after a `'\"'` in a Lean file. It could report a changed one
+  as no change. It also lists every file whose bytes differ, one with only another comment too.
+- `bluffproof diff` no longer takes minutes for a file with thousands of nested namespaces or of
+  theorems with the same name. Nested namespaces whose names have more than 2,000 bytes together
+  are an error.
 
 ### Changed
 

@@ -43,7 +43,8 @@ its report to the job summary.
 
 ## What it does
 
-1. Reads `formal/lean-toolchain` in `working-directory` and fails if it is missing.
+1. Reads `formal/lean-toolchain` in `working-directory` and fails if it is missing or does not
+   name an official Lean release.
 2. Restores `~/.elan` from the Actions cache, or installs elan and the pinned toolchain and
    saves them. elan comes from a pinned release whose SHA-256 is checked. See
    [Caching](#caching).

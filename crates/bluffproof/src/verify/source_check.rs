@@ -13,7 +13,8 @@ use super::lean_tools::{LeanTools, Sources};
 use super::{LeanCheck, lake_name};
 use crate::lake_policy;
 use crate::lean_audit::{
-    AuditedModule, collect_lean_files, restore_escaped_idents, strip_lean_comments_and_literals,
+    AuditedModule, DiscoveredSpec, collect_lean_files, restore_escaped_idents,
+    strip_lean_comments_and_literals,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -61,29 +62,8 @@ pub(super) fn run(
     path_env: &OsStr,
     elan_home: Option<&Path>,
 ) -> Result<CheckedSources, String> {
-    let same = |one: &Path, other: &Path| {
-        one == other
-            || matches!((one.canonicalize(), other.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    };
-    let mut paths = BTreeSet::new();
-    for package in check.packages {
-        paths.extend(collect_lean_files(&package.dir)?);
-    }
-    let files: Vec<SourceFile> = paths
-        .into_iter()
-        .map(|path| SourceFile {
-            entry: same(&path, check.entry_path),
-            path,
-        })
-        .collect();
-    let mut refused = String::new();
-    for file in &files {
-        let source = fs::read_to_string(&file.path)
-            .map_err(|err| format!("failed to read {}: {err}", file.path.display()))?;
-        if let Some((line, reason)) = misleading_text(&source)? {
-            let _ = writeln!(refused, "{}:{line}: {reason}", file.path.display());
-        }
-    }
+    let files = source_files(check)?;
+    let mut refused = refuse_misleading_text(&files)?;
     let options = lake_policy::lean_options(check.lakefile);
     let tools = match LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home) {
         Ok(tools) => tools,
@@ -102,14 +82,60 @@ pub(super) fn run(
     if !refused.is_empty() {
         return Err(refused.trim_end().to_owned());
     }
-    let counted = if unparsed.is_empty() {
-        check.specs
-    } else {
-        &[]
+    if unparsed.is_empty() {
+        check_example_counts(check.specs, &files, &examples)?;
+    }
+    Ok(CheckedSources {
+        files,
+        unfinished: (!unparsed.is_empty()).then(|| {
+            format!(
+                "Lean built the project, but its parser stopped in a file:\n{}",
+                unparsed.trim_end()
+            )
+        }),
+        options,
+    })
+}
+
+/// Every Lean file of the project and its dependencies, each once.
+fn source_files(check: &LeanCheck<'_>) -> Result<Vec<SourceFile>, String> {
+    let same = |one: &Path, other: &Path| {
+        one == other
+            || matches!((one.canonicalize(), other.canonicalize()), (Ok(a), Ok(b)) if a == b)
     };
-    for spec in counted {
+    let mut paths = BTreeSet::new();
+    for package in check.packages {
+        paths.extend(collect_lean_files(&package.dir)?);
+    }
+    let files = paths.into_iter().map(|path| SourceFile {
+        entry: same(&path, check.entry_path),
+        path,
+    });
+    Ok(files.collect())
+}
+
+/// A line for each file whose text does not mean what a reader sees.
+fn refuse_misleading_text(files: &[SourceFile]) -> Result<String, String> {
+    let mut refused = String::new();
+    for file in files {
+        let source = fs::read_to_string(&file.path)
+            .map_err(|err| format!("failed to read {}: {err}", file.path.display()))?;
+        if let Some((line, reason)) = misleading_text(&source)? {
+            let _ = writeln!(refused, "{}:{line}: {reason}", file.path.display());
+        }
+    }
+    Ok(refused)
+}
+
+/// Fails when Lean checks fewer examples in a spec than its text seems to hold.
+fn check_example_counts(
+    specs: &[DiscoveredSpec],
+    files: &[SourceFile],
+    examples: &[usize],
+) -> Result<(), String> {
+    for spec in specs {
         let suffix = Path::new(&spec.rel_path);
-        let parsed = (files.iter().zip(&examples))
+        let parsed = (files.iter().zip(examples))
             .filter(|(file, _)| file.path.ends_with(suffix))
             .map(|(_, &examples)| examples)
             .max();
@@ -122,16 +148,7 @@ pub(super) fn run(
             ));
         }
     }
-    Ok(CheckedSources {
-        files,
-        unfinished: (!unparsed.is_empty()).then(|| {
-            format!(
-                "Lean built the project, but its parser stopped in a file:\n{}",
-                unparsed.trim_end()
-            )
-        }),
-        options,
-    })
+    Ok(())
 }
 
 /// Adds what the check refused to `refused` and returns the number of examples in each file.

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 const PRIMARY_ORACLE_REL_PATH: &str = "formal/.lake/build/bin/bluffproof-oracle";
 const LEGACY_ORACLE_REL_PATH: &str = "formal/.lake/build/bin/spec-oracle";
-const ORACLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ORACLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct OracleProcess {
     child: Child,

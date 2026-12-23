@@ -3157,7 +3157,7 @@ mod tests {
                 Diagnostic::new(
                     diagnostics::Stage::LakeBuild,
                     diagnostics::Code::Mismatch,
-                    &format!("failure {index}"),
+                    format!("failure {index}"),
                 )
             })
             .collect();

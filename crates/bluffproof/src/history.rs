@@ -82,6 +82,57 @@ impl Objects {
             Some((kind, _)) => Err(format!("object {oid} is a {kind}, not a commit")),
         }
     }
+
+    /// The object behind an annotated tag, which is an object that names another one.
+    fn peel_tags(&mut self, mut oid: String) -> Result<String, String> {
+        while let Some((kind, content)) = self.read(&oid)? {
+            if kind != "tag" {
+                break;
+            }
+            let target = String::from_utf8_lossy(&content)
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("object "))
+                .filter(|target| is_oid(target))
+                .map(str::to_owned);
+            oid = target.ok_or_else(|| format!("tag {oid} is not well formed"))?;
+        }
+        Ok(oid)
+    }
+
+    /// Goes from the commit `oid` to its ancestor along `steps`.
+    fn follow(&mut self, mut oid: String, steps: &[(char, usize)]) -> Result<Step, String> {
+        let Some(mut commit) = self.commit(&oid)? else {
+            return Ok(Step::Missing);
+        };
+        for &(kind, count) in steps {
+            let (times, nth) = if kind == '~' { (count, 1) } else { (1, count) };
+            // `^0` is the commit itself.
+            let Some(index) = nth.checked_sub(1) else {
+                continue;
+            };
+            for _ in 0..times {
+                let Some(parent) = commit.parents.get(index) else {
+                    return Ok(Step::NoParent);
+                };
+                oid.clone_from(parent);
+                let Some(next) = self.commit(&oid)? else {
+                    return Ok(Step::Missing);
+                };
+                commit = next;
+            }
+        }
+        Ok(Step::Found(oid))
+    }
+}
+
+/// Where the steps after a commit's name lead.
+enum Step {
+    Found(String),
+    /// A commit on the way has no such parent.
+    NoParent,
+    /// The repository lacks a commit on the way.
+    Missing,
 }
 
 pub(crate) fn does_not_match(kind: &str, oid: &str) -> String {
@@ -238,47 +289,27 @@ impl Repository {
                 sanitize(name)
             )
         })?;
+        let Some(oid) = self.object_named(start)? else {
+            return Err(missing(self.is_shallow()?));
+        };
+        let mut objects = Objects::open(self.git())?;
+        let start = objects.peel_tags(oid)?;
+        match objects.follow(start, &steps)? {
+            Step::Found(commit) => Ok(commit),
+            Step::NoParent => Err(missing(false)),
+            Step::Missing => Err(missing(self.is_shallow()?)),
+        }
+    }
+
+    /// The name of the object that `name`, a branch, tag or hash, stands for.
+    fn object_named(&self, name: &str) -> Result<Option<String>, String> {
         let output = self
             .git()
-            .args(["rev-parse", "--verify", "--quiet", start])
+            .args(["rev-parse", "--verify", "--quiet", name])
             .output()
             .map_err(|err| format!("cannot run git: {err}"))?;
         let oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !output.status.success() || !is_oid(&oid) {
-            return Err(missing(self.is_shallow()?));
-        }
-        let mut objects = Objects::open(self.git())?;
-        let mut commit = oid;
-        // An annotated tag is an object that names another one.
-        while let Some((kind, content)) = objects.read(&commit)? {
-            if kind != "tag" {
-                break;
-            }
-            let target = String::from_utf8_lossy(&content)
-                .lines()
-                .next()
-                .and_then(|line| line.strip_prefix("object "))
-                .filter(|oid| is_oid(oid))
-                .map(str::to_owned);
-            commit = target.ok_or_else(|| format!("tag {commit} is not well formed"))?;
-        }
-        let mut read = |oid: &str| match objects.commit(oid)? {
-            Some(commit) => Ok(commit),
-            None => Err(missing(self.is_shallow()?)),
-        };
-        let mut found = read(&commit)?;
-        for (kind, count) in steps {
-            let (times, nth) = if kind == '~' { (count, 1) } else { (1, count) };
-            for _ in 0..times {
-                if nth == 0 {
-                    continue;
-                }
-                let parent = found.parents.get(nth - 1);
-                commit.clone_from(parent.ok_or_else(|| missing(false))?);
-                found = read(&commit)?;
-            }
-        }
-        Ok(commit)
+        Ok((output.status.success() && is_oid(&oid)).then_some(oid))
     }
 
     /// The best common ancestors. The commits themselves name their parents, so neither a graft

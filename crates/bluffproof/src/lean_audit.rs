@@ -304,11 +304,31 @@ enum LiteralFrame {
     Interp { depth: usize },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Name,
+    Number,
+}
+
+/// What one step of the scan passed over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    Code,
+    /// A name in «».
+    Name,
+    /// A part of a string or character literal.
+    Literal,
+    Comment,
+}
+
 struct StripState<'a> {
     src: &'a str,
     i: usize,
     block_depth: usize,
     frames: Vec<LiteralFrame>,
+    /// Whether the character before `i` is part of a word, and of one that is a name. A `'` in a
+    /// name belongs to it, and one after a number starts a character literal.
+    word: Option<Word>,
     unterminated_ident: bool,
     out: String,
 }
@@ -320,6 +340,7 @@ impl<'a> StripState<'a> {
             i: 0,
             block_depth: 0,
             frames: Vec::new(),
+            word: None,
             unterminated_ident: false,
             out: String::with_capacity(src.len()),
         }
@@ -329,11 +350,33 @@ impl<'a> StripState<'a> {
         &self.src[self.i..]
     }
 
-    fn prev_is_ident(&self) -> bool {
-        self.src[..self.i]
-            .chars()
-            .next_back()
-            .is_some_and(|ch| is_ident_char(ch) || ch == '»')
+    fn in_name(&self) -> bool {
+        self.word == Some(Word::Name)
+    }
+
+    /// Passes over `len` bytes of ASCII and leaves blanks in their place.
+    fn blank(&mut self, len: usize) {
+        self.out.extend(std::iter::repeat_n(' ', len));
+        self.i += len;
+    }
+
+    /// Passes over one character and leaves blanks in its place.
+    fn blank_char(&mut self, ch: char) {
+        self.push_blank_char(ch);
+        self.i += ch.len_utf8();
+    }
+
+    /// Passes over one character of code.
+    fn keep_char(&mut self, ch: char) {
+        self.word = if !is_ident_char(ch) {
+            None
+        } else if self.word.is_none() && !is_lean_id_first(ch) {
+            Some(Word::Number)
+        } else {
+            self.word.or(Some(Word::Name))
+        };
+        self.out.push(ch);
+        self.i += ch.len_utf8();
     }
 
     fn next_char(&self) -> Option<char> {
@@ -355,15 +398,12 @@ impl<'a> StripState<'a> {
         let rest = self.rest();
         if rest.starts_with("/-") {
             self.block_depth += 1;
-            self.out.push_str("  ");
-            self.i += 2;
+            self.blank(2);
         } else if rest.starts_with("-/") {
             self.block_depth -= 1;
-            self.out.push_str("  ");
-            self.i += 2;
+            self.blank(2);
         } else if let Some(ch) = self.next_char() {
-            self.push_blank_char(ch);
-            self.i += ch.len_utf8();
+            self.blank_char(ch);
         }
         true
     }
@@ -377,30 +417,26 @@ impl<'a> StripState<'a> {
         )
     }
 
+    fn step_raw_string(&mut self, hashes: usize) -> bool {
+        let closes = self.rest().strip_prefix('"').is_some_and(|after| {
+            let after = after.as_bytes().get(..hashes);
+            after.is_some_and(|hashes| hashes.iter().all(|&byte| byte == b'#'))
+        });
+        if closes {
+            self.frames.pop();
+            self.blank(1 + hashes);
+        } else if let Some(ch) = self.next_char() {
+            self.blank_char(ch);
+        }
+        true
+    }
+
     fn step_non_code_literal(&mut self) -> bool {
         let Some(&frame) = self.frames.last() else {
             return false;
         };
         if let LiteralFrame::Raw { hashes } = frame {
-            let rest = self.rest();
-            if let Some(after_quote) = rest.strip_prefix('"')
-                && after_quote
-                    .as_bytes()
-                    .get(..hashes)
-                    .is_some_and(|s| s.iter().all(|&b| b == b'#'))
-            {
-                self.frames.pop();
-                let close_len = 1 + hashes;
-                self.out.extend(std::iter::repeat_n(' ', close_len));
-                self.i += close_len;
-                return true;
-            }
-            if let Some(ch) = self.next_char() {
-                self.push_blank_char(ch);
-                self.i += ch.len_utf8();
-                return true;
-            }
-            return false;
+            return self.step_raw_string(hashes);
         }
         if !self.in_non_code_literal() {
             return false;
@@ -408,26 +444,17 @@ impl<'a> StripState<'a> {
         let Some(ch) = self.next_char() else {
             return false;
         };
+        self.blank_char(ch);
         if ch == '\\' {
-            self.out.push(' ');
-            self.i += 1;
             if let Some(escaped) = self.next_char() {
-                self.push_blank_char(escaped);
-                self.i += escaped.len_utf8();
+                self.blank_char(escaped);
             }
         } else if ch == '"' {
             self.frames.pop();
-            self.out.push(' ');
-            self.i += 1;
-        } else if matches!(frame, LiteralFrame::Interp { depth: 0 }) && ch == '{' {
-            if let Some(LiteralFrame::Interp { depth }) = self.frames.last_mut() {
-                *depth = 1;
-            }
-            self.out.push(' ');
-            self.i += 1;
-        } else {
-            self.push_blank_char(ch);
-            self.i += ch.len_utf8();
+        } else if ch == '{'
+            && let Some(LiteralFrame::Interp { depth }) = self.frames.last_mut()
+        {
+            *depth = 1;
         }
         true
     }
@@ -455,75 +482,87 @@ impl<'a> StripState<'a> {
         }
     }
 
-    fn step_code(&mut self) {
+    fn step_line_comment(&mut self) {
+        while let Some(ch) = self.next_char().filter(|&ch| ch != '\n') {
+            self.blank_char(ch);
+        }
+    }
+
+    /// The frame and the length of a string that starts here.
+    fn string_open(&self) -> Option<(LiteralFrame, usize)> {
         let rest = self.rest();
-        if rest.starts_with("--") {
-            while let Some(ch) = self.next_char() {
-                if ch == '\n' {
-                    break;
-                }
-                self.push_blank_char(ch);
-                self.i += ch.len_utf8();
-            }
-            return;
+        if rest.starts_with('"') {
+            return Some((LiteralFrame::Plain, 1));
         }
-        if rest.starts_with("/-") {
-            self.block_depth = 1;
-            self.out.push_str("  ");
-            self.i += 2;
-            return;
-        }
-        if rest.starts_with('«') {
-            self.step_escaped_ident(rest);
-            return;
-        }
-        if !self.prev_is_ident()
-            && let Some(hashes) = match_raw_string_open(rest)
-        {
-            let open_len = 2 + hashes;
-            self.frames.push(LiteralFrame::Raw { hashes });
-            self.out.extend(std::iter::repeat_n(' ', open_len));
-            self.i += open_len;
-            return;
+        if self.in_name() {
+            return None;
         }
         if rest.starts_with("s!\"") {
-            self.frames.push(LiteralFrame::Interp { depth: 0 });
-            self.out.push_str("   ");
-            self.i += 3;
-            return;
+            return Some((LiteralFrame::Interp { depth: 0 }, 3));
         }
-        if rest.starts_with('"') {
-            self.frames.push(LiteralFrame::Plain);
-            self.out.push(' ');
-            self.i += 1;
-            return;
+        match_raw_string_open(rest).map(|hashes| (LiteralFrame::Raw { hashes }, 2 + hashes))
+    }
+
+    /// Passes over the start of a string or over a whole character literal.
+    fn step_literal_open(&mut self) -> bool {
+        if let Some((frame, len)) = self.string_open() {
+            self.frames.push(frame);
+            self.blank(len);
+            return true;
         }
-        if let Some(char_len) = match_char_literal(rest) {
-            self.out.extend(std::iter::repeat_n(' ', char_len.0));
-            self.i += char_len.0;
-            return;
+        if !self.in_name()
+            && let Some((len, _)) = match_char_literal(self.rest())
+        {
+            self.blank(len);
+            return true;
         }
+        false
+    }
+
+    fn step_code(&mut self) -> Piece {
+        let rest = self.rest();
+        let piece = if rest.starts_with("--") {
+            self.step_line_comment();
+            Piece::Comment
+        } else if rest.starts_with("/-") {
+            self.block_depth = 1;
+            self.blank(2);
+            Piece::Comment
+        } else if rest.starts_with('«') {
+            self.step_escaped_ident(rest);
+            Piece::Name
+        } else if self.step_literal_open() {
+            Piece::Literal
+        } else {
+            self.step_code_char();
+            return Piece::Code;
+        };
+        self.word = None;
+        piece
+    }
+
+    fn step_code_char(&mut self) {
         let Some(ch) = self.next_char() else {
             return;
         };
-        if let Some(LiteralFrame::Interp { depth }) = self.frames.last_mut()
-            && *depth > 0
-        {
-            if ch == '{' {
-                *depth += 1;
-                self.out.push('{');
-                self.i += 1;
-                return;
-            }
-            if ch == '}' {
-                *depth -= 1;
-                self.out.push('}');
-                self.i += 1;
-                return;
+        if let Some(LiteralFrame::Interp { depth }) = self.frames.last_mut() {
+            match ch {
+                '{' => *depth += 1,
+                '}' => *depth -= 1,
+                _ => {}
             }
         }
-        self.out.push(ch);
-        self.i += ch.len_utf8();
+        self.keep_char(ch);
+    }
+
+    fn step(&mut self) -> Piece {
+        if self.step_block_comment() {
+            Piece::Comment
+        } else if self.step_non_code_literal() {
+            Piece::Literal
+        } else {
+            self.step_code()
+        }
     }
 }
 
@@ -535,46 +574,80 @@ fn match_raw_string_open(rest: &str) -> Option<usize> {
 
 // Preserve code inside `s!"...{...}..."` interpolations because arbitrary Lean expressions run there.
 pub(crate) fn strip_lean_comments_and_literals(src: &str) -> Result<String, String> {
-    strip_lean(src, false, |_, _| {})
+    strip_lean(src, |_, _, _| {})
 }
 
 pub(crate) fn strip_lean_comments(src: &str) -> Result<String, String> {
-    strip_lean(src, true, |_, _| {})
+    let mut text = String::with_capacity(src.len());
+    strip_lean(src, |piece, range, blanked| {
+        let literal = piece == Piece::Literal;
+        text.push_str(if literal { &src[range] } else { blanked });
+    })?;
+    Ok(text)
 }
 
-fn strip_lean<'a>(
-    src: &'a str,
-    preserve_literals: bool,
-    mut rule_annotation: impl FnMut(usize, &'a str),
+/// Lean source without its comments, for a comparison that ignores how the code is laid out.
+pub(crate) struct LeanText {
+    text: String,
+    /// For each byte of `text`, whether it only separates words. A blank in a literal or in «»
+    /// does not.
+    layout: Vec<bool>,
+}
+
+impl LeanText {
+    pub(crate) fn read(src: &str) -> Result<Self, String> {
+        let mut text = String::with_capacity(src.len());
+        let mut layout = Vec::with_capacity(src.len());
+        strip_lean(src, |piece, range, blanked| {
+            let source = &src[range];
+            let blank = match piece {
+                Piece::Comment => true,
+                Piece::Code => source.chars().all(char::is_whitespace),
+                Piece::Name | Piece::Literal => false,
+            };
+            text.push_str(if piece == Piece::Comment {
+                blanked
+            } else {
+                source
+            });
+            layout.resize(text.len(), blank);
+        })?;
+        Ok(Self { text, layout })
+    }
+
+    /// The part at `range` with one space for each stretch of layout.
+    pub(crate) fn collapsed(&self, range: std::ops::Range<usize>) -> String {
+        let mut out = String::with_capacity(range.len());
+        let mut space = false;
+        for (at, ch) in self.text[range.clone()].char_indices() {
+            if self.layout[range.start + at] {
+                space = !out.is_empty();
+                continue;
+            }
+            if std::mem::take(&mut space) {
+                out.push(' ');
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    pub(crate) fn all(&self) -> String {
+        self.collapsed(0..self.text.len())
+    }
+}
+
+/// Replaces comments, literals and the special characters in «» with blanks, so every offset
+/// stays. `visit` gets each piece with its place in `src` and what replaces it.
+fn strip_lean(
+    src: &str,
+    mut visit: impl FnMut(Piece, std::ops::Range<usize>, &str),
 ) -> Result<String, String> {
     let mut state = StripState::new(src);
     while state.i < src.len() {
-        if state.step_block_comment() {
-            continue;
-        }
         let start = state.i;
-        if state.step_non_code_literal() {
-            if preserve_literals {
-                state.out.replace_range(start.., &src[start..state.i]);
-            }
-            continue;
-        }
-        let comment = state.rest().starts_with("--") || state.rest().starts_with("/-");
-        if state.frames.is_empty()
-            && state.rest().starts_with("-- Rule ")
-            && src[..state.i]
-                .rsplit('\n')
-                .next()
-                .is_some_and(|line| line.trim().is_empty())
-            && let Some((line, _)) = state.rest().split_once('\n')
-        {
-            rule_annotation(state.i + line.len() + 1, line.trim_end());
-        }
-        let escaped_ident = state.rest().starts_with('«');
-        state.step_code();
-        if preserve_literals && !comment && !escaped_ident {
-            state.out.replace_range(start.., &src[start..state.i]);
-        }
+        let piece = state.step();
+        visit(piece, start..state.i, &state.out[start..]);
     }
     debug_assert_eq!(state.out.len(), state.src.len());
     if state.unterminated_ident {
@@ -637,47 +710,23 @@ pub(crate) fn scan_forbidden_tokens_with_main(
     formal_dir: &Path,
     main_path: &Path,
 ) -> Result<(), String> {
-    let files = collect_lean_files(formal_dir)?;
     let mut violations = Vec::new();
-
-    for path in files {
+    for path in collect_lean_files(formal_dir)? {
         let content = fs::read_to_string(&path)
             .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
         let stripped = strip_lean_comments_and_literals(&content)
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let is_main = path == main_path;
-
+        let mut add = |line_no: usize, what: String| {
+            violations.push(format!("{}:{line_no}: forbidden {what}", path.display()));
+        };
         for (idx, line) in without_quoted_keywords(&stripped).lines().enumerate() {
-            let line_no = idx + 1;
-            let tokens: Vec<&str> = split_ident_tokens(line);
-            for &kw in FORBIDDEN_KEYWORDS {
-                if tokens.contains(&kw) {
-                    if kw == "partial" && is_main && is_authorized_main_loop(&tokens) {
-                        continue;
-                    }
-                    let hint = if line.contains(&format!(".{kw}")) {
-                        format!(". To use a field with this name, write `.«{kw}»`")
-                    } else {
-                        String::new()
-                    };
-                    violations.push(format!(
-                        "{}:{line_no}: forbidden '{kw}'{hint}",
-                        path.display()
-                    ));
-                }
-            }
-            if line.contains("+native") {
-                violations.push(format!("{}:{line_no}: forbidden '+native'", path.display()));
-            }
-            if line.contains("#eval") {
-                violations.push(format!("{}:{line_no}: forbidden '#eval'", path.display()));
+            for what in forbidden_in_line(line, is_main) {
+                add(idx + 1, what);
             }
         }
         for (line_no, name) in forbidden_attributes(&stripped) {
-            violations.push(format!(
-                "{}:{line_no}: forbidden '{name}' attribute",
-                path.display()
-            ));
+            add(line_no, format!("'{name}' attribute"));
         }
     }
 
@@ -686,6 +735,30 @@ pub(crate) fn scan_forbidden_tokens_with_main(
     } else {
         Err(violations.join("\n"))
     }
+}
+
+/// What a line of code holds that no model may use, apart from attributes.
+fn forbidden_in_line(line: &str, is_main: bool) -> Vec<String> {
+    let tokens: Vec<&str> = split_ident_tokens(line);
+    let allowed_loop = is_main && is_authorized_main_loop(&tokens);
+    let mut found = Vec::new();
+    for &kw in FORBIDDEN_KEYWORDS {
+        if !tokens.contains(&kw) || (kw == "partial" && allowed_loop) {
+            continue;
+        }
+        let hint = if line.contains(&format!(".{kw}")) {
+            format!(". To use a field with this name, write `.«{kw}»`")
+        } else {
+            String::new()
+        };
+        found.push(format!("'{kw}'{hint}"));
+    }
+    for option in ["+native", "#eval"] {
+        if line.contains(option) {
+            found.push(format!("'{option}'"));
+        }
+    }
+    found
 }
 
 /// `stripped` with a neutral word for each «name» that only looks like a forbidden keyword. In an
@@ -1028,6 +1101,41 @@ fn pair_spec_files(formal_dir: &Path, specs_root: &Path) -> Result<PairedSpecFil
     Ok((spec_files, check_files))
 }
 
+/// The text of a Lean file, and the same without comments and literals.
+fn read_code(path: &Path) -> Result<(String, String), String> {
+    let source = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let stripped = strip_lean_comments_and_literals(&source)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let code = restore_escaped_idents(&source, &stripped);
+    Ok((source, code))
+}
+
+/// A line for each theorem of `content` whose axioms the check module does not print.
+fn unprinted_theorems(
+    check_path: &Path,
+    content: &str,
+    theorems: &[String],
+) -> Result<Vec<String>, String> {
+    let printed = extract_print_axioms_targets(&read_code(check_path)?.1);
+    let missing = theorems
+        .iter()
+        .filter(|theorem| !printed.contains(*theorem));
+    let fix = if content.contains("-- BEGIN GENERATED TYPES") {
+        "Run `bluffproof compile`, or mark a helper lemma `private`."
+    } else {
+        "Add that line, or mark a helper lemma `private`."
+    };
+    Ok(missing
+        .map(|theorem| {
+            format!(
+                "{}: missing `#print axioms {theorem}`. {fix}",
+                check_path.display()
+            )
+        })
+        .collect())
+}
+
 /// Specs and their paired checks under `specs_root`, the `Specs` directory of the source root
 /// Lake builds them from. `rel_path` is relative to that source root, as in `Specs/X.lean`.
 pub(crate) fn discover_specs(
@@ -1056,19 +1164,14 @@ pub(crate) fn discover_specs(
             continue;
         }
 
-        let content = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        let stripped = strip_lean_comments_and_literals(&content)
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        let decl_code = restore_escaped_idents(&content, &stripped);
-        let declarations = scan_declarations(&decl_code);
+        let (content, code) = read_code(&path)?;
+        let declarations =
+            scan_declarations(&code).map_err(|err| format!("{}: {err}", path.display()))?;
         let theorems: Vec<String> = declarations
             .theorems
             .into_iter()
             .map(|decl| decl.name)
             .collect();
-        let example_count = declarations.examples;
-
         let Some(check_path) = check_files.get(&stem) else {
             check_gaps.push(format!(
                 "{}: missing paired check module formal/Specs/{stem}Check.lean",
@@ -1076,26 +1179,7 @@ pub(crate) fn discover_specs(
             ));
             continue;
         };
-
-        let check_src = fs::read_to_string(check_path)
-            .map_err(|err| format!("failed to read {}: {err}", check_path.display()))?;
-        let check_stripped = strip_lean_comments_and_literals(&check_src)
-            .map_err(|err| format!("{}: {err}", check_path.display()))?;
-        let check_code = restore_escaped_idents(&check_src, &check_stripped);
-        let printed = extract_print_axioms_targets(&check_code);
-        let fix = if content.contains("-- BEGIN GENERATED TYPES") {
-            "Run `bluffproof compile`, or mark a helper lemma `private`."
-        } else {
-            "Add that line, or mark a helper lemma `private`."
-        };
-        for thm in &theorems {
-            if !printed.contains(thm) {
-                check_gaps.push(format!(
-                    "{}: missing `#print axioms {thm}`. {fix}",
-                    check_path.display()
-                ));
-            }
-        }
+        check_gaps.extend(unprinted_theorems(check_path, &content, &theorems)?);
         let rel_path = path
             .strip_prefix(source_root)
             .unwrap_or(&path)
@@ -1107,7 +1191,7 @@ pub(crate) fn discover_specs(
             rel_path,
             theorems,
             private_theorems: declarations.private_theorems,
-            example_count,
+            example_count: declarations.examples,
         });
     }
 
@@ -1129,6 +1213,17 @@ enum Scope {
     Section,
 }
 
+impl Scope {
+    /// What the scope counts towards `MAX_NESTING_BYTES`.
+    fn weight(&self) -> usize {
+        match self {
+            // A dot follows each part.
+            Self::Namespace(parts) => parts.iter().map(|part| part.len() + 1).sum(),
+            Self::Section => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclExpect {
     Ready,
@@ -1137,17 +1232,12 @@ enum DeclExpect {
     TheoremName { hidden: bool, head_line: usize },
 }
 
-#[must_use]
-pub(crate) fn extract_theorems_and_examples(stripped: &str) -> (Vec<String>, usize) {
-    let declarations = scan_declarations(stripped);
-    (
-        declarations
-            .theorems
-            .into_iter()
-            .map(|decl| decl.name)
-            .collect(),
-        declarations.examples,
-    )
+pub(crate) fn extract_theorems_and_examples(
+    stripped: &str,
+) -> Result<(Vec<String>, usize), String> {
+    let declarations = scan_declarations(stripped)?;
+    let names = declarations.theorems.into_iter().map(|decl| decl.name);
+    Ok((names.collect(), declarations.examples))
 }
 
 struct TheoremDecl {
@@ -1445,11 +1535,19 @@ struct Declarations {
     examples: usize,
 }
 
-fn scan_declarations(stripped: &str) -> Declarations {
-    let mut scopes = Vec::new();
+/// Every theorem name repeats the namespaces around it, so nested ones without a limit would make
+/// a small file take gigabytes. This limits the names of the open ones, and each open section
+/// counts as one byte.
+const MAX_NESTING_BYTES: usize = 2_000;
+
+fn scan_declarations(stripped: &str) -> Result<Declarations, String> {
+    let mut scan = DeclScan {
+        scopes: Vec::new(),
+        nesting: 0,
+        theorems: Vec::new(),
+        examples: 0,
+    };
     let mut state = DeclExpect::Ready;
-    let mut theorems = Vec::new();
-    let mut example_count = 0;
     let mut line_start = 0;
     let mut prev_end = 0;
     // Tokenize the whole source so an escaped `«...»` name may span lines.
@@ -1459,120 +1557,123 @@ fn scan_declarations(stripped: &str) -> Declarations {
         if let Some(newline) = gap.rfind('\n') {
             line_start = prev_end + newline + 1;
         }
-        state = step_decl_token(
-            raw_word,
-            usize::from(!first_on_line),
-            (line_start, tok_start),
-            state,
-            &mut scopes,
-            &mut theorems,
-            &mut example_count,
-        );
+        state = scan.step(raw_word, first_on_line, (line_start, tok_start), state);
+        if scan.nesting > MAX_NESTING_BYTES {
+            let line = stripped[..tok_start].matches('\n').count() + 1;
+            return Err(format!(
+                "line {line}: namespaces and sections are nested too deeply. Their names may have {MAX_NESTING_BYTES} bytes together. Close the outer ones with `end`"
+            ));
+        }
         if let Some(newline) = raw_word.rfind('\n') {
             line_start = tok_start + newline + 1;
         }
         prev_end = tok_end;
     }
-    let (private, public): (Vec<_>, Vec<_>) = theorems.into_iter().partition(|decl| decl.hidden);
-    Declarations {
+    let (private, public): (Vec<_>, Vec<_>) =
+        scan.theorems.into_iter().partition(|decl| decl.hidden);
+    Ok(Declarations {
         theorems: public,
         private_theorems: private.into_iter().map(|decl| decl.name).collect(),
-        examples: example_count,
-    }
+        examples: scan.examples,
+    })
 }
 
-fn step_decl_token(
-    raw_word: &str,
-    word_idx: usize,
-    (line_offset, word_offset): (usize, usize),
-    state: DeclExpect,
-    scopes: &mut Vec<Scope>,
-    theorems: &mut Vec<TheoremDecl>,
-    example_count: &mut usize,
-) -> DeclExpect {
-    match state {
-        DeclExpect::NamespaceName => {
-            let parts: Vec<String> = split_lean_dots(raw_word)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(parse_lean_ident_segment)
-                .map(canonical_lean_ident_segment)
-                .collect();
-            if !parts.is_empty() {
-                scopes.push(Scope::Namespace(parts));
+/// What `scan_declarations` has found so far.
+struct DeclScan {
+    scopes: Vec<Scope>,
+    /// The sum of `Scope::weight` over the open scopes.
+    nesting: usize,
+    theorems: Vec<TheoremDecl>,
+    examples: usize,
+}
+
+impl DeclScan {
+    fn step(
+        &mut self,
+        raw_word: &str,
+        first_on_line: bool,
+        (line_offset, word_offset): (usize, usize),
+        state: DeclExpect,
+    ) -> DeclExpect {
+        match state {
+            DeclExpect::NamespaceName => {
+                self.open_namespace(raw_word);
+                DeclExpect::Ready
             }
-            DeclExpect::Ready
-        }
-        DeclExpect::TheoremName { hidden, head_line } => {
-            let clean = strip_lean_decl_suffix(raw_word);
-            if !clean.is_empty() {
-                let qualified = qualify_name(scopes, clean);
-                theorems.push(TheoremDecl {
-                    name: canonical_lean_name(&qualified).unwrap_or(qualified),
-                    head_line,
-                    name_offset: word_offset,
+            DeclExpect::TheoremName { hidden, head_line } => {
+                let clean = strip_lean_decl_suffix(raw_word);
+                if !clean.is_empty() {
+                    let qualified = qualify_name(&self.scopes, clean);
+                    self.theorems.push(TheoremDecl {
+                        name: canonical_lean_name(&qualified).unwrap_or(qualified),
+                        head_line,
+                        name_offset: word_offset,
+                        hidden,
+                    });
+                }
+                DeclExpect::Ready
+            }
+            DeclExpect::Modifiers { hidden, attr_depth } if attr_depth > 0 => {
+                DeclExpect::Modifiers {
                     hidden,
-                });
+                    attr_depth: update_bracket_depth(attr_depth, raw_word),
+                }
             }
-            DeclExpect::Ready
-        }
-        DeclExpect::Modifiers {
-            hidden,
-            mut attr_depth,
-        } => {
-            if attr_depth > 0 {
-                attr_depth = update_bracket_depth(attr_depth, raw_word);
-                return DeclExpect::Modifiers { hidden, attr_depth };
-            }
-            handle_decl_keyword(raw_word, hidden, line_offset, scopes, example_count)
-        }
-        DeclExpect::Ready => {
-            if word_idx != 0 {
-                return DeclExpect::Ready;
-            }
-            handle_decl_keyword(raw_word, false, line_offset, scopes, example_count)
+            DeclExpect::Modifiers { hidden, .. } => self.keyword(raw_word, hidden, line_offset),
+            DeclExpect::Ready if first_on_line => self.keyword(raw_word, false, line_offset),
+            DeclExpect::Ready => DeclExpect::Ready,
         }
     }
-}
 
-fn handle_decl_keyword(
-    word: &str,
-    hidden: bool,
-    head_line: usize,
-    scopes: &mut Vec<Scope>,
-    example_count: &mut usize,
-) -> DeclExpect {
-    if word.starts_with("@[") {
-        let depth = update_bracket_depth(0, word);
-        return DeclExpect::Modifiers {
-            hidden,
-            attr_depth: depth,
-        };
+    fn open(&mut self, scope: Scope) {
+        self.nesting += scope.weight();
+        self.scopes.push(scope);
     }
-    match word {
-        "private" | "local" | "scoped" => DeclExpect::Modifiers {
-            hidden: true,
-            attr_depth: 0,
-        },
-        "protected" | "noncomputable" | "public" => DeclExpect::Modifiers {
-            hidden,
-            attr_depth: 0,
-        },
-        "theorem" => DeclExpect::TheoremName { hidden, head_line },
-        "namespace" => DeclExpect::NamespaceName,
-        "section" | "mutual" => {
-            scopes.push(Scope::Section);
-            DeclExpect::Ready
+
+    fn open_namespace(&mut self, name: &str) {
+        let parts: Vec<String> = split_lean_dots(name)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(parse_lean_ident_segment)
+            .map(canonical_lean_ident_segment)
+            .collect();
+        if !parts.is_empty() {
+            self.open(Scope::Namespace(parts));
         }
-        "end" => {
-            scopes.pop();
-            DeclExpect::Ready
+    }
+
+    fn keyword(&mut self, word: &str, hidden: bool, head_line: usize) -> DeclExpect {
+        if word.starts_with("@[") {
+            return DeclExpect::Modifiers {
+                hidden,
+                attr_depth: update_bracket_depth(0, word),
+            };
         }
-        _ if word == "example" || word.starts_with("example:") => {
-            *example_count += 1;
-            DeclExpect::Ready
+        match word {
+            "private" | "local" | "scoped" => {
+                return DeclExpect::Modifiers {
+                    hidden: true,
+                    attr_depth: 0,
+                };
+            }
+            "protected" | "noncomputable" | "public" => {
+                return DeclExpect::Modifiers {
+                    hidden,
+                    attr_depth: 0,
+                };
+            }
+            "theorem" => return DeclExpect::TheoremName { hidden, head_line },
+            "namespace" => return DeclExpect::NamespaceName,
+            "section" | "mutual" => self.open(Scope::Section),
+            "end" => {
+                if let Some(scope) = self.scopes.pop() {
+                    self.nesting -= scope.weight();
+                }
+            }
+            _ if word == "example" || word.starts_with("example:") => self.examples += 1,
+            _ => {}
         }
-        _ => DeclExpect::Ready,
+        DeclExpect::Ready
     }
 }
 
@@ -1682,87 +1783,28 @@ pub(crate) fn parse_audit(output: &str, spec_count: usize) -> Result<AuditRecord
     Ok(records)
 }
 
+/// The theorems the audit found, by the index of their spec and the name a user writes.
+type FoundTheorems<'a> = BTreeMap<(usize, String), Vec<&'a TheoremRecord>>;
+
 /// Checks the audit's records against the theorems the sources declare.
 pub(crate) fn verify_audit(
     bdd_modules: &BTreeMap<String, GeneratedBlocks>,
     specs: &[DiscoveredSpec],
     records: &AuditRecords,
 ) -> Result<AxiomAudit, String> {
-    if let Some((reason, name, module)) = records.forbidden.first() {
-        return Err(forbidden_message(reason, name, module));
-    }
-    if let Some((name, axiom)) = records.disallowed.first() {
-        let kind = if records.theorems.iter().any(|theorem| theorem.name == *name) {
-            "theorem"
-        } else {
-            "declaration"
-        };
-        return Err(format!("{kind} '{name}' uses disallowed axiom '{axiom}'"));
-    }
-
-    let mut found: BTreeMap<(usize, String), Vec<&TheoremRecord>> = BTreeMap::new();
-    for theorem in &records.theorems {
-        let spec = &specs[theorem.spec];
-        let user = canonical_lean_name(&theorem.user).unwrap_or_else(|| theorem.user.clone());
-        // A `module` file lists theorems without `public` with the public ones, but Lean still
-        // gives them private names.
-        let listed = spec.theorems.contains(&user)
-            || theorem.private && spec.private_theorems.contains(&user);
-        if !theorem.generated && !listed {
-            return Err(if theorem.private {
-                format!(
-                    "elaborated private theorem '{}' in {} is missing from the axiom audit",
-                    theorem.user, spec.module_name
-                )
-            } else {
-                format!(
-                    "elaborated public theorem '{}' in {} is missing from audited Check coverage",
-                    theorem.user, spec.module_name
-                )
-            });
-        }
-        found.entry((theorem.spec, user)).or_default().push(theorem);
-    }
-
+    reject_forbidden(records)?;
+    let found = found_theorems(specs, records)?;
     let mut audit = AxiomAudit::new();
     let mut meaningful = vec![false; specs.len()];
     let mut missing = Vec::new();
     for (idx, declared) in audited_theorems(specs) {
-        let module = &specs[idx].module_name;
-        let theorem = match found.get(&(idx, declared.to_owned())).map(Vec::as_slice) {
-            None => {
-                missing.push(format!("{declared} ({module})"));
-                continue;
-            }
-            Some([theorem]) => *theorem,
-            Some(several) => {
-                return Err(format!(
-                    "ambiguous axiom audit: theorem {declared} resolves to {} declarations in {module}",
-                    several.len()
-                ));
-            }
+        let spec = &specs[idx];
+        let module = &spec.module_name;
+        let Some(theorem) = single_record(&found, idx, declared, module)? else {
+            missing.push(format!("{declared} ({module})"));
+            continue;
         };
-        if let Some(axiom) = theorem
-            .axioms
-            .iter()
-            .find(|axiom| !ALLOWED_AXIOMS.contains(&axiom.as_str()))
-        {
-            return Err(format!(
-                "theorem '{}' uses disallowed axiom '{axiom}'",
-                theorem.name
-            ));
-        }
-        if theorem.trivial && specs[idx].theorems.iter().any(|name| name == declared) {
-            if bdd_modules.contains_key(module) {
-                return Err(format!(
-                    "VACUOUS_THM:{}:tautological conclusion",
-                    theorem.name
-                ));
-            }
-            return Err(format!(
-                "theorem '{declared}' in {module} states nothing about the model: its conclusion holds by its form alone, such as `True` or `x = x`"
-            ));
-        }
+        check_theorem(theorem, declared, spec, bdd_modules.contains_key(module))?;
         meaningful[idx] |= !theorem.trivial;
         audit.insert(
             AuditedTheorem {
@@ -1785,6 +1827,99 @@ pub(crate) fn verify_audit(
         ));
     }
     Ok(audit)
+}
+
+fn reject_forbidden(records: &AuditRecords) -> Result<(), String> {
+    if let Some((reason, name, module)) = records.forbidden.first() {
+        return Err(forbidden_message(reason, name, module));
+    }
+    if let Some((name, axiom)) = records.disallowed.first() {
+        let kind = if records.theorems.iter().any(|theorem| theorem.name == *name) {
+            "theorem"
+        } else {
+            "declaration"
+        };
+        return Err(format!("{kind} '{name}' uses disallowed axiom '{axiom}'"));
+    }
+    Ok(())
+}
+
+/// Groups the audit's theorems by name. One that no source declares is an error.
+fn found_theorems<'a>(
+    specs: &[DiscoveredSpec],
+    records: &'a AuditRecords,
+) -> Result<FoundTheorems<'a>, String> {
+    let mut found = FoundTheorems::new();
+    for theorem in &records.theorems {
+        let spec = &specs[theorem.spec];
+        let user = canonical_lean_name(&theorem.user).unwrap_or_else(|| theorem.user.clone());
+        // A `module` file lists theorems without `public` with the public ones, but Lean still
+        // gives them private names.
+        let listed = spec.theorems.contains(&user)
+            || theorem.private && spec.private_theorems.contains(&user);
+        if !theorem.generated && !listed {
+            let (kind, place) = if theorem.private {
+                ("private", "the axiom audit")
+            } else {
+                ("public", "audited Check coverage")
+            };
+            return Err(format!(
+                "elaborated {kind} theorem '{}' in {} is missing from {place}",
+                theorem.user, spec.module_name
+            ));
+        }
+        found.entry((theorem.spec, user)).or_default().push(theorem);
+    }
+    Ok(found)
+}
+
+/// The one record of a declared theorem, or `None` when the audit has none.
+fn single_record<'a>(
+    found: &FoundTheorems<'a>,
+    spec: usize,
+    declared: &str,
+    module: &str,
+) -> Result<Option<&'a TheoremRecord>, String> {
+    match found.get(&(spec, declared.to_owned())).map(Vec::as_slice) {
+        None => Ok(None),
+        Some([theorem]) => Ok(Some(theorem)),
+        Some(several) => Err(format!(
+            "ambiguous axiom audit: theorem {declared} resolves to {} declarations in {module}",
+            several.len()
+        )),
+    }
+}
+
+/// Refuses a theorem that rests on another axiom or, when it is public, states nothing.
+fn check_theorem(
+    theorem: &TheoremRecord,
+    declared: &str,
+    spec: &DiscoveredSpec,
+    is_bdd: bool,
+) -> Result<(), String> {
+    let disallowed = theorem
+        .axioms
+        .iter()
+        .find(|axiom| !ALLOWED_AXIOMS.contains(&axiom.as_str()));
+    if let Some(axiom) = disallowed {
+        return Err(format!(
+            "theorem '{}' uses disallowed axiom '{axiom}'",
+            theorem.name
+        ));
+    }
+    if !theorem.trivial || !spec.theorems.iter().any(|name| name == declared) {
+        return Ok(());
+    }
+    if is_bdd {
+        return Err(format!(
+            "VACUOUS_THM:{}:tautological conclusion",
+            theorem.name
+        ));
+    }
+    Err(format!(
+        "theorem '{declared}' in {} states nothing about the model: its conclusion holds by its form alone, such as `True` or `x = x`",
+        spec.module_name
+    ))
 }
 
 fn forbidden_message(reason: &str, name: &str, module: &str) -> String {
@@ -1921,10 +2056,24 @@ pub(crate) fn bdd_rules(rules: &[String]) -> impl Iterator<Item = (usize, &str, 
         })
 }
 
+/// The code, and each `-- Rule` line above another line by the offset of that line.
 fn strip_bdd(source: &str) -> Result<(String, BTreeMap<usize, &str>), String> {
     let mut annotations = BTreeMap::new();
-    let stripped = strip_lean(source, false, |next_line, annotation| {
-        annotations.insert(next_line, annotation);
+    // Whether only blanks stand before the piece on its line.
+    let mut starts_line = true;
+    let stripped = strip_lean(source, |piece, range, _| {
+        let (start, end) = (range.start, range.end);
+        let text = &source[range];
+        if starts_line
+            && piece == Piece::Comment
+            && text.starts_with("-- Rule ")
+            && end < source.len()
+        {
+            annotations.insert(end + 1, text.trim_end());
+        }
+        debug_assert!(start < end);
+        let line = text.rsplit('\n').next().unwrap_or(text);
+        starts_line = (starts_line || line.len() < text.len()) && line.trim().is_empty();
     })?;
     Ok((stripped, annotations))
 }
@@ -1936,7 +2085,7 @@ pub(crate) fn bdd_theorem_rules(
 ) -> Result<BTreeSet<usize>, String> {
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
-    let theorems = scan_declarations(&decl_code).theorems;
+    let theorems = scan_declarations(&decl_code)?.theorems;
     Ok(matched_rules(&annotations, module, rules, &theorems))
 }
 
@@ -2010,7 +2159,7 @@ pub(crate) fn check_bdd_theorems(
 ) -> Result<(), String> {
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
-    let theorems = scan_declarations(&decl_code).theorems;
+    let theorems = scan_declarations(&decl_code)?.theorems;
     require_bdd_rule_coverage(
         rules,
         &matched_rules(&annotations, module, rules, &theorems),
@@ -2053,13 +2202,15 @@ fn top_level_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     })
 }
 
-/// The full name of each public theorem in `source` with its statement as written, without
-/// comments: the text from its name to the `:=` that starts the proof. A theorem defined by
+/// The full name of each public theorem in `source` with its statement, without comments and
+/// layout: the text from its name to the `:=` that starts the proof. A theorem defined by
 /// pattern matching has no such `:=`, so its text may run into the proof, never short of it.
-pub(crate) fn theorem_statements(source: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn theorem_statements(
+    source: &str,
+    text: &LeanText,
+) -> Result<Vec<(String, String)>, String> {
     let stripped = strip_lean_comments_and_literals(source)?;
-    let theorems = scan_declarations(&restore_escaped_idents(source, &stripped)).theorems;
-    let shown = restore_escaped_idents(source, &strip_lean_comments(source)?);
+    let theorems = scan_declarations(&restore_escaped_idents(source, &stripped))?.theorems;
     let mut statements = Vec::with_capacity(theorems.len());
     for (index, theorem) in theorems.iter().enumerate() {
         let start = theorem.name_offset;
@@ -2067,7 +2218,7 @@ pub(crate) fn theorem_statements(source: &str) -> Result<Vec<(String, String)>, 
             .get(index + 1)
             .map_or(source.len(), |next| next.head_line.max(start));
         let end = start + statement_len(&stripped[start..next]);
-        statements.push((theorem.name.clone(), shown[start..end].to_owned()));
+        statements.push((theorem.name.clone(), text.collapsed(start..end)));
     }
     Ok(statements)
 }
@@ -3294,6 +3445,54 @@ theorem bound_α : True := trivial
     }
 
     #[test]
+    fn a_quote_in_a_name_starts_no_literal() {
+        // `a'` is a name, so what follows is a string and `sorry` is code.
+        for src in [
+            "def b := a'\"' -- \" ++ sorry",
+            "def b := s'\"' /- \" ++ sorry -- -/",
+            "def b := (1, '\"', sorry, '\"')",
+            "def b := «a»'\"' ++ sorry",
+            "def b := xr\"\\\" -- \" ++ sorry",
+        ] {
+            let stripped = strip_lean_comments_and_literals(src).expect(src);
+            assert!(stripped.contains("sorry"), "{src}: {stripped}");
+            assert_eq!(stripped.len(), src.len());
+        }
+        let src = "def x' := a'b'c + 1 -- 'x'";
+        let stripped = strip_lean_comments_and_literals(src).expect("no literal");
+        assert_eq!(stripped.trim_end(), "def x' := a'b'c + 1");
+    }
+
+    #[test]
+    fn layout_is_collapsed_outside_of_literals_and_names_only() {
+        let all = |src: &str| LeanText::read(src).expect(src).all();
+        assert_eq!(all("  a /- c -/  b -- d\n\n\tc "), "a b c");
+        for (one, other) in [
+            (r#"('\"', "a  b")"#, r#"('\"', "a b")"#),
+            (r#"('"', "a  b")"#, r#"('"', "a b")"#),
+            (r##"r#"\" a  b"#"##, r##"r#"\" a b"#"##),
+            ("x' '\"' \"a  b\"", "x' '\"' \"a b\""),
+            (r#"s!"{f '"'}  b""#, r#"s!"{f '"'} b""#),
+            ("«a  b»", "«a b»"),
+            ("' '", "'\t'"),
+        ] {
+            assert_ne!(all(one), all(other));
+        }
+        assert_eq!(all(r#"s!"{f   1}""#), all(r#"s!"{f 1}""#));
+    }
+
+    #[test]
+    fn deeply_nested_namespaces_are_refused_and_closed_ones_are_not() {
+        let nested = "namespace Outer\ntheorem t : True := trivial\n".repeat(400);
+        let err = extract_theorems_and_examples(&nested).expect_err("too deep");
+        assert!(err.starts_with("line 667: "), "{err}");
+        let sections = "section\n".repeat(MAX_NESTING_BYTES + 1);
+        assert!(extract_theorems_and_examples(&sections).is_err());
+        let closed = "namespace Outer\nsection\nend\nend Outer\n".repeat(400);
+        assert!(extract_theorems_and_examples(&closed).is_ok());
+    }
+
+    #[test]
     fn extract_handles_multiline_sections_attributes_and_unicode() {
         let src = r"
 namespace Specs.Demo
@@ -3308,7 +3507,7 @@ theorem bound_α : True := trivial
 example : True := trivial
 end Specs.Demo
 ";
-        let (thms, examples) = extract_theorems_and_examples(src);
+        let (thms, examples) = extract_theorems_and_examples(src).expect("scan");
         assert_eq!(
             thms,
             vec!["Specs.Demo.first_multiline", "Specs.Demo.bound_α"]

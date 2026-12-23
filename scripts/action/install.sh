@@ -29,6 +29,27 @@ if [[ -n "$binary" ]]; then
     exit 0
 fi
 
+# The checksums come from the same place as the archive. The attestation says that the release
+# workflow of the repository built it, and is signed elsewhere.
+check_attestation() {
+    local archive=$1
+    # Archives of 0.1.0 have none.
+    if [[ "$tag" == v0.1.0 ]]; then return; fi
+    if ! command -v gh >/dev/null || ! gh attestation verify --help >/dev/null 2>&1; then
+        echo "The build provenance of $archive is not checked, because that needs the GitHub CLI 2.49 or later" >&2
+        return
+    fi
+    if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+        echo "The build provenance of $archive is not checked, because gh is not logged in to github.com" >&2
+        return
+    fi
+    if ! GH_HOST=github.com gh attestation verify "$archive" --repo minikin/bluffproof \
+        --signer-workflow minikin/bluffproof/.github/workflows/release.yml >&2; then
+        echo "No valid attestation shows that the release workflow built $archive, so it is not installed" >&2
+        exit 1
+    fi
+}
+
 os=${RUNNER_OS:-$(uname -s)}
 case "$os" in
     Windows|MINGW*|MSYS*|CYGWIN*)
@@ -76,6 +97,7 @@ if [[ -n "$target" && "$source_install" == false ]]; then
             else
                 printf '%s  %s\n' "$expected" "$archive" | shasum -a 256 -c - >&2
             fi
+            check_attestation "$archive"
             tar xzf "$archive" "$exe"
             [[ -f "$exe" && -x "$exe" ]]
             publish_path "$PWD/$exe"

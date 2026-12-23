@@ -726,7 +726,7 @@ pub(crate) struct LakeOutputs {
     pub(crate) native_lib_dir: PathBuf,
     /// The directories Lake resolves module names in: the package `srcDir` and each target's.
     pub(crate) source_roots: Vec<PathBuf>,
-    /// Executables, native libraries and precompiled module libraries, by exact path.
+    /// Executables and native libraries, by exact path.
     pub(crate) files: Vec<PathBuf>,
 }
 

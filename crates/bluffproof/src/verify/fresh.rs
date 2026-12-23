@@ -2,6 +2,7 @@
 //! temporary directory. Lake accepts build files that are already there when their trace says
 //! so, and whoever can write to the project can write both.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -82,14 +83,12 @@ fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(failed(err)),
     };
-    if builds.iter().any(|build| build == from) {
+    if is_build_directory(from, builds)? {
         return Ok(());
     }
     if meta.is_dir() {
-        fs::create_dir_all(to).map_err(failed)?;
-        for entry in fs::read_dir(from).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            copy(&entry.path(), &to.join(entry.file_name()), builds)?;
+        for (name, path) in entries(from, to).map_err(failed)? {
+            copy(&path, &to.join(name), builds)?;
         }
         return Ok(());
     }
@@ -103,6 +102,31 @@ fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(failed)?;
     }
     fs::copy(from, to).map(drop).map_err(failed)
+}
+
+/// Creates the directory `to` and lists what `from` holds.
+fn entries(from: &Path, to: &Path) -> std::io::Result<Vec<(OsString, PathBuf)>> {
+    fs::create_dir_all(to)?;
+    fs::read_dir(from)?
+        .map(|entry| entry.map(|entry| (entry.file_name(), entry.path())))
+        .collect()
+}
+
+/// Whether `path` is one of `builds`. On a file system that ignores case, `.LAKE` is `.lake`, and
+/// on another it is a directory of its own, so another spelling is refused.
+fn is_build_directory(path: &Path, builds: &[PathBuf]) -> Result<bool, String> {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    if builds.iter().any(|build| build == path) {
+        return Ok(true);
+    }
+    match builds.iter().find(|build| lower(build) == lower(path)) {
+        Some(build) => Err(format!(
+            "{} differs from the build directory {} only in letter case, so --fresh cannot tell whether it holds build output. Delete or rename it.",
+            path.display(),
+            build.display()
+        )),
+        None => Ok(false),
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +174,19 @@ mod tests {
         let copy = fresh.root().to_path_buf();
         drop(fresh);
         assert!(!copy.exists());
+
+        for (spelling, build) in [("formal/.LAKE", ".lake"), ("formal/Out", "out")] {
+            let kept = root.path().join("formal").join(build);
+            let moved = root.path().join("kept");
+            fs::rename(&kept, &moved).expect("move the build directory");
+            write(root.path(), &format!("{spelling}/A.olean"));
+            let err = FreshProject::copy(root.path(), None, &lakefile)
+                .err()
+                .expect("another spelling of a build directory is refused");
+            assert!(err.contains("only in letter case"), "{err}");
+            fs::remove_dir_all(root.path().join(spelling)).expect("remove the other spelling");
+            fs::rename(&moved, &kept).expect("restore the build directory");
+        }
 
         std::os::unix::fs::symlink("/etc/hosts", root.path().join("formal/Specs/L.lean"))
             .expect("link");

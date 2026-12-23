@@ -1,0 +1,19 @@
+# What `cargo deny check` accepts from the Rust dependencies. CI runs it on every pull request.
+
+[advisories]
+# A vulnerability, an unsound or unmaintained crate, or a yanked version fails the check. To
+# accept one, add it with the reason: { id = "RUSTSEC-0000-0000", reason = "..." }
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
