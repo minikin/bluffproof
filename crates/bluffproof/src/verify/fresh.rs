@@ -2,6 +2,7 @@
 //! temporary directory. Lake accepts build files that are already there when their trace says
 //! so, and whoever can write to the project can write both.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -86,10 +87,8 @@ fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
         return Ok(());
     }
     if meta.is_dir() {
-        fs::create_dir_all(to).map_err(failed)?;
-        for entry in fs::read_dir(from).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            copy(&entry.path(), &to.join(entry.file_name()), builds)?;
+        for (name, path) in entries(from, to).map_err(failed)? {
+            copy(&path, &to.join(name), builds)?;
         }
         return Ok(());
     }
@@ -103,6 +102,14 @@ fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(failed)?;
     }
     fs::copy(from, to).map(drop).map_err(failed)
+}
+
+/// Creates the directory `to` and lists what `from` holds.
+fn entries(from: &Path, to: &Path) -> std::io::Result<Vec<(OsString, PathBuf)>> {
+    fs::create_dir_all(to)?;
+    fs::read_dir(from)?
+        .map(|entry| entry.map(|entry| (entry.file_name(), entry.path())))
+        .collect()
 }
 
 /// Whether `path` is one of `builds`. On a file system that ignores case, `.LAKE` is `.lake`, and
