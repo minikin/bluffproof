@@ -341,57 +341,72 @@ pub(super) fn scan_retired_harnesses(
         .map(|entry| harness_file(entry.path()))
         .collect();
     paths.sort();
-    let canonical_or_self =
-        |path: &Path| canonical_target(path).unwrap_or_else(|| path.to_path_buf());
     let mut retired = Vec::new();
     for path in paths {
         let Some(language) = harness_filename_language(&path) else {
             continue;
         };
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|err| format!("reading {}: {err}", path.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
+        if let Some(source) = live_harness_source(&path, language)? {
+            retired.extend(retired_harness(root, active_slugs, path, language, source));
         }
-        let bytes = fs::read(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
-        // A wide-encoded file is owned only when its decoded text carries a live marker. One that
-        // does is refused rather than parsed, since every later step reads UTF-8.
-        if let Some(encoding) = WideEncoding::detect(&bytes) {
-            if has_live_harness_marker(encoding.decode_lossy(&bytes).as_bytes(), language) {
-                return Err(format!(
-                    "{} is encoded as {}, which hides its parity markers. Convert it to UTF-8, then run the command again.",
-                    path.display(),
-                    encoding.name()
-                ));
-            }
-            continue;
-        }
-        if !has_live_harness_marker(&bytes, language) {
-            continue;
-        }
-        let source =
-            String::from_utf8(bytes).map_err(|err| format!("reading {}: {err}", path.display()))?;
-        let Some(slug) = embedded_slug(&source, language).map(str::to_owned) else {
-            continue;
-        };
-        if active_slugs.contains(slug.as_str()) {
-            continue;
-        }
-        if canonical_or_self(&path) != canonical_or_self(&path_for_slug(root, &slug, language)) {
-            continue;
-        }
-        let Ok(module) = super::module_name(&slug) else {
-            continue;
-        };
-        retired.push(RetiredHarness {
-            path,
-            language,
-            slug,
-            module,
-            source,
-        });
     }
     Ok(retired)
+}
+
+/// The text of the file at `path`, when it is a file that holds a live parity marker.
+fn live_harness_source(path: &Path, language: InitLanguage) -> Result<Option<String>, String> {
+    let failed = |err: &dyn std::fmt::Display| format!("reading {}: {err}", path.display());
+    let meta = fs::symlink_metadata(path).map_err(|err| failed(&err))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|err| failed(&err))?;
+    // A wide-encoded file is owned only when its decoded text carries a live marker. One that
+    // does is refused rather than parsed, since every later step reads UTF-8.
+    if let Some(encoding) = WideEncoding::detect(&bytes) {
+        if has_live_harness_marker(encoding.decode_lossy(&bytes).as_bytes(), language) {
+            return Err(format!(
+                "{} is encoded as {}, which hides its parity markers. Convert it to UTF-8, then run the command again.",
+                path.display(),
+                encoding.name()
+            ));
+        }
+        return Ok(None);
+    }
+    if !has_live_harness_marker(&bytes, language) {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| failed(&err))
+}
+
+/// The harness with the text `source`, when it stands where `compile` puts it and its slug is
+/// not in use.
+fn retired_harness(
+    root: &Path,
+    active_slugs: &BTreeSet<&str>,
+    path: PathBuf,
+    language: InitLanguage,
+    source: String,
+) -> Option<RetiredHarness> {
+    let slug = embedded_slug(&source, language)?.to_owned();
+    if active_slugs.contains(slug.as_str()) {
+        return None;
+    }
+    let canonical_or_self =
+        |path: &Path| canonical_target(path).unwrap_or_else(|| path.to_path_buf());
+    if canonical_or_self(&path) != canonical_or_self(&path_for_slug(root, &slug, language)) {
+        return None;
+    }
+    let module = super::module_name(&slug).ok()?;
+    Some(RetiredHarness {
+        path,
+        language,
+        slug,
+        module,
+        source,
+    })
 }
 
 /// The files that compile removes when a feature gets a new slug.
@@ -527,26 +542,36 @@ pub(crate) fn check_production_adapters(
             if !(custom && path.exists() || required.contains(&language)) {
                 continue;
             }
-            if language == InitLanguage::Go {
-                warnings.extend(go::check_adapter(root, feature)?);
-                continue;
-            }
-            let source = fs::read_to_string(&path)
-                .map_err(|err| format!("reading {}: {err}", path.display()))?;
-            let [header, footer] =
-                regions(&source, language).ok_or_else(|| missing_markers(&path))?;
-            if let Some(problem) = scaffold_use(&source, &header, &footer, language) {
-                return Err(format!("{} {problem}", path.display()));
-            }
-            if let Some(line) = catch_all_line(&source, &header, &footer, language) {
-                let shown = path.strip_prefix(root).unwrap_or(&path).display();
-                warnings.push(format!(
-                    "{shown}:{line}: this code catches every error, so a crash of the implementation can pass for an answer. Let errors through, because the generated test reports them, or catch only the errors that the rules describe."
-                ));
-            }
+            warnings.extend(check_production_adapter(root, feature, language, &path)?);
         }
     }
     Ok(warnings)
+}
+
+/// Checks one adapter, and returns a warning for each place that hides errors.
+fn check_production_adapter(
+    root: &Path,
+    feature: &FeatureSpec,
+    language: InitLanguage,
+    path: &Path,
+) -> Result<Vec<String>, String> {
+    if language == InitLanguage::Go {
+        return go::check_adapter(root, feature);
+    }
+    let source =
+        fs::read_to_string(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+    let [header, footer] = regions(&source, language).ok_or_else(|| missing_markers(path))?;
+    if let Some(problem) = scaffold_use(&source, &header, &footer, language) {
+        return Err(format!("{} {problem}", path.display()));
+    }
+    let line = catch_all_line(&source, &header, &footer, language);
+    let warning = line.map(|line| {
+        let shown = path.strip_prefix(root).unwrap_or(path).display();
+        format!(
+            "{shown}:{line}: this code catches every error, so a crash of the implementation can pass for an answer. Let errors through, because the generated test reports them, or catch only the errors that the rules describe."
+        )
+    });
+    Ok(warning.into_iter().collect())
 }
 
 /// The first line outside the generated blocks that catches every error.
@@ -828,56 +853,66 @@ fn block_comment_end(bytes: &[u8], mut index: usize, nested: bool) -> usize {
     index
 }
 
+/// How the literal at `index` starts and ends: the length of its opening, its end, and whether a
+/// backslash escapes a character.
 fn literal_delimiter(
     bytes: &[u8],
     index: usize,
     language: InitLanguage,
 ) -> Option<(usize, Vec<u8>, bool)> {
     let rest = &bytes[index..];
-    if language == InitLanguage::Rust && rest[0] == b'r' {
-        let hashes = rest[1..].iter().take_while(|byte| **byte == b'#').count();
-        if rest.get(1 + hashes) == Some(&b'"') {
-            let mut end = vec![b'#'; 1 + hashes];
-            end[0] = b'"';
-            return Some((2 + hashes, end, false));
-        }
-    }
-    if language == InitLanguage::Python
-        && (index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
-    {
-        let prefix_len = rest
-            .iter()
-            .take(2)
-            .take_while(|b| matches!(**b, b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b'u' | b'U'))
-            .count();
-        if prefix_len > 0
-            && let Some(&quote @ (b'\'' | b'"')) = rest.get(prefix_len)
-        {
-            let end = if rest[prefix_len..].starts_with(&[quote; 3]) {
-                vec![quote; 3]
-            } else {
-                vec![quote]
-            };
-            return Some((prefix_len + end.len(), end, true));
-        }
-    }
     let quote = rest[0];
-    if language == InitLanguage::Go && quote == b'`' {
-        return Some((1, vec![quote], false));
+    match language {
+        InitLanguage::Rust => raw_rust_string(rest).or_else(|| {
+            let is_char =
+                quote == b'\'' && (rest.get(2) == Some(&b'\'') || rest.get(1) == Some(&b'\\'));
+            (quote == b'"' || is_char).then(|| (1, vec![quote], true))
+        }),
+        InitLanguage::Python => python_string(bytes, index),
+        InitLanguage::Go if quote == b'`' => Some((1, vec![quote], false)),
+        InitLanguage::Go => matches!(quote, b'"' | b'\'').then(|| (1, vec![quote], true)),
+        InitLanguage::TypeScript => {
+            matches!(quote, b'"' | b'\'' | b'`').then(|| (1, vec![quote], true))
+        }
     }
-    if language == InitLanguage::Python
-        && matches!(quote, b'\'' | b'"')
-        && rest.starts_with(&[quote; 3])
-    {
-        return Some((3, vec![quote; 3], true));
+}
+
+/// A raw string such as `r#"..."#` at the start of `rest`.
+fn raw_rust_string(rest: &[u8]) -> Option<(usize, Vec<u8>, bool)> {
+    let hashes = rest
+        .strip_prefix(b"r")?
+        .iter()
+        .take_while(|byte| **byte == b'#')
+        .count();
+    if rest.get(1 + hashes) != Some(&b'"') {
+        return None;
     }
-    let string = quote == b'"'
-        || (language != InitLanguage::Rust && quote == b'\'')
-        || (language == InitLanguage::TypeScript && quote == b'`');
-    let rust_char = language == InitLanguage::Rust
-        && quote == b'\''
-        && (rest.get(2) == Some(&b'\'') || rest.get(1) == Some(&b'\\'));
-    (string || rust_char).then(|| (1, vec![quote], true))
+    let mut end = vec![b'#'; 1 + hashes];
+    end[0] = b'"';
+    Some((2 + hashes, end, false))
+}
+
+/// A string at `index` with one or three quotes, and with its prefix, such as `rb"..."`.
+fn python_string(bytes: &[u8], index: usize) -> Option<(usize, Vec<u8>, bool)> {
+    let rest = &bytes[index..];
+    let in_word =
+        index > 0 && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+    let is_prefix = |byte: &&u8| b"rRbBfFuU".contains(byte);
+    // A letter inside a word starts no string.
+    let prefix = if in_word {
+        0
+    } else {
+        rest.iter().take(2).take_while(is_prefix).count()
+    };
+    let &quote @ (b'\'' | b'"') = rest.get(prefix)? else {
+        return None;
+    };
+    let quotes = if rest[prefix..].starts_with(&[quote; 3]) {
+        3
+    } else {
+        1
+    };
+    Some((prefix + quotes, vec![quote; quotes], true))
 }
 
 const UTF8_BOM: &str = "\u{FEFF}";
