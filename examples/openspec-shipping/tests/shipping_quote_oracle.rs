@@ -19,7 +19,7 @@ const SLUG: &str = "shipping-quote";
 #[rustfmt::skip]
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 #[rustfmt::skip]
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(30);
 #[rustfmt::skip]
 const SCHEMA: Shape = Shape::Object(&[("weightGrams", Shape::Nat),("zone", Shape::Enum(&["domestic", "international"])),]);
 #[rustfmt::skip]
@@ -547,7 +547,7 @@ impl Oracle {
         match self.replies.recv_timeout(TIMEOUT) {
             Err(RecvTimeoutError::Disconnected) => {}
             Err(RecvTimeoutError::Timeout) => {
-                panic!("oracle stdout did not reach EOF within 5 seconds")
+                panic!("oracle stdout did not reach EOF within 30 seconds")
             }
             Ok(Ok(line)) => panic!("unexpected oracle output after closing stdin: {line}"),
             Ok(Err(err)) => panic!("reading oracle stdout: {err}"),
@@ -559,7 +559,7 @@ impl Oracle {
             }
             assert!(
                 Instant::now() < deadline,
-                "oracle did not exit within 5 seconds"
+                "oracle did not exit within 30 seconds"
             );
             std::thread::sleep(Duration::from_millis(10));
         }

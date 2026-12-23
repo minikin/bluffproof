@@ -1,4 +1,4 @@
-# Spec corpus
+# Spec library
 
 36 specifications of rate limiters, encoders, clocks, consensus steps, CRDTs, caches,
 schedulers and access-control checks. Each one has a Lean 4 model with zero-`sorry`
@@ -80,7 +80,7 @@ the Lean module and the three implementations. The sections are:
 
 ## Where each spec lives
 
-Spec 31, the Luhn checksum, as an example of the layout every corpus spec follows:
+Spec 31, the Luhn checksum, as an example of the layout every spec here follows:
 
 | Layer | Path |
 |---|---|
@@ -100,7 +100,7 @@ Spec 01 predates this layout. Its implementations are
 [py/bluffproof_specs/\_\_init\_\_.py](../py/bluffproof_specs/__init__.py), and its suites are
 the three `lean_oracle_token_bucket` harnesses in [tests/](../tests).
 
-## Adding a spec to the corpus
+## Adding a spec to the library
 
 Take the next number, then add each layer and register it:
 

@@ -1101,25 +1101,35 @@ fn pair_spec_files(formal_dir: &Path, specs_root: &Path) -> Result<PairedSpecFil
     Ok((spec_files, check_files))
 }
 
-/// The code of a Lean file: its text with comments and literals blanked.
-fn read_code(path: &Path) -> Result<String, String> {
+/// The text of a Lean file, and the same without comments and literals.
+fn read_code(path: &Path) -> Result<(String, String), String> {
     let source = fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let stripped = strip_lean_comments_and_literals(&source)
         .map_err(|err| format!("{}: {err}", path.display()))?;
-    Ok(restore_escaped_idents(&source, &stripped))
+    let code = restore_escaped_idents(&source, &stripped);
+    Ok((source, code))
 }
 
-/// A line for each theorem whose axioms the check module does not print.
-fn unprinted_theorems(check_path: &Path, theorems: &[String]) -> Result<Vec<String>, String> {
-    let printed = extract_print_axioms_targets(&read_code(check_path)?);
+/// A line for each theorem of `content` whose axioms the check module does not print.
+fn unprinted_theorems(
+    check_path: &Path,
+    content: &str,
+    theorems: &[String],
+) -> Result<Vec<String>, String> {
+    let printed = extract_print_axioms_targets(&read_code(check_path)?.1);
     let missing = theorems
         .iter()
         .filter(|theorem| !printed.contains(*theorem));
+    let fix = if content.contains("-- BEGIN GENERATED TYPES") {
+        "Run `bluffproof compile`, or mark a helper lemma `private`."
+    } else {
+        "Add that line, or mark a helper lemma `private`."
+    };
     Ok(missing
         .map(|theorem| {
             format!(
-                "{}: missing `#print axioms {theorem}`",
+                "{}: missing `#print axioms {theorem}`. {fix}",
                 check_path.display()
             )
         })
@@ -1154,8 +1164,9 @@ pub(crate) fn discover_specs(
             continue;
         }
 
-        let declarations = scan_declarations(&read_code(&path)?)
-            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let (content, code) = read_code(&path)?;
+        let declarations =
+            scan_declarations(&code).map_err(|err| format!("{}: {err}", path.display()))?;
         let theorems: Vec<String> = declarations
             .theorems
             .into_iter()
@@ -1168,7 +1179,7 @@ pub(crate) fn discover_specs(
             ));
             continue;
         };
-        check_gaps.extend(unprinted_theorems(check_path, &theorems)?);
+        check_gaps.extend(unprinted_theorems(check_path, &content, &theorems)?);
         let rel_path = path
             .strip_prefix(source_root)
             .unwrap_or(&path)
@@ -3169,6 +3180,15 @@ theorem depth_leaf_or_pos (t : Tree) : t = .leaf ∨ 0 < t.depth := by
 theorem gcd'_dvd (a b : Nat) : gcd' a b ∣ a ∨ 0 ≤ gcd' a b := by
   fun_cases gcd' a b <;> simp
 private theorem helper (a b : Nat) : a + b = b + a := by omega
+structure Session where (seen now login : Nat) (revoked : Bool)
+structure Answer where (valid : Bool)
+def answer (s : Session) : Answer :=
+  { valid := !s.revoked && decide (s.seen ≤ s.now) && decide (s.now - s.seen ≤ 1800) &&
+      decide (s.now - s.login < 43200) }
+-- `grind` adds the public theorem `Decidable.decide.hcongr_2` to this module.
+theorem idle_limit (s : Session) (hr : s.revoked = false) (h : s.seen ≤ s.now)
+    (hl : s.now - s.login < 43200) : (answer s).valid = decide (s.now - s.seen ≤ 1800) := by
+  grind [answer]
 ";
         let project = tempfile::tempdir().expect("create formal fixture");
         let source = format!("import Lean.Data.Json\n{basic}");
@@ -3182,6 +3202,7 @@ private theorem helper (a b : Nat) : a + b = b + a := by omega
                     "depth_leaf_or_pos",
                     "gcd'_dvd",
                     "gcd'_zero",
+                    "idle_limit",
                 ],
             )
         }];

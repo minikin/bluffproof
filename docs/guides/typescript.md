@@ -1,8 +1,11 @@
-# TypeScript
+# Test TypeScript code against a hand-written spec
+
+For a Gherkin feature, `bluffproof compile` generates the test and you need none of this: see
+[Write a spec](writing-a-spec.md#4-connect-your-code).
 
 This guide checks a TypeScript function against a Lean spec with vitest and fast-check. It
-uses the `01-clamp` spec from the README's
-[Quick start by hand](../../README.md#quick-start-by-hand): `clamp(value, low,
+uses the `01-clamp` spec from
+[Hand-written specs](handwritten-specs.md): `clamp(value, low,
 high)` modelled in `formal/Specs/Clamp.lean`. You need Node, npm or pnpm, and `bluffproof`
 on `PATH`. Rust is not involved.
 
@@ -26,6 +29,14 @@ npm install -D vitest fast-check     # or: pnpm add -D vitest fast-check
 | `formal/Specs/Clamp.lean` | The Lean model, its `example` checks and theorems |
 | `tests/oracle.ts` | The oracle client below |
 | `tests/01_clamp.oracle.test.ts` | The property test |
+
+The implementation, in `src/clamp.ts`:
+
+```ts
+export function clamp(value: number, low: number, high: number): number {
+  return Math.min(Math.max(value, low), high);
+}
+```
 
 ## How the test talks to the oracle
 
@@ -53,8 +64,7 @@ answers itself. It needs at least 100 distinct inputs for each hand-written spec
 
 ## A persistent oracle client
 
-The [Quick start by hand](../../README.md#typescript) test starts one oracle process per batch.
-Starting the process costs more than answering a request, so a test that runs 1,000 cases
+Starting the oracle costs more than answering a request, so a test that runs 1,000 cases
 should keep one process open. `tests/oracle.ts` does that with `spawn` and `readline`. The
 oracle answers in request order, so a queue of pending promises matches replies to
 requests. `record` reports a comparison to `verify`.
@@ -69,7 +79,7 @@ import { fileURLToPath } from "node:url";
 type Waiter = { resolve: (line: string) => void; reject: (err: Error) => void };
 type OracleProcess = ChildProcessByStdio<Writable, Readable, null>;
 
-const REPLY_TIMEOUT_MS = 5_000;
+const REPLY_TIMEOUT_MS = 30_000;
 
 export function oracleBin(): string {
   return (

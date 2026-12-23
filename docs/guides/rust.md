@@ -1,8 +1,11 @@
-# Rust
+# Test Rust code against a hand-written spec
+
+For a Gherkin feature, `bluffproof compile` generates the test and you need none of this: see
+[Write a spec](writing-a-spec.md#4-connect-your-code).
 
 This guide checks a Rust function against a Lean spec with `cargo test` and `proptest`. It
-uses the `01-clamp` spec from the README's
-[Quick start by hand](../../README.md#quick-start-by-hand): `clamp(value, low,
+uses the `01-clamp` spec from
+[Hand-written specs](handwritten-specs.md): `clamp(value, low,
 high)` modelled in `formal/Specs/Clamp.lean`, implemented in a library crate named `app`.
 
 ## Set up
@@ -29,6 +32,14 @@ Add `.elan/` and `formal/.lake/` to `.gitignore`.
 | `specs/01-clamp.md` | The rules and the wire contract |
 | `formal/Specs/Clamp.lean` | The Lean model, its `example` checks and theorems |
 | `tests/01_clamp_oracle.rs` | The oracle client and the property test |
+
+The implementation, in `src/lib.rs`:
+
+```rust
+pub fn clamp(value: u64, low: u64, high: u64) -> u64 {
+    value.max(low).min(high)
+}
+```
 
 ## How the test talks to the oracle
 
@@ -58,8 +69,7 @@ answers itself. It needs at least 100 distinct inputs for each hand-written spec
 
 ## A persistent oracle client
 
-The [Quick start by hand](../../README.md#rust) test starts one oracle process per proptest case.
-Starting the process costs more than answering a request, so a test that runs 1,000 cases
+Starting the oracle costs more than answering a request, so a test that runs 1,000 cases
 should keep one process open. Cargo runs the tests in one binary on parallel threads, so the
 client sits behind a `Mutex` that keeps each request next to its reply.
 

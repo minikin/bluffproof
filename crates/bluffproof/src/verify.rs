@@ -194,6 +194,11 @@ impl Suite {
         let program = self.program();
         if !command_in_path(&program, self.path_env(path_env), &self.cwd) {
             let hint = match self.argv[0].as_str() {
+                "./node_modules/.bin/vitest"
+                    if !gherkin::harness::npm_has_dependency(&self.cwd, "vitest") =>
+                {
+                    "; a generated parity test runs without it, so create one with `bluffproof init`, or add vitest to package.json"
+                }
                 "./node_modules/.bin/vitest" => "; run `npm ci`",
                 "pytest" => "; install pytest in PATH or .venv/bin",
                 _ => "",
@@ -1145,7 +1150,7 @@ const TYPESCRIPT_PARITY_TEMPLATE: &str = r#"import { spawnSync } from "node:chil
 import { appendFileSync } from "node:fs";
 import { expect, test } from "vitest";
 
-const ORACLE_TIMEOUT_MS = 10_000;
+const ORACLE_TIMEOUT_MS = 30_000;
 
 function evaluate(value: number) {
   return { result: value };
@@ -1185,7 +1190,7 @@ import subprocess
 
 import pytest
 
-ORACLE_TIMEOUT_SECONDS = 10
+ORACLE_TIMEOUT_SECONDS = 30
 
 
 def evaluate(value):

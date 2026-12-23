@@ -750,7 +750,7 @@ fn simulate_edit(source: &str, input: &Value) -> Option<String> {
     })
 }
 
-const RUN_COMPILE: &str = "Update the feature with human approval, then run `bluffproof compile`.";
+const RUN_COMPILE: &str = "Update the feature with human approval, then run `bluffproof compile`. If this session cannot show the human a prompt, ask them to make the edit.";
 const ENTRYPOINT_EDIT: &str =
     "Keep generated formal entrypoints intact; run 'bluffproof compile' instead.";
 const GENERATED_EDIT: &str = "Edit the feature and run `bluffproof compile` to update generated Lean. Edit the model and proofs outside the generated regions.";

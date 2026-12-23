@@ -55,13 +55,12 @@ The system SHALL refuse a parcel that weighs more than 30000 grams.
 - Declare a field that can be negative or absent in the same places, with
   `` `@int(balance)` `` or `` `@optional(note)` ``, each on its own line. The absent value is
   `null`, as in `note is null`. A tag applies to the whole capability.
-
 - Put free text in double quotes, as in `reason is "over the limit"`. Only a single word can
   stand without them. `ok is not true` or `count is >= 5` stops the run instead of becoming text.
 
-Keys, values and types follow the [Gherkin reference](writing-a-spec.md#gherkin-reference),
+Keys, values and types follow the [Gherkin reference](../reference/gherkin.md),
 which also covers decimals, maps and
-[where Lean arithmetic differs](writing-a-spec.md#where-lean-arithmetic-differs) from your
+[where Lean arithmetic differs](../reference/gherkin.md#where-lean-arithmetic-differs) from your
 language.
 
 ## 3. Compile, prove and verify

@@ -7,8 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Changed
 
+- Generated parity tests wait up to 30 seconds for one oracle answer instead of 5, which a busy
+  build machine could exceed. Run `bluffproof compile` to update them.
+- `doctor` no longer sends you to `npm ci` for Vitest when `package.json` does not name it. It says
+  that a generated parity test runs without it.
 - `compile` prints the type of every field in one line per feature, and lists them under
   `features` in its JSON report, so that a misread value shows at once.
 - When a feature file or its `@slug` was renamed, `compile` says how to keep the old name or move
@@ -20,8 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5,000 items, in one-byte, multi-byte and surrogate-pair characters; arrays whose sum lands on
   a constant; pairs of fields; each enum value with every boundary; products, quotients and
   percentages, also near 2^53. See
-  [which inputs are compared](docs/explanation/how-it-works.md#which-inputs-are-compared) and
-  [the mistakes that can still pass](docs/explanation/how-it-works.md#mistakes-parity-can-miss).
+  [which inputs are compared](docs/reference/evidence.md#which-inputs-are-compared) and
+  [the mistakes that can still pass](docs/reference/evidence.md#mistakes-parity-can-miss).
 - A run narrowed by `--spec` or `--suite` lists the specs and suites it left out, and the JSON
   report has them in `notRun`.
 - The JSON report of `verify` has a `decision`: `passed`, `failed`, `not_checked` or `error`.
@@ -29,6 +33,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `not_checked` and still exits 0. `comparisons` counts how often the suites compared the
   implementation with the oracle, in total and per spec. The GitHub Action has outputs with the
   same names.
+- The documentation has a new structure. The README is a short introduction with a five-minute
+  start, and the tutorial goes from an empty directory to a caught bug. New pages: trust
+  boundary, hand-written specs, review of spec changes, failing inputs, verification stages,
+  parity evidence, agent hooks, Gherkin reference and glossary. `docs/SUMMARY.md` lists them all.
+- The rules and the skill for coding agents are shorter, name `bluffproof guide` first and say
+  that no rule, theorem or adapter may be weakened. Run `bluffproof agents` to update them.
+- `init`, the audit of a missing `#print axioms` line and the question about a feature edit say
+  more exactly what to do next.
+
+### Added
+
+- `bluffproof guide` prints one guide with everything a coding agent needs, from installation to
+  the report for the human. The README has a prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof check-approved --commit <hash>` compares specs, proofs, settings and oracle tests
   with a commit a human approved, byte for byte. Changed, deleted, new and ignored files,
   symlinks and changed modes all fail, and neither Git settings nor a changed object database
@@ -155,7 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `verify` rejects Lake settings that can change the proofs or the oracle
   binary, such as `moreLinkArgs`, `moreLeanArgs`, `plugins`, `extern_lib`,
   `precompileModules` and `leanOptions` outside a short list. The
-  [allowed settings](docs/explanation/how-it-works.md#lake-configuration) are documented.
+  [allowed settings](docs/reference/stages.md#lake-configuration) are documented.
 - **Breaking:** `verify` and `doctor` no longer support `formal/lakefile.lean`, which Lake
   runs as a program. Convert it with `cd formal && lake translate-config toml`.
 - **Breaking:** Lake dependencies must be `path` dependencies inside the project. Their
@@ -245,6 +262,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table could leave out a language whose code was broken. Add a suite for the test, or delete
   the test. `compile` no longer writes a deleted test again when `[suites]` is set and another
   language still has one.
+- A proof by `grind` no longer fails the axiom audit because of a theorem that Lean adds by
+  itself, such as `Decidable.decide.hcongr_2`. Its axioms are still checked.
 - An `evaluate` that panics or throws is reported with its input, like any other mismatch.
 - `compile` refreshes the stub `evaluate` and rule stubs when the feature changes, as long as
   nobody has edited them. Before, it left the old ones behind and exited 0.

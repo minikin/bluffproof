@@ -1,8 +1,10 @@
-# Python
+# Test Python code against a hand-written spec
+
+For a Gherkin feature, `bluffproof compile` generates the test and you need none of this: see
+[Write a spec](writing-a-spec.md#4-connect-your-code).
 
 This guide checks a Python function against a Lean spec with pytest and Hypothesis. It uses
-the `01-clamp` spec from the README's
-[Quick start by hand](../../README.md#quick-start-by-hand): `clamp(value, low, high)`
+the `01-clamp` spec from [Hand-written specs](handwritten-specs.md): `clamp(value, low, high)`
 modelled in `formal/Specs/Clamp.lean`. You need Python, uv or pip, and `bluffproof` on
 `PATH`. Rust is not involved.
 
@@ -48,6 +50,13 @@ pythonpath = ["src"]
 | `tests/conftest.py` | The oracle fixture below |
 | `tests/test_01_clamp_oracle.py` | The property test |
 
+The implementation, in `src/clamp.py`:
+
+```python
+def clamp(value: int, low: int, high: int) -> int:
+    return min(max(value, low), high)
+```
+
 ## How the test talks to the oracle
 
 `bluffproof verify` sets `BLUFFPROOF_ORACLE_BIN` before it runs pytest. The variable points
@@ -75,8 +84,7 @@ answers itself. It needs at least 100 distinct inputs for each hand-written spec
 
 ## A persistent oracle fixture
 
-The [Quick start by hand](../../README.md#python) test starts one oracle process per Hypothesis
-example. Starting the process costs more than answering a request, so a test that runs
+Starting the oracle costs more than answering a request, so a test that runs
 1,000 examples should keep one process open for the whole session. Put the fixture in
 `tests/conftest.py`:
 
@@ -90,7 +98,7 @@ from pathlib import Path
 import pytest
 
 DEFAULT_ORACLE_BIN = Path(__file__).parent.parent / "formal/.lake/build/bin/bluffproof-oracle"
-REPLY_TIMEOUT_SECONDS = 10
+REPLY_TIMEOUT_SECONDS = 30
 
 
 class OracleClient:

@@ -17,8 +17,8 @@ or `--output` does. Update [docs/reference/cli.md](docs/reference/cli.md) or
 [docs/reference/config.md](docs/reference/config.md) in the same pull request: a test
 checks them against the binary.
 
-**A new spec in the corpus.** Follow the checklist in
-[specs/README.md](specs/README.md#adding-a-spec-to-the-corpus). A spec lands with its Lean
+**A new spec in the library.** Follow the checklist in
+[specs/README.md](specs/README.md#adding-a-spec-to-the-library). A spec lands with its Lean
 model, theorems, check module, three implementations and three generator modules together.
 
 **Docs only.** Send the pull request. If a test fails because of it, the docs disagreed
@@ -85,7 +85,7 @@ and moves the floating `v1` tag on stable releases.
 
 1. Run `just release-prep X.Y.Z` on an up-to-date `main`. It writes the version into
    `crates/bluffproof/Cargo.toml`, `Cargo.lock`, `README.md`, `docs/install.md`,
-   `docs/guides/github-action.md` and the stamp example in `docs/guides/agents.md`, and
+   `docs/guides/github-action.md` and the stamp example in `docs/reference/hooks.md`, and
    moves the `[Unreleased]` notes in [CHANGELOG.md](CHANGELOG.md) under a dated heading.
    The version must be newer than every release in the CHANGELOG. When an edit does not
    find exactly one match, or a file cannot be written, the script stops and leaves every
@@ -140,11 +140,16 @@ that every platform compiles. The threshold is in [.cargo-crap.toml](.cargo-crap
 - **Docs tests** in [crates/bluffproof/tests/docs.rs](crates/bluffproof/tests/docs.rs)
   check that every `--flag` in `docs/reference/cli.md` appears in `--help`, that every
   `toml` block in `docs/reference/config.md` parses as a config, that `README.md` states the
-  corpus totals, that each row of the `specs/README.md` table matches its Lean module's
+  spec library totals, that each row of the `specs/README.md` table matches its Lean module's
   theorem and example counts, that relative links in the docs
   resolve, and that each block marked `<!-- output: bluffproof verify --help -->` matches the
   command's real stdout.
-- **Corpus suites** in `tests/` compare the Rust, TypeScript and Python implementations
+- **Agent guide tests** in
+  [crates/bluffproof/tests/agent_guide.rs](crates/bluffproof/tests/agent_guide.rs) check the
+  commands, messages and addresses in
+  [the guide](crates/bluffproof/src/agent_guide.md), and verify its worked example in Rust,
+  TypeScript and Python.
+- **Spec library suites** in `tests/` compare the Rust, TypeScript and Python implementations
   with the oracle: `lean_oracle_corpus.rs`, `lean_oracle_corpus.test.ts` and
   `test_lean_oracle_corpus.py` for specs 02 to 36, and the three `lean_oracle_token_bucket`
   harnesses for spec 01. Each runs 1,000 generated cases per spec and replays
@@ -157,7 +162,7 @@ Commit that file: it replays the case on every later run.
 
 Assert with the oracle on the expected side (`assert_eq!(oracle, implementation)` in Rust,
 `expect(implementation).toStrictEqual(oracle)` in vitest), so a failure renders as a
-counterexample. [How it works](docs/explanation/how-it-works.md#failure-evidence) has the
+counterexample. [Parity evidence](docs/reference/evidence.md#how-the-report-finds-a-counterexample) has the
 rules the report follows.
 
 `pytest` runs the Python tests on every core (`addopts = "-n auto"` in `pyproject.toml`),
@@ -183,7 +188,7 @@ Everything under `formal/` passes the five stages or the change does not merge:
 
 - No `sorry`, `admit`, `axiom`, `partial` (outside the one loop in `Main.lean`), `unsafe`,
   `opaque`, `native_decide`, `set_option`, macros or the rest of the
-  [forbidden list](docs/explanation/how-it-works.md#forbidden-scan).
+  [forbidden list](docs/reference/stages.md#forbidden-scan).
 - Every public theorem has a `#print axioms` line in its module's `*Check.lean`.
 - Theorems use only `propext`, `Classical.choice` and `Quot.sound`.
 
@@ -197,8 +202,8 @@ implementation passes.
 |---|---|
 | `crates/bluffproof/` | CLI crate where `main.rs` parses arguments, `gherkin.rs` compiles features and OpenSpec capabilities, `agents.rs` manages agent files and hooks, `verify.rs` runs stages and `init`, `lean_audit.rs` audits Lean, `report.rs` renders reports, `spec_diff.rs` compares specs with a base commit and `config.rs` reads `.bluffproof.toml` |
 | `formal/` | Lean 4 workspace holding `Specs/OracleWire.lean`, 36 spec modules, 36 check modules and `Main.lean`, which Lake builds into `bluffproof-oracle` |
-| `specs/` | One Markdown spec per corpus entry, indexed in [specs/README.md](specs/README.md) |
-| `src/`, `ts/`, `py/bluffproof_specs/` | Rust, TypeScript and Python implementations of the corpus, and their wire decoders |
+| `specs/` | One Markdown spec per spec library entry, indexed in [specs/README.md](specs/README.md) |
+| `src/`, `ts/`, `py/bluffproof_specs/` | Rust, TypeScript and Python implementations of the spec library, and their wire decoders |
 | `tests/` | Corpus differential suites, generators, oracle resolvers and shared fixtures |
 | `examples/` | Six standalone projects that test open-source packages and features against their own specs |
 | `action.yml`, `actions/bluffproof/`, `scripts/action/` | The GitHub Action, its comment script and its installer |
