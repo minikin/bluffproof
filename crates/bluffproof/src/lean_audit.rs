@@ -3205,6 +3205,87 @@ def main (args : List String) : IO Unit := do
         }
     }
 
+    /// Writes the compiled module `Helper` again with one declaration that `leanchecker` accepts
+    /// although Lean would not have written it.
+    const PLANT_DECLARATION: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [how, file] := args | throw <| IO.userError "arguments"
+  let (data, _) ← readModuleData file
+  let falsehood := mkConst ``False
+  let add (name : Name) (info : ConstantInfo) := { data with
+    constNames := data.constNames.push name, constants := data.constants.push info }
+  let change (type : Name) (how : InductiveVal → InductiveVal) := { data with
+    constants := data.constants.map fun
+      | .inductInfo info => .inductInfo (if info.name == type then how info else info)
+      | info => info }
+  let some (.ctorInfo constructor) := data.constants.find? (·.name == `Box.mk)
+    | throw <| IO.userError "no constructor"
+  let planted := match how with
+    | "name" => add `bad (.ctorInfo { constructor with type := falsehood })
+    | "quotient" => add `bad (.quotInfo { name := `bad, levelParams := [], type := falsehood, kind := .type })
+    | "indices" => change `Flag ({ · with numIndices := 0 })
+    | "recursive" => change `Chain ({ · with isRec := false })
+    | "together" => change `Box ({ · with all := [`Box, `Flag] })
+    | _ => data
+  saveModuleData s!"{file}.new" `Helper planted
+  IO.FS.rename s!"{file}.new" file
+"#;
+
+    #[test]
+    fn declarations_that_the_kernel_check_does_not_compare_fail_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let root = project.path();
+        compile_lean_fixture(
+            root,
+            &[
+                (
+                    "Helper",
+                    "structure Box where\n  n : Nat\ninductive Flag : Bool → Type where\n  | on : Flag true\ninductive Chain where\n  | more (rest : Nat → Chain) (n : Nat)\nmutual\ninductive Even where\n  | zero\n  | next (n : Odd)\ninductive Odd where\n  | next (n : Even)\nend\ninductive Tree where\n  | node (children : List Tree)\n",
+                ),
+                (
+                    "Specs.Basic",
+                    "import Helper\ntheorem Shared.sound : 0 < 7 := by decide\n",
+                ),
+            ],
+        );
+        let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+        run_audit(root, &specs).expect("what Lean wrote passes");
+
+        let script = root.join("plant.lean");
+        fs::write(&script, PLANT_DECLARATION).expect("write script");
+        let helper = root.join("Helper.olean");
+        let honest = fs::read(&helper).expect("compiled module");
+        for (how, expected) in [
+            ("name", "bad stands for Box.mk"),
+            ("quotient", "bad is a quotient"),
+            ("indices", "Flag has other indices than its recursor"),
+            ("recursive", "Chain is recursive and does not say so"),
+            ("together", "Box is defined together with"),
+        ] {
+            fs::remove_file(&helper).expect("remove the last module");
+            fs::write(&helper, &honest).expect("restore the module");
+            let mut lean = local_lean();
+            let output = lean
+                .arg("--run")
+                .arg(&script)
+                .arg(how)
+                .arg(&helper)
+                .output();
+            let output = output.expect("plant a declaration");
+            assert!(output.status.success(), "{output:?}");
+            let err = run_audit(root, &specs).expect_err(how);
+            assert!(
+                err.contains(expected) && err.contains("lake clean"),
+                "{how}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn honest_module_files_with_every_kind_of_import_pass_the_audit() {
         if !lean_available() {

@@ -182,6 +182,11 @@ that is no `module`, where Lean ignores the other parts. An empty part would hid
 it. So the Axiom Audit, which runs first, refuses a part that does not belong to its module. It
 decides that from the compiled module, not from Lake's record.
 
+`leanchecker` also leaves some things in a compiled module unchecked, because Lean never writes them
+in another way: a declaration under another name than its own, a quotient type besides that of Lean,
+and what an inductive type says about its indices and its recursion. Each could make a false
+statement provable, so the Axiom Audit compares them.
+
 When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
 builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).
 
