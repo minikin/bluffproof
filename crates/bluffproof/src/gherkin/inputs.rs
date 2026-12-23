@@ -154,10 +154,8 @@ impl ParityInputs {
             let mut inputs = saved.remove(feature.slug.as_str()).unwrap_or_default();
             inputs.extend(guided::guided_inputs(feature, model));
             let (code, mut report) = reader.read(root, feature, &constants);
-            let added = guided::code_inputs(feature, &code, &inputs);
-            report.inputs = added.len();
+            inputs.extend(guided::code_inputs(feature, &code, &inputs, &mut report));
             planned.code.push(report);
-            inputs.extend(added);
             planned.required.insert(
                 feature.slug.clone(),
                 inputs.iter().map(canonical_json).collect(),
@@ -586,7 +584,20 @@ Feature: Code
             nats: BTreeSet::from([777, 6000]),
             strings: BTreeSet::from(["promo".to_owned()]),
         };
-        let added = guided::code_inputs(&feature, &code, &known);
+        let code_inputs = |code: &Constants| {
+            let mut report = CodeConstants::default();
+            let added = guided::code_inputs(&feature, code, &known, &mut report);
+            assert_eq!(added.len(), report.inputs);
+            (added, report)
+        };
+        let (added, report) = code_inputs(&code);
+        let counts = (
+            report.numbers,
+            report.texts,
+            report.left_out,
+            report.partly_tried,
+        );
+        assert_eq!(counts, (2, 1, 0, 0));
         let row = |delta: i64, count: u64, plan: &str| json!({"delta": delta, "count": count, "plan": plan, "tags": ["a"]});
         for expected in [
             row(777, 2, "free"),
@@ -604,17 +615,14 @@ Feature: Code
             assert_eq!(check_object(&feature.input, input, "input"), Ok(()));
             assert!(!known.contains(input), "{input}");
         }
-        assert_eq!(
-            guided::code_inputs(&feature, &Constants::default(), &known),
-            Vec::<Value>::new()
-        );
+        assert_eq!(code_inputs(&Constants::default()).0, Vec::<Value>::new());
 
         // At the limit every scenario still has the exact constants.
         let many = Constants {
             nats: (10_000..10_100).collect(),
             strings: BTreeSet::new(),
         };
-        let added = guided::code_inputs(&feature, &many, &known);
+        let (added, _) = code_inputs(&many);
         assert!(added.len() <= 3_000, "{}", added.len());
         for number in 10_000..10_100 {
             assert_eq!(
@@ -625,6 +633,61 @@ Feature: Code
                 2
             );
         }
+    }
+
+    #[test]
+    fn every_constant_of_the_code_gets_a_turn_or_is_counted() {
+        let numbers: Vec<_> = (1..=35)
+            .map(|field| format!("\"f{field:02}\": 1"))
+            .collect();
+        let source = |numbers: &str| {
+            format!(
+                "@range(small, 0..9)\nFeature: Wide\n  Scenario: One\n    Given this value:\n      \"\"\"json\n      {{{numbers}, \"small\": 1}}\n      \"\"\"\n    Then ok is true\n"
+            )
+        };
+        let wide = feature(&source(&numbers.join(", ")));
+        let code = Constants {
+            nats: (0..99)
+                .map(|index| 1_000 + index * 13)
+                .chain([777_777])
+                .collect(),
+            strings: BTreeSet::from(["promo".to_owned()]),
+        };
+        let mut report = CodeConstants::default();
+        let added = guided::code_inputs(&wide, &code, &[], &mut report);
+        assert_eq!((added.len(), report.inputs), (3_000, 3_000));
+        let fields = |number: u64| {
+            (added.iter())
+                .filter(|input| {
+                    input
+                        .as_object()
+                        .expect("input")
+                        .values()
+                        .any(|value| *value == number)
+                })
+                .count()
+        };
+        // 100 numbers in 35 fields are 3,500 inputs, so each gets 30 of the fields.
+        for number in &code.nats {
+            assert_eq!(fields(*number), 30, "{number}");
+        }
+        for field in 1..=35 {
+            let name = format!("f{field:02}");
+            let tried = added.iter().filter(|input| input[&name] != 1).count();
+            assert!((80..=95).contains(&tried), "{name}: {tried}");
+        }
+        assert_eq!((report.numbers, report.texts), (100, 0));
+        assert_eq!((report.left_out, report.partly_tried), (1, 100));
+
+        // No field can hold these.
+        let narrow = feature(&source("\"on\": true"));
+        let mut report = CodeConstants::default();
+        let added = guided::code_inputs(&narrow, &code, &[], &mut report);
+        assert_eq!(added, Vec::<Value>::new());
+        assert_eq!(
+            (report.numbers, report.left_out, report.partly_tried),
+            (0, 101, 0)
+        );
     }
 
     #[test]

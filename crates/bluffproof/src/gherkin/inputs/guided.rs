@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use super::super::harness::sample_value;
 use super::super::ranges::{NumberRange, end_inputs};
 use super::super::{FeatureSpec, Fields, KnownWireType};
+use super::code::CodeConstants;
 use super::{Constants, MAX_SAFE_NAT};
 use crate::verify::canonical_json;
 
@@ -166,12 +167,22 @@ pub(super) fn guided_inputs(feature: &FeatureSpec, model: &Constants) -> Vec<Val
     inputs.found
 }
 
+/// A constant of the production code.
+#[derive(Clone, Copy)]
+enum Planted<'a> {
+    Number(u64),
+    Text(&'a str),
+}
+
 /// Each scenario with one field at a constant of the production code, and then next to it. `known`
-/// holds the inputs there are already, and none of them gives way to these.
-pub(super) fn code_inputs(feature: &FeatureSpec, code: &Constants, known: &[Value]) -> Vec<Value> {
-    if code.nats.is_empty() && code.strings.is_empty() {
-        return Vec::new();
-    }
+/// holds the inputs there are already, and none of them gives way to these. Every constant gets a
+/// turn before one gets a second field, and `report` counts those that a limit cut short.
+pub(super) fn code_inputs(
+    feature: &FeatureSpec,
+    code: &Constants,
+    known: &[Value],
+    report: &mut CodeConstants,
+) -> Vec<Value> {
     let bases = feature.scenarios.iter();
     let bases: Vec<Value> = bases.map(|case| case.input.clone().into()).collect();
     let mut inputs = Inputs {
@@ -179,16 +190,149 @@ pub(super) fn code_inputs(feature: &FeatureSpec, code: &Constants, known: &[Valu
         found: Vec::new(),
         large: 0,
     };
-    inputs.stage(CODE, |emit| {
-        for nats in [code.nats.clone(), code.boundaries()] {
-            let guide = Guide::of_code(nats, code.strings.clone());
-            for base in &bases {
-                guide.fields_in_turn(&feature.input, base, emit)?;
+    let numbers = code.nats.iter().copied().map(Planted::Number);
+    let texts = code.strings.iter().map(|text| Planted::Text(text));
+    let exact: Vec<_> = numbers.chain(texts).collect();
+    for (at, base) in bases.iter().enumerate() {
+        let turns = inputs.in_turn(&feature.input, base, &exact);
+        // The first scenario has every field, so it says what was tried.
+        if at == 0 {
+            for (constant, (tried, all)) in exact.iter().zip(turns) {
+                match constant {
+                    _ if tried == 0 => report.left_out += 1,
+                    Planted::Number(_) => report.numbers += 1,
+                    Planted::Text(_) => report.texts += 1,
+                }
+                report.partly_tried += usize::from(0 < tried && tried < all);
             }
         }
-        ControlFlow::Continue(())
-    });
+    }
+    let near: Vec<_> = code.boundaries().into_iter().map(Planted::Number).collect();
+    for base in &bases {
+        inputs.in_turn(&feature.input, base, &near);
+    }
+    report.inputs = inputs.found.len();
     inputs.found
+}
+
+impl Inputs {
+    /// Adds `base` with one field at one of `constants`, and returns for each constant how many of
+    /// its inputs are compared, and how many it has.
+    fn in_turn(
+        &mut self,
+        fields: &Fields,
+        base: &Value,
+        constants: &[Planted<'_>],
+    ) -> Vec<(usize, usize)> {
+        if self.found.len() >= CODE {
+            return constants.iter().map(|_| (0, 0)).collect();
+        }
+        let places: Vec<Vec<(&String, Value)>> = (constants.iter().enumerate())
+            .map(|(at, constant)| {
+                let mut places = planted_fields(fields, base, *constant);
+                // Another field first for each constant, so that the limit treats fields alike.
+                let shift = at % places.len().max(1);
+                places.rotate_left(shift);
+                places
+            })
+            .collect();
+        let mut turns: Vec<_> = places.iter().map(|places| (0, places.len())).collect();
+        let most = places.iter().map(Vec::len).max().unwrap_or(0);
+        for turn in 0..most {
+            for (places, (tried, _)) in places.iter().zip(&mut turns) {
+                if let Some((key, new)) = places.get(turn) {
+                    let mut input = base.clone();
+                    input[*key] = new.clone();
+                    *tried += usize::from(self.compares(input));
+                }
+            }
+        }
+        turns
+    }
+
+    /// Adds an input from the code unless a limit is reached, and returns whether it is one of the
+    /// inputs now.
+    fn compares(&mut self, input: Value) -> bool {
+        let text = canonical_json(&input);
+        if self.seen.contains(&text) {
+            return true;
+        }
+        let large = if text.len() > LARGE { text.len() } else { 0 };
+        if self.found.len() >= CODE || self.large + large > LARGE_BYTES {
+            return false;
+        }
+        self.large += large;
+        self.seen.insert(text);
+        self.found.push(input);
+        true
+    }
+}
+
+/// Each field with each of its values that holds `constant`.
+fn planted_fields<'f>(
+    fields: &'f Fields,
+    base: &Value,
+    constant: Planted<'_>,
+) -> Vec<(&'f String, Value)> {
+    let mut found = Vec::new();
+    for (key, ty) in fields {
+        let old = base.get(key).cloned().unwrap_or_else(|| sample_value(ty));
+        found.extend(
+            planted(ty, &old, constant)
+                .into_iter()
+                .map(|new| (key, new)),
+        );
+    }
+    found
+}
+
+/// The values of type `ty` that hold `constant` in one place and are `base` elsewhere. A number is
+/// also the length of a text or an array.
+fn planted(ty: &KnownWireType, base: &Value, constant: Planted<'_>) -> Vec<Value> {
+    match (ty, constant) {
+        (KnownWireType::Option(inner), _) if base.is_null() => {
+            planted(inner, &sample_value(inner), constant)
+        }
+        (KnownWireType::Option(inner), _) => planted(inner, base, constant),
+        (KnownWireType::Object { fields, .. }, _) => planted_fields(fields, base, constant)
+            .into_iter()
+            .map(|(key, new)| {
+                let mut copy = base.clone();
+                copy[key] = new;
+                copy
+            })
+            .collect(),
+        (KnownWireType::Array(element), _) => planted_items(element, base, constant),
+        (KnownWireType::String, Planted::Text(text)) => vec![json!(text)],
+        (KnownWireType::String, Planted::Number(length)) if length <= 64 => {
+            text(UNITS[0], length).into_iter().collect()
+        }
+        (_, Planted::Number(nat)) => NumberRange::of(ty).map_or_else(Vec::new, |range| {
+            signed_values(range, &[nat])
+                .filter_map(|value| number(range, value))
+                .collect()
+        }),
+        _ => Vec::new(),
+    }
+}
+
+fn planted_items(element: &KnownWireType, base: &Value, constant: Planted<'_>) -> Vec<Value> {
+    let items = base.as_array().map_or(&[][..], Vec::as_slice);
+    let first = items.first().cloned();
+    let first = first.unwrap_or_else(|| sample_value(element));
+    let rest = items.get(1..).unwrap_or_default();
+    let mut found: Vec<Value> = planted(element, &first, constant)
+        .into_iter()
+        .map(|new| [&[new], rest].concat().into())
+        .collect();
+    if let Planted::Number(length) = constant
+        && length <= SHORT_ARRAY_LENGTH
+        && let Ok(length) = usize::try_from(length)
+    {
+        let repeated = items.iter().chain(std::iter::repeat(&first));
+        found.push(repeated.take(length).cloned().collect());
+    }
+    found
 }
 
 /// A field outside arrays, found by its JSON pointer.
@@ -261,40 +405,6 @@ impl<'a> Guide<'a> {
             near_model,
             strings: all.strings,
         }
-    }
-
-    /// Only what `objects` needs, so nothing is combined.
-    fn of_code(nats: BTreeSet<u64>, strings: BTreeSet<String>) -> Self {
-        Self {
-            fields: Vec::new(),
-            nats,
-            core: Vec::new(),
-            near_core: Vec::new(),
-            model: Vec::new(),
-            near_model: Vec::new(),
-            strings,
-        }
-    }
-
-    /// `base` with each field replaced, one value of every field before the next one, so that a
-    /// limit does not leave out the last fields.
-    fn fields_in_turn(&self, fields: &Fields, base: &Value, emit: &mut Emit<'_>) -> Flow {
-        let mut turns: Vec<_> = fields
-            .iter()
-            .map(|(key, ty)| {
-                let one = Fields::from([(key.clone(), ty.clone())]);
-                self.objects(&one, base, false).into_iter()
-            })
-            .collect();
-        while !turns.is_empty() {
-            for turn in &mut turns {
-                if let Some(input) = turn.next() {
-                    emit(input)?;
-                }
-            }
-            turns.retain(|turn| turn.len() > 0);
-        }
-        ControlFlow::Continue(())
     }
 
     fn numbers(&self) -> impl Iterator<Item = (&Leaf<'a>, NumberRange)> {

@@ -142,7 +142,8 @@ Files and toolchain:
   one as a possible weakening. See [Number ranges](docs/reference/gherkin.md#number-ranges).
 - `verify` reads the numbers and short strings in the Rust, TypeScript, JavaScript and Python code
   behind each parity adapter and compares the implementation at each of them, so a branch such as
-  `if minutes == 777` is found. The report says how many there were (`codeConstants` in JSON). See
+  `if minutes == 777` is found. The report says how many there were, and how many could not be tried
+  or not in every field (`codeConstants` in JSON). See
   [Constants from the code](docs/reference/evidence.md#constants-from-the-code).
 - After a pass, `verify` makes small faults in copies of the model and reports how many of them the
   compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it

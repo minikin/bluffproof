@@ -160,18 +160,23 @@ each of them, and the numbers next to it, into every field of the right type, on
 
 - It starts at the parity test, without the generated blocks, and follows the imports that lead to
   files of the project: relative ones in TypeScript and JavaScript; modules in the project, in
-  `src/` or next to the file in Python; and in Rust the modules of the project's own library and of
-  its `path` dependencies.
-- It reads at most 64 files for each language, none above 512 KB, and never follows a link or
-  leaves the project. It does not follow path aliases of `tsconfig.json`, `#[path]`, `include!`
-  or an import whose path is computed.
-- The first 100 numbers and 50 strings count, those closest to the adapter first, and they give at
-  most 3,000 inputs. A product such as `24 * 60` counts too. Strings have at most 64 characters.
+  `src/` or next to the file in Python; and in Rust the modules of the project's own library, of its
+  `path` dependencies and of theirs, also those declared with `workspace = true`.
+- It reads at most 64 files and 2 MB for each language of a feature, none above 512 KB, and never
+  follows a link or leaves the project. It does not follow path aliases of `tsconfig.json`,
+  `#[path]`, `include!` or an import whose path is computed.
+- The first 100 numbers and 50 strings count, those closest to the adapter first. A product such as
+  `24 * 60` counts too, and so do the numbers in `f"{...}"` and `` `${...}` ``. Strings have at most
+  64 characters, and one with an inserted expression does not count.
+- They give at most 3,000 inputs. Each constant gets a turn before one is tried in a second field,
+  and the exact constants come before the numbers next to them.
 - These inputs come on top of the others and replace none of them.
 
 The code is read in each run, so a changed constant needs no `compile`. A file that cannot be read
-is skipped and never fails a run. The report says how many constants and inputs there were, and
-`codeConstants` in the JSON report has the numbers for each spec. **Combinations are not tried:** a
+is skipped and never fails a run. The report says how many constants and inputs there were, how
+many constants are in no input, because of a limit or because no field can hold them, and how many
+were not tried in every field. `codeConstants` in the JSON report has the numbers for each spec.
+**Combinations are not tried:** a
 branch on two constants of the code at once, such as `minutes == 777 && unit == "x"`, is found only
 by chance.
 

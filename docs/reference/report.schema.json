@@ -341,6 +341,7 @@
               "numbers",
               "texts",
               "leftOut",
+              "partlyTried",
               "files",
               "skippedFiles",
               "inputs"
@@ -356,6 +357,9 @@
                 "type": "integer"
               },
               "leftOut": {
+                "type": "integer"
+              },
+              "partlyTried": {
                 "type": "integer"
               },
               "files": {

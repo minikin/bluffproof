@@ -6,32 +6,48 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
+use super::crates::Crates;
 use super::tokens::{Token, tokens};
 use crate::project_fs::{Entry, ProjectRoot};
 use crate::verify::InitLanguage;
 
 /// Generated code and data can be large. The files closest to the adapter count most.
-const MAX_FILES: usize = 64;
+pub(super) const MAX_FILES: usize = 64;
 const MAX_BYTES: u64 = 512 * 1024;
 /// Names of files to look at for one adapter, whether they exist or not.
 const MAX_LOOKUPS: usize = 5_000;
+/// The source text to read for one adapter, and in one run.
+const MAX_ADAPTER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RUN_BYTES: usize = 64 * 1024 * 1024;
+/// The source text whose tokens are kept for the next feature.
+const MAX_KEPT_BYTES: usize = 2 * 1024 * 1024;
+/// The names in the path of a module. The rest of a longer one is ignored.
+const MAX_DEPTH: usize = 32;
 
 /// The project, with the files that were read before.
 pub(super) struct Sources {
     project: ProjectRoot,
-    read: BTreeMap<PathBuf, Option<Rc<Vec<Token>>>>,
+    kept: BTreeMap<PathBuf, Option<Rc<Source>>>,
+    kept_bytes: usize,
+    run_bytes: usize,
+    crates: Option<Rc<Crates>>,
 }
 
-/// The tokens of each file that an adapter reaches, the closest first, and how many files were
-/// there and could not be read.
+struct Source {
+    tokens: Vec<Token>,
+    bytes: usize,
+}
+
+/// How many files an adapter reaches, and how many were not read: links, files that are too large
+/// or not text, and those past a limit.
 #[derive(Default)]
 pub(super) struct Reached {
-    pub(super) files: Vec<Rc<Vec<Token>>>,
+    pub(super) files: usize,
     pub(super) skipped: usize,
 }
 
-/// `path` without `.` and `..`, or `None` when it leaves the project.
-fn inside(path: &Path) -> Option<PathBuf> {
+/// `path` without `.` and `..`, or `None` when it leaves the project. The project itself is empty.
+pub(super) fn normal(path: &Path) -> Option<PathBuf> {
     let mut found = PathBuf::new();
     for part in path.components() {
         match part {
@@ -41,14 +57,22 @@ fn inside(path: &Path) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    (found.file_name().is_some()).then_some(found)
+    Some(found)
+}
+
+/// The same for a file.
+pub(super) fn inside(path: &Path) -> Option<PathBuf> {
+    normal(path).filter(|path| path.file_name().is_some())
 }
 
 impl Sources {
     pub(super) fn new(root: &Path) -> Self {
         Self {
             project: ProjectRoot::new(root),
-            read: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            kept_bytes: 0,
+            run_bytes: 0,
+            crates: None,
         }
     }
 
@@ -60,22 +84,49 @@ impl Sources {
         (text.len() as u64 <= MAX_BYTES).then_some(text)
     }
 
-    fn tokens(&mut self, path: &Path, language: InitLanguage) -> Option<Rc<Vec<Token>>> {
-        if let Some(known) = self.read.get(path) {
+    /// The tokens of a file, unless it has more than `left` bytes or this run has read enough.
+    fn source(&mut self, path: &Path, language: InitLanguage, left: usize) -> Option<Rc<Source>> {
+        if let Some(known) = self.kept.get(path) {
             return known.clone();
         }
-        let found = self.text(path).map(|text| Rc::new(tokens(&text, language)));
-        self.read.insert(path.to_path_buf(), found.clone());
+        if self.run_bytes >= MAX_RUN_BYTES {
+            return None;
+        }
+        let text = self.text(path);
+        if text.as_ref().is_some_and(|text| text.len() > left) {
+            return None;
+        }
+        let found = text.map(|text| {
+            Rc::new(Source {
+                tokens: tokens(&text, language),
+                bytes: text.len(),
+            })
+        });
+        let bytes = found.as_ref().map_or(0, |found| found.bytes);
+        self.run_bytes += bytes;
+        if self.kept_bytes + bytes > MAX_KEPT_BYTES {
+            self.kept.clear();
+            self.kept_bytes = 0;
+        }
+        self.kept_bytes += bytes;
+        self.kept.insert(path.to_path_buf(), found.clone());
         found
     }
 
-    /// Follows the imports of `adapter`, the source text of the test at `test`.
-    pub(super) fn reach(&mut self, test: &Path, adapter: &str, language: InitLanguage) -> Reached {
-        let adapter = Rc::new(tokens(adapter, language));
+    /// Follows the imports of `adapter`, the source text of the test at `test`, and gives the
+    /// tokens of each file to `each`, the closest first.
+    pub(super) fn reach(
+        &mut self,
+        test: &Path,
+        adapter: &str,
+        language: InitLanguage,
+        each: &mut dyn FnMut(&[Token]),
+    ) -> Reached {
+        let adapter = tokens(adapter, language);
         let crates = if language == InitLanguage::Rust {
             self.crates()
         } else {
-            BTreeMap::new()
+            Rc::default()
         };
         let start = Place {
             path: test.to_path_buf(),
@@ -88,59 +139,41 @@ impl Sources {
             looked: BTreeSet::new(),
             seen: BTreeSet::from([start.path.clone()]),
             queue: VecDeque::new(),
-            reached: Reached::default(),
+            skipped: 0,
         };
         search.follow(&start, &adapter);
-        search.reached.files.push(adapter);
-        while let Some(place) = search.queue.pop_front() {
-            if search.reached.files.len() > MAX_FILES {
+        each(&adapter);
+        let mut files = 1;
+        let mut left = MAX_ADAPTER_BYTES;
+        for _ in 0..MAX_FILES {
+            let Some(place) = search.queue.pop_front() else {
                 break;
-            }
-            match search.sources.tokens(&place.path, language) {
-                Some(found) => {
-                    search.follow(&place, &found);
-                    search.reached.files.push(found);
-                }
-                None => search.reached.skipped += 1,
-            }
+            };
+            let source = search.sources.source(&place.path, language, left);
+            let Some(source) = source.filter(|source| source.bytes <= left) else {
+                search.skipped += 1;
+                continue;
+            };
+            left -= source.bytes;
+            files += 1;
+            search.follow(&place, &source.tokens);
+            each(&source.tokens);
         }
-        search.reached
+        let more = search.queue.len() + usize::from(search.is_full());
+        Reached {
+            files,
+            skipped: search.skipped + more,
+        }
     }
 
-    /// The root file of the project's own library crate, and of each path dependency in the
-    /// project, by the name that code uses.
-    fn crates(&self) -> BTreeMap<String, PathBuf> {
-        let manifest = |dir: &Path| -> Option<toml::Table> {
-            self.text(&inside(&dir.join("Cargo.toml"))?)?.parse().ok()
-        };
-        let Some(own) = manifest(Path::new("")) else {
-            return BTreeMap::new();
-        };
-        let mut found: BTreeMap<_, _> = library(Path::new(""), &own).into_iter().collect();
-        for table in ["dependencies", "dev-dependencies"] {
-            let dependencies = own.get(table).and_then(toml::Value::as_table);
-            for (name, value) in dependencies.into_iter().flatten() {
-                let dir = value.get("path").and_then(toml::Value::as_str);
-                let Some(dir) = dir.map(Path::new) else {
-                    continue;
-                };
-                let root = manifest(dir).and_then(|manifest| library(dir, &manifest));
-                found.extend(root.map(|(_, path)| (name.replace('-', "_"), path)));
-            }
+    fn crates(&mut self) -> Rc<Crates> {
+        if let Some(known) = &self.crates {
+            return Rc::clone(known);
         }
+        let found = Rc::new(Crates::read(self));
+        self.crates = Some(Rc::clone(&found));
         found
     }
-}
-
-/// The name of the library that `manifest` in `dir` describes, and its root file.
-fn library(dir: &Path, manifest: &toml::Table) -> Option<(String, PathBuf)> {
-    let text = |table: &str, key: &str| {
-        let value = manifest.get(table)?.get(key)?.as_str()?;
-        Some(value.to_owned())
-    };
-    let name = text("lib", "name").or_else(|| text("package", "name"))?;
-    let path = text("lib", "path").unwrap_or_else(|| "src/lib.rs".into());
-    Some((name.replace('-', "_"), inside(&dir.join(path))?))
 }
 
 /// A file, and for Rust its crate root with the module path that leads to it.
@@ -152,14 +185,19 @@ struct Place {
 struct Search<'a> {
     sources: &'a mut Sources,
     language: InitLanguage,
-    crates: BTreeMap<String, PathBuf>,
+    crates: Rc<Crates>,
     looked: BTreeSet<PathBuf>,
     seen: BTreeSet<PathBuf>,
     queue: VecDeque<Place>,
-    reached: Reached,
+    skipped: usize,
 }
 
 impl Search<'_> {
+    /// Whether no other name is looked up, so that some files may be missing.
+    fn is_full(&self) -> bool {
+        self.looked.len() >= MAX_LOOKUPS
+    }
+
     /// Queues the first of `candidates` that exists, and returns whether one does.
     fn visit(
         &mut self,
@@ -170,7 +208,7 @@ impl Search<'_> {
             if self.seen.contains(&path) {
                 return true;
             }
-            if self.looked.len() >= MAX_LOOKUPS || !self.looked.insert(path.clone()) {
+            if self.is_full() || !self.looked.insert(path.clone()) {
                 continue;
             }
             match self.sources.project.entry(&path) {
@@ -182,7 +220,7 @@ impl Search<'_> {
                     });
                     return true;
                 }
-                Ok(Entry::Link | Entry::Special) | Err(_) => self.reached.skipped += 1,
+                Ok(Entry::Link | Entry::Special) | Err(_) => self.skipped += 1,
                 Ok(Entry::Missing | Entry::Dir) => {}
             }
         }
@@ -195,11 +233,17 @@ impl Search<'_> {
             InitLanguage::Rust => self.follow_rust(from, tokens),
             InitLanguage::TypeScript => {
                 for text in script_imports(tokens) {
+                    if self.is_full() {
+                        return;
+                    }
                     self.visit(script_files(&dir.join(text)), None);
                 }
             }
             InitLanguage::Python => {
                 for (dots, names) in python_imports(tokens) {
+                    if self.is_full() {
+                        return;
+                    }
                     self.visit_python(&dir, dots, &names);
                 }
             }
@@ -230,6 +274,9 @@ impl Search<'_> {
             .collect();
         let paths: BTreeSet<Vec<&str>> = rust_paths(tokens).into_iter().collect();
         for path in paths {
+            if self.is_full() {
+                return;
+            }
             if let Some((root, module)) = self.rust_module(from, &children, &path) {
                 self.visit_rust(&root, module);
             }
@@ -244,9 +291,13 @@ impl Search<'_> {
         path: &[&str],
     ) -> Option<(PathBuf, Vec<String>)> {
         let (&first, rest) = path.split_first()?;
-        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
-        if let Some(root) = self.crates.get(first) {
-            return Some((root.clone(), owned(rest)));
+        let owned = |names: &[&str]| -> Vec<String> {
+            let names = names.iter().take(MAX_DEPTH);
+            names.map(|name| (*name).to_owned()).collect()
+        };
+        let own = from.module.as_ref().map(|(root, _)| root.as_path());
+        if let Some(root) = self.crates.named(own, first) {
+            return Some((root.to_path_buf(), owned(rest)));
         }
         let (root, module) = from.module.as_ref()?;
         let mut module = module.clone();
@@ -264,8 +315,8 @@ impl Search<'_> {
             _ if children.contains(first) => path,
             _ => return None,
         };
-        let names: Vec<String> = owned(names);
-        module.extend(names);
+        module.extend(owned(names));
+        module.truncate(MAX_DEPTH);
         Some((root.clone(), module))
     }
 
@@ -338,21 +389,25 @@ fn script_files(path: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The dots and names of each module that a Python file imports. A name that is imported from a
-/// module can be a module too.
+/// The dots and names of each module that a Python file imports, up to as many as are looked up.
+/// A name that is imported from a module can be a module too.
 fn python_imports(tokens: &[Token]) -> Vec<(usize, Vec<&str>)> {
     let mut found = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
+        if found.len() > MAX_LOOKUPS {
+            break;
+        }
         let rest = &tokens[index + 1..];
         if token.is_word("from") {
             let dots = rest.iter().take_while(|token| token.is_mark('.')).count();
             let (module, length) = dotted(&rest[dots..]);
             let after = &rest[dots + length..];
             if after.first().is_some_and(|token| token.is_word("import")) {
+                found.push((dots, module.clone()));
                 for name in listed(&after[1..]) {
-                    found.push((dots, [&module[..], &name].concat()));
+                    let names = module.iter().chain(&name).take(MAX_DEPTH);
+                    found.push((dots, names.copied().collect()));
                 }
-                found.push((dots, module));
             }
         } else if token.is_word("import") {
             found.extend(listed(rest).into_iter().map(|module| (0, module)));
@@ -361,16 +416,18 @@ fn python_imports(tokens: &[Token]) -> Vec<(usize, Vec<&str>)> {
     found
 }
 
-/// The names in `a.b.c`, and the number of its tokens.
+/// The first names in `a.b.c`, and the number of its tokens.
 fn dotted(tokens: &[Token]) -> (Vec<&str>, usize) {
     let mut names = Vec::new();
     let mut at = 0;
     while let Some(name) = tokens
         .get(at)
         .and_then(word)
-        .filter(|name| *name != "import")
+        .filter(|name| !["from", "import", "as"].contains(name))
     {
-        names.push(name);
+        if names.len() < MAX_DEPTH {
+            names.push(name);
+        }
         at += 1;
         if !tokens.get(at).is_some_and(|token| token.is_mark('.')) {
             break;
@@ -386,13 +443,13 @@ fn listed(tokens: &[Token]) -> Vec<Vec<&str>> {
     let mut found = Vec::new();
     loop {
         let (names, length) = dotted(&tokens[at..]);
-        if names.is_empty() {
+        if names.is_empty() || found.len() > MAX_LOOKUPS {
             return found;
         }
         found.push(names);
         at += length;
         if tokens.get(at).is_some_and(|token| token.is_word("as")) {
-            at += 2;
+            at += 1 + dotted(&tokens[at + 1..]).1;
         }
         if !tokens.get(at).is_some_and(|token| token.is_mark(',')) {
             return found;

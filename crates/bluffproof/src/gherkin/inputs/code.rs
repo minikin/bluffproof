@@ -3,6 +3,7 @@
 //!
 //! They only add inputs. A file that cannot be read is skipped, and nothing here fails a run.
 
+mod crates;
 mod files;
 mod tokens;
 
@@ -29,14 +30,16 @@ const MAX_TEXT: usize = 64;
 pub(crate) struct CodeConstants {
     /// The spec module.
     pub(crate) spec: String,
-    /// Constants used, without those that the feature or the model has too.
+    /// Constants that are in an input, without those that the feature or the model has too.
     pub(crate) numbers: usize,
     pub(crate) texts: usize,
-    /// Constants left out because of the limit.
+    /// Constants that are in no input, because of a limit or because no field can hold them.
     pub(crate) left_out: usize,
+    /// Constants that the limit on inputs kept from some of the fields that can hold them.
+    pub(crate) partly_tried: usize,
     /// Files read, the adapters among them.
     pub(crate) files: usize,
-    /// Files that could not be read, such as links.
+    /// Files that were not read, such as links and those past a limit.
     pub(crate) skipped_files: usize,
     /// Inputs that no other source gave.
     pub(crate) inputs: usize,
@@ -50,7 +53,7 @@ impl CodeReader {
     }
 
     /// The constants in the code behind the generated tests of `feature`, without those in
-    /// `known`.
+    /// `known`. The report does not say yet which of them became inputs.
     pub(super) fn read(
         &mut self,
         root: &Path,
@@ -71,15 +74,12 @@ impl CodeReader {
                 continue;
             };
             let adapter = adapter_source(&source, language);
-            let reached = self.0.reach(test, &adapter, language);
-            report.files += reached.files.len();
-            report.skipped_files += reached.skipped;
-            for tokens in &reached.files {
+            let reached = self.0.reach(test, &adapter, language, &mut |tokens| {
                 collect(tokens, &mut numbers, &mut texts);
-            }
+            });
+            report.files += reached.files;
+            report.skipped_files += reached.skipped;
         }
-        report.numbers = numbers.kept.len();
-        report.texts = texts.kept.len();
         report.left_out = numbers.left_out + texts.left_out;
         let found = Constants {
             nats: numbers.kept,
@@ -208,7 +208,6 @@ mod tests {
         assert_eq!(numbers, [11, 12, 13, 14, 15, 24, 60, 1440]);
         assert_eq!(found.strings, BTreeSet::from(["gold".to_owned()]));
         assert_eq!((report.files, report.skipped_files), (7, 0));
-        assert_eq!((report.numbers, report.texts), (8, 1));
     }
 
     #[test]
@@ -279,6 +278,90 @@ mod tests {
     }
 
     #[test]
+    fn shared_and_transitive_path_dependencies_are_followed_in_the_project_only() {
+        let library = |name: &str, dependencies: &str| {
+            format!("[package]\nname = \"{name}\"\n[dependencies]\n{dependencies}")
+        };
+        let own = library("shop", "rates.workspace = true\nfar.workspace = true\n")
+            + "[target.'cfg(unix)'.dependencies]\nunix = { path = \"unix\" }\n\
+               [workspace.dependencies]\nrates = { path = \"crates/rates\" }\n\
+               far = { path = \"../far\" }\ndeep = { path = \"crates/deep\", package = \"other-name\" }\n";
+        let rates = library(
+            "rates",
+            "deep = { workspace = true }\nshop = { path = \"../..\" }\nout = { path = \"../../../out\" }\n",
+        );
+        let deep = library("other-name", "");
+        let dir = project(&[
+            ("Cargo.toml", &own),
+            (
+                "tests/01_fee_oracle.rs",
+                "fn f() { rates::fee(); far::x(); unix::x(); deep::hidden(); }",
+            ),
+            ("crates/rates/Cargo.toml", &rates),
+            (
+                "crates/rates/src/lib.rs",
+                "fn fee() { deep::table::one(); out::x() } const A: u8 = 51;",
+            ),
+            ("crates/deep/Cargo.toml", &deep),
+            ("crates/deep/src/lib.rs", "pub mod table;"),
+            (
+                "crates/deep/src/table.rs",
+                "use crate::last; const B: u8 = 52;",
+            ),
+            ("crates/deep/src/last.rs", "const C: u8 = 53;"),
+            ("unix/Cargo.toml", &library("unix", "")),
+            ("unix/src/lib.rs", "const D: u8 = 54;"),
+        ]);
+        assert_eq!(numbers(dir.path()), [51, 52, 53, 54]);
+    }
+
+    /// Each of these took minutes or gigabytes, or would without a limit.
+    #[test]
+    fn large_and_strange_sources_take_bounded_time() {
+        let start = std::time::Instant::now();
+        let long = |part: &str| part.repeat(500_000 / part.len());
+        let python = format!(
+            "from {}a import {}\n",
+            "a.".repeat(100_000),
+            "b, ".repeat(100_000)
+        );
+        let alias = long("import a as import, ");
+        let from = long("from.");
+        let many: Vec<_> = (0..100).map(|file| format!("import big{file}\n")).collect();
+        let many = many.concat();
+        let adapter = format!("import long, alias, chain\n{many}X = 41\n");
+        let mut files = vec![
+            ("tests/test_01_fee_oracle.py".to_owned(), adapter),
+            ("long.py".into(), python),
+            ("alias.py".into(), alias),
+            ("chain.py".into(), from),
+            ("Cargo.toml".into(), "[package]\nname = \"shop\"\n".into()),
+            (
+                "tests/01_fee_oracle.rs".into(),
+                format!(
+                    "use shop::{}a; use shop::{{{}}}; const A: u8 = 42;",
+                    "a::".repeat(50_000),
+                    "b::c, ".repeat(30_000)
+                ),
+            ),
+            ("src/lib.rs".into(), "const B: u8 = 43;".into()),
+        ];
+        files.extend((0..100).map(|file| (format!("big{file}.py"), long("1 a "))));
+        let files: Vec<_> = files
+            .iter()
+            .map(|(path, text)| (&**path, &**text))
+            .collect();
+        let dir = project(&files);
+        let (found, report) = read(dir.path(), &Constants::default());
+        for number in [41, 42, 43] {
+            assert!(found.nats.contains(&number), "{number}");
+        }
+        // Files that no limit let through are counted.
+        assert!(report.files < 10 && report.skipped_files > 90, "{report:?}");
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    #[test]
     fn links_and_unreadable_files_are_skipped_and_counted() {
         let outside = project(&[("secret.py", "A = 666"), ("package/deep.py", "B = 667")]);
         let dir = project(&[(
@@ -318,6 +401,6 @@ mod tests {
         let (found, report) = read(dir.path(), &known);
         assert_eq!(found.nats.len(), MAX_NUMBERS);
         assert!(found.nats.contains(&9000) && !found.nats.contains(&5));
-        assert_eq!((report.numbers, report.left_out), (100, 101));
+        assert_eq!(report.left_out, 101);
     }
 }

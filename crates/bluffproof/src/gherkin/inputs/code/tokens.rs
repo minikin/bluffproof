@@ -1,5 +1,8 @@
 //! Splits Rust, TypeScript, JavaScript and Python source into words, marks and literals. It
-//! accepts any text: what it cannot read becomes marks, and nothing here is an error.
+//! accepts any text: what it cannot read becomes marks, and nothing here is an error. The time is
+//! linear in the length of the text.
+
+use std::collections::BTreeMap;
 
 use super::super::super::harness::block_comment_end;
 use crate::verify::InitLanguage;
@@ -31,6 +34,8 @@ pub(super) fn tokens(source: &str, language: InitLanguage) -> Vec<Token> {
         language,
         at: 0,
         found: Vec::new(),
+        unclosed: BTreeMap::new(),
+        open: Vec::new(),
     };
     while let Some(next) = reader.rest().chars().next() {
         reader.step(next);
@@ -43,6 +48,20 @@ struct Reader<'a> {
     language: InitLanguage,
     at: usize,
     found: Vec<Token>,
+    /// By what would end a literal, and whether it is raw, the place up to which a search found no such end. Without it,
+    /// each quote of a text with many would search the same rest again.
+    unclosed: BTreeMap<(bool, String), usize>,
+    /// The texts whose inserted expression is being read, the innermost last.
+    open: Vec<Open>,
+}
+
+/// More texts than this inside each other are not read.
+const MAX_OPEN: usize = 64;
+
+struct Open {
+    how: Quoted,
+    /// The brackets that are open in the expression.
+    depth: usize,
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -55,6 +74,7 @@ fn run(text: &str, keep: impl Fn(char) -> bool) -> usize {
 }
 
 /// How a text literal is written.
+#[derive(Debug)]
 struct Quoted {
     /// What ends it.
     end: String,
@@ -66,6 +86,15 @@ struct Quoted {
     insert: Option<&'static str>,
 }
 
+/// Where the search for the end of a literal stopped, as a length.
+enum End {
+    /// The text is `None` when its value is not known.
+    Closed(Option<String>, usize),
+    /// An inserted expression starts there.
+    Insert(usize),
+    Missing(usize),
+}
+
 impl Reader<'_> {
     fn rest(&self) -> &str {
         &self.source[self.at..]
@@ -74,6 +103,11 @@ impl Reader<'_> {
     fn step(&mut self, next: char) {
         if next.is_whitespace() {
             self.at += next.len_utf8();
+        } else if self.insert_ends(next) {
+            self.at += 1;
+            if let Some(open) = self.open.pop() {
+                self.literal(0, open.how, None);
+            }
         } else if let Some(end) = self.comment_end() {
             self.at = end;
         } else if next.is_ascii_digit() {
@@ -121,12 +155,52 @@ impl Reader<'_> {
         let Some((opening, how)) = opening else {
             return false;
         };
-        let Some((text, length)) = literal(&after[opening..], &how) else {
+        self.literal(skip + opening, how, Some(String::new()))
+    }
+
+    /// Reads the literal whose content starts `skip` bytes from here, and returns whether it has
+    /// an end. `text` is what comes before that content, or `None` when it is not known.
+    fn literal(&mut self, skip: usize, how: Quoted, text: Option<String>) -> bool {
+        let start = self.at + skip;
+        let kind = (how.raw, how.end.clone());
+        if self.unclosed.get(&kind).is_some_and(|end| start <= *end) {
+            return false;
+        }
+        match literal_end(&self.source[start..], &how, text) {
+            End::Closed(text, length) => {
+                self.at = start + length;
+                self.found.extend(text.map(Token::Text));
+            }
+            End::Insert(length) => {
+                self.at = start + length;
+                if self.open.len() < MAX_OPEN {
+                    self.open.push(Open { how, depth: 0 });
+                }
+            }
+            End::Missing(length) => {
+                self.unclosed.insert(kind, start + length);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `next` ends the inserted expression that is being read. In Python a colon does so
+    /// too, because a format follows it.
+    fn insert_ends(&mut self, next: char) -> bool {
+        let python = self.language == InitLanguage::Python;
+        let Some(open) = self.open.last_mut() else {
             return false;
         };
-        self.at += skip + opening + length;
-        self.found.extend(text.map(Token::Text));
-        true
+        if open.depth == 0 && (next == '}' || python && next == ':') {
+            return true;
+        }
+        match next {
+            '{' | '(' | '[' => open.depth += 1,
+            '}' | ')' | ']' => open.depth = open.depth.saturating_sub(1),
+            _ => {}
+        }
+        false
     }
 
     /// Skips a JavaScript regular expression, whose quotes would start a text.
@@ -134,9 +208,18 @@ impl Reader<'_> {
         if next != '/' || self.language != InitLanguage::TypeScript || self.after_value() {
             return false;
         }
-        let end = pattern_end(self.rest());
-        self.at += end.unwrap_or(0);
-        end.is_some()
+        let kind = (true, "/".to_owned());
+        if self.unclosed.get(&kind).is_some_and(|end| self.at < *end) {
+            return false;
+        }
+        match pattern_end(self.rest()) {
+            Ok(length) => self.at += length,
+            Err(length) => {
+                self.unclosed.insert(kind, self.at + length);
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether a value comes before this place, so that a slash divides it.
@@ -150,20 +233,21 @@ impl Reader<'_> {
     }
 }
 
-/// The length of the regular expression that `source` starts with, when it ends on its line.
-fn pattern_end(source: &str) -> Option<usize> {
+/// The length of the regular expression that `source` starts with, or the length of the line when
+/// it does not end there.
+fn pattern_end(source: &str) -> Result<usize, usize> {
     let (mut escaped, mut class) = (false, false);
     for (index, ch) in source.char_indices().skip(1) {
         match ch {
-            '\n' => return None,
+            '\n' => return Err(index),
             _ if escaped => escaped = false,
             '\\' => escaped = true,
             '[' | ']' => class = ch == '[',
-            '/' if !class => return Some(index + 1),
+            '/' if !class => return Ok(index + 1),
             _ => {}
         }
     }
-    None
+    Err(source.len())
 }
 
 fn rust_quote(prefix: &str, after: &str) -> Option<(usize, Quoted)> {
@@ -175,7 +259,8 @@ fn rust_quote(prefix: &str, after: &str) -> Option<(usize, Quoted)> {
     };
     if matches!(prefix, "r" | "br" | "cr") {
         let hashes = run(after, |ch| ch == '#');
-        let quoted = after[hashes..].starts_with('"');
+        // Rust allows no more hashes.
+        let quoted = hashes < 256 && after[hashes..].starts_with('"');
         return quoted.then(|| (hashes + 1, how(format!("\"{}", "#".repeat(hashes)), true)));
     }
     if !matches!(prefix, "" | "b" | "c") {
@@ -219,24 +304,22 @@ fn script_quote(after: &str) -> Option<(usize, Quoted)> {
     Some((1, how))
 }
 
-/// The text of a literal whose opening quote is gone, and its length with the closing quote.
-/// The text is `None` when its value is not known, and there is no literal when it never ends.
-fn literal(source: &str, how: &Quoted) -> Option<(Option<String>, usize)> {
-    let mut text = Some(String::new());
+/// Finds the end of the literal whose content starts with `source`, or its next inserted expression.
+fn literal_end(source: &str, how: &Quoted, mut text: Option<String>) -> End {
     let mut at = 0;
     loop {
         let rest = &source[at..];
         if rest.starts_with(&how.end) {
-            return Some((text, at + how.end.len()));
+            return End::Closed(text, at + how.end.len());
         }
-        let ch = rest.chars().next()?;
-        if ch == '\n' && !how.lines {
-            return None;
-        }
-        if how.insert.is_some_and(|insert| rest.starts_with(insert)) {
-            text = None;
-        }
-        let (part, length) = if ch == '\\' && !how.raw {
+        let Some(ch) = rest.chars().next().filter(|ch| how.lines || *ch != '\n') else {
+            return End::Missing(at);
+        };
+        let (part, length) = if how.insert == Some("{") && rest.starts_with("{{") {
+            (Some('{'), 2)
+        } else if let Some(insert) = how.insert.filter(|insert| rest.starts_with(insert)) {
+            return End::Insert(at + insert.len());
+        } else if ch == '\\' && !how.raw {
             escaped(&rest[1..])
         } else {
             (Some(ch), ch.len_utf8())
@@ -272,8 +355,10 @@ fn escape(rest: &str) -> Option<(char, usize)> {
     match kind {
         'x' => code(rest.get(1..3), 3),
         'u' if rest[1..].starts_with('{') => {
-            let digits = rest[2..].split_once('}')?.0;
-            code(Some(digits), digits.len() + 3)
+            let digits = run(&rest[2..], |ch| ch.is_ascii_hexdigit());
+            let end = 2 + digits;
+            rest[end..].starts_with('}').then_some(())?;
+            code(rest.get(2..end), end + 1)
         }
         'u' => code(rest.get(1..5), 5),
         'U' => code(rest.get(1..9), 9),
@@ -379,6 +464,69 @@ mod tests {
             assert_eq!(found.0, numbers, "{language:?}");
             assert_eq!(found.1, texts, "{language:?}");
         }
+    }
+
+    #[test]
+    fn numbers_in_inserted_expressions_are_read() {
+        for (language, source, numbers, texts) in [
+            (
+                InitLanguage::Python,
+                "a = f\"{x == 777} 5 {{6}} {y[1:2]:>{w + 30}#x} {f'{8}'} {z}\" + 'b'; c = {3: 4}",
+                &[777, 1, 2, 30, 8, 3, 4][..],
+                &["b"][..],
+            ),
+            (
+                InitLanguage::Python,
+                "a = f'''{1}\n{ {'k': 2}['k'] } 9'''\nb = f'{3'\nc = 'd'",
+                &[1, 2, 3],
+                &["k", "k", "d"],
+            ),
+            (
+                InitLanguage::TypeScript,
+                "const a = `5 ${x === 777 ? `in ${ {k: 8}.k } 6` : \"}\"} 7`; const b = {c: 9}; `d`",
+                &[777, 8, 9],
+                &["}", "d"],
+            ),
+            (
+                InitLanguage::Rust,
+                "format!(\"{x} 5 {}\", 6)",
+                &[6],
+                &["{x} 5 {}"],
+            ),
+        ] {
+            let found = literals(source, language);
+            assert_eq!(found.0, numbers, "{source}");
+            assert_eq!(found.1, texts, "{source}");
+        }
+    }
+
+    /// A search for the end of each literal that starts over takes minutes for these.
+    #[test]
+    fn literals_without_an_end_take_linear_time() {
+        let start = std::time::Instant::now();
+        for (language, part) in [
+            (InitLanguage::Python, "\\\"\"\""),
+            (InitLanguage::Python, "\\'"),
+            (InitLanguage::Python, "f'{"),
+            (InitLanguage::Python, "f'''{'"),
+            (InitLanguage::Python, "'\\u{0"),
+            (InitLanguage::TypeScript, "\\`"),
+            (InitLanguage::TypeScript, "\\\""),
+            (InitLanguage::TypeScript, "`${"),
+            (InitLanguage::TypeScript, "=\\/"),
+            (InitLanguage::TypeScript, "/["),
+            (InitLanguage::Rust, "r#\"\\"),
+            (InitLanguage::Rust, "\\\""),
+            (InitLanguage::Rust, "'\\"),
+            (InitLanguage::Rust, "\"\\u{1"),
+        ] {
+            tokens(&part.repeat(128 * 1024 / part.len()), language);
+        }
+        let hashes: Vec<_> = (0..400)
+            .map(|count| format!("r{}\" ", "#".repeat(count)))
+            .collect();
+        tokens(&hashes.concat(), InitLanguage::Rust);
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
 
     #[test]

@@ -418,6 +418,14 @@ fn code_summary(specs: &[CodeConstants]) -> Option<String> {
             let _ = write!(out, "; {} left out", counted(count, label));
         }
     }
+    let partly = sum(|spec| spec.partly_tried);
+    if partly > 0 {
+        let _ = write!(
+            out,
+            "; {} not tried in every field",
+            counted(partly, "constant")
+        );
+    }
     (!specs.is_empty()).then_some(out)
 }
 
@@ -1449,6 +1457,12 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
         let lines = range_lines(&report.ranges);
         let lines: Vec<_> = lines.iter().map(|line| escape_text(line)).collect();
         body.push(&format!("> [!NOTE]\n> Ranges: {}.\n", lines.join(".<br>")));
+    }
+    if let Some(constants) = code_summary(&report.code_constants) {
+        body.push(&format!(
+            "> [!NOTE]\n> Constants from the code: {}.\n",
+            escape_text(&constants)
+        ));
     }
     if let Some(left_out) = report.not_run.summary() {
         body.push(&format!(
