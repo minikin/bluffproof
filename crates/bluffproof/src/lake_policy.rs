@@ -230,6 +230,20 @@ fn check_lakefile(lakefile: &toml::Table, label: &str) -> Result<(), String> {
     ] {
         check_dir(lakefile, key, label)?;
     }
+    check_table_lists(lakefile, label)?;
+    for (kind, keys) in [("lean_lib", LIB_KEYS), ("lean_exe", EXE_KEYS)] {
+        for target in tables(lakefile, kind) {
+            check_target(target, kind, keys, label)?;
+        }
+    }
+    for require in tables(lakefile, "require") {
+        check_require(require, label)?;
+    }
+    Ok(())
+}
+
+/// Each of these must be a list of tables, so that `tables` sees every entry.
+fn check_table_lists(lakefile: &toml::Table, label: &str) -> Result<(), String> {
     for kind in ["lean_lib", "lean_exe", "require"] {
         let entries = match lakefile.get(kind) {
             None => continue,
@@ -239,30 +253,38 @@ fn check_lakefile(lakefile: &toml::Table, label: &str) -> Result<(), String> {
             return Err(format!("{label}: `{kind}` must be written as [[{kind}]]"));
         }
     }
-    for (kind, keys) in [("lean_lib", LIB_KEYS), ("lean_exe", EXE_KEYS)] {
-        for target in tables(lakefile, kind) {
-            let name = text(target, "name")
-                .ok_or_else(|| format!("{label}: a [[{kind}]] has no `name`"))?;
-            let owner = format!("{label}: [[{kind}]] `{name}`");
-            check_keys(target, keys, &owner)?;
-            check_dir(target, "srcDir", &owner)?;
-            for module in target_modules(target, name, &owner)? {
-                check_module_root(&module, &owner)?;
-            }
-        }
+    Ok(())
+}
+
+fn check_target(
+    target: &toml::Table,
+    kind: &str,
+    keys: &[&str],
+    label: &str,
+) -> Result<(), String> {
+    let name =
+        text(target, "name").ok_or_else(|| format!("{label}: a [[{kind}]] has no `name`"))?;
+    let owner = format!("{label}: [[{kind}]] `{name}`");
+    check_keys(target, keys, &owner)?;
+    check_dir(target, "srcDir", &owner)?;
+    for module in target_modules(target, name, &owner)? {
+        check_module_root(&module, &owner)?;
     }
-    for require in tables(lakefile, "require") {
-        let owner = format!(
-            "{label}: dependency `{}`",
-            text(require, "name").unwrap_or_default()
-        );
-        if text(require, "path").is_none()
-            || require
-                .keys()
-                .any(|key| !matches!(key.as_str(), "name" | "path"))
-        {
-            return Err(unsupported_dependency(&owner));
-        }
+    Ok(())
+}
+
+/// Only a dependency by path is supported.
+fn check_require(require: &toml::Table, label: &str) -> Result<(), String> {
+    let owner = format!(
+        "{label}: dependency `{}`",
+        text(require, "name").unwrap_or_default()
+    );
+    if text(require, "path").is_none()
+        || require
+            .keys()
+            .any(|key| !matches!(key.as_str(), "name" | "path"))
+    {
+        return Err(unsupported_dependency(&owner));
     }
     Ok(())
 }
