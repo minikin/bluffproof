@@ -8249,6 +8249,8 @@ fn a_no_op_compile_passes_under_a_file_size_limit_below_the_harness_size() {
             &format!("ulimit -f {blocks}; exec \"$0\" compile --no-agents"),
             env!("CARGO_BIN_EXE_bluffproof"),
         ])
+        // The profile of a coverage build is larger than the limit too.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()
         .expect("compile under ulimit");
     succeeded(&output);

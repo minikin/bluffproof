@@ -346,6 +346,8 @@ fn job(workflow: &str, name: &str) -> String {
             *index == 0 || !line.starts_with("  ") || line[2..].starts_with([' ', '#'])
         })
         .map(|(_, line)| line)
+        // The comment above the next job is not part of this one.
+        .filter(|line| !line.starts_with("  #"))
         .collect();
     assert!(!lines.is_empty(), "{workflow} has no job {name}");
     lines.join("\n")

@@ -9,9 +9,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 base=${1:-origin/main}
 
-# Coverage builds everything a second time, so it runs only when it can change the verdict.
-if cargo crap --workspace --base "$base" --coverage-plan; then
-    exec cargo test --workspace --locked
-fi
+# Coverage builds everything a second time, so it runs only when it can change the verdict. The
+# plan exits 1 when it can, and 2 when it cannot compare, as an older cargo-crap also does.
+plan=0
+cargo crap --workspace --base "$base" --coverage-plan || plan=$?
+case "$plan" in
+    0) exec cargo test --workspace --locked ;;
+    1) ;;
+    *) exit "$plan" ;;
+esac
 cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
 cargo crap --workspace --lcov lcov.info --base "$base" --fail-changed
