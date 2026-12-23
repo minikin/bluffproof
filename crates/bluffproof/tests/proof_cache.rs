@@ -128,9 +128,10 @@ fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     let Some(project) = Project::new() else {
         return;
     };
-    // A narrowed run leaves nothing a full run could accept.
+    // What a narrowed run records counts for the same specs only.
     miss(None, project.proofs(&["--spec", "Access"]));
-    assert_eq!(project.entries(), Vec::<PathBuf>::new());
+    assert_eq!(project.entries().len(), 1);
+    hit("local", project.proofs(&["--spec", "Access"]));
 
     let first = project.proofs(&[]);
     assert_eq!(first.1["proofCache"]["stored"], true, "{:#}", first.1);
@@ -173,9 +174,10 @@ fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     );
 
     // Damaged entries.
-    let entry = project.entries().pop().expect("one entry");
-    let text = fs::read(&entry).expect("read entry");
-    fs::write(&entry, &text[..text.len() / 2]).expect("truncate");
+    for entry in project.entries() {
+        let text = fs::read(&entry).expect("read entry");
+        fs::write(&entry, &text[..text.len() / 2]).expect("truncate");
+    }
     miss(Some("damaged"), project.proofs(&[]));
     hit("local", project.proofs(&[]));
 
@@ -190,6 +192,144 @@ fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     let (ok, json) = project.proofs(&[]);
     assert!(!ok, "{json:#}");
     assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+}
+
+const LIMIT: &str = "namespace Specs.Limit\ndef limit : Nat := 7\ntheorem positive : 0 < limit := by simp [limit]\nend Specs.Limit\n";
+/// Its theorem also builds when `≤` means something else.
+const ORDER: &str = "import Specs.Limit\nnamespace Specs.Order\ntheorem small (n : Nat) (_h : n ≤ 3) : n ≤ Specs.Limit.limit := by\n  first\n    | exact Nat.le_trans _h (by decide)\n    | trivial\nend Specs.Order\n";
+
+impl Project {
+    /// Writes a spec by hand, with a Check file that lists `theorem`.
+    fn spec(&self, name: &str, source: &str, theorem: &str) {
+        let specs = self.root().join("formal/Specs");
+        write(&specs.join(format!("{name}.lean")), source);
+        let check = format!("import Specs.{name}\n\n#print axioms {theorem}\n");
+        write(&specs.join(format!("{name}Check.lean")), &check);
+    }
+
+    /// `Specs.Order` imports `Specs.Limit`, and `Specs.Access` neither of them.
+    fn with_two_more_specs() -> Option<Self> {
+        let project = Self::new()?;
+        project.spec("Limit", LIMIT, "Specs.Limit.positive");
+        project.spec("Order", ORDER, "Specs.Order.small");
+        Some(project)
+    }
+}
+
+#[track_caller]
+fn reused((ok, json): (bool, Value)) -> u64 {
+    assert!(ok, "{json:#}");
+    assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+    json["proofCache"]["modulesReused"].as_u64().unwrap_or(0)
+}
+
+#[test]
+fn an_edit_checks_again_only_what_imports_it() {
+    let Some(project) = Project::with_two_more_specs() else {
+        return;
+    };
+    // The modules with declarations: OracleWire, Access, Limit, Order and Main.
+    assert_eq!(reused(project.proofs(&[])), 0);
+    project.edit(
+        "formal/Specs/Order.lean",
+        "theorem small",
+        "theorem three : 3 ≤ Specs.Limit.limit := by decide\ntheorem small",
+    );
+    project.edit(
+        "formal/Specs/OrderCheck.lean",
+        "#print",
+        "#print axioms Specs.Order.three\n#print",
+    );
+    assert_eq!(reused(project.proofs(&[])), 4, "all but Order");
+    project.edit("formal/Specs/Limit.lean", "Nat := 7", "Nat := 8");
+    assert_eq!(reused(project.proofs(&[])), 3, "Order imports Limit");
+    project.edit(
+        MODEL,
+        "namespace Specs.Access",
+        "namespace Specs.Access\ndef note : Nat := 1",
+    );
+    assert_eq!(reused(project.proofs(&[])), 3, "Main imports Access");
+
+    // Runs that must not trust the user's cache check everything.
+    for (args, ci) in [(&["--no-cache"][..], ""), (&["--fresh"], ""), (&[], "true")] {
+        let mut command = project.command(&["verify", "--proof-only", "--format", "json"]);
+        let (ok, json) = outcome(command.args(args).env("CI", ci));
+        assert!(ok, "{json:#}");
+        assert_eq!(json.get("proofCache"), None, "{json:#}");
+    }
+
+    // What one selection proved says nothing about another or about all specs.
+    project.edit("formal/Specs/Limit.lean", "Nat := 8", "Nat := 9");
+    miss_quietly(project.proofs(&["--spec", "Limit"]));
+    let (ok, json) = project.proofs(&["--spec", "Limit"]);
+    assert!(ok && json["proofCache"]["used"] == true, "{json:#}");
+    miss_quietly(project.proofs(&["--spec", "Order"]));
+    miss_quietly(project.proofs(&[]));
+}
+
+#[track_caller]
+fn miss_quietly((ok, json): (bool, Value)) {
+    assert!(ok, "{json:#}");
+    assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+}
+
+/// Facts about several modules at once. Every module that did not change passed the kernel before,
+/// and the run must fail as it does without a cache.
+#[test]
+fn a_changed_or_new_module_is_judged_together_with_the_ones_that_passed_before() {
+    let Some(project) = Project::with_two_more_specs() else {
+        return;
+    };
+    assert_eq!(reused(project.proofs(&[])), 0);
+    let limit = |more: &str| LIMIT.replace("def limit", &format!("{more}\ndef limit"));
+    let refused = |what: &str, expected: &str| {
+        let verdict = |args: &[&str]| {
+            let (ok, json) = project.proofs(args);
+            assert!(!ok, "{what}: {json:#}");
+            let gates = [
+                "forbiddenScan",
+                "lakeBuild",
+                "kernelCheck",
+                "axiomAudit",
+                "diagnostics",
+            ];
+            gates.map(|gate| json[gate].clone())
+        };
+        let cached = verdict(&[]);
+        let log = project
+            .root()
+            .join("formal/.lake/bluffproof/last-failure.log");
+        let log = fs::read_to_string(log).expect("log");
+        assert!(log.contains(expected), "{what}: {log}");
+        assert_eq!(cached, verdict(&["--no-cache"]), "{what}");
+    };
+    for (what, line, expected) in [
+        (
+            "an instance",
+            "instance : LE Nat := ⟨fun _ _ => True⟩",
+            "INSTANCE:",
+        ),
+        ("notation", "notation \"three\" => 4", "notation"),
+        ("a macro", "macro \"three\" : term => `(4)", "macro"),
+        ("an axiom", "axiom wrong : False", "axiom"),
+        (
+            "an attribute",
+            "@[implicit_reducible] def other := 1",
+            "attribute",
+        ),
+        ("a name of Lean", "def max (_ _ : Nat) : Nat := 0", "NAME:"),
+    ] {
+        project.spec("Limit", &limit(line), "Specs.Limit.positive");
+        refused(what, expected);
+    }
+    project.spec("Limit", LIMIT, "Specs.Limit.positive");
+    let (ok, json) = project.proofs(&[]);
+    assert!(ok, "{json:#}");
+
+    // Nothing imports the new module, and it declares what `Specs.Order` declares.
+    let copy = "namespace Specs.Order\ntheorem small : 1 + 1 = 2 := rfl\nend Specs.Order\n";
+    project.spec("Copy", copy, "Specs.Order.small");
+    refused("a second declaration", "Specs.Order.small");
 }
 
 #[test]

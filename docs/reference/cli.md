@@ -182,8 +182,13 @@ object, and it also gives the reason when an entry was ignored.
 
 `--save-proofs` keeps the oracle and the compiled modules with the result, about 125 MB for a small
 project, so that `--proof-cache` works where nothing was built. It fails when it cannot save. A run
-with `--spec` can use a cached result, but never stores one. No cache directory may be inside the
-project's repository.
+with `--spec` can use the result for all specs. What it stores itself counts only for the same specs
+again. No cache directory may be inside the project's repository.
+
+After a change on your computer, the Kernel Check skips each module that passed before when neither it
+nor anything it imports changed. These results are in `$XDG_CACHE_HOME/bluffproof/results`, 4096 at
+most, and the runs without a cache in the table do not use them.
+[After a change](../explanation/how-it-works.md#after-a-change) says why this is enough.
 
 A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
@@ -314,7 +319,7 @@ says how the counterexample is found.
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `warnings` | array | What to look at although the run does not fail for it, one text each, such as `<path>:<line>: this code catches every error, ...` for a parity adapter. Omitted when there is none. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
-| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
+| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, `modulesReused` counts the modules the kernel did not check again, and `note` says why the cache was not used or not written. |
 | `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |

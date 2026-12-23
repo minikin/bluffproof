@@ -161,6 +161,10 @@ Files and toolchain:
   `--no-cache` Lean still interprets them. Where compiling does not work, `verify` says so once and Lean
   interprets them, with the same result. `BLUFFPROOF_COMPILE_CHECKS=0` turns it off. See
   [Compiled checks](docs/explanation/how-it-works.md#compiled-checks).
+- After a change, `verify` checks only the modules again with the kernel that changed or import
+  something that did, and a repeated `verify --spec` uses its own earlier result. `modulesReused` in
+  the JSON report counts the others. The Axiom Audit still reads all modules. See
+  [After a change](docs/explanation/how-it-works.md#after-a-change).
 - `verify` names the Lean installation it used (`toolchainPath` in JSON) and warns when it is
   inside the repository (`toolchainInProject`).
 - OpenSpec projects can compile and verify their capabilities in place. List them under

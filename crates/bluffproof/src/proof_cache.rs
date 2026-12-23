@@ -38,6 +38,8 @@ const MAX_BYTES: u64 = 4 << 30;
 /// A compiled program of Bluffproof has less than 1 MB, and each toolchain in use needs its own.
 const MAX_PROGRAM_BYTES: u64 = 64 << 20;
 const MAX_PROGRAMS: usize = 24;
+/// The result of a kernel check is empty, and that of the search for constants some lines.
+const MAX_RESULTS: usize = 4096;
 /// A SHA-256 in hexadecimal, in front of each program.
 const HASH_BYTES: usize = 64;
 /// A file no entry names may belong to a run that is still writing.
@@ -66,14 +68,14 @@ pub(crate) struct Store {
 }
 
 /// A file Lake built, with its path in the module directory of a Lake package.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BuiltFile {
     /// The position in `lake_policy::packages`.
-    package: usize,
-    path: String,
+    pub(crate) package: usize,
+    pub(crate) path: String,
     size: u64,
-    hash: String,
+    pub(crate) hash: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +171,12 @@ impl Entry {
         }
         Some((offsets, at))
     }
+}
+
+/// Names what decides which checks run and how: this build of bluffproof.
+pub(crate) fn checks_id() -> Result<String, String> {
+    let version = env!("CARGO_PKG_VERSION");
+    Ok(format!("{FORMAT} {version} {}", program_hash()?))
 }
 
 fn bare(key: &str) -> &str {
@@ -451,14 +459,15 @@ fn outside_project(dir: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Bluffproof's compiled programs, next to the proofs in the user's cache directory.
+/// Bluffproof's compiled programs and the results of single checks.
 impl Store {
     /// `None` where the user's cache is not used: in CI, with `--fresh` and with `--no-cache`.
     pub(crate) fn programs(options: &CacheOptions, fresh: bool, root: &Path) -> Option<Self> {
-        if options.disabled || fresh || in_ci() {
-            return None;
-        }
-        let dir = default_dir()?.with_file_name("programs");
+        Self::programs_in(options.disabled || fresh || in_ci(), default_dir(), root)
+    }
+
+    fn programs_in(unused: bool, proofs: Option<PathBuf>, root: &Path) -> Option<Self> {
+        let dir = proofs.filter(|_| !unused)?.with_file_name("programs");
         outside_project(&dir, root).ok()?;
         Some(Self {
             dir,
@@ -497,18 +506,43 @@ impl Store {
         self.owner().map(|_| ())
     }
 
+    /// The results of single checks, next to the proofs in the user's cache directory.
+    pub(crate) fn results(&self) -> Option<Self> {
+        (self.source == Source::Local).then(|| Self {
+            dir: self.dir.with_file_name("results"),
+            source: self.source,
+        })
+    }
+
     pub(crate) fn keep_program(&self, name: &str, program: &[u8]) -> Result<(), String> {
         self.create()?;
+        self.put(name, program)?;
+        self.prune_programs(MAX_PROGRAMS);
+        Ok(())
+    }
+
+    pub(crate) fn keep_results<'a>(
+        &self,
+        results: impl Iterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<(), String> {
+        self.create()?;
+        for (name, result) in results {
+            self.put(name, result)?;
+        }
+        self.prune_programs(MAX_RESULTS);
+        Ok(())
+    }
+
+    /// Writes a file that `program` reads.
+    fn put(&self, name: &str, program: &[u8]) -> Result<(), String> {
         self.write(&format!("{name}.program"), |mut file| {
             file.write_all(checksum(program).as_bytes())
                 .and_then(|()| file.write_all(program))
                 .map_err(|err| format!("cannot write to {}: {err}", self.dir.display()))
-        })?;
-        self.prune_programs();
-        Ok(())
+        })
     }
 
-    fn prune_programs(&self) {
+    fn prune_programs(&self, max: usize) {
         let mut programs = Vec::new();
         for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let time = entry.metadata().and_then(|meta| meta.modified());
@@ -522,7 +556,7 @@ impl Store {
             }
         }
         programs.sort();
-        for (_, path) in programs.iter().rev().skip(MAX_PROGRAMS) {
+        for (_, path) in programs.iter().rev().skip(max) {
             let _ = fs::remove_file(path);
         }
     }
@@ -544,6 +578,15 @@ impl Store {
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
         });
+        Self::choose_in(named, fresh || in_ci(), default_dir(), root)
+    }
+
+    fn choose_in(
+        named: Option<PathBuf>,
+        only_named: bool,
+        default_dir: Option<PathBuf>,
+        root: &Path,
+    ) -> Result<Option<Self>, String> {
         let (dir, source) = if let Some(dir) = named {
             let dir = std::path::absolute(&dir)
                 .map_err(|err| format!("cannot resolve {}: {err}", dir.display()))?;
@@ -553,9 +596,7 @@ impl Store {
                 .canonicalize()
                 .map_err(|err| format!("cannot open {}: {err}", dir.display()))?;
             (dir, Source::Trusted)
-        } else if fresh || in_ci() {
-            return Ok(None);
-        } else if let Some(dir) = default_dir() {
+        } else if let Some(dir) = default_dir.filter(|_| !only_named) {
             (dir, Source::Local)
         } else {
             return Ok(None);
@@ -1287,6 +1328,73 @@ mod tests {
             }
         });
         assert_eq!(names(&store).len(), 2);
+    }
+
+    #[test]
+    fn a_kept_program_is_used_only_while_it_is_whole() {
+        let home = tempfile::tempdir().expect("home");
+        let dir = home.path().join("programs");
+        let store = Store::at(&dir);
+        assert_eq!(store.program("a"), None);
+        store.keep_program("a", b"program").expect("keep");
+        assert_eq!(store.program("a").as_deref(), Some(b"program".as_slice()));
+        assert_eq!(store.program("b"), None);
+
+        let file = dir.join("a.program");
+        let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode));
+        mode(0o666).expect("open to others");
+        assert_eq!(store.program("a"), None);
+        mode(0o600).expect("private again");
+        let mut bytes = fs::read(&file).expect("read");
+        *bytes.last_mut().expect("a byte") ^= 1;
+        fs::write(&file, &bytes).expect("damage");
+        assert_eq!(store.program("a"), None);
+        fs::write(&file, "short").expect("cut");
+        assert_eq!(store.program("a"), None);
+        fs::remove_file(&file).expect("remove");
+        symlink(dir.join("elsewhere"), &file).expect("link");
+        assert_eq!(store.program("a"), None);
+
+        for index in 0..MAX_PROGRAMS + 3 {
+            let name = format!("p{index}");
+            store.keep_program(&name, b"program").expect("keep");
+        }
+        assert!(names(&store).len() <= MAX_PROGRAMS);
+        let results = [("x", b"".as_slice()), ("y", b"1")];
+        store.keep_results(results.into_iter()).expect("keep");
+        assert_eq!(store.program("x").as_deref(), Some(b"".as_slice()));
+        assert_eq!(store.program("y").as_deref(), Some(b"1".as_slice()));
+    }
+
+    /// CI, `--fresh` and `--no-cache` read and write nothing of the user's.
+    #[test]
+    fn the_users_directory_is_used_only_where_it_may_be() {
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path().join("project");
+        fs::create_dir(&root).expect("project");
+        let proofs = home.path().join("cache/bluffproof/proofs");
+        let programs = |unused, dir: Option<&PathBuf>| {
+            Store::programs_in(unused, dir.cloned(), &root).map(|store| store.dir)
+        };
+        let expected = home.path().join("cache/bluffproof/programs");
+        assert_eq!(programs(false, Some(&proofs)), Some(expected));
+        assert_eq!(programs(true, Some(&proofs)), None);
+        assert_eq!(programs(false, None), None);
+        assert_eq!(programs(false, Some(&root.join("cache/proofs"))), None);
+
+        let choose = |named: Option<&Path>, only_named, dir: Option<&PathBuf>| {
+            let named = named.map(Path::to_path_buf);
+            Store::choose_in(named, only_named, dir.cloned(), &root).expect("a usable directory")
+        };
+        let local = choose(None, false, Some(&proofs)).expect("local");
+        assert_eq!((&local.dir, local.source), (&proofs, Source::Local));
+        let results = local.results().expect("results");
+        assert_eq!(results.dir, home.path().join("cache/bluffproof/results"));
+        assert!(choose(None, true, Some(&proofs)).is_none());
+        assert!(choose(None, false, None).is_none());
+        let trusted = choose(Some(home.path()), true, Some(&proofs)).expect("trusted");
+        assert_eq!(trusted.source, Source::Trusted);
+        assert!(trusted.results().is_none(), "it is only read");
     }
 
     #[test]

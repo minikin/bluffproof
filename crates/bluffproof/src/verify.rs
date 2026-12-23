@@ -7,6 +7,7 @@ mod model_values;
 mod native;
 mod outputs;
 mod parity;
+mod results;
 mod source_check;
 mod suite_process;
 mod toolchain;
@@ -1559,9 +1560,13 @@ fn plan_parity_inputs(
         &gates.checked.all_slugs,
         |sampled| {
             inputs::model_constants(sampled, |modules| {
-                gates
-                    .tools
-                    .run_lean(&native::CONSTANTS, modules, "the model constant extractor")
+                let tools = &gates.tools;
+                let extract =
+                    || tools.run_lean(&native::CONSTANTS, modules, "the model constant extractor");
+                match &gates.cache {
+                    Some(cache) => cache.constants(tools, modules, extract),
+                    None => extract(),
+                }
             })
         },
     )
@@ -2537,7 +2542,7 @@ fn reuse_or_check_proofs(
     }
     report.lake_build = GateStatus::Passed;
     cache.built(check.packages, oracle);
-    run_proof_checks(check, &sources, path_env, elan_home, report)
+    run_proof_checks(check, &sources, path_env, elan_home, cache, report)
 }
 
 fn build_modules(
@@ -2633,6 +2638,7 @@ fn run_proof_checks(
     sources: &source_check::CheckedSources,
     path_env: &OsStr,
     elan_home: Option<&Path>,
+    cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<(SpecAxioms, LeanTools)> {
     let audit_failed = |report: &mut VerifyReport, message: String| {
@@ -2658,7 +2664,7 @@ fn run_proof_checks(
             return None;
         }
     };
-    if let Err(err) = tools.check_kernel(&records.modules, check.filtered) {
+    if let Err(err) = cache.check_kernel(&records.modules, check.filtered, &tools) {
         report.kernel_check = GateStatus::Failed;
         report.failure_excerpt = Some(format!("leanchecker failed:\n{err}"));
         return None;

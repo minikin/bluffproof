@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -30,6 +30,8 @@ use crate::proof_cache::{CacheOptions, Store};
 pub(super) struct Program {
     pub(super) name: &'static str,
     pub(super) text: &'static str,
+    /// Whether one run starts it several times, so that compiling pays off without a cache too.
+    pub(super) repeated: bool,
 }
 
 pub(super) const AUDIT: Program = Program {
@@ -38,6 +40,7 @@ pub(super) const AUDIT: Program = Program {
         include_str!("../lean_audit/common.lean"),
         include_str!("../lean_audit/audit.lean")
     ),
+    repeated: false,
 };
 pub(super) const SOURCE: Program = Program {
     name: "source",
@@ -46,6 +49,7 @@ pub(super) const SOURCE: Program = Program {
         include_str!("../lean_audit/source.lean"),
         include_str!("../lean_audit/gate.lean")
     ),
+    repeated: false,
 };
 pub(super) const MEANING: Program = Program {
     name: "meaning",
@@ -55,10 +59,12 @@ pub(super) const MEANING: Program = Program {
         include_str!("../lean_audit/vacuity.lean"),
         include_str!("../lean_audit/meaning.lean")
     ),
+    repeated: false,
 };
 pub(super) const CONSTANTS: Program = Program {
     name: "constants",
     text: inputs::EXTRACTOR,
+    repeated: false,
 };
 
 /// `0` makes Lean interpret the programs in every run, and `1` compiles them in every run.
@@ -70,9 +76,28 @@ const COMPILER_FLAGS: [&str; 1] = ["-O0"];
 /// What `lean` itself links, so that a program runs the same code as it does.
 const LIBRARIES: [&str; 4] = ["leanshared", "leanshared_1", "leanshared_2", "Init_shared"];
 
+/// Which programs a run compiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compiled {
+    None,
+    /// Those that a later run can use again or that this run starts several times.
+    WhereItPaysOff,
+    All,
+}
+
+impl Compiled {
+    fn from_switch(value: Option<&OsStr>) -> Self {
+        match value.and_then(OsStr::to_str) {
+            Some("0") => Self::None,
+            Some("1") => Self::All,
+            _ => Self::WhereItPaysOff,
+        }
+    }
+}
+
 /// The compiled programs of one run.
 pub(super) struct Programs {
-    enabled: bool,
+    compiled: Compiled,
     /// Where programs stay for later runs.
     store: Option<Store>,
     /// The toolchain that the first program was compiled with.
@@ -88,18 +113,13 @@ pub(super) struct Programs {
 
 impl Programs {
     pub(super) fn new(cache: &CacheOptions, fresh: bool, root: &Path) -> Self {
-        let store = Store::programs(cache, fresh, root);
-        let enabled = match env::var_os(SWITCH_VAR) {
-            Some(value) if value == "0" => false,
-            Some(value) if value == "1" => true,
-            _ => store.is_some(),
-        };
-        Self::with(enabled, store)
+        let compiled = Compiled::from_switch(env::var_os(SWITCH_VAR).as_deref());
+        Self::with(compiled, Store::programs(cache, fresh, root))
     }
 
-    fn with(enabled: bool, store: Option<Store>) -> Self {
+    fn with(compiled: Compiled, store: Option<Store>) -> Self {
         Self {
-            enabled,
+            compiled,
             store,
             sysroot: OnceLock::new(),
             installed: OnceLock::new(),
@@ -110,10 +130,19 @@ impl Programs {
         }
     }
 
+    fn compiles(&self, program: &Program) -> bool {
+        match self.compiled {
+            Compiled::None => false,
+            Compiled::WhereItPaysOff => self.store.is_some() || program.repeated,
+            Compiled::All => true,
+        }
+    }
+
     /// The compiled `program`, or `None` when Lean has to interpret it. Waits while another thread
     /// compiles it.
     pub(super) fn path(&self, sysroot: &Path, program: &Program) -> Option<PathBuf> {
-        if !self.enabled || self.sysroot.get_or_init(|| sysroot.to_path_buf()) != sysroot {
+        if !self.compiles(program) || self.sysroot.get_or_init(|| sysroot.to_path_buf()) != sysroot
+        {
             return None;
         }
         let ready = {

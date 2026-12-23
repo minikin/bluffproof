@@ -34,10 +34,11 @@ fn toolchain() -> Option<PathBuf> {
 const HELLO: Program = Program {
     name: "hello",
     text: "def main (args : List String) : IO UInt32 := do\n  IO.println s!\"hello {args}\"\n  return 3\n",
+    repeated: false,
 };
 
 fn programs(store: Option<Store>) -> Programs {
-    Programs::with(true, store)
+    Programs::with(Compiled::All, store)
 }
 
 fn hello(program: &Path) -> String {
@@ -228,6 +229,7 @@ fn without_a_c_compiler_lean_interprets_and_the_reason_is_told_once() {
 static SECOND: Program = Program {
     name: "second",
     text: HELLO.text,
+    repeated: false,
 };
 
 /// Two runs at once each compile the program, and one of the files stays.
@@ -306,7 +308,7 @@ fn a_compiled_program_gives_the_same_answer_as_an_interpreted_one() {
     let root = tempfile::tempdir().expect("project");
     let root = root.path();
     let native = LeanTools::of(sysroot.clone(), root, programs(None));
-    let interpreted = LeanTools::of(sysroot.clone(), root, Programs::with(false, None));
+    let interpreted = LeanTools::of(sysroot.clone(), root, Programs::with(Compiled::None, None));
     let mut answers = BTreeMap::new();
     for (order, accepted) in [(HONEST, true), (CHEATING, false)] {
         compile_project(&sysroot, root, order);
@@ -364,4 +366,29 @@ fn native_was_interpreted(tools: &LeanTools) -> bool {
                 .to_string_lossy()
                 .ends_with("bin/lean")
         })
+}
+
+#[test]
+fn a_run_compiles_only_what_it_or_a_later_run_uses_again() {
+    let switch = |value: &str| Compiled::from_switch(Some(OsStr::new(value)));
+    assert_eq!(switch("0"), Compiled::None);
+    assert_eq!(switch("1"), Compiled::All);
+    assert_eq!(switch(""), Compiled::WhereItPaysOff);
+    assert_eq!(Compiled::from_switch(None), Compiled::WhereItPaysOff);
+
+    let repeated = Program {
+        repeated: true,
+        ..HELLO
+    };
+    let store = || Some(Store::at(Path::new("/nowhere")));
+    for (compiled, store, once, often) in [
+        (Compiled::None, store(), false, false),
+        (Compiled::WhereItPaysOff, None, false, true),
+        (Compiled::WhereItPaysOff, store(), true, true),
+        (Compiled::All, None, true, true),
+    ] {
+        let programs = Programs::with(compiled, store);
+        assert_eq!(programs.compiles(&HELLO), once, "{compiled:?}");
+        assert_eq!(programs.compiles(&repeated), often, "{compiled:?}");
+    }
 }

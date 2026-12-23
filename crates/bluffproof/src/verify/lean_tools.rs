@@ -20,7 +20,7 @@ use super::source_check::SourceFile;
 use super::{LeanCheck, TempDirGuard, lake_name, suite_process};
 use crate::gherkin::compiler::GeneratedBlocks;
 use crate::lake_policy::LakePackage;
-use crate::lean_audit::{AuditedModule, DiscoveredSpec};
+use crate::lean_audit::DiscoveredSpec;
 #[cfg(test)]
 use crate::proof_cache::CacheOptions;
 
@@ -421,18 +421,8 @@ impl LeanTools {
         self.run_program(&MEANING, specs, blocks, None, sources)
     }
 
-    /// Replays every module of the audit through the kernel, except, when `proofs_only`, those no
-    /// selected proof imports.
-    pub(super) fn check_kernel(
-        &self,
-        modules: &[AuditedModule],
-        proofs_only: bool,
-    ) -> Result<(), String> {
-        let selected: Vec<&str> = modules
-            .iter()
-            .filter(|module| module.declarations > 0 && (!proofs_only || module.proves))
-            .map(|module| module.name.as_str())
-            .collect();
+    /// Replays each of `selected` through the kernel.
+    pub(super) fn check_kernel(&self, selected: &[&str]) -> Result<(), String> {
         let workers = thread::available_parallelism()
             .map_or(1, usize::from)
             .min(selected.len());
@@ -478,7 +468,7 @@ impl LeanTools {
         }
     }
 
-    fn has_submodules(&self, module: &str) -> bool {
+    pub(super) fn has_submodules(&self, module: &str) -> bool {
         let Some(parts) = lake_name(module) else {
             return true;
         };

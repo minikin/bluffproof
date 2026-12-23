@@ -357,9 +357,21 @@ pub(crate) struct ProofCacheReport {
     pub(crate) source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key: Option<String>,
+    /// How many modules the kernel did not check again because they and all they import passed
+    /// before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) modules_reused: usize,
     /// Why the cache was not used, or the result not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl ProofCacheReport {
@@ -369,6 +381,7 @@ impl ProofCacheReport {
             stored: false,
             source: Some(source),
             key: None,
+            modules_reused: 0,
             note: None,
         }
     }
@@ -379,6 +392,7 @@ impl ProofCacheReport {
             stored: false,
             source: None,
             key: None,
+            modules_reused: 0,
             note: Some(reason),
         }
     }
@@ -396,7 +410,14 @@ impl ProofCacheReport {
                 key.get(..19).unwrap_or(key)
             ));
         }
-        self.note.clone()
+        self.note.clone().or_else(|| {
+            (self.modules_reused > 0).then(|| {
+                format!(
+                    "{} modules passed the kernel check before with the same files, and only the others were checked again",
+                    self.modules_reused
+                )
+            })
+        })
     }
 }
 
