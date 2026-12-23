@@ -187,6 +187,10 @@ project's repository.
 
 A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
+The compiled program for the [strength score](evidence.md#strength-score) is kept next to it, in
+`bluffproof/programs`, about 5 MB for each toolchain. In CI, with `--fresh` and with `--no-cache` it is
+compiled again, which takes about 2 seconds.
+
 ### Output
 
 | Flag | Default | Effect |
@@ -281,7 +285,7 @@ says how the counterexample is found.
 |---|---|
 | `status` | `passed` when the exit code is 0, else `failed` |
 | `exit-code` | The process exit code |
-| `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit`, `Corpus` (the scenario replay), `Oracle Parity`, `Output` or `Stamp`. Empty on success. |
+| `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit`, `Corpus` (the scenario replay), `Oracle Parity`, `Strength`, `Output` or `Stamp`. Empty on success. |
 | `specs` | Spec modules that passed the Lean stages |
 | `theorems` | Public theorems audited |
 | `axiom-free` | Spec modules whose public and private theorems use no axiom at all |
@@ -313,10 +317,11 @@ says how the counterexample is found.
 | `ranges` | array | Each `@range` of the checked features: `spec`, `field`, `min`, `max`, and `input` and `output`, which say where the feature has the field. Nothing outside is compared. Omitted when there is none. |
 | `codeConstants` | array | For each sampled spec the [constants from the code](evidence.md#constants-from-the-code): `spec`, `numbers` and `texts` used, `leftOut` by the limit, `files` read, `skippedFiles`, and the `inputs` they added. Omitted when no suite ran. |
 | `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
+| `strength` | array | The [strength score](json-report.md#strength-score) of each spec that a suite compared. Omitted when it is off or the run failed before it. |
 | `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
-| `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites`, `warnings`, `ranges` or `codeConstants` to stay short, such as `{"specs": 30}`. Omitted when none. |
+| `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites`, `warnings`, `ranges`, `codeConstants` or `strength` to stay short, such as `{"specs": 30}`. Omitted when none. |
 | `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
@@ -1009,7 +1014,7 @@ file is `Not ready:` as well.
 | `10` | Generated files or agent files are out of date, or code you wrote no longer fits the feature |
 | `11` | A Lean file does not build or uses a forbidden construct, or a rule is not proved |
 | `12` | The Lean model or the compiled oracle disagrees with a scenario |
-| `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, or `--require-suites` found no suite |
+| `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, `--require-suites` found no suite, or `min_percent` is set and a strength score is lower or missing |
 | `14` | `diff --fail-on-weakening` found a possible weakening |
 | `15` | `check-approved` found a protected file that differs |
 

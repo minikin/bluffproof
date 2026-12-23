@@ -143,6 +143,12 @@ codes! {
     ParitySetup "BP304" exit 13:
         "The parity suites could not start, or do not cover every spec",
         "Fix the cause in the message";
+    Strength "BP305" exit 13:
+        "The inputs that a suite compares notice fewer faults than `min_percent` asks for",
+        "Add the inputs that the report names, as scenarios or in specs/corpus";
+    Unscored "BP306" exit 13:
+        "`min_percent` is set, but a spec has no strength score",
+        "Fix the cause in the message, or take `min_percent` out of the configuration";
     Weakening "BP401" exit 14:
         "`diff --fail-on-weakening` found something removed, changed or loosened",
         "Ask a human to review the change";
@@ -172,10 +178,11 @@ pub(crate) enum Stage {
     CheckApproved,
     Plan,
     ProofCache,
+    Strength,
 }
 
 /// The stages that the other report formats name, with those names.
-const STAGE_LABELS: [(&str, Stage); 12] = [
+const STAGE_LABELS: [(&str, Stage); 13] = [
     ("Config", Stage::Config),
     ("Toolchain", Stage::Toolchain),
     ("Spec Discovery", Stage::SpecDiscovery),
@@ -188,6 +195,7 @@ const STAGE_LABELS: [(&str, Stage); 12] = [
     ("Output", Stage::Output),
     ("Stamp", Stage::Stamp),
     ("Proof Cache", Stage::ProofCache),
+    ("Strength", Stage::Strength),
 ];
 
 impl Stage {
@@ -216,6 +224,7 @@ impl Stage {
             Self::Doctor => Code::Setup,
             Self::CheckApproved | Self::Plan => Code::Comparison,
             Self::ProofCache => Code::ProofCache,
+            Self::Strength => Code::Strength,
             Self::Compile | Self::Agents => Code::Internal,
         }
     }
@@ -1262,6 +1271,7 @@ fn next_action(root: &Path, config_path: Option<&Path>, first: &Diagnostic) -> S
             || "bluffproof verify --proof-only".to_owned(),
             |module| format!("bluffproof verify --proof-only --spec {module}"),
         ),
+        Code::Strength | Code::Unscored => "bluffproof verify --require-suites".to_owned(),
         Code::Mismatch | Code::Suite | Code::Evidence => {
             let suite = first
                 .counterexample

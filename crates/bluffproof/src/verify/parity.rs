@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use super::strength::RouteInputs;
 use super::{
     CLASSIC_MIN_REPLIES, REASK_TIMEOUT, Suite, TempDirGuard, elapsed_ms, normalize_env_path,
     oracle_request, query_oracle, shown, suite_process,
@@ -195,7 +196,7 @@ impl TrustedOracle {
     }
 
     /// Asks the oracle directly, without the shim, for each route and canonical input.
-    fn answers(
+    pub(super) fn answers(
         &self,
         questions: BTreeSet<(String, String)>,
     ) -> Result<BTreeMap<(String, String), Reply>, String> {
@@ -227,8 +228,8 @@ impl TrustedOracle {
 }
 
 /// An output in canonical form. Two wire errors agree whatever their messages say.
-struct Reply {
-    json: String,
+pub(super) struct Reply {
+    pub(super) json: String,
     rejected: bool,
 }
 
@@ -327,6 +328,8 @@ pub(super) struct SuiteObservations {
     pub(super) tested: BTreeSet<(String, String)>,
     /// How often a passing suite compared each oracle route.
     pub(super) compared: BTreeMap<String, usize>,
+    /// The accepted inputs behind `compared`, with the oracle's answers.
+    pub(super) inputs: RouteInputs,
     pub(super) exited_zero: bool,
 }
 
@@ -334,6 +337,8 @@ pub(super) struct SuiteObservations {
 struct VerifiedComparisons {
     count: usize,
     inputs: BTreeMap<String, usize>,
+    /// What the oracle answers to each of `inputs`.
+    answers: BTreeMap<String, String>,
     harnesses: BTreeMap<String, usize>,
 }
 
@@ -613,6 +618,10 @@ impl ParityLogs {
             if !answer.rejected {
                 let evidence = verified.entry(row.key.0).or_default();
                 evidence.count += 1;
+                evidence
+                    .answers
+                    .entry(row.key.1.clone())
+                    .or_insert_with(|| answer.json.clone());
                 *evidence.inputs.entry(row.key.1).or_default() += 1;
                 if let Some(harness) = row.harness {
                     *evidence.harnesses.entry(harness).or_default() += 1;
@@ -802,6 +811,7 @@ pub(super) fn run_suite(
         Ok(mut evidence) => {
             observations.tested = std::mem::take(&mut evidence.tested);
             observations.compared = std::mem::take(&mut evidence.compared);
+            observations.inputs = std::mem::take(&mut evidence.inputs);
             (Some(evidence), String::new())
         }
         Err(err) => (None, err),
@@ -824,6 +834,7 @@ struct SuiteEvidence {
     comparisons: usize,
     pub(super) tested: BTreeSet<(String, String)>,
     pub(super) compared: BTreeMap<String, usize>,
+    inputs: RouteInputs,
 }
 
 /// Checks each route group's minimum and returns the replies counted across all groups.
@@ -966,8 +977,12 @@ fn check_parity_logs(
         comparisons: comparisons.values().map(|evidence| evidence.count).sum(),
         tested,
         compared: comparisons
+            .iter()
+            .map(|(route, found)| (route.clone(), found.count))
+            .collect(),
+        inputs: comparisons
             .into_iter()
-            .map(|(route, found)| (route, found.count))
+            .map(|(route, found)| (route, found.answers))
             .collect(),
     })
 }
@@ -1429,6 +1444,7 @@ for mode, signal_shim, expected in cases:
                 &root,
                 &["sh", "-c", ONE_ORACLE_REQUEST],
             )],
+            strength: StrengthConfig::default(),
         };
         let path_env = env::var_os("PATH").unwrap_or_default();
         let mut report = VerifyReport::default();
@@ -1560,6 +1576,7 @@ Feature: Example
                 left_out: Vec::new(),
                 max_parallel: 1,
                 suites: vec![Suite::new("BDD", &root, &["sh", "-c", &runner])],
+                strength: StrengthConfig::default(),
             };
             let mut report = VerifyReport::default();
             let code = run_parity(
@@ -1630,6 +1647,7 @@ values = [value for value in range(120) if value != 13]
             left_out: Vec::new(),
             max_parallel: 1,
             suites: vec![Suite::new("s", root, &["python3", "-c", &script])],
+            strength: StrengthConfig::default(),
         };
         let mut report = VerifyReport::default();
         let code = run_parity(
@@ -1810,6 +1828,7 @@ values = [value for value in range(120) if value != 13]
                 left_out: Vec::new(),
                 max_parallel: 1,
                 suites: vec![Suite::new("BDD", &root, &["sh", "-c", runner])],
+                strength: StrengthConfig::default(),
             };
             let mut report = VerifyReport::default();
             let specs = ParityFeatures {
@@ -1885,6 +1904,7 @@ values = [value for value in range(120) if value != 13]
                 left_out: Vec::new(),
                 max_parallel: 1,
                 suites: vec![Suite::new("BDD", &root, &["sh", "-c", &runner])],
+                strength: StrengthConfig::default(),
             };
             let mut report = VerifyReport::default();
             let specs = ParityFeatures::slice(&features);
@@ -2013,6 +2033,7 @@ done < "$1" >> "$BLUFFPROOF_PARITY_REPORT"
                         rows_path.to_str().expect("rows path"),
                     ],
                 )],
+                strength: StrengthConfig::default(),
             };
             let mut report = VerifyReport::default();
             let code = run_parity(
@@ -2071,6 +2092,7 @@ Feature: Other
             left_out: Vec::new(),
             max_parallel: 1,
             suites: vec![only_first],
+            strength: StrengthConfig::default(),
         };
         let path_env = env::var_os("PATH").unwrap_or_default();
         let mut report = VerifyReport::default();

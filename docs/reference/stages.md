@@ -14,6 +14,7 @@ exact rules.
 | [Axiom Audit](#axiom-audit) | `Axiom Audit` | A disallowed axiom, code that replaces the model, or a theorem that says nothing |
 | [Scenario replay](#scenario-replay) | `Corpus` | The built oracle answers a scenario wrongly. Only for Gherkin features and OpenSpec capabilities. |
 | [Oracle Parity](#oracle-parity) | `Oracle Parity` | A suite that fails, or that did not compare enough |
+| [Strength](#strength) | `Strength` | A score below `[strength] min_percent`, or none at all. Without that setting it never fails. |
 
 `--proof-only` stops before Oracle Parity. Its build covers every declared library and
 executable, so `Main.lean` and the oracle are compiled too. A passing run prints
@@ -362,3 +363,16 @@ only when all of these hold:
 A suite that targets an unproven route fails with
 `suite "<name>" targets spec "<spec>", but no oracle route can be credited to a spec: <reason>`
 instead of counting replies another spec produced.
+
+## Strength
+
+After every other check has passed, `verify` puts small faults into copies of the model and counts
+how many of them the compared inputs would notice. [Strength score](evidence.md#strength-score)
+says which faults it tries and how to read the result.
+
+The score cannot turn a failure into a pass. It starts only when nothing has failed, runs in a
+process of its own, and changes neither the evidence nor the proof cache. When it cannot be
+computed, the result of the run stays as it was and the report says why there is no score. The one
+way it can fail a run is `[strength] min_percent`: the stage is then `Strength`, the exit code 13, and
+no verification stamp is written. The code is `BP305` for a score that is too low and `BP306` for a
+spec without one. [Threshold](evidence.md#threshold) has the details.

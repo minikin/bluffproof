@@ -35,6 +35,11 @@ const MAX_ENTRY_BYTES: u64 = 16 << 20;
 /// The oldest keys are removed above either limit.
 const MAX_KEYS: usize = 256;
 const MAX_BYTES: u64 = 4 << 30;
+/// A compiled program of the strength score has about 5 MB. One is for each toolchain in use.
+const MAX_PROGRAM_BYTES: u64 = 64 << 20;
+const MAX_PROGRAMS: usize = 4;
+/// A SHA-256 in hexadecimal, in front of each program.
+const HASH_BYTES: usize = 64;
 /// A file no entry names may belong to a run that is still writing.
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
@@ -446,6 +451,73 @@ fn outside_project(dir: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The programs of the strength score, next to the proofs in the user's cache directory.
+impl Store {
+    /// `None` where the user's cache is not used: in CI, with `--fresh` and with `--no-cache`.
+    pub(crate) fn programs(options: &CacheOptions, fresh: bool, root: &Path) -> Option<Self> {
+        let unused = options.disabled || fresh || in_ci();
+        Self::programs_in(&default_dir().filter(|_| !unused)?, root)
+    }
+
+    /// The programs next to `proofs`, unless the project at `root` holds that directory.
+    fn programs_in(proofs: &Path, root: &Path) -> Option<Self> {
+        let dir = proofs.with_file_name("programs");
+        outside_project(&dir, root).ok()?;
+        Some(Self {
+            dir,
+            source: Source::Local,
+        })
+    }
+
+    /// The program that was kept as `name`, unless it is damaged or another user can write to it.
+    pub(crate) fn program(&self, name: &str) -> Option<Vec<u8>> {
+        let mut file = self.open(&format!("{name}.olean")).ok()??;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_PROGRAM_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let program = bytes.split_off(bytes.len().min(HASH_BYTES));
+        if bytes != checksum(&program).as_bytes() {
+            return None;
+        }
+        // Recently used programs are kept longest.
+        let _ = file.set_modified(SystemTime::now());
+        Some(program)
+    }
+
+    pub(crate) fn keep_program(&self, name: &str, program: &[u8]) -> Result<(), String> {
+        create(&self.dir)?;
+        self.owner()?;
+        self.write(&format!("{name}.olean"), |mut file| {
+            file.write_all(checksum(program).as_bytes())
+                .and_then(|()| file.write_all(program))
+                .map_err(|err| format!("cannot write to {}: {err}", self.dir.display()))
+        })?;
+        self.prune_programs();
+        Ok(())
+    }
+
+    fn prune_programs(&self) {
+        let mut programs = Vec::new();
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let time = entry.metadata().and_then(|meta| meta.modified());
+            let time = time.unwrap_or(SystemTime::UNIX_EPOCH);
+            let path = entry.path();
+            let unfinished = entry.file_name().to_string_lossy().starts_with(".tmp-");
+            if unfinished && time.elapsed().is_ok_and(|age| age > ABANDONED) {
+                let _ = fs::remove_file(path);
+            } else if path.extension().is_some_and(|kind| kind == "olean") {
+                programs.push((time, path));
+            }
+        }
+        programs.sort();
+        for (_, path) in programs.iter().rev().skip(MAX_PROGRAMS) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl Store {
     /// The cache to read for the project at `root`: the trusted one if it is named, else the
     /// user's own, except in CI and with `--fresh`.
@@ -830,9 +902,9 @@ impl Store {
     }
 }
 
-fn checksum(body: &str) -> String {
+fn checksum(body: impl AsRef<[u8]>) -> String {
     let mut digest = Digest::new(Algorithm::Sha256);
-    digest.update(body.as_bytes());
+    digest.update(body.as_ref());
     digest.hex()
 }
 
@@ -1205,6 +1277,61 @@ mod tests {
             }
         });
         assert_eq!(names(&store).len(), 2);
+    }
+
+    #[test]
+    fn a_kept_program_is_used_only_while_it_is_whole() {
+        let home = tempfile::tempdir().expect("home");
+        let dir = home.path().join("programs");
+        let store = Store {
+            dir: dir.clone(),
+            source: Source::Local,
+        };
+        assert_eq!(store.program("a"), None);
+        store.keep_program("a", b"program").expect("keep");
+        assert_eq!(store.program("a").as_deref(), Some(b"program".as_slice()));
+        assert_eq!(store.program("b"), None);
+
+        let file = dir.join("a.olean");
+        let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode));
+        mode(0o666).expect("open to others");
+        assert_eq!(store.program("a"), None);
+        mode(0o600).expect("private again");
+        let mut bytes = fs::read(&file).expect("read");
+        *bytes.last_mut().expect("a byte") ^= 1;
+        fs::write(&file, &bytes).expect("damage");
+        assert_eq!(store.program("a"), None);
+        fs::write(&file, "short").expect("cut");
+        assert_eq!(store.program("a"), None);
+        fs::remove_file(&file).expect("remove");
+        symlink(dir.join("elsewhere"), &file).expect("link");
+        assert_eq!(store.program("a"), None);
+
+        for index in 0..MAX_PROGRAMS + 3 {
+            store
+                .keep_program(&format!("p{index}"), b"program")
+                .expect("keep");
+        }
+        let kept = fs::read_dir(&dir).expect("list").count();
+        assert!(kept <= MAX_PROGRAMS, "{kept}");
+    }
+
+    #[test]
+    fn programs_are_kept_only_outside_the_project_and_not_for_a_fresh_run() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let kept = Store::programs_in(&home.path().join("proofs"), project.path());
+        assert_eq!(kept.expect("a store").dir, home.path().join("programs"));
+        let inside = project.path().join("cache/proofs");
+        assert!(Store::programs_in(&inside, project.path()).is_none());
+
+        let options = CacheOptions::default();
+        assert!(Store::programs(&options, true, project.path()).is_none());
+        let disabled = CacheOptions {
+            disabled: true,
+            ..options
+        };
+        assert!(Store::programs(&disabled, false, project.path()).is_none());
     }
 
     #[test]
