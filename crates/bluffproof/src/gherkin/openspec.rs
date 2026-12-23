@@ -342,20 +342,10 @@ fn select(tree: Tree<'_>, config: &OpenSpecConfig) -> Result<Selection, String> 
             check_unread(tree, &deltas, true)?;
             changes.push(active.remove(at));
             coverage.changes.push(name.clone());
-        } else if tree.node(&changes_dir.join(name))?.is_some() {
-            check_unread(tree, &changes_dir.join(name).join("specs"), true)?;
-            return Err(format!(
-                "[openspec] lists change {name:?}, but {} has no spec deltas. Write them, or remove the change from .bluffproof.toml.",
-                changes_dir.join(name).join("specs").display()
-            ));
-        } else if is_archived(tree, &changes_dir, name)? {
+        } else {
+            check_inactive(tree, &changes_dir, name)?;
             // The main specs hold it now, so what is verified is what they say.
             coverage.archived.push(name.clone());
-        } else {
-            return Err(format!(
-                "[openspec] lists change {name:?}, but {} does not exist. Remove it from .bluffproof.toml.",
-                changes_dir.join(name).display()
-            ));
         }
     }
     coverage.pending = active.iter().map(|change| change.name.clone()).collect();
@@ -368,27 +358,8 @@ fn select(tree: Tree<'_>, config: &OpenSpecConfig) -> Result<Selection, String> 
         Capabilities::All(_) => (known.iter().cloned().collect(), true),
         Capabilities::Listed(ids) => (ids.clone(), false),
     };
-    for id in &ids {
-        if known.contains(id) {
-            continue;
-        }
-        let path = specs.join(id).join(SPEC_FILE);
-        let hint = active
-            .iter()
-            .find(|change| change.deltas.contains_key(id))
-            .map_or_else(
-                || "Check the path, or remove it from .bluffproof.toml.".to_owned(),
-                |change| {
-                    format!(
-                        "Change {:?} adds it; list that change under [openspec] changes.",
-                        change.name
-                    )
-                },
-            );
-        return Err(format!(
-            "[openspec] lists capability {id:?}, but {} does not exist. {hint}",
-            path.display()
-        ));
+    if let Some(id) = ids.iter().find(|id| !known.contains(*id)) {
+        return Err(unknown_capability(&specs, &active, id));
     }
     coverage.unverified = known.into_iter().filter(|id| !ids.contains(id)).collect();
     Ok(Selection {
@@ -401,7 +372,45 @@ fn select(tree: Tree<'_>, config: &OpenSpecConfig) -> Result<Selection, String> 
     })
 }
 
-/// Rejects a symlink on the way to `relative`, which could move specs out of the fingerprint.
+/// A listed change without deltas is an error, unless it is archived already.
+fn check_inactive(tree: Tree<'_>, changes_dir: &Path, name: &str) -> Result<(), String> {
+    if tree.node(&changes_dir.join(name))?.is_some() {
+        check_unread(tree, &changes_dir.join(name).join("specs"), true)?;
+        return Err(format!(
+            "[openspec] lists change {name:?}, but {} has no spec deltas. Write them, or remove the change from .bluffproof.toml.",
+            changes_dir.join(name).join("specs").display()
+        ));
+    }
+    if is_archived(tree, changes_dir, name)? {
+        return Ok(());
+    }
+    Err(format!(
+        "[openspec] lists change {name:?}, but {} does not exist. Remove it from .bluffproof.toml.",
+        changes_dir.join(name).display()
+    ))
+}
+
+/// Why the listed capability `id` cannot be compiled.
+fn unknown_capability(specs: &Path, active: &[Change], id: &str) -> String {
+    let path = specs.join(id).join(SPEC_FILE);
+    let hint = active
+        .iter()
+        .find(|change| change.deltas.contains_key(id))
+        .map_or_else(
+            || "Check the path, or remove it from .bluffproof.toml.".to_owned(),
+            |change| {
+                format!(
+                    "Change {:?} adds it; list that change under [openspec] changes.",
+                    change.name
+                )
+            },
+        );
+    format!(
+        "[openspec] lists capability {id:?}, but {} does not exist. {hint}",
+        path.display()
+    )
+}
+
 fn check_plain_dir(tree: Tree<'_>, relative: &Path) -> Result<(), String> {
     let mut path = PathBuf::new();
     for part in relative.components() {
