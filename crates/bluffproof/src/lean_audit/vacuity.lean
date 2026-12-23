@@ -34,6 +34,10 @@ structure Context where
   depends : IO.Ref (NameMap Bool)
   /-- Whether a constant could be declared again. The result lies in the environment. -/
   twins : IO.Ref (NameMap Bool)
+  /-- The theorems of the project, without those that Lean adds. -/
+  lemmas : Array Name
+  /-- The work that the search may still do for the theorem at hand. -/
+  budget : IO.Ref Nat
 
 /-- Most kernel work for one declaration, in thousands. A declaration that needs more counts as one
 that depends on the model. -/
@@ -140,8 +144,14 @@ where
 
 /-- Prepares the arbitrary model. -/
 def Context.new (model : Name) (isProject : Name → Bool) : MetaM (Option Context) := do
-  let ctx := { model, isProject, depends := ← IO.mkRef {}, twins := ← IO.mkRef {} }
-  let some info := (← getEnv).find? ctx.evaluate | return none
+  let env ← getEnv
+  let lemmas := env.header.moduleData.filter (·.constNames[0]?.any isProject) |>.flatMap fun data =>
+    data.constNames.filter fun name =>
+      (env.find? name matches some (.thmInfo _)) && !(privateToUserName name).isInternalDetail
+  let ctx := {
+    model, isProject, lemmas
+    depends := ← IO.mkRef {}, twins := ← IO.mkRef {}, budget := ← IO.mkRef 0 }
+  let some info := env.find? ctx.evaluate | return none
   let declaration := .axiomDecl {
     name := twinName ctx.evaluate, levelParams := info.levelParams, type := info.type, isUnsafe := false }
   match (← getEnv).addDeclCore 0 0 declaration none with
@@ -152,11 +162,18 @@ def Context.new (model : Name) (isProject : Name → Bool) : MetaM (Option Conte
 
 /-- Most work of one try, in thousands of Lean's heartbeats. They count allocations and not time,
 so the answer is the same on every computer. -/
-private def searchLimit : Nat := 40000 * 1000
+private def searchLimit : Nat := 10000 * 1000
 
-/-- Runs `attempt` and keeps its effects only when it succeeds. An error or the limit ends this try
-and no other one. -/
+/-- Most work of all tries for one theorem. A theorem that needs more passes. -/
+private def theoremLimit : Nat := 4 * searchLimit
+
+/-- Runs `try_` and keeps its effects only when it succeeds. An error or the limit ends this try and
+no other one. A try inside another one gets no more than what is left of that one. -/
 private def attempt (try_ : MetaM Bool) (limit := searchLimit) : MetaM Bool := do
+  let outer ← readThe Core.Context
+  let left := outer.initHeartbeats + outer.maxHeartbeats - (← IO.getNumHeartbeats)
+  let limit := if outer.maxHeartbeats == 0 then limit else min limit left
+  if limit == 0 then return false
   let saved ← saveState
   let done ← withCurrHeartbeats <| withTheReader Core.Context ({ · with maxHeartbeats := limit }) <|
     tryCatchRuntimeEx try_ fun _ => return false
@@ -259,7 +276,7 @@ private def Context.closesByCases (ctx : Context) (goal : MVarId) : MetaM Bool :
         values := values.push value
         combinations := combinations * count
   if values.isEmpty then return false
-  attempt (limit := 10 * searchLimit) do
+  attempt (limit := theoremLimit) do
     let lctx ← getLCtx
     let hypotheses := lctx.getFVarIds.filter fun id => !(lctx.get! id).isImplementationDetail
     let (variables, rest) := values.partition (·.isFVar)
@@ -298,29 +315,88 @@ private def Context.closesByFields (ctx : Context) (goal : MVarId) : MetaM Bool 
     return some goal | return false
   closesOutright (← substVars goal)
 
-/-- Adds that the squares in `goal` are not negative, which Lean's arithmetic does not know. -/
-private def withSquares (goal : MVarId) : MetaM MVarId := goal.withContext do
-  let isSquare (expr : Expr) : Bool := !expr.hasLooseBVars && match_expr expr with
-    | HMul.hMul _ _ _ _ lhs rhs => lhs == rhs
-    | HPow.hPow _ _ _ _ _ exponent => exponent.nat? == some 2
-    | _ => false
-  let squares := (← statements goal).foldl (fun found expr => collect isSquare expr found) #[]
+/-- The proposition that `proof` shows, with the instances that a user's text gives. -/
+private def fact? (lemma_ : Name) (args : Array (Option Expr)) : MetaM (Option Expr) :=
+  try some <$> mkAppOptM lemma_ args catch _ => return none
+
+/-- As `collect`, with the parts of what it finds. It leaves out what stands under a binder. -/
+private partial def collectAll (select : Expr → Bool) (expr : Expr) (found : Array Expr := #[]) : Array Expr :=
+  (collect (fun expr => !expr.hasLooseBVars && select expr) expr).foldl (init := found) fun found part =>
+    if found.contains part then found
+    else part.getAppArgs.foldl (fun found arg => collectAll select arg found) (found.push part)
+
+/-- What Lean's arithmetic does not know about the products and quotients in `goal`. A product is
+compared with the products of the values that the statement compares its factors with. -/
+private def arithmeticFacts (goal : MVarId) : MetaM (Array Expr) := do
+  let all ← statements goal
+  let select (found : Expr → Bool) : Array Expr := all.foldl (fun exprs expr => collectAll found expr exprs) #[]
+  let isOpen (expr : Expr) : Bool := expr.nat?.isNone && expr.int?.isNone
+  let compared := select (fun expr => [``LE.le, ``LT.lt, ``GE.ge, ``GT.gt].any (expr.isAppOfArity · 4))
+    |>.map fun expr => (expr.getArg! 2, expr.getArg! 3)
+  let others (factor : Expr) : Array Expr := compared.filterMap fun (lhs, rhs) =>
+    if lhs == factor then some rhs else if rhs == factor then some lhs else none
+  let mut facts := #[]
+  for expr in select fun expr => [``HMul.hMul, ``HPow.hPow, ``HDiv.hDiv, ``HMod.hMod].any (expr.isAppOfArity · 6) do
+    let (lhs, rhs) := (expr.getArg! 4, expr.getArg! 5)
+    let type ← whnfR (← inferType expr)
+    let isNat := type.isConstOf ``Nat
+    unless isNat || type.isConstOf ``Int do continue
+    let isSquare := if expr.isAppOf ``HPow.hPow then rhs.nat? == some 2 else expr.isAppOf ``HMul.hMul && lhs == rhs
+    if isSquare then
+      facts := facts.push (← fact? (if isNat then ``Nat.le_mul_self else ``Int.sq_nonneg) #[some lhs])
+    else if expr.isAppOf ``HMul.hMul && isOpen lhs && isOpen rhs then
+      unless isNat do facts := facts.push (← fact? ``Int.mul_nonneg #[some lhs, some rhs])
+      for other in others rhs do
+        for (small, large) in [(rhs, other), (other, rhs)] do
+          facts := facts.push <| ← if isNat then fact? ``Nat.mul_le_mul_left #[some small, some large, some lhs]
+            else fact? ``Int.mul_le_mul_of_nonneg_left #[some small, some large, some lhs]
+      for other in others lhs do
+        for (small, large) in [(lhs, other), (other, lhs)] do
+          facts := facts.push <| ← if isNat then fact? ``Nat.mul_le_mul_right #[some small, some large, some rhs]
+            else fact? ``Int.mul_le_mul_of_nonneg_right #[some small, some large, some rhs]
+    else if isNat && isOpen rhs && !expr.isAppOf ``HPow.hPow then
+      for name in [``Nat.div_le_self, ``Nat.div_mul_le_self, ``Nat.div_add_mod, ``Nat.mod_lt] do
+        facts := facts.push (← fact? name #[some lhs, some rhs])
+  return facts.filterMap id |>.extract 0 24
+
+private def withFacts (goal : MVarId) : MetaM MVarId := goal.withContext do
   let mut goal := goal
-  for square in squares do
-    let root := square.getArg! 4
-    let type ← whnfR (← inferType root)
-    let fact? := if type.isConstOf ``Int then some (mkApp (mkConst ``Int.sq_nonneg) root)
-      else if type.isConstOf ``Nat then some (mkApp (mkConst ``Nat.le_mul_self) root) else none
-    if let some fact := fact? then
-      goal := (← (← goal.assert `square (← inferType fact) fact).intro1).2
+  for fact in ← arithmeticFacts goal do
+    goal := (← (← goal.assert `fact (← inferType fact) fact).intro1).2
   return goal
+
+/-- Closes `goal` with the equations of the project's recursive functions in it, and with the
+project's theorems about them that are not about the model. -/
+private def Context.closesByLemmas (ctx : Context) (goal : MVarId) : MetaM Bool := do
+  let env ← getEnv
+  let used := (← statements goal).flatMap (·.getUsedConstants)
+  let functions ← used.toList.eraseDups.toArray.filterM fun name => do
+    pure (ctx.isProject name) <&&> isRecursiveDefinition name
+  if functions.isEmpty then return false
+  let lemmas ← ctx.lemmas.filterM fun name => do
+    let some info := env.find? name | return false
+    pure (info.type.getUsedConstants.any functions.contains) <&&> return !(← ctx.dependsOnModel name)
+  let names := functions ++ lemmas.extract 0 12
+  let simps : MetaM Syntax := do
+    let params ← names.mapM fun name => `(Parser.Tactic.simpLemma| $(mkCIdent name):ident)
+    `(tactic| simp_all [$params,*])
+  let grinds (names : Array Name) : MetaM Syntax := do
+    let params ← names.mapM fun name => `(Parser.Tactic.grindParam| $(mkCIdent name):ident)
+    `(tactic| grind [$params,*])
+  closedBy goal simps <||> closedBy goal (grinds functions) <||> closedBy goal (grinds names)
+    <||> (names.extract functions.size names.size).anyM fun name => closedBy goal (grinds (functions.push name))
 
 /-- Whether the search finds a proof of `goal`. -/
 private def Context.proves (ctx : Context) (goal : MVarId) : MetaM Bool := withoutModifyingState do
-  let rest ← withSquares goal
-  (closesDirectly rest <||> ctx.closesByCases rest <||> closedBy rest `(tactic| grind)
-    <||> ctx.closesByConstructor rest <||> ctx.closesByWitness rest
-    <||> ctx.closesByFields rest) <&&> attempt (isProved goal)
+  let before ← IO.getNumHeartbeats
+  let found ← attempt (limit := ← ctx.budget.get) do
+    let rest ← withFacts goal
+    (closesDirectly rest <||> ctx.closesByCases rest <||> closedBy rest `(tactic| grind)
+      <||> ctx.closesByConstructor rest <||> ctx.closesByWitness rest <||> ctx.closesByFields rest
+      <||> ctx.closesByLemmas rest) <&&> attempt (isProved goal)
+  let spent := (← IO.getNumHeartbeats) - before
+  ctx.budget.modify (· - spent)
+  return found
 
 /-! ## What a statement says -/
 
@@ -407,6 +483,8 @@ private inductive Content where
   | noModel
   /-- It uses the model for written inputs only. -/
   | fixedInput
+  /-- It says that there are inputs with some result, and not which ones. -/
+  | someInput
   /-- It holds for an arbitrary model. -/
   | anyModel
   /-- It holds for an arbitrary model because of an assumption about every input. -/
@@ -473,8 +551,12 @@ private def Context.form (ctx : Context) (goal : MVarId) : MetaM (Option Content
   -- some input exists is an example.
   let claim := target.replace fun expr => if expr.isAppOf ``Exists then some (mkConst ``True) else none
   let isInner (expr : Expr) : Bool := ctx.isModel expr || (ctx.isCall expr && expr.appArg!.hasLooseBVars)
-  let inner := collect (fun expr => ctx.isCall expr || ctx.isModel expr) claim |>.any isInner
-  return if inner && varies claim then none else some .fixedInput
+  let hasInner (expr : Expr) : Bool := collect (fun expr => ctx.isCall expr || ctx.isModel expr) expr |>.any isInner
+  if hasInner claim && varies claim then return none
+  -- The items can also stand in an assumption, as in `out ∈ inputs.map evaluate`.
+  let assumed := (← statements goal).toList.drop 1 |>.any fun type => hasInner type && varies type
+  if assumed && varies target then return none
+  return some (if hasInner target then .someInput else .fixedInput)
 
 private def Context.show (ctx : Context) (expr : Expr) : MetaM String := do
   let format ← withTheReader Core.Context ({ · with currNamespace := ctx.model }) <|
@@ -517,17 +599,22 @@ private def Context.contradiction? (ctx : Context) (vars : Array Expr) : MetaM (
   let shown ← assumptions.mapM fun var => do ctx.show (← inferType var)
   return some s!"{", ".intercalate shown.toList} can never hold together"
 
-private def Context.describe (ctx : Context) (part : Expr) : Content → MetaM String
+/-- Says what is empty about `part`. `under` stands after what holds only with assumptions. -/
+private def Context.describe (ctx : Context) (under : String) (part : Expr) : Content → MetaM String
   | .noModel => return s!"{← ctx.show part} {if mentionsTwin part then "does not depend on" else "is not about"} `evaluate`"
   | .fixedInput => return s!"{← ctx.show part} is only about inputs that are written out"
-  | .anyModel => return s!"{← ctx.show part} holds for any model"
-  | .unusedModel => return s!"{← ctx.show part} holds for any model, because its proof never uses what `evaluate` does"
+  | .someInput => return s!"{← ctx.show part} says that some inputs have this result, but not which ones"
+  | .anyModel => return s!"{← ctx.show part} holds for any model{under}"
+  | .unusedModel =>
+    let doubt := if under.isEmpty then "" else ". Check that some input meets all assumptions"
+    return s!"{← ctx.show part} holds for any model{under}, because its proof never uses what `evaluate` does{doubt}"
   | .assumed law =>
     return s!"{← ctx.show part} follows from the assumption {law}, which is itself a claim about every input"
   | .something => return ""
 
 private def fixNoModel := "State what `evaluate input` returns"
 private def fixFixed := "State it for every `input`, with conditions on its fields. A single input belongs in a scenario"
+private def fixSome := "Name the inputs, as in `evaluate { input with ... }`. A single example belongs in a scenario"
 private def fixContradiction := "Assume only what some input can meet"
 private def fixAny := "State which result `evaluate input` gives, and when"
 
@@ -540,12 +627,16 @@ private def Context.reason? (ctx : Context) (statement : Expr) (holds : Bool) : 
       let content ← ctx.content (← mkForallFVars vars part) holds
       if content matches .something then return none
       contents := contents.push content
-    let said := "; ".intercalate (← (parts.zip contents).toList.mapM fun (part, content) => ctx.describe part content)
+    let under := if ← vars.anyM isProof then " under its assumptions" else ""
+    let said := "; ".intercalate (← (parts.zip contents).toList.mapM fun (part, content) => ctx.describe under part content)
     if contents.all (· matches .noModel) && !parts.any mentionsTwin then
       return some s!"missing model reference: {said}, and no assumption that is needed says something about it. {fixNoModel}"
-    if contents.any (· matches .fixedInput)
-        && contents.all fun content => content matches .noModel || content matches .fixedInput then
-      return some s!"missing universal input parameter: {said}. {fixFixed}"
+    if contents.any (· matches .fixedInput | .someInput)
+        && contents.all (· matches .noModel | .fixedInput | .someInput) then
+      let fix := if contents.any (· matches .someInput) then fixSome else fixFixed
+      return some s!"missing universal input parameter: {said}. {fix}"
+    -- A refused theorem has work of its own left to tell which message is right.
+    ctx.budget.set theoremLimit
     if let some text ← ctx.contradiction? vars then
       return some s!"contradictory hypothesis: {text}. {fixContradiction}"
     return some s!"tautological conclusion: {said}. {fixAny}"
@@ -572,8 +663,15 @@ private def Context.withoutProofs (ctx : Context) (statement : Expr) : MetaM Exp
 def Context.checkTheorem (ctx : Context) (name : Name) (type : Expr) : MetaM Unit := do
   let statement ← Core.betaReduce (← zetaReduce type)
   unless [ctx.evaluate, ctx.decoder].any statement.getUsedConstants.contains do
-    reject name s!"missing model reference: it never applies `{ctx.evaluate}` itself. {fixNoModel}"
+    let env ← getEnv
+    let hidden ← statement.getUsedConstants.filterM fun name => do
+      pure ((env.find? name matches some (.defnInfo _)) && !name.isInternalDetail) <&&> ctx.dependsOnModel name
+    let place := match hidden[0]? with
+      | some name => s!" The definition `{name.replacePrefix ctx.model .anonymous}` hides it."
+      | none => ""
+    reject name s!"missing model reference: it never applies `{ctx.evaluate}` itself.{place} {fixNoModel} in the theorem itself"
     return
+  ctx.budget.set theoremLimit
   let holds ← ctx.declare name
   let isDeclared (statement : Expr) := statement.getUsedConstants.allM ctx.declare
   let statement ← if ← isDeclared statement then pure statement else ctx.withoutProofs statement

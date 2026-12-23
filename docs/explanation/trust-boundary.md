@@ -54,13 +54,23 @@ proof of this kind:
 
 - the project's own proof, when it never uses the definition of `evaluate`
 - a proof that Lean's automation finds within a fixed limit of work. It sees through the project's
-  non-recursive definitions and structures, and tries every value of small enums.
+  non-recursive definitions and structures, and tries every value of small enums. It knows the
+  equations of recursive functions, up to 12 of the project's own theorems about them, and simple facts
+  about products and quotients.
 
 So these forms are refused: assumptions that exclude each other, a conclusion that lists every value
 of an enum, a structure with trivial fields, equal inputs with equal results, the model under another
 name, the rule itself as an assumption, and an `if` whose condition never holds. When the proof uses the
-definition without need and the automation finds no proof of its own, such a theorem passes. That is
-likely for facts about recursive functions and for arithmetic with products of variables.
+definition without need and the automation finds no proof of its own, such a theorem passes. That
+happens with:
+
+- **text**: a fact about any string or character, such as `(evaluate input).name.toLower.length` equal
+  to the length of the name, or a condition on a text that no text meets
+- **recursive functions and list functions** when the fact needs induction, or a step that no theorem
+  of the project states
+- **products of variables** when the fact needs more than the comparison of one factor, such as
+  `2 * a * b ≤ a * a + b * b`
+- **a theorem that needs more work than the limit**, such as one with a list of hundreds of values.
 
 `verify` does not look for the following, because each does say something about the model. Look for
 them when you read the statements:
