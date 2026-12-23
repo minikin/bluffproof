@@ -11,14 +11,15 @@ use super::Text;
 
 use super::super::{
     Attachment, Block, Case, Clause, Dialect, FILE_LINES, Feature, FeatureSpec, Step, error,
-    finish_block, finish_feature, is_gfm_delimiter_row, is_named_tag_prefix, is_unicode_blank,
-    key_valid, parse_markdown_tags, parse_row, scalar, split_bindings, strip_list_marker, title,
+    finish_block, finish_feature, is_gfm_delimiter_row, is_named_tag_prefix, is_table_header,
+    is_unicode_blank, parse_markdown_tags, parse_row, strip_list_marker, title,
+    values::{binding, dropped_value, split_bindings},
     without_invisible,
 };
 
 /// The files read so far, in the order their line numbers were handed out.
 #[derive(Default)]
-pub(super) struct Sources(Vec<PathBuf>);
+pub(super) struct Sources(Vec<PathBuf>, pub(super) Vec<String>);
 
 impl Sources {
     fn add(&mut self, path: PathBuf) -> usize {
@@ -35,8 +36,24 @@ impl Sources {
             .and_then(|(line, rest)| Some((self.0.get(line / FILE_LINES)?, line, rest)));
         located.map_or_else(
             || message.to_owned(),
-            |(path, line, rest)| format!("{}: line {}: {rest}", path.display(), line % FILE_LINES),
+            |(path, line, rest)| {
+                let rest = self.locate_other(rest, path);
+                format!("{}: line {}: {rest}", path.display(), line % FILE_LINES)
+            },
         )
+    }
+
+    /// Turns a final `on line N`, the second place a message names, into its line in its file.
+    fn locate_other(&self, message: &str, first: &PathBuf) -> String {
+        let other = message.rsplit_once(" on line ").and_then(|(text, line)| {
+            let line: usize = line.parse().ok()?;
+            Some((text, self.0.get(line / FILE_LINES)?, line % FILE_LINES))
+        });
+        match other {
+            Some((text, path, line)) if path == first => format!("{text} on line {line}"),
+            Some((text, path, line)) => format!("{text} on line {line} of {}", path.display()),
+            None => message.to_owned(),
+        }
     }
 }
 
@@ -857,9 +874,13 @@ pub(super) fn overlay(
     source: &str,
 ) -> Result<Spec, String> {
     let base = sources.add(path);
-    read_delta(source, base)
-        .and_then(|delta| apply(spec, delta, base))
-        .map_err(|message| sources.locate(&message))
+    let mut warnings = Vec::new();
+    let spec = read_delta(source, base)
+        .and_then(|delta| apply(spec, delta, base, &mut warnings))
+        .map_err(|message| sources.locate(&message))?;
+    let warnings: Vec<_> = warnings.iter().map(|text| sources.locate(text)).collect();
+    sources.1.extend(warnings);
+    Ok(spec)
 }
 
 fn check_delta(delta: &Delta) -> Result<(), String> {
@@ -930,7 +951,12 @@ fn check_delta(delta: &Delta) -> Result<(), String> {
     )
 }
 
-fn apply(spec: Option<Spec>, mut delta: Delta, base: usize) -> Result<Spec, String> {
+fn apply(
+    spec: Option<Spec>,
+    mut delta: Delta,
+    base: usize,
+    warnings: &mut Vec<String>,
+) -> Result<Spec, String> {
     check_delta(&delta)?;
     let created = spec.is_none();
     let mut spec = if let Some(spec) = spec {
@@ -972,13 +998,18 @@ fn apply(spec: Option<Spec>, mut delta: Delta, base: usize) -> Result<Spec, Stri
             ..Spec::default()
         }
     };
-    merge(&mut spec.requirements, delta, created)?;
+    merge(&mut spec.requirements, delta, created, warnings)?;
     Ok(spec)
 }
 
 /// Applies the operations in the order `openspec archive` does. `created` is a new capability,
 /// for which a removal means nothing.
-fn merge(list: &mut Vec<Requirement>, delta: Delta, created: bool) -> Result<(), String> {
+fn merge(
+    list: &mut Vec<Requirement>,
+    delta: Delta,
+    created: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
     for rename in delta.renamed {
         apply_rename(list, rename)?;
     }
@@ -987,6 +1018,22 @@ fn merge(list: &mut Vec<Requirement>, delta: Delta, created: bool) -> Result<(),
             list.remove(index);
         } else if !created && let Some(near) = near_miss(list, &name, None) {
             return Err(misspelt(at, &name, near));
+        } else {
+            let known: Vec<_> = list
+                .iter()
+                .map(|requirement| format!("{:?}", requirement.name))
+                .collect();
+            let known = if known.is_empty() {
+                "it has none".to_owned()
+            } else {
+                format!("it has {}", known.join(", "))
+            };
+            warnings.push(error(
+                at,
+                format!(
+                    "REMOVED requirement {name:?} is not in the main spec, so nothing is removed; check its name, {known}"
+                ),
+            ));
         }
     }
     for modified in delta.modified {
@@ -1254,44 +1301,6 @@ fn read_fence(bullets: &mut [Bullet], line: &Line, fence: &Fence) -> Result<(), 
     Ok(())
 }
 
-/// Whether one part of a step reads as `key is value` or `key = value`.
-fn binding(part: &str) -> Option<(&str, &str)> {
-    let end = part.find(|ch: char| ch.is_whitespace() || ch == '=')?;
-    let (key, rest) = (&part[..end], part[end..].trim_start());
-    let value = rest
-        .strip_prefix('=')
-        .or_else(|| rest.strip_prefix("is "))?;
-    (key_valid(key) && !value.trim().is_empty()).then(|| (key, value.trim()))
-}
-
-/// The part of a prose step that reads as a value, which the step would drop. `intro` lets the
-/// text end in a colon that introduces an attachment, as in `the reply is returned:`.
-fn dropped_value(text: &str, intro: bool) -> Option<String> {
-    if let Some((key, value)) = split_bindings(text).into_iter().find_map(binding)
-        && !(intro && value.ends_with(':') && value.split_whitespace().count() == 1)
-    {
-        return Some(format!("{key} is {value}"));
-    }
-    let words: Vec<_> = text
-        .split_whitespace()
-        .map(|word| word.trim_matches(['`', ',', '.', ';', ':']))
-        .collect();
-    words
-        .windows(3)
-        .find(|words| {
-            matches!(words[1], "is" | "=")
-                && scalar(words[2], 1)
-                    .is_ok_and(|value| !value.is_string() || words[2].starts_with('"'))
-        })
-        .map(|words| words.join(" "))
-        .or_else(|| {
-            words
-                .iter()
-                .find(|word| word.split_once('=').is_some_and(|(key, _)| key_valid(key)))
-                .map(|word| (*word).to_owned())
-        })
-}
-
 fn check_values(scenario: &mut Scenario) -> Result<(), String> {
     const ATTACH: &str =
         "or put the values in a `| field | value |` table or a JSON code fence under the bullet";
@@ -1325,7 +1334,7 @@ fn check_values(scenario: &mut Scenario) -> Result<(), String> {
                 return Err(error(
                     bullet.at,
                     format!(
-                        "`{lost}` reads as a value, but WHEN text is not checked; move it to a `- **GIVEN**` bullet, {ATTACH}, or reword the text"
+                        "`{lost}` reads as a value, but WHEN text is not checked; move it to a `- **GIVEN**` bullet, {ATTACH}. If it is not a value, reword it, as in `the {lost}`"
                     ),
                 ));
             }
@@ -1370,17 +1379,13 @@ fn check_values(scenario: &mut Scenario) -> Result<(), String> {
 }
 
 fn check_table(rows: &[(usize, String)]) -> Result<(), String> {
-    let is_header = |text: &str| {
-        parse_row((1, text)).is_ok_and(|(_, cells)| {
-            matches!(cells.as_slice(), [key, value]
-                if key.eq_ignore_ascii_case("field") && value.eq_ignore_ascii_case("value"))
-        })
-    };
+    let is_header =
+        |text: &str| parse_row((1, text)).is_ok_and(|(_, cells)| is_table_header(&cells));
     let at = rows.first().map_or(1, |(at, _)| *at);
     if !rows.first().is_some_and(|(_, text)| is_header(text)) {
         return Err(error(
             at,
-            "a table in a scenario starts with `| field | value |` and `| --- | --- |`",
+            "a table in a scenario starts with `| field | value |` and `| --- | --- |`, and each row below them is one field; write a list as JSON, as in `{\"items\": [{\"sku\": \"a1\", \"count\": 3}]}`",
         ));
     }
     let ruled = rows.get(1).is_some_and(|(_, text)| {

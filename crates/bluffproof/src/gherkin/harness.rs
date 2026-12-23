@@ -467,19 +467,56 @@ pub(crate) fn check_production_adapters(
                 .map_err(|err| format!("reading {}: {err}", path.display()))?;
             let [header, footer] =
                 regions(&source, language).ok_or_else(|| missing_markers(&path))?;
-            let masked = erase_comments_and_literals(&source, language);
-            if masked[header.end..footer.start]
-                .split(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
-                .any(|token| token == b"SCENARIOS")
-            {
-                return Err(format!(
-                    "{} uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.",
-                    path.display()
-                ));
+            if let Some(problem) = scaffold_use(&source, &header, &footer, language) {
+                return Err(format!("{} {problem}", path.display()));
             }
         }
     }
     Ok(())
+}
+
+/// What the code outside the generated blocks takes from the scaffold or the oracle, which would
+/// compare the model with itself. A definition after the last block counts too, because it can
+/// replace the one between the blocks.
+fn scaffold_use(
+    source: &str,
+    header: &Range<usize>,
+    footer: &Range<usize>,
+    language: InitLanguage,
+) -> Option<&'static str> {
+    let code = erase_comments_and_literals(source, language);
+    let with_line_comments = erase_code_spans_bytes(source.as_bytes(), language, false);
+    let names_oracle_binary = |outside: &Range<usize>| {
+        let start = outside.start;
+        source[outside.clone()]
+            .match_indices("ORACLE_BIN")
+            .any(|(at, _)| {
+                let line_comment =
+                    code[start + at] == b' ' && with_line_comments[start + at] != b' ';
+                !line_comment
+            })
+    };
+    let has_token = |outside: &Range<usize>, wanted: &[u8]| {
+        code[outside.clone()]
+            .split(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
+            .any(|token| token == wanted)
+    };
+    let outside = [
+        0..header.start,
+        header.end..footer.start,
+        footer.end..source.len(),
+    ];
+    if outside.iter().any(|part| has_token(part, b"SCENARIOS")) {
+        return Some(
+            "uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.",
+        );
+    }
+    outside
+        .iter()
+        .any(|part| has_token(part, b"Oracle") || names_oracle_binary(part))
+        .then_some(
+            "uses the oracle outside the generated blocks, so evaluate could return the model's own answer. Call only the production implementation there, and keep other tests that ask the oracle in a file of their own.",
+        )
 }
 
 pub(crate) fn generated_case_count(feature: &FeatureSpec) -> usize {
@@ -787,6 +824,13 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
         parts.generator,
     ]
     .map(typed);
+    // Vitest stops a test after 5 seconds. The test and its shrinking can take longer, and the
+    // oracle client has its own time limits.
+    let timeout = if parts.imports.contains("from 'vitest'") {
+        ", 600_000"
+    } else {
+        ""
+    };
     let replacements = [
         ("@slug@", feature.slug.as_str()),
         ("@schema@", parts.schema.as_str()),
@@ -804,6 +848,7 @@ fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String 
         ("@guide_type@", parts.guide_type),
         ("@generator@", generator.as_str()),
         ("@max_safe@", parts.max_safe),
+        ("@timeout@", timeout),
     ];
     // Replace placeholders in the template only, since fixtures can contain the same text.
     substitute(&template, &replacements)
@@ -1447,6 +1492,43 @@ mod tests {
     }
 
     #[test]
+    fn the_scaffold_and_the_oracle_are_found_anywhere_outside_the_generated_blocks() {
+        for (language, comment) in [
+            (InitLanguage::Rust, "//"),
+            (InitLanguage::TypeScript, "//"),
+            (InitLanguage::Python, "#"),
+        ] {
+            let problem = |before: &str, between: &str, after: &str| {
+                let source = format!(
+                    "{before}\n{comment} BEGIN GENERATED PARITY HARNESS\nSCENARIOS Oracle\n{comment} END GENERATED PARITY HARNESS\n{between}\n{comment} BEGIN GENERATED PARITY TESTS\nSCENARIOS Oracle\n{comment} END GENERATED PARITY TESTS\n{after}\n"
+                );
+                let [header, footer] = regions(&source, language).expect("generated blocks");
+                scaffold_use(&source, &header, &footer, language)
+            };
+            let connected =
+                format!("evaluate(input) {comment} not SCENARIOS, Oracle or BLUFFPROOF_ORACLE_BIN");
+            assert_eq!(problem("", &connected, "ORACLES"), None);
+            for (code, expected) in [
+                ("evaluate = SCENARIOS", "scaffolded SCENARIOS lookup"),
+                ("Oracle(x)", "uses the oracle outside"),
+                ("env(\"BLUFFPROOF_ORACLE_BIN\")", "uses the oracle outside"),
+                ("env(\"LEAN_ORACLE_BIN\")", "uses the oracle outside"),
+            ] {
+                for found in [
+                    problem(code, &connected, ""),
+                    problem("", code, ""),
+                    problem("", &connected, code),
+                ] {
+                    assert!(
+                        found.is_some_and(|found| found.contains(expected)),
+                        "{code}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wide_encoded_harnesses_are_refused_with_their_encoding() {
         let body = "// BEGIN GENERATED PARITY HARNESS\nconst SLUG = '01-x';\n";
         let utf16 =
@@ -1795,6 +1877,11 @@ mod tests {
             InitLanguage::Python,
         ] {
             let source = render(root.path(), &flags, language);
+            assert_eq!(
+                source.contains("}, 600_000);"),
+                language == InitLanguage::TypeScript,
+                "Vitest must not stop the test after its default 5 seconds"
+            );
             assert!(
                 !source.contains("numRuns")
                     && !source.contains("cases: 500")

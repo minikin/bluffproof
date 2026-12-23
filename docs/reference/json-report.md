@@ -65,7 +65,9 @@ The `message` also carries what Lean said, left out here.
 | `logPath` | string or null | The complete log of a failed `verify`, from the project root |
 
 `verify` adds the fields listed under [JSON report](cli.md#json-report). `compile` adds
-`created`, `updated`, `removed`, `notes` and `agentFiles`, the number of agent files it wrote.
+`created`, `updated`, `removed`, `notes`, `agentFiles`, the number of agent files it wrote, and
+`features`, a list of `slug`, `module`, `input` and `output`. The last two map each field to the
+type it was read as, such as `Nat`, `List String`, `String or null` or `read|write` for an enum.
 `doctor` adds `toolchain` and `checks`, a list of `name` and `status`. `agents` adds
 `agentFiles`. [`check-approved`](cli.md#check-approved) and [`plan`](cli.md#plan) list their own
 fields and decisions.
@@ -143,6 +145,7 @@ one counts.
 | `BP204` | 11 | A rule has no theorem of its own, or a theorem says nothing |
 | `BP205` | 11 | The Lean kernel rejected a module |
 | `BP206` | 11 | The Axiom Audit rejected a theorem or a decoder, or could not run |
+| `BP207` | 11 | Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another |
 | `BP211` | 12 | The model gives a different result than a scenario |
 | `BP212` | 12 | The compiled oracle gives a different result than a scenario |
 | `BP301` | 13 | The implementation and the model give different results |

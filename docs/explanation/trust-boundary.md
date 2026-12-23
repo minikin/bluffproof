@@ -24,7 +24,11 @@ The kernel checks what a theorem says, not whether it says enough.
 A bug in one of these checks could let a false pass through. They are ordinary code, not proofs.
 
 - **No escape hatches in the source.** A scan rejects `sorry`, `axiom`, `unsafe`, macros and
-  other ways to run code or skip a proof.
+  other ways to run code or skip a proof. Then Lean's own parser reads each file and refuses every
+  command that is not on a [short list](../reference/stages.md#forbidden-scan).
+- **The text means what it says.** Statements are elaborated again and compared with the compiled
+  theorems, and `100`, `≤`, `min` and `true` keep Lean's meaning. Functions, types and instances that
+  the project declares for its own types mean what their definitions say, so read those too.
 - **No escape hatches in the compiled modules.** The audit is a separate Lean program that
   imports only the toolchain and reads the compiled modules as data. No project code runs in
   it, so a spec cannot change what the audit reports about it. Two further checks do load the
@@ -44,15 +48,15 @@ A bug in one of these checks could let a false pass through. They are ordinary c
 - **The compiled oracle** gives the right answer for each scenario. That the compiled program
   equals the proven function on other inputs rests on Lean's compiler.
 - **Your code**, for a Gherkin feature or an OpenSpec capability, gives the oracle's answer on the
-  scenarios, the saved failing inputs, the values
-  next to each constant of the model, and at least 1,000 generated inputs. `verify` makes the
+  scenarios, the saved failing inputs, inputs
+  built around the constants of the model, and at least 1,000 generated inputs. `verify` makes the
   comparison itself: it asks the oracle again for every input that the test reported.
 - **All combinations** are compared when the inputs are only booleans and enums with at most
   1,000 combinations. Only then does no untried input remain.
 
-A bug that appears only at a value unrelated to any constant in the model can pass. So can one at
-a limit that exists only after arithmetic: for a rule such as `minutes * 7 > 1000`, the
-constants 7 and 1000 are tried, and the limit at 143 minutes is left to chance.
+A bug that appears only at a value unrelated to any constant in the model can pass.
+[Mistakes parity can miss](../reference/evidence.md#mistakes-parity-can-miss) lists what we measured
+and what to look for in review.
 
 For a **hand-written spec**, `verify` compares in the same way, but requires only 100 distinct
 inputs. It does not judge whether they reach the interesting cases. Read the generator in review.

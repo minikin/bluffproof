@@ -72,10 +72,12 @@ Created:
   formal/Specs/ShippingCheck.lean
   tests/01_shipping.oracle.test.ts
 Installed or updated 10 agent files.
+Fields read from the scenarios, input => output:
+  Shipping: total: Nat => fee: Nat
 Next: write evaluate and prove the rules in formal/Specs/Shipping.lean. Check it with `bluffproof verify --proof-only --spec Shipping`, connect your code in the parity test, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step.
 ```
 
-You will edit two of these files: `formal/Specs/Shipping.lean` and the test. The agent files
+`Fields read` shows the type of each field. `Nat` is a whole number from 0. You will edit two of these files: `formal/Specs/Shipping.lean` and the test. The agent files
 are rules and hooks for coding agents. `--no-agents` leaves them out.
 
 Now install Lean into `.elan/` in this directory, and keep the build output out of Git. The
@@ -280,12 +282,12 @@ Change `>` to `>=` in your code and run the same command:
 ```text
 bluffproof verify PASSED: 1/1 specs, 2 theorems, 2 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
-  [ok] TypeScript (530ms, 1016 suite-reported comparisons matched oracle): node --test tests/01_shipping.oracle.test.ts
-  Duration: 18.3s
+  [ok] TypeScript (832ms, 1106 suite-reported comparisons matched oracle): node --test tests/01_shipping.oracle.test.ts
+  Duration: 16.0s
 ```
 
-Your code and the model agreed on 1,016 comparisons: the two scenarios, the saved input, 13
-values at or next to a constant, and 1,000 generated totals.
+Your code and the model agreed on 1,106 comparisons: the two scenarios, 104 inputs built around the
+constants, with the saved one among them, and 1,000 generated totals.
 
 ## What you have now
 

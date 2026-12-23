@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use super::source_check::SourceFile;
 use super::{TempDirGuard, lake_name, suite_process};
+use crate::gherkin::compiler::GeneratedBlocks;
 use crate::lake_policy::LakePackage;
 use crate::lean_audit::{AuditedModule, DiscoveredSpec};
 
@@ -27,9 +29,15 @@ const AUDIT_PROGRAM: &str = concat!(
     include_str!("../lean_audit/common.lean"),
     include_str!("../lean_audit/audit.lean")
 );
-const BDD_PROGRAM: &str = concat!(
+const SOURCE_PROGRAM: &str = concat!(
     include_str!("../lean_audit/common.lean"),
-    include_str!("../lean_audit/bdd.lean")
+    include_str!("../lean_audit/source.lean"),
+    include_str!("../lean_audit/gate.lean")
+);
+const MEANING_PROGRAM: &str = concat!(
+    include_str!("../lean_audit/common.lean"),
+    include_str!("../lean_audit/source.lean"),
+    include_str!("../lean_audit/meaning.lean")
 );
 
 /// The limit for one Lean process: the default, or `BLUFFPROOF_LEAN_TIMEOUT` in seconds.
@@ -115,7 +123,15 @@ pub(super) fn run_lake_build(
     }
 }
 
-/// The toolchain that built the project, and the directories its checks read modules from.
+/// What the meaning check reads besides the built modules.
+#[derive(Clone, Copy)]
+pub(super) struct Sources<'a> {
+    pub(super) files: &'a [SourceFile],
+    /// The Lean options the project's lakefile sets.
+    pub(super) options: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+/// The toolchain that builds the project, and the directories its checks read modules from.
 pub(super) struct LeanTools {
     sysroot: PathBuf,
     project_libs: Vec<PathBuf>,
@@ -156,7 +172,6 @@ impl LeanTools {
             }
         }
         tools.check_location(repo_root, elan_home)?;
-        tools.check_module_roots()?;
         Ok(tools)
     }
 
@@ -225,7 +240,7 @@ impl LeanTools {
 
     /// Lean picks the first search directory that holds the first part of a module name, so each
     /// may exist in one directory only.
-    fn check_module_roots(&self) -> Result<(), String> {
+    pub(super) fn check_module_roots(&self) -> Result<(), String> {
         let mut owners: BTreeMap<String, PathBuf> = BTreeMap::new();
         for dir in std::iter::once(self.toolchain_lib()).chain(self.project_libs.iter().cloned()) {
             for root in module_roots(&dir)? {
@@ -266,8 +281,9 @@ impl LeanTools {
         &self,
         program: &str,
         specs: &[DiscoveredSpec],
-        type_ranges: &BTreeMap<String, (usize, usize)>,
+        blocks: &BTreeMap<String, GeneratedBlocks>,
         entry: Option<&str>,
+        sources: Sources<'_>,
     ) -> Result<String, String> {
         let input = json!({
             "toolchainLib": self.toolchain_lib(),
@@ -276,12 +292,25 @@ impl LeanTools {
                 .iter()
                 .map(|spec| json!({
                     "module": spec.module_name,
-                    "types": type_ranges.get(&spec.module_name),
+                    "blocks": blocks.get(&spec.module_name),
                 }))
                 .collect::<Vec<_>>(),
             "checks": specs.iter().map(DiscoveredSpec::check_module).collect::<Vec<_>>(),
             "entry": entry,
+            "files": sources.files,
+            "options": sources.options,
         });
+        self.run_with_input(program, &input)
+    }
+
+    /// Reads `files` with Lean's own parser and refuses what may not stand in a project file. Runs
+    /// before the build and loads only toolchain modules.
+    pub(super) fn check_sources(&self, files: &[SourceFile]) -> Result<String, String> {
+        let input = json!({"toolchainLib": self.toolchain_lib(), "files": files});
+        self.run_with_input(SOURCE_PROGRAM, &input)
+    }
+
+    fn run_with_input(&self, program: &str, input: &serde_json::Value) -> Result<String, String> {
         let dir = TempDirGuard::new("bluffproof-audit")?;
         let path = dir.path().join("input.json");
         fs::write(&path, input.to_string())
@@ -319,15 +348,22 @@ impl LeanTools {
         specs: &[DiscoveredSpec],
         entry: Option<&str>,
     ) -> Result<String, String> {
-        self.run_program(AUDIT_PROGRAM, specs, &BTreeMap::new(), entry)
+        let sources = Sources {
+            files: &[],
+            options: &serde_json::Map::new(),
+        };
+        self.run_program(AUDIT_PROGRAM, specs, &BTreeMap::new(), entry, sources)
     }
 
-    pub(super) fn bdd_audit(
+    /// Elaborates the statements, generated examples and decoders of `specs` again, in a program
+    /// that sees only what the built modules export, and checks their instances and names.
+    pub(super) fn check_meaning(
         &self,
         specs: &[DiscoveredSpec],
-        type_ranges: &BTreeMap<String, (usize, usize)>,
+        blocks: &BTreeMap<String, GeneratedBlocks>,
+        sources: Sources<'_>,
     ) -> Result<String, String> {
-        self.run_program(BDD_PROGRAM, specs, type_ranges, None)
+        self.run_program(MEANING_PROGRAM, specs, blocks, None, sources)
     }
 
     /// Replays every module of the audit through the kernel, except, when `proofs_only`, those no
@@ -428,17 +464,13 @@ pub(crate) fn audit_fixture(
     root: &Path,
     print_prefix: Command,
     specs: &[DiscoveredSpec],
-    type_ranges: Option<&BTreeMap<String, (usize, usize)>>,
 ) -> Result<String, String> {
     let output = run(print_prefix, CHECK_TIMEOUT, "`lean --print-prefix`")?;
     let tools = LeanTools {
         sysroot: PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()),
         project_libs: vec![root.to_path_buf()],
     };
-    match type_ranges {
-        Some(ranges) => tools.bdd_audit(specs, ranges),
-        None => tools.audit(specs, None),
-    }
+    tools.audit(specs, None)
 }
 
 #[cfg(all(test, unix))]

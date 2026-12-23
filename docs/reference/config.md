@@ -66,7 +66,7 @@ project root in front of the inherited `PATH`. Setting `PATH` in `env` replaces 
 value for the suite.
 
 `env` cannot change `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`,
-`BLUFFPROOF_PARITY_INPUTS` or `BLUFFPROOF_PARITY_FAILURES`. `verify` always points the first two at its recording shim,
+`BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES` or `BLUFFPROOF_PARITY_RUN`. `verify` always points the first two at its recording shim,
 and records what the suite did. A suite with `spec` set to a feature's slug covers only that
 feature, and a suite without `spec` must cover every selected spec. [Parity evidence](evidence.md#what-a-suite-must-show) says how much a suite must show.
 
@@ -123,7 +123,8 @@ one suite for each it finds, in this order:
 | `pyproject.toml` | `python3 -m unittest discover -s tests -p test_*_oracle.py` | `.venv/bin/pytest` is absent, `specs/` holds a `.feature.md` or `.feature` file, and at least one `tests/*_oracle.py` file exists |
 
 When vitest is declared in `package.json` but `npm ci` has not run, `verify` and `doctor`
-report `./node_modules/.bin/vitest` as missing and tell you to run `npm ci`. The fallbacks let
+report `./node_modules/.bin/vitest` as missing and tell you to run `npm ci`. When vitest is not declared and no generated test exists
+yet, the message says to run `bluffproof init` first. The fallbacks let
 the parity tests that `bluffproof compile` generates run without extra packages. A
 TypeScript test under `node --test` needs a Node.js release that strips TypeScript types by
 default. The generated Rust test needs only `cargo`. When `proptest`, `fast-check`,

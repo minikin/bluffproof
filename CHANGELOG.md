@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `doctor` no longer sends you to `npm ci` for Vitest when `package.json` does not name it. It says
+  that a generated parity test runs without it.
+- `compile` prints the type of every field in one line per feature, and lists them under
+  `features` in its JSON report, so that a misread value shows at once.
+- When a feature file or its `@slug` was renamed, `compile` says how to keep the old name or move
+  the module and the parity test, instead of telling you to delete your model and proofs.
+- `compile` prints a note when a listed OpenSpec change removes a requirement that the main spec
+  does not have.
+- Parity finds more mistakes. The guided inputs now also cover strings in the other case, with
+  extra spaces, in another Unicode form, with CRLF and NUL; lengths up to 10,000 characters and
+  5,000 items, in one-byte, multi-byte and surrogate-pair characters; arrays whose sum lands on
+  a constant; pairs of fields; each enum value with every boundary; products, quotients and
+  percentages, also near 2^53. See
+  [which inputs are compared](docs/reference/evidence.md#which-inputs-are-compared) and
+  [the mistakes that can still pass](docs/reference/evidence.md#mistakes-parity-can-miss).
+- A run narrowed by `--spec` or `--suite` lists the specs and suites it left out, and the JSON
+  report has them in `notRun`.
 - The JSON report of `verify` has a `decision`: `passed`, `failed`, `not_checked` or `error`.
   It is never `passed` without comparisons, so a run with `--proof-only` or without a suite is
   `not_checked` and still exits 0. `comparisons` counts how often the suites compared the
@@ -124,6 +141,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Code under test that ends the process with status 0 partway, such as `process::exit(0)`,
+  `process.exit(0)` or `os._exit(0)`, no longer passes. Each generated parity test records that
+  it finished, bound to the run through `BLUFFPROOF_PARITY_RUN`, and `verify` requires that
+  record. The guided inputs no longer count toward the 1,000 generated ones.
+- A scenario lookup below the generated blocks of a parity test, which replaces the adapter in
+  TypeScript and Python, stops `verify`. So does code outside those blocks that uses the oracle.
+- **Breaking:** a project's Lean files may hold only a short list of commands: imports,
+  `namespace`, `section`, `open`, definitions, types, instances, theorems, examples and
+  `#print axioms`. `notation`, `variable`, `include`, `local`, `scoped`, `export`, `#guard_msgs`,
+  `include_str` and all others fail the Forbidden Scan with the line and what to write instead.
+  They could make a theorem mean something else than its text, hide an error, or leave an old
+  build in place. Lean's own parser reads the files before the build, dependencies included.
+- **Breaking:** `verify` elaborates each theorem statement, generated example and decoder again,
+  outside the project, and compares it with the compiled one. `evaluate` of a compiled feature
+  must have exactly the type `SpecInput → SpecOutput`.
+- **Breaking:** an instance must be for a type the project declares, so `100`, `=` and `≤` keep
+  their meaning. A handwritten instance that differs from one Lean already finds is refused, and
+  so is a declaration that hides a name such as `min` or `true`. New code: `BP207`.
+- **Breaking:** the oracle's `main` may use only its own module, `Specs.OracleWire` and the
+  `evalWireJson` of each spec. In a spec without a feature file, `evalWireJson` must use
+  `evaluate` when the module declares it.
+- A private `evaluate` in another module no longer counts as the model in a theorem.
 - The GitHub Action puts `human` and `json` reports into a code block in the job summary and the
   comment, so text printed by a test cannot render as Markdown or HTML there.
 - `verify` no longer lets Lake take build files from its shared artifact cache.
@@ -158,6 +197,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An `Examples:` column that no step uses is an error. Before, rows that expected `false` could
+  compile as `true`. A placeholder can have any column name, such as `<max.a>` or `<größe>`,
+  instead of staying in the text, and an unknown one is an error.
+- A cell with `,` or ` and ` no longer adds a second value to its step. In `"<name>"` the cell is
+  plain text, and in JSON a placeholder outside quotes needs a JSON value.
+- `inconsistent value types`, `mismatched field keys` and
+  `the same input has contradictory scenario outputs` name the line of the other scenario, and the
+  first shows both values.
+- A Rust project passes when one feature uses `@int` or `@optional` and another does not. Each
+  Rust test read the inputs of every feature and stopped at types it did not know.
+- A scenario with U+FFFD, the replacement character, no longer fails the Rust and TypeScript tests.
+- `evaluate` gets its own copy of the input in TypeScript and Python. Code that changed its
+  input gave a wrong message and no counterexample. The message now names the change.
+- The generated Vitest test has a limit of 10 minutes instead of the default 5 seconds, which a
+  slow machine could exceed.
+- An `evaluate` that throws on a scenario gives a counterexample in TypeScript and Python too.
+- The TypeScript test shows how `actual` differs when it prints like `expected`: a class
+  instance, a field that is `undefined`, or `-0`.
+- The report no longer says that parity passed when a suite's command hid the failure of its test.
+- Field and variant names such as `admit`, `repeat`, `extern` and `using` work. `compile` writes
+  them as `«admit»`, and refuses names that Lean declares for every type, such as `rec`.
 - `verify` no longer takes the recorded oracle replies or the test's exit status as proof.
   After each suite it asks the oracle it built for every reported input again, in one process,
   and compares the answers with the reported outputs. A test that swallows a mismatch, sends
@@ -203,6 +263,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `verify` refuses a Lake package under `specs/` or in the Lake build directory. The
   proof cache and `plan` left `specs/corpus/` out, so changed Lean code there went unnoticed. Only the
   saved inputs in `specs/corpus/<slug>.jsonl` are left out now. Move such a package elsewhere.
+- **Breaking:** text without quotes in a feature or OpenSpec scenario must be one plain word.
+  `not true`, `True`, `yes`, `none`, `>= 5`, `1 # one`, `5 kg`, `1_000`, `[1, 2]`, `**1**` and
+  `over the limit` used to become strings without a word. The error names the likely intention,
+  and quotes keep the exact text. Variants of an `@enum` need no quotes. Invisible characters
+  are refused in quoted text too.
+- **Breaking:** a table under a step needs the header `| field | value |` in `.feature` and
+  `.feature.md` files, as in OpenSpec. A list written as a table was read as fields and values.
+- **Breaking:** values in `When` text and in the text above a table or JSON block are errors in
+  features, as they were in OpenSpec. A bare word that names another field, a `Given` or `When`
+  after a `Then`, other text or tags inside a scenario, keywords in another case and
+  `# language:` other than `en` are errors too. None of them was checked before.
+- **Breaking:** in a quoted table cell only `\|` is an escape of the table. The others are those
+  of the quoted text, so `"C:\\new"` is `C:\new` and no longer holds a line break.
+- **Breaking:** run `bluffproof compile` once to update the generated parity tests. A sampled
+  feature needs one comparison for each scenario, each guided or saved input and each of the
+  1,000 generated inputs. Before, guided inputs counted toward the 1,000. In a hand-written
+  suite, leave `harness` out of the report lines.
+- **Breaking:** a generated parity test may not use `Oracle` or `ORACLE_BIN` outside its
+  generated blocks. Move other tests that ask the oracle to a file of their own.
 - **Breaking:** exit codes say what failed. 1 is now an unexpected error only. 2 also covers a
   feature that does not parse and every `doctor` problem. 10 means generated files or
   agent files are out of date, 11 a proof failed, 12 a scenario failed, 13 parity failed, 14
@@ -229,9 +308,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The vacuity audit splits up to three `Option` values into cases, so a theorem whose
   hypotheses exclude both `none` and every `some` fails as a contradictory hypothesis.
   It lists every vacuous theorem at once instead of the first.
-- **Breaking:** run `bluffproof compile` once to update the generated parity tests. A
-  sampled feature needs at least 200 distinct inputs instead of 16, and a hand-written suite
-  for a compiled feature must also compare every input in the file that
+- **Breaking:** a sampled feature needs at least 200 distinct inputs instead of 16, and a
+  hand-written suite for a compiled feature must also compare every input in the file that
   `BLUFFPROOF_PARITY_INPUTS` names.
 - **Breaking:** `compile` and `compile --check` exit 10 when code outside the generated blocks
   no longer fits the feature: a leftover scenario lookup, a model that reads a removed input

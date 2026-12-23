@@ -151,7 +151,8 @@ fn quote(value: &str) -> String {
                 result.push('\\');
                 result.push(ch);
             }
-            c if u32::from(c) < 32 => {
+            // The oracle reads a literal U+FFFD as a sign of invalid UTF-8.
+            c if u32::from(c) < 32 || c == char::REPLACEMENT_CHARACTER => {
                 write!(result, "\\u{:04x}", u32::from(c)).expect("write string escape");
             }
             c => result.push(c),
@@ -236,7 +237,8 @@ enum Shape {
 
 #[rustfmt::skip]
 /// Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
-/// with the constants of the Lean model; without one, the constants of the feature are used.
+/// with the constants of the Lean model. Without an entry there, the constants of the feature
+/// are used.
 #[derive(Debug)]
 struct InputGuide {
     inputs: Vec<Json>,
@@ -248,15 +250,15 @@ struct InputGuide {
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 impl InputGuide {
     fn load() -> Self {
-        let text = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").map_or_else(
-            || format!("{{\"{SLUG}\":{GUIDE}}}"),
-            |path| std::fs::read_to_string(path).expect("read BLUFFPROOF_PARITY_INPUTS"),
-        );
-        let Some(Json::Object(mut specs)) = Json::parse(&text) else {
-            panic!("BLUFFPROOF_PARITY_INPUTS is not a JSON object");
-        };
-        let Some(Json::Object(mut guide)) = specs.remove(SLUG) else {
-            panic!("BLUFFPROOF_PARITY_INPUTS has no entry for {SLUG}");
+        // The file has one line per spec. Lines of other specs can hold types this test cannot read.
+        let entry = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").and_then(|path| {
+            let text = std::fs::read_to_string(path).expect("read BLUFFPROOF_PARITY_INPUTS");
+            let key = format!("\"{SLUG}\":");
+            let entry = text.lines().find_map(|line| line.strip_prefix(&key))?;
+            Some(entry.trim_end_matches(',').to_owned())
+        });
+        let Some(Json::Object(mut guide)) = Json::parse(entry.as_deref().unwrap_or(GUIDE)) else {
+            panic!("BLUFFPROOF_PARITY_INPUTS has no JSON object for {SLUG}");
         };
         let mut list = |key: &str| match guide.remove(key) {
             Some(Json::Array(items)) => items,
@@ -341,7 +343,10 @@ impl<'a> InputSampler<'a> {
                 let index = self.index(self.strings.len());
                 self.strings.get(index).cloned().unwrap_or(number)
             }
-            5 => "a".repeat(self.index(64)),
+            5 => {
+                let unit = ["a", "é", "😀", "e\u{301}"][self.index(4)];
+                unit.repeat(self.index(64))
+            }
             _ => number,
         }
     }
@@ -371,69 +376,99 @@ impl<'a> InputSampler<'a> {
 }
 
 #[rustfmt::skip]
-/// `items` without one run of neighbours, longest runs first.
-fn shorter_values<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
-    let mut found = Vec::new();
-    let mut size = items.len();
-    while size > 0 {
-        for start in (0..=items.len() - size).step_by(size) {
-            found.push([&items[..start], &items[start + size..]].concat());
-        }
-        size /= 2;
-    }
-    found
+/// The runs of neighbours in `length` items, longest runs first.
+fn windows(length: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    std::iter::successors(Some(length), |size| Some(size / 2))
+        .take_while(|size| *size > 0)
+        .flat_map(move |size| (0..=length - size).step_by(size).map(move |at| at..at + size))
 }
 
 #[rustfmt::skip]
-/// The values one step simpler than `value`, the largest steps first.
-fn simpler_values(shape: &Shape, value: &Json) -> Vec<Json> {
-    match (shape, value) {
-        (Shape::Nat, Json::Nat(value)) => std::iter::successors(Some(*value), |step| Some(step / 2))
-            .take_while(|step| *step > 0)
-            .map(|step| Json::Nat(value - step))
-            .collect(),
-        (Shape::Bool, Json::Bool(true)) => vec![Json::Bool(false)],
-        (Shape::String, Json::String(value)) => {
-            let chars: Vec<char> = value.chars().collect();
-            let plain = (0..chars.len()).filter(|index| chars[*index] != 'a').map(|index| {
-                let mut copy = chars.clone();
-                copy[index] = 'a';
-                copy
-            });
-            let shorter = shorter_values(&chars).into_iter();
-            shorter.chain(plain).map(|chars| Json::String(chars.into_iter().collect())).collect()
+/// `items` without one run of neighbours. A run equal to the one before it is left out, because
+/// the same items remain.
+fn shorter_values<T: Clone + PartialEq>(items: Vec<T>) -> impl Iterator<Item = Vec<T>> {
+    windows(items.len()).filter_map(move |run| {
+        let before = run.start.checked_sub(run.len());
+        let repeated = before.is_some_and(|start| items[start..run.start] == items[run.clone()]);
+        (!repeated).then(|| [&items[..run.start], &items[run.end..]].concat())
+    })
+}
+
+#[rustfmt::skip]
+/// `items` with each item in one run of neighbours replaced by `plain`.
+fn plainer_values<T: Clone + PartialEq>(items: Vec<T>, plain: T) -> impl Iterator<Item = Vec<T>> {
+    windows(items.len()).filter_map(move |run| {
+        let changes = items[run.clone()].iter().any(|item| *item != plain);
+        changes.then(|| {
+            let mut copy = items.clone();
+            copy[run].fill(plain.clone());
+            copy
+        })
+    })
+}
+
+#[rustfmt::skip]
+/// The simplest value of `shape`.
+fn plainest(shape: &Shape) -> Json {
+    match shape {
+        Shape::Nat => Json::Nat(0),
+        Shape::Bool => Json::Bool(false),
+        Shape::String => Json::String(String::new()),
+        Shape::Enum(variants) => Json::String(variants[0].into()),
+        Shape::Object(fields) => {
+            Json::Object(fields.iter().map(|(key, field)| ((*key).into(), plainest(field))).collect())
         }
-        (Shape::Enum(variants), Json::String(value)) => variants
-            .iter()
-            .take_while(|variant| *variant != value)
-            .map(|variant| Json::String((*variant).into()))
-            .collect(),
-        (Shape::Array(item), Json::Array(items)) => {
-            let mut found: Vec<Json> = shorter_values(items).into_iter().map(Json::Array).collect();
-            for (index, old) in items.iter().enumerate() {
-                for new in simpler_values(item, old) {
-                    let mut copy = items.clone();
-                    copy[index] = new;
-                    found.push(Json::Array(copy));
-                }
-            }
-            found
-        }
-        (Shape::Object(shapes), Json::Object(fields)) => {
-            let mut found = Vec::new();
-            for (key, field) in *shapes {
-                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler_values(field, old)) {
-                    let mut copy = fields.clone();
-                    copy.insert((*key).into(), new);
-                    found.push(Json::Object(copy));
-                }
-            }
-            found
-        }
-        _ => Vec::new(),
+        Shape::Array(_) => Json::Array(Vec::new()),
     }
 }
 
+#[rustfmt::skip]
+/// The values one step simpler than `value`, the largest steps first. They are made one at a
+/// time, because a long array has too many of them to hold at once.
+fn simpler_values<'a>(shape: &'a Shape, value: &'a Json) -> Box<dyn Iterator<Item = Json> + 'a> {
+    match (shape, value) {
+        (Shape::Nat, Json::Nat(value)) => Box::new(
+            std::iter::successors(Some(*value), |step| Some(step / 2))
+                .take_while(|step| *step > 0)
+                .map(move |step| Json::Nat(value - step)),
+        ),
+        (Shape::Bool, Json::Bool(true)) => Box::new(std::iter::once(Json::Bool(false))),
+        (Shape::String, Json::String(value)) => {
+            let chars: Vec<char> = value.chars().collect();
+            let simpler = shorter_values(chars.clone()).chain(plainer_values(chars, 'a'));
+            Box::new(simpler.map(|chars| Json::String(chars.into_iter().collect())))
+        }
+        (Shape::Enum(variants), Json::String(value)) => Box::new(
+            variants
+                .iter()
+                .take_while(move |variant| *variant != value)
+                .map(|variant| Json::String((*variant).into())),
+        ),
+        (Shape::Array(item), Json::Array(items)) => {
+            let changed = items.iter().enumerate().flat_map(move |(index, old)| {
+                simpler_values(item, old).map(move |new| {
+                    let mut copy = items.clone();
+                    copy[index] = new;
+                    Json::Array(copy)
+                })
+            });
+            let shorter = shorter_values(items.clone());
+            let simpler = shorter.chain(plainer_values(items.clone(), plainest(item)));
+            Box::new(simpler.map(Json::Array).chain(changed))
+        }
+        (Shape::Object(shapes), Json::Object(fields)) => {
+            Box::new(shapes.iter().flat_map(move |(key, field)| {
+                let old = fields.get(*key).into_iter();
+                old.flat_map(move |old| simpler_values(field, old)).map(move |new| {
+                    let mut copy = fields.clone();
+                    copy.insert((*key).into(), new);
+                    Json::Object(copy)
+                })
+            }))
+        }
+        _ => Box::new(std::iter::empty()),
+    }
+}
 #[rustfmt::skip]
 struct Oracle {
     child: Child,
@@ -487,7 +522,8 @@ impl Oracle {
 
     fn query(&mut self, input: &str) -> Json {
         let deadline = Instant::now() + TIMEOUT;
-        let request = format!("{{\"spec\":\"{SLUG}\",\"input\":{input}}}\n");
+        let request = format!("{{\"spec\":\"{SLUG}\",\"input\":{input}}}\n")
+            .replace(char::REPLACEMENT_CHARACTER, "\\ufffd");
         self.requests
             .as_ref()
             .expect("oracle stdin")
@@ -577,21 +613,48 @@ fn parity_result(input: &str, actual: &Json, expected: &Json) -> Result<(), Stri
 }
 
 #[rustfmt::skip]
-fn record_comparison(
-    report: Option<&mut std::fs::File>,
-    input: &str,
-    actual: &Json,
-) -> Result<(), String> {
-    if let Some(report) = report {
-        let line = format!(
-            "{{\"spec\":\"{SLUG}\",\"harness\":\"rust\",\"input\":{input},\"actual\":{}}}\n",
-            actual.encode()
-        );
-        report
-            .write_all(line.as_bytes())
-            .map_err(|error| format!("append Bluffproof parity report: {error}"))?;
+/// The lines `bluffproof verify` reads. The last one says that every comparison was made, so code
+/// that ends the process early cannot pass.
+struct ParityReport {
+    file: std::fs::File,
+    run: Option<String>,
+    comparisons: usize,
+}
+
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+impl ParityReport {
+    fn start() -> Option<Self> {
+        let path = std::env::var_os("BLUFFPROOF_PARITY_REPORT")?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        let mut report = Self {
+            file: file.expect("open Bluffproof parity report"),
+            run: std::env::var("BLUFFPROOF_PARITY_RUN").ok(),
+            comparisons: 0,
+        };
+        report.event("\"started\"");
+        Some(report)
     }
-    Ok(())
+
+    fn write(&mut self, fields: &str) {
+        let line = format!("{{\"spec\":\"{SLUG}\",\"harness\":\"rust\",{fields}}}\n");
+        self.file.write_all(line.as_bytes()).expect("append to Bluffproof parity report");
+    }
+
+    fn event(&mut self, event: &str) {
+        if let Some(run) = self.run.clone() {
+            self.write(&format!("\"run\":{},\"event\":{event}", quote(&run)));
+        }
+    }
+
+    fn compared(&mut self, input: &str, actual: &Json) {
+        self.write(&format!("\"input\":{input},\"actual\":{}", actual.encode()));
+        self.comparisons += 1;
+    }
+
+    fn finish(mut self) {
+        self.event(&format!("\"finished\",\"comparisons\":{}", self.comparisons));
+    }
 }
 
 #[rustfmt::skip]
@@ -602,20 +665,25 @@ fn panic_text(cause: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[rustfmt::skip]
-fn compare(
-    oracle: &mut Oracle,
-    input: &Json,
-    report: Option<&mut std::fs::File>,
-) -> Result<(), String> {
+/// Compares `evaluate` with the output `expected`, and records an agreement in `report`.
+fn check(input: &Json, expected: &Json, report: Option<&mut ParityReport>) -> Result<(), String> {
     let raw = input.encode();
-    let expected = oracle.query(&raw);
     let actual = catch_unwind(AssertUnwindSafe(|| evaluate(input))).map_err(|cause| {
         let cause = panic_text(cause.as_ref()).replace('\n', " ");
         let expected = expected.encode();
         format!("counterexample input: {raw}\nexpected: {expected}\nactual: panicked: {cause}")
     })?;
-    parity_result(&raw, &actual, &expected)?;
-    record_comparison(report, &raw, &actual)
+    parity_result(&raw, &actual, expected)?;
+    if let Some(report) = report {
+        report.compared(&raw, &actual);
+    }
+    Ok(())
+}
+
+#[rustfmt::skip]
+fn compare(oracle: &mut Oracle, input: &Json, report: Option<&mut ParityReport>) -> Result<(), String> {
+    let expected = oracle.query(&input.encode());
+    check(input, &expected, report)
 }
 
 #[rustfmt::skip]
@@ -627,16 +695,17 @@ fn minimize_input(oracle: &mut Oracle, input: &Json) -> (Json, String) {
         panic!("evaluate gave two different results for input {}", best.encode());
     };
     let mut budget = 10_000;
-    let mut candidates = simpler_values(&SCHEMA, &best).into_iter();
-    while let Some(candidate) = candidates.next().filter(|_| budget > 0) {
-        budget -= 1;
-        if let Err(simpler_message) = compare(oracle, &candidate, None) {
-            message = simpler_message;
-            best = candidate;
-            candidates = simpler_values(&SCHEMA, &best).into_iter();
+    loop {
+        let simpler = simpler_values(&SCHEMA, &best).take(budget).find_map(|candidate| {
+            budget -= 1;
+            let message = compare(oracle, &candidate, None).err()?;
+            Some((candidate, message))
+        });
+        match simpler {
+            Some(found) => (best, message) = found,
+            None => return (best, message),
         }
     }
-    (best, message)
 }
 
 #[rustfmt::skip]
@@ -687,21 +756,13 @@ fn matches_lean_oracle() {
     let Some(mut oracle) = Oracle::start() else {
         return;
     };
-    let mut report = std::env::var_os("BLUFFPROOF_PARITY_REPORT").map(|path| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .expect("open Bluffproof parity report")
-    });
+    let mut report = ParityReport::start();
     for (input, output) in SCENARIOS {
         let expected = Json::parse(output).expect("generated scenario output");
         parity_result(input, &oracle.query(input), &expected)
             .unwrap_or_else(|message| panic!("{message}"));
-        let actual = evaluate(&Json::parse(input).expect("generated scenario input"));
-        parity_result(input, &actual, &expected).unwrap_or_else(|message| panic!("{message}"));
-        record_comparison(report.as_mut(), input, &actual)
-            .unwrap_or_else(|message| panic!("{message}"));
+        let input = Json::parse(input).expect("generated scenario input");
+        check(&input, &expected, report.as_mut()).unwrap_or_else(|message| panic!("{message}"));
     }
     let guide = InputGuide::load();
     let fresh = fresh_parity_seed();
@@ -728,5 +789,8 @@ fn matches_lean_oracle() {
         );
     }
     oracle.finish();
+    if let Some(report) = report {
+        report.finish();
+    }
 }
 // END GENERATED PARITY TESTS

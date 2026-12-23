@@ -1,25 +1,62 @@
 /**
  * Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
- * with the constants of the Lean model; without one, the constants of the feature are used.
+ * with the constants of the Lean model. Without an entry there, the constants of the feature
+ * are used.
  */
 function loadInputGuide(): InputGuide {
   const path = process.env.BLUFFPROOF_PARITY_INPUTS;
   if (!path) return GUIDE;
-  const guide = (JSON.parse(readFileSync(path, 'utf8')) as Record<string, InputGuide>)[SLUG];
-  assert(guide, `BLUFFPROOF_PARITY_INPUTS has no entry for ${SLUG}`);
-  return guide;
+  return (JSON.parse(readFileSync(path, 'utf8')) as Record<string, InputGuide>)[SLUG] ?? GUIDE;
 }
 
 @int@const clampInt = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(-MAX_SAFE_INT, value));
 const clampNat = (value: number): number => Math.min(MAX_SAFE_INT, Math.max(0, value));
 
-/** `items` without one run of neighbours, longest runs first. */
+/** The runs of neighbours in `length` items, longest runs first, as [start, end]. */
+function* windows(length: number): Generator<[number, number]> {
+  for (let size = length; size > 0; size = Math.floor(size / 2)) {
+    for (let start = 0; start + size <= length; start += size) yield [start, start + size];
+  }
+}
+
+/**
+ * `items` without one run of neighbours. A run equal to the one before it is left out, because
+ * the same items remain.
+ */
 function* shorter<T>(items: T[]): Generator<T[]> {
-  for (let size = items.length; size > 0; size = Math.floor(size / 2)) {
-    for (let start = 0; start + size <= items.length; start += size) {
-      yield [...items.slice(0, start), ...items.slice(start + size)];
+  const texts = items.map((item) => JSON.stringify(item));
+  for (const [start, end] of windows(items.length)) {
+    const before = start - (end - start);
+    const repeated = before >= 0 &&
+      texts.slice(start, end).every((text, index) => text === texts[before + index]);
+    if (!repeated) yield [...items.slice(0, start), ...items.slice(end)];
+  }
+}
+
+/** `items` with each item in one run of neighbours replaced by `plain`. */
+function* plainer<T>(items: T[], plain: T): Generator<T[]> {
+  const text = JSON.stringify(plain);
+  const plains = items.map((item) => JSON.stringify(item) === text);
+  for (const [start, end] of windows(items.length)) {
+    if (plains.slice(start, end).includes(false)) {
+      const run = Array.from({ length: end - start }, () => plain);
+      yield [...items.slice(0, start), ...run, ...items.slice(end)];
     }
   }
+}
+
+/** The simplest value of `shape`. */
+function plainest(shape: Shape): Json {
+  if (shape === 'Nat') return 0;
+@int@  if (shape === 'Int') return 0;
+  if (shape === 'Bool') return false;
+  if (shape === 'String') return '';
+  if (Array.isArray(shape)) return [];
+@option@  if ('$option' in shape) return null;
+  if (Array.isArray(shape.$enum)) return shape.$enum[0]!;
+  return Object.fromEntries(
+    Object.entries(shape).map(([key, field]) => [key, plainest(field as Shape)]),
+  );
 }
 
 /** The values one step simpler than `value`, the largest steps first. */
@@ -39,12 +76,11 @@ function* simpler(shape: Shape, value: Json): Generator<Json> {
   } else if (shape === 'String') {
     const chars = [...(value as string)];
     for (const kept of shorter(chars)) yield kept.join('');
-    for (const [index, char] of chars.entries()) {
-      if (char !== 'a') yield [...chars.slice(0, index), 'a', ...chars.slice(index + 1)].join('');
-    }
+    for (const changed of plainer(chars, 'a')) yield changed.join('');
   } else if (Array.isArray(shape)) {
     const items = value as Json[];
     yield* shorter(items);
+    yield* plainer(items, plainest(shape[0]));
     for (const [index, old] of items.entries()) {
       for (const next of simpler(shape[0], old)) {
         yield [...items.slice(0, index), next, ...items.slice(index + 1)];

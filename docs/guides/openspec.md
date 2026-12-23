@@ -55,6 +55,8 @@ The system SHALL refuse a parcel that weighs more than 30000 grams.
 - Declare a field that can be negative or absent in the same places, with
   `` `@int(balance)` `` or `` `@optional(note)` ``, each on its own line. The absent value is
   `null`, as in `note is null`. A tag applies to the whole capability.
+- Put free text in double quotes, as in `reason is "over the limit"`. Only a single word can
+  stand without them. `ok is not true` or `count is >= 5` stops the run instead of becoming text.
 
 Keys, values and types follow the [Gherkin reference](../reference/gherkin.md),
 which also covers decimals, maps and
@@ -79,7 +81,8 @@ changes = ["add-refunds"]
 
 Bluffproof merges `openspec/changes/add-refunds/specs/` in memory with the rules of
 `openspec archive`, and stops where `archive` would refuse the delta. Changes apply in the
-order listed. `openspec archive add-refunds` then leaves the compiled output unchanged, and
+order listed. A `## REMOVED Requirements` name that the main spec does not have removes nothing,
+as in `openspec archive`, and `compile` prints a note with its file and line. `openspec archive add-refunds` then leaves the compiled output unchanged, and
 `compile` reminds you to remove the change from the list. A change that is not listed is named
 in the `verify` output as not applied.
 

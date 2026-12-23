@@ -1,7 +1,8 @@
 
 #[rustfmt::skip]
 /// Values the sampler favours, and inputs every run compares. `bluffproof verify` names a file
-/// with the constants of the Lean model; without one, the constants of the feature are used.
+/// with the constants of the Lean model. Without an entry there, the constants of the feature
+/// are used.
 #[derive(Debug)]
 struct InputGuide {
     inputs: Vec<Json>,
@@ -13,15 +14,15 @@ struct InputGuide {
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 impl InputGuide {
     fn load() -> Self {
-        let text = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").map_or_else(
-            || format!("{{\"{SLUG}\":{GUIDE}}}"),
-            |path| std::fs::read_to_string(path).expect("read BLUFFPROOF_PARITY_INPUTS"),
-        );
-        let Some(Json::Object(mut specs)) = Json::parse(&text) else {
-            panic!("BLUFFPROOF_PARITY_INPUTS is not a JSON object");
-        };
-        let Some(Json::Object(mut guide)) = specs.remove(SLUG) else {
-            panic!("BLUFFPROOF_PARITY_INPUTS has no entry for {SLUG}");
+        // The file has one line per spec. Lines of other specs can hold types this test cannot read.
+        let entry = std::env::var_os("BLUFFPROOF_PARITY_INPUTS").and_then(|path| {
+            let text = std::fs::read_to_string(path).expect("read BLUFFPROOF_PARITY_INPUTS");
+            let key = format!("\"{SLUG}\":");
+            let entry = text.lines().find_map(|line| line.strip_prefix(&key))?;
+            Some(entry.trim_end_matches(',').to_owned())
+        });
+        let Some(Json::Object(mut guide)) = Json::parse(entry.as_deref().unwrap_or(GUIDE)) else {
+            panic!("BLUFFPROOF_PARITY_INPUTS has no JSON object for {SLUG}");
         };
         let mut list = |key: &str| match guide.remove(key) {
             Some(Json::Array(items)) => items,
@@ -106,7 +107,10 @@ impl<'a> InputSampler<'a> {
                 let index = self.index(self.strings.len());
                 self.strings.get(index).cloned().unwrap_or(number)
             }
-            5 => "a".repeat(self.index(64)),
+            5 => {
+                let unit = ["a", "é", "😀", "e\u{301}"][self.index(4)];
+                unit.repeat(self.index(64))
+            }
             _ => number,
         }
     }
@@ -145,84 +149,110 @@ impl<'a> InputSampler<'a> {
 }
 
 #[rustfmt::skip]
-/// `items` without one run of neighbours, longest runs first.
-fn shorter_values<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
-    let mut found = Vec::new();
-    let mut size = items.len();
-    while size > 0 {
-        for start in (0..=items.len() - size).step_by(size) {
-            found.push([&items[..start], &items[start + size..]].concat());
-        }
-        size /= 2;
-    }
-    found
+/// The runs of neighbours in `length` items, longest runs first.
+fn windows(length: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    std::iter::successors(Some(length), |size| Some(size / 2))
+        .take_while(|size| *size > 0)
+        .flat_map(move |size| (0..=length - size).step_by(size).map(move |at| at..at + size))
 }
 
 #[rustfmt::skip]
-/// The values one step simpler than `value`, the largest steps first.
-fn simpler_values(shape: &Shape, value: &Json) -> Vec<Json> {
-    match (shape, value) {
-        (Shape::Nat, Json::Nat(value)) => std::iter::successors(Some(*value), |step| Some(step / 2))
-            .take_while(|step| *step > 0)
-            .map(|step| Json::Nat(value - step))
-            .collect(),
-@int@        (Shape::Int, Json::Nat(_)) => simpler_values(&Shape::Nat, value),
-@int@        (Shape::Int, Json::Int(value)) => {
-@int@            let size = value.unsigned_abs();
-@int@            let steps = std::iter::successors(Some(size), |step| Some(step / 2));
-@int@            let mut found: Vec<Json> = steps
-@int@                .take_while(|step| *step > 0)
-@int@                .filter_map(|step| i64::try_from(step).ok())
-@int@                .map(|step| Json::Int(value - value.signum() * step))
-@int@                .collect();
-@int@            if *value < 0 {
-@int@                found.push(Json::Int(-value));
-@int@            }
-@int@            found
-@int@        }
-@option@        (Shape::Option(_), Json::Null) => Vec::new(),
-@option@        (Shape::Option(inner), value) => {
-@option@            std::iter::once(Json::Null).chain(simpler_values(inner, value)).collect()
-@option@        }
-        (Shape::Bool, Json::Bool(true)) => vec![Json::Bool(false)],
-        (Shape::String, Json::String(value)) => {
-            let chars: Vec<char> = value.chars().collect();
-            let plain = (0..chars.len()).filter(|index| chars[*index] != 'a').map(|index| {
-                let mut copy = chars.clone();
-                copy[index] = 'a';
-                copy
-            });
-            let shorter = shorter_values(&chars).into_iter();
-            shorter.chain(plain).map(|chars| Json::String(chars.into_iter().collect())).collect()
+/// `items` without one run of neighbours. A run equal to the one before it is left out, because
+/// the same items remain.
+fn shorter_values<T: Clone + PartialEq>(items: Vec<T>) -> impl Iterator<Item = Vec<T>> {
+    windows(items.len()).filter_map(move |run| {
+        let before = run.start.checked_sub(run.len());
+        let repeated = before.is_some_and(|start| items[start..run.start] == items[run.clone()]);
+        (!repeated).then(|| [&items[..run.start], &items[run.end..]].concat())
+    })
+}
+
+#[rustfmt::skip]
+/// `items` with each item in one run of neighbours replaced by `plain`.
+fn plainer_values<T: Clone + PartialEq>(items: Vec<T>, plain: T) -> impl Iterator<Item = Vec<T>> {
+    windows(items.len()).filter_map(move |run| {
+        let changes = items[run.clone()].iter().any(|item| *item != plain);
+        changes.then(|| {
+            let mut copy = items.clone();
+            copy[run].fill(plain.clone());
+            copy
+        })
+    })
+}
+
+#[rustfmt::skip]
+/// The simplest value of `shape`.
+fn plainest(shape: &Shape) -> Json {
+    match shape {
+        Shape::Nat => Json::Nat(0),
+@int@        Shape::Int => Json::Int(0),
+@option@        Shape::Option(_) => Json::Null,
+        Shape::Bool => Json::Bool(false),
+        Shape::String => Json::String(String::new()),
+        Shape::Enum(variants) => Json::String(variants[0].into()),
+        Shape::Object(fields) => {
+            Json::Object(fields.iter().map(|(key, field)| ((*key).into(), plainest(field))).collect())
         }
-        (Shape::Enum(variants), Json::String(value)) => variants
-            .iter()
-            .take_while(|variant| *variant != value)
-            .map(|variant| Json::String((*variant).into()))
-            .collect(),
-        (Shape::Array(item), Json::Array(items)) => {
-            let mut found: Vec<Json> = shorter_values(items).into_iter().map(Json::Array).collect();
-            for (index, old) in items.iter().enumerate() {
-                for new in simpler_values(item, old) {
-                    let mut copy = items.clone();
-                    copy[index] = new;
-                    found.push(Json::Array(copy));
-                }
-            }
-            found
-        }
-        (Shape::Object(shapes), Json::Object(fields)) => {
-            let mut found = Vec::new();
-            for (key, field) in *shapes {
-                for new in fields.get(*key).map_or_else(Vec::new, |old| simpler_values(field, old)) {
-                    let mut copy = fields.clone();
-                    copy.insert((*key).into(), new);
-                    found.push(Json::Object(copy));
-                }
-            }
-            found
-        }
-        _ => Vec::new(),
+        Shape::Array(_) => Json::Array(Vec::new()),
     }
 }
 
+#[rustfmt::skip]
+/// The values one step simpler than `value`, the largest steps first. They are made one at a
+/// time, because a long array has too many of them to hold at once.
+fn simpler_values<'a>(shape: &'a Shape, value: &'a Json) -> Box<dyn Iterator<Item = Json> + 'a> {
+    match (shape, value) {
+        (Shape::Nat, Json::Nat(value)) => Box::new(
+            std::iter::successors(Some(*value), |step| Some(step / 2))
+                .take_while(|step| *step > 0)
+                .map(move |step| Json::Nat(value - step)),
+        ),
+@int@        (Shape::Int, Json::Nat(_)) => simpler_values(&Shape::Nat, value),
+@int@        (Shape::Int, Json::Int(value)) => Box::new(
+@int@            std::iter::successors(Some(value.unsigned_abs()), |step| Some(step / 2))
+@int@                .take_while(|step| *step > 0)
+@int@                .filter_map(|step| i64::try_from(step).ok())
+@int@                .map(move |step| Json::Int(value - value.signum() * step))
+@int@                .chain((*value < 0).then_some(Json::Int(-value))),
+@int@        ),
+@option@        (Shape::Option(_), Json::Null) => Box::new(std::iter::empty()),
+@option@        (Shape::Option(inner), value) => {
+@option@            Box::new(std::iter::once(Json::Null).chain(simpler_values(inner, value)))
+@option@        }
+        (Shape::Bool, Json::Bool(true)) => Box::new(std::iter::once(Json::Bool(false))),
+        (Shape::String, Json::String(value)) => {
+            let chars: Vec<char> = value.chars().collect();
+            let simpler = shorter_values(chars.clone()).chain(plainer_values(chars, 'a'));
+            Box::new(simpler.map(|chars| Json::String(chars.into_iter().collect())))
+        }
+        (Shape::Enum(variants), Json::String(value)) => Box::new(
+            variants
+                .iter()
+                .take_while(move |variant| *variant != value)
+                .map(|variant| Json::String((*variant).into())),
+        ),
+        (Shape::Array(item), Json::Array(items)) => {
+            let changed = items.iter().enumerate().flat_map(move |(index, old)| {
+                simpler_values(item, old).map(move |new| {
+                    let mut copy = items.clone();
+                    copy[index] = new;
+                    Json::Array(copy)
+                })
+            });
+            let shorter = shorter_values(items.clone());
+            let simpler = shorter.chain(plainer_values(items.clone(), plainest(item)));
+            Box::new(simpler.map(Json::Array).chain(changed))
+        }
+        (Shape::Object(shapes), Json::Object(fields)) => {
+            Box::new(shapes.iter().flat_map(move |(key, field)| {
+                let old = fields.get(*key).into_iter();
+                old.flat_map(move |old| simpler_values(field, old)).map(move |new| {
+                    let mut copy = fields.clone();
+                    copy.insert((*key).into(), new);
+                    Json::Object(copy)
+                })
+            }))
+        }
+        _ => Box::new(std::iter::empty()),
+    }
+}

@@ -1,6 +1,6 @@
 # Bluffproof: guide for coding agents
 
-Read this once, to the end, before you run anything. It is enough to set up and use Bluffproof.
+Read this once, to the end, before you run anything.
 `bluffproof guide` prints the version that fits the installed binary.
 
 ## What it does
@@ -14,15 +14,15 @@ It finds disagreements. It does not prove the real code correct.
 
 ## When not to use it
 
-Say so and stop, instead of forcing it, when:
+Say so and stop when:
 
 - the result depends on time, network, files, randomness or shared state, and you cannot pass
   that in as a value and get the result back as a value
 - the inputs or outputs are decimals. Money in cents and percentages as whole numbers are fine
 - the rules cannot be stated more simply than the code, or nobody can approve them
-- the code is not Rust, TypeScript, JavaScript or Python, or runs on native Windows (WSL2 works)
+- the code is not Rust, TypeScript, JavaScript or Python, or runs on Windows without WSL2
 
-Often a pure core can be split out: keep the clock or the database outside and pass the value in.
+Often a pure core can be split out: keep the clock outside and pass the value in.
 
 ## Two promises you keep
 
@@ -37,7 +37,7 @@ Often a pure core can be split out: keep the clock or the database outside and p
 | You find | Do |
 |---|---|
 | No `formal/` directory | Steps 1 to 8, in the directory that holds the code's `Cargo.toml`, `package.json` or `pyproject.toml` |
-| `formal/` and `specs/*.feature.md` | The project uses Bluffproof. Run `bluffproof doctor` and `bluffproof compile --check`. For a new function, start at step 2 with a new slug. For a changed rule, get approval, edit the feature, run `bluffproof compile`, and go on at step 4 |
+| `formal/` and `specs/*.feature.md` | The project uses Bluffproof. Run `bluffproof doctor` and `bluffproof compile --check`. For a new function, start at step 2 with a new slug. For a changed rule, get approval, edit the feature, run `bluffproof compile`, and go on at step 4. To rename a feature, keep `@slug(<old-slug>)` and never delete or move generated files |
 | A Gherkin feature elsewhere | `bluffproof init --from <file>`, after the human agrees it is current. Values must have the form that step 2 shows |
 | An `openspec/` directory | [Compile its requirements in place](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/openspec.md). Steps 4 to 8 stay the same |
 
@@ -50,20 +50,20 @@ cargo binstall bluffproof            # Rust with cargo-binstall
 cargo install --locked bluffproof    # Rust 1.88 or later
 ```
 
-Without Rust, on Linux or macOS, download `bluffproof-<tag>-<target>.tar.gz` and `SHA256SUMS`
+Without Rust, download `bluffproof-<tag>-<target>.tar.gz` and `SHA256SUMS`
 from <https://github.com/minikin/bluffproof/releases>, check the SHA-256, and put the binary on
 `PATH`. If `bluffproof guide` is unknown, the release is older than this text: install with
 `cargo install --locked --git https://github.com/minikin/bluffproof bluffproof`.
 
-Lean comes in step 3, from a download of about 3 GB on disk. In a sandbox without network, the
-human must provide the binary and an elan directory with Lean, named in `BLUFFPROOF_ELAN_HOME`.
-After that nothing needs a network. Never replace a missing tool with a claim that it passed.
+Lean comes in step 3, from a download of about 3 GB on disk. Without network, the human must
+provide the binary and an elan directory with Lean, named in `BLUFFPROOF_ELAN_HOME`.
+Never replace a missing tool with a claim that it passed.
 
 ## Step 2: draft the rules and get a yes
 
 Read the code, its callers, tests and documentation. Write the rules from what the function is
-**meant** to do. Where the code does something else, or something is unclear, ask. Do not copy the
-code's behavior into the rules: a mistake would then be in both, and nothing would find it.
+**meant** to do. Where the code does something else, or something is unclear, ask. Rules copied
+from the code would copy its mistakes, and nothing would find them.
 
 Write `specs/01-withdrawal.feature.md`. This example runs through all steps:
 
@@ -100,8 +100,10 @@ Write `specs/01-withdrawal.feature.md`. This example runs through all steps:
   inputs and the same outputs. Names are `camelCase`.
 - Rules cover every input between them, and say which one wins where two apply.
 - Say "at least", "more than" or "up to and including", never just "over" or "between".
-- Work out every `Then` by hand from the rules, not from the code. Add a scenario at each limit.
-- Values are `true`, `false`, whole numbers from 0 and text. Tags add more, each on its own line
+- Work out every `Then` by hand from the rules. Add a scenario at each limit.
+- Values are `true`, `false`, whole numbers from 0, one plain word, or text in double quotes, as in
+  `reason is "over the limit"`. A table under a step starts with `| field | value |`. Start no
+  description line with `Given`, `When` or `Then`. Tags add more, each on its own line
   above `# Feature:`: `` `@enum(outcome: paid, refused)` `` for `outcome is paid`,
   `` `@int(delta)` `` for `delta is -5`, `` `@optional(reason)` `` for `reason is null`.
   [Full syntax](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/gherkin.md)
@@ -117,8 +119,7 @@ Write `specs/01-withdrawal.feature.md`. This example runs through all steps:
   happens above the range the code supports. Propose a rule with a result of its own, such as "A
   balance above 4294967295 is out of range" with an `outcome is outOfRange`, for each sized
   parameter, `u8` as much as `i32`. Where inputs are multiplied or added up, limit each input, so
-  that every result stays below 9007199254740991. The code or the adapter then checks only that
-  limit.
+  that every result stays below 9007199254740991. The code or the adapter then checks only that.
 
 Now show the human the rules, not the file, each with an example at its limit:
 
@@ -142,7 +143,8 @@ bluffproof doctor
 printf '.elan/\nformal/.lake/\n' >> .gitignore
 ```
 
-`init` keeps your feature and lists the files it created. `doctor` must end with `Ready.` From here
+`init` keeps your feature and lists the files it created and the type of every field. A number shown
+as `String` is a mistake in the feature. `doctor` must end with `Ready.` From here
 on, change generated files with your file editing tool. The hooks refuse shell scripts that write
 them, because they cannot see what a script changes.
 
@@ -201,23 +203,23 @@ Proofs that usually work, in this order. List your helper definitions next to `e
 | `induction` on a list, in a `private theorem` | Recursive helpers |
 
 `sorry`, `axiom`, `admit`, `partial`, `unsafe`, `native_decide`, `set_option`, macros, `#eval` and
-Mathlib are rejected. Write plain `def`, `theorem`, `structure` and `inductive`, without `notation`,
-`variable`, `include`, `include_str`, `#guard_msgs` or local instances, and keep the type
-`SpecInput → SpecOutput` of `evaluate`. If a proof fails, check whether the statement is true before you try harder.
+Mathlib are rejected. So is almost every command but plain `def`, `theorem`, `structure` and
+`inductive`: no `notation`, `variable` or `local`. Do not reuse a Lean name such as `min` or `max`,
+and keep the type `SpecInput → SpecOutput` of `evaluate`. If a proof fails, check whether the
+statement is true before you try harder.
 
 ```bash
 bluffproof verify --proof-only --spec Withdrawal
 ```
 
-It worked when it prints `PASSED` and `Lean proofs passed. Oracle parity skipped.` Always check
-through `bluffproof`, never with `lake`.
+It worked when it prints `PASSED`. Always check through `bluffproof`, never with `lake`.
 
 ## Step 6: connect the real code
 
 The generated test has an `evaluate` function between its two generated blocks, the **adapter**.
 Replace it with a call to the production function, and put the import right above it, not at the top
 of the file. Convert the values, call, convert back, and nothing more. No rule, default or `try`
-belongs here, because nothing checks it. Tell the human about anything else you had to add.
+belongs here: nothing checks it. Tell the human about anything else you added.
 
 Python, in `tests/test_01_withdrawal_oracle.py`. The project root and `src/` are importable:
 
@@ -268,7 +270,7 @@ bluffproof verify --require-suites
 
 `PASSED` with an `[ok]` line that counts the comparisons means done. In a script, add `--format json`
 and accept only `"decision": "passed"`. Exit code 0 can also mean `not_checked`, when no code was
-compared. On a failure, `nextAction` says what to do. If the code refuses to pay
+compared. If the code refuses to pay
 the whole balance (`<` where rule 2 needs `<=`), it prints this:
 
 ```text
@@ -285,8 +287,8 @@ Counterexample (Python suite)
 - The model breaks a rule: fix the model. A theorem was too weak, so strengthen it too.
 - The rules do not settle it: ask the human.
 
-Then run the command again. An input that no scenario has is saved in `specs/corpus/`. Keep that
-file.
+Then run the command again. A failing input that no scenario has is
+saved in `specs/corpus/`. Keep it.
 
 ## Step 8: check yourself and report
 
@@ -308,21 +310,20 @@ Tell the human, in plain words and without Lean:
 | Message | Fix |
 |---|---|
 | `is out of sync` | Run `bluffproof compile` |
+| `If you mean that exact text, quote it` | Write one exact value, or put text in double quotes |
+| `NAME:`, `INSTANCE:` or `is not allowed in a project's Lean file` | Rename or rewrite it as the message says |
 | ``missing `#print axioms`` | You added a theorem. Run `bluffproof compile`, or mark a helper `private` |
 | `missing a distinct public theorem for Rule` | Restore the theorem's name or the `-- Rule <n>: <title>` comment above it |
-| `forbidden 'sorry'` | A proof is missing at that line |
 | `has a tautological conclusion`, `VACUOUS_THM` | The theorem says nothing. State what the rule promises about `evaluate input` |
 | `unused variable` or another Lean warning | Remove what it names. Warnings are errors |
 | `omega could not prove the goal` | Split the `if` first, or the statement is false. It does not multiply two variables |
 | A failing `example` | The model gets that scenario wrong. If the scenario itself contradicts an approved rule, show the human the corrected one and ask |
-| `Unknown identifier` for a tactic or lemma | It needs Mathlib. Use the table in step 5 |
 | `uses the scaffolded SCENARIOS lookup` | Step 6 is missing |
-| `Expected` shows an `error` | The model's result is above 9007199254740991. Agree on a limit for the inputs with the human, as a rule |
+| `Expected` shows an `error` | The model's result is above 9007199254740991. Agree on a rule that limits the inputs |
 | `no differential test suites were selected` | Run in the directory with the manifest and `tests/`. `bluffproof doctor` lists the suites |
 | `The process ended with signal: 9` | Too little memory. Run one `verify` at a time |
 | `cannot create the lock file` (Cargo) | Run `cargo generate-lockfile`. The Rust suite uses `--locked` |
 | A hook asks or refuses | It protects the rules and generated files. Do what its message says, not a workaround. If a feature edit is refused although the human agreed, ask them to make that edit |
 
 [More messages](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/troubleshooting.md).
-`bluffproof help <command>` lists every option. If you are stuck, say what failed and stop. A
-clear failure is useful to the human, a pass that means nothing is not.
+If you are stuck, say what failed and stop. A clear failure is useful to the human.

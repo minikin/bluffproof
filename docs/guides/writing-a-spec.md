@@ -70,6 +70,7 @@ The caller supplies the limit, previous usage, and request cost.
 - `Given` sets fields of the input and `Then` sets fields of the output. `When` is text for the
   reader.
 - Every scenario sets the same fields.
+- Text of more than one word needs double quotes, as in `reason is "over the limit"`.
 - A `Rule:` is a statement that you will prove for every input. Write it so that a colleague can
   say yes or no to it.
 - Choose scenario values at the edges a rule names: zero, the exact limit, one past it, and
@@ -89,6 +90,14 @@ bluffproof toolchain --local
 
 ```bash
 bluffproof compile
+```
+
+`compile` prints the type it read for every field. Look at that line once: a number that arrived as
+`String` was not written as a number.
+
+```text
+Fields read from the scenarios, input => output:
+  RateLimit: cost: Nat, limit: Nat, used: Nat => allowed: Bool, rejected: Bool, remaining: Nat
 ```
 
 | File | What it is | Yours to edit |
@@ -151,6 +160,12 @@ theorem rule_2_charge_the_cost_of_accepted_requests (input : SpecInput)
 and comparisons of integers. Those two, with `decide` and `rfl`, are enough for many rules. You can
 rename a theorem if you keep the `-- Rule 2: ...` comment right above it. A helper lemma must be
 `private`.
+
+A spec must mean what its text says. So `notation`, `variable`, `include`, `local`, `export` and
+most other commands are not allowed: write the binders in each theorem and call functions by name.
+An instance must be for a type you declare, and a declaration cannot take a name such as `min` or
+`true` that Lean already uses for the same arguments. [Meaning check](../reference/stages.md#meaning-check)
+has the rules.
 
 Check your work as you go:
 
@@ -222,6 +237,7 @@ model, proofs and adapter.
 | Deleted rule | Delete its theorem. `compile` exits 10 and names it until you do. |
 | New or renamed field | Update the model, the theorems that use it, and the adapter |
 | New scenario | Nothing, if the model already agrees with it |
+| New file name or slug | Keep the old name with `@slug`, or move the generated files as the message says. Do not delete them: they hold your model, proofs and adapter. |
 
 `verify` fails with `is out of sync` until `compile` has run. In CI, `bluffproof compile --check`
 finds that without starting Lean. [Placeholders and edited code](../reference/cli.md#placeholders-and-edited-code)
@@ -230,7 +246,7 @@ says exactly what `compile` replaces.
 Changes to an existing feature deserve a review of their own:
 [Review spec changes](review-spec-changes.md).
 
-<a id="gherkin-reference"></a><a id="cucumber-markdown"></a><a id="hand-written-lean-modules"></a>
+<a id="gherkin-reference"></a><a id="text-without-quotes"></a><a id="cucumber-markdown"></a><a id="hand-written-lean-modules"></a>
 
 ## See also
 

@@ -25,7 +25,7 @@ flowchart TD
 
 A hand-written spec follows the same path without `bluffproof compile` and scenario replay.
 
-<a id="forbidden-scan"></a><a id="spec-discovery"></a><a id="lake-build"></a><a id="kernel-check"></a><a id="axiom-audit"></a><a id="lake-configuration"></a><a id="scenario-replay"></a>
+<a id="forbidden-scan"></a><a id="spec-discovery"></a><a id="lake-build"></a><a id="kernel-check"></a><a id="axiom-audit"></a><a id="meaning-check"></a><a id="lake-configuration"></a><a id="scenario-replay"></a>
 
 ## Why there are several Lean checks
 
@@ -35,6 +35,7 @@ it leaves open:
 1. **Forbidden Scan** reads the source. Lean accepts `sorry` with a warning, and a macro or an
    `axiom` can make a false statement look proven. The scan rejects those words. It also
    accepts only a known list of Lake settings, because a setting can swap the compiled code.
+   Lean's own parser then refuses every command that could change what later text means.
 2. **Spec Discovery** compares the Lean files with the feature: every rule needs a theorem, and
    the generated parts must be unchanged.
 3. **Lake Build** compiles everything. Each scenario is an `example` that must hold.
@@ -42,6 +43,8 @@ it leaves open:
    the rest of the compiler.
 5. **Axiom Audit** reads the compiled modules as data. It sees what the source scan cannot, such
    as a declaration made by a macro, and it rejects theorems that say nothing about the model.
+   It also elaborates each statement again, to find a theorem that means something else than its
+   text.
 
 [Verification stages](../reference/stages.md) has the exact rules of each check.
 
@@ -52,7 +55,7 @@ JSON, picks a spec by name and prints JSON. Those parts have no proofs. For each
 `verify` therefore sends every scenario to the built program and compares the answers before
 any of your tests run. Reports call this check `Corpus`.
 
-<a id="oracle-parity"></a><a id="which-inputs-are-compared"></a><a id="failure-evidence"></a>
+<a id="oracle-parity"></a><a id="which-inputs-are-compared"></a><a id="mistakes-parity-can-miss"></a><a id="failure-evidence"></a>
 
 ## How your code is compared
 

@@ -310,6 +310,7 @@ says how the counterexample is found.
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
 | `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
+| `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `specsOmitted` | number | How many entries a failed run left out of `specs` to stay short. Omitted when none. |
@@ -330,13 +331,14 @@ says how the counterexample is found.
 | `BLUFFPROOF_ORACLE_BIN` | A shim that records calls and replies while running the real oracle |
 | `LEAN_ORACLE_BIN` | The same shim, for harnesses written against the old name |
 | `BLUFFPROOF_SPEC` | The suite's `spec` key, when set |
-| `BLUFFPROOF_PARITY_REPORT` | A file where parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the oracle. `harness` is optional. |
+| `BLUFFPROOF_PARITY_REPORT` | A file where parity tests append one `{"spec":"<slug>","harness":"<language>","input":<input>,"actual":<actual>}` JSON line per comparison, for `verify` to check against the oracle. Only generated tests set `harness`; a line that has it needs the start and end lines those tests write. |
+| `BLUFFPROOF_PARITY_RUN` | A value that is new for each suite in each run. A generated parity test repeats it in its first and last line in the report, so `verify` knows that the test finished. |
 | `BLUFFPROOF_PARITY_INPUTS` | A JSON file with, for each sampled feature, the `inputs` the suite must compare and the `nats` and `strings` its generator should favour. See [Which inputs are compared](evidence.md#which-inputs-are-compared). |
 | `BLUFFPROOF_PARITY_FAILURES` | A file where a parity test appends one `{"spec":"<slug>","input":<input>}` JSON line for a shrunk input that failed, for `verify` to save in `specs/corpus/<slug>.jsonl` |
 | `PATH` | The suite's `env.PATH` when set. Otherwise the Lean `bin` directory and `.venv/bin` from the project root, then the inherited `PATH`. |
 | `ELAN_HOME` | The elan directory `verify` found, unless the suite's `env` sets it |
 
-Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
+Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPROOF_SPEC` over any `env.BLUFFPROOF_SPEC`. `BLUFFPROOF_ORACLE_BIN`, `LEAN_ORACLE_BIN`, `BLUFFPROOF_PARITY_REPORT`, `BLUFFPROOF_PARITY_INPUTS`, `BLUFFPROOF_PARITY_FAILURES`, `BLUFFPROOF_PARITY_RUN`, `__BLUFFPROOF_REAL_ORACLE` and `__BLUFFPROOF_ORACLE_REPLIES` cannot be overridden.
 
 A generated parity test also reads `BLUFFPROOF_PARITY_SEED`, a whole number below 2^32 that
 `verify` passes on when it is set. A failing test prints the seed that repeats its run.
@@ -530,7 +532,9 @@ the generated files, names each place on stderr and exits 10:
 `compile --check` fails with the same messages.
 
 A successful run prints the files it created, updated or removed, the number of agent files it
-wrote and the next step on stdout. `compile --check` prints nothing when it passes.
+wrote, the type of every field in one line per feature and the next step on stdout. Check the
+types once after you change a feature: they show at a glance when a value was read as something
+else. `compile --check` prints nothing when it passes.
 
 ### Parity test blocks
 

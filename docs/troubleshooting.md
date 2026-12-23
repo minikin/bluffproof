@@ -111,6 +111,43 @@ theorem, or only trivial private ones. State a property of the model and prove i
 holds by its form alone, such as `True`, `x = x`, or a repeated hypothesis. State a property
 of the model, or mark a helper lemma `private`.
 
+**`formal/Specs/Foo.lean:12: <construct> is not allowed in a project's Lean file. ...`.** The
+construct can change what later text means, hide an error, or read a file that Lake does not
+watch. The message says what to write instead. The most common ones:
+
+| Construct | Write instead |
+|---|---|
+| `notation`, `infixl`, `macro` | A `def` or `abbrev` that you call by name |
+| `variable`, `include`, `omit` | The binders in each declaration |
+| `local instance`, `scoped instance`, `attribute [instance]` | An `instance` for a type you declare |
+| `open ... renaming`, `export` | `open` and the declared name |
+| `#guard_msgs`, `#eval` | An `example` that states the result |
+| `include_str` | The text itself |
+
+[Forbidden Scan](reference/stages.md#forbidden-scan) lists what is allowed.
+
+**`INSTANCE:Specs.Foo.instOfNatNat:it is for ..., which names no type of the project, ...`** or
+**`` INSTANCE:Specs.Foo.instBEqOut:`BEq Out` already has the instance ..., so this one changes what the same text means. ... ``**
+An instance decides what a number, `=`, `≤` or `+` means. Declare one only for a `structure` or
+`inductive` type of your own, and only one of each kind. To give a number another meaning, wrap
+it, as in `structure Cents where value : Nat`. To keep a handwritten `BEq`, remove `BEq` and
+`DecidableEq` from the `deriving` clause.
+
+**`` NAME:Specs.Foo.min:in the namespace `Specs.Foo` the text `min` means this declaration and hides `Min.min` of Lean. ... ``**
+A reader takes `min` for Lean's function, but the text means yours. Rename your declaration. When
+the message names an `@enum` variant such as `none`, declare your function as
+`def isRed (color : SpecInput_Color_Enum)` instead of `def SpecInput_Color_Enum.isRed`, because
+the second form opens the namespace of the type.
+
+**`STATEMENT:Specs.Foo.rule_1_...`**, **`INVALID_MODEL:Specs.Foo.evaluate:...`** or
+**`EXAMPLE:Specs.Foo:...`.** The compiled theorem, model or example differs from what its text says
+on its own. State every hypothesis in the theorem, and give `evaluate` exactly the type
+`SpecInput → SpecOutput`.
+
+**``the oracle's `main` uses 'Foo.reply' from Foo. ...``** The oracle may use only its own module,
+`Specs.OracleWire`, Lean and the `evalWireJson` of each spec, so that every reply comes from a
+model with proofs. Move the code into the oracle's module or into the spec.
+
 **`declaration 'evaluate._redArg' in Specs.Foo uses a name the Lean compiler reserves, ...`.**
 The compiler runs a definition with such a name in place of the one it extends. Rename it.
 
@@ -193,18 +230,28 @@ messages.
 | Message | Fix |
 |---|---|
 | `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
+| `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](reference/gherkin.md#text-without-quotes) has the rules. |
+| `no step uses the Examples column "ok"` or `appears only in text that is not checked` | Use `<ok>` in a `Given` or `Then` value, put it in the scenario title if it is a note, or delete the column |
+| `reads as a value, but When text is not checked` | Move the value to a `Given` step. If it is not a value, reword it: `When the checkout is submitted` is fine. In OpenSpec the message says `WHEN`. |
+| `reads as a value, but this step takes its values from the table or JSON under it` | Move the value into the table or the JSON, or reword the text above it |
+| `a table under a step has two columns and starts with` | Add the header `\| field \| value \|`. A list of things goes in a JSON block, as the message shows. |
+| `reads as the value of the field "limit"` | Write the value itself. A scenario cannot refer to another field. |
+| `a Given or When after a Then starts a second action` | Split the scenario in two, or move the step above the first `Then` |
+| `which a reader cannot see or takes for a space` | Delete the invisible character. If it belongs in the text, write its `\u` escape in quotes. |
+| `tags on a rule, scenario or table have no effect` | Delete the tag. Only `@slug`, `@enum`, `@int` and `@optional` above the feature heading are read. |
 | `Examples require a Scenario Outline` | Change the `Scenario:` above the table to `Scenario Outline:` |
 | `When steps do not take DataTable or JSON attachments` | Move the table or JSON block onto a `Given` or `Then` step |
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
 | `scenario requires at least one Then binding` | Give the scenario an output, such as `Then result is 5` |
-| `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling |
-| `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be Lean keywords. |
+| `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling. For a literal `<`, write `\u003c` in quoted text. |
+| `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be common Lean keywords or names that Lean declares for every type. |
+| `is a name that Lean declares itself for every type` | Rename the `@enum` variant, such as `rec` or `casesOn` |
 | `is negative; declare the field with` | Add the `@int(<field>)` tag the message names above the feature heading |
 | `declare it with` followed by an `@optional` tag | The field is `null` in a scenario. Add the tag the message names above the feature heading. |
 | `is not a supported number` | Use whole numbers up to 9007199254740991. Write decimals in minor units, such as cents. |
 | `cannot infer the type of an optional value that is null in every scenario` | Add a scenario that gives the field a value |
 | `has no binding` | A tag names a field that no scenario binds. Fix its spelling. `<field>[]` names the elements of an array. |
-| `mismatched field keys` or `inconsistent value types` | Bind the same keys with the same types in every scenario |
+| `mismatched field keys` or `inconsistent value types` | Bind the same keys with the same types in every scenario. The message shows both values and where the other one is. |
 | `the same input has contradictory scenario outputs` | Two scenarios give one input two outputs. Fix the one that is wrong. |
 | `must be one of` | The value of an `@enum` field is not one of its variants |
 | `Background must precede scenarios and occur once per scope` | Move the `Background:` above the first scenario of the feature or of its `Rule:` |
@@ -239,13 +286,14 @@ no longer matches the decoder that `compile` generated, even though its block te
 |---|---|
 | `missing evalWireJson definition` | The module has no `evalWireJson` definition |
 | `evalWireJson does not reference Specs.Clamp.evaluate` | The decoder never calls the model |
-| `evalWireJson uses handwritten declaration <name>` | The decoder reaches a declaration of `Specs.Clamp` from outside the `GENERATED TYPES` block, such as an `instance : FromJson SpecInput` or `ToJson SpecOutput` you wrote, or a helper that a `local notation` brought in |
+| `evalWireJson uses handwritten declaration <name>` | The decoder reaches a declaration of `Specs.Clamp` from outside the `GENERATED TYPES` block, such as an `instance : FromJson SpecInput` or `ToJson SpecOutput` you wrote |
 | `evalWireJson uses external declaration <name>` | The decoder reaches a declaration from a module other than Lean, `Std` or `Specs.OracleWire` |
+| `<name> is not declared in its generated block` | `evalWireJson`, `SpecInput` or `SpecOutput` was written by hand instead |
+| `the compiled evalWireJson differs from its generated text` | The text of the wire block means something else in this module than in the generated form |
+| `evalWireJson does not use Specs.Clamp.evaluate, ...` | In a spec without a feature file, the decoder does not call the model that the theorems are about |
 
 A handwritten `instance (priority := high) : FromJson SpecInput` placed above the wire
-block, for example, fails with
-`INVALID_WIRE:Specs.Clamp:evalWireJson uses handwritten declaration Specs.Clamp.instFromJsonSpecInput_1`.
-Delete the instance or notation. The derived instances in the types block are the ones the
+block, for example, fails as an `INSTANCE:` that differs from the derived one. Delete the instance. The derived instances in the types block are the ones the
 wire format expects.
 
 **`VACUOUS_THM:Specs.Clamp.rule_1_result_within_bounds:<reason>` in the Axiom Audit.**
@@ -376,6 +424,13 @@ could not delete, so it exits 1. Delete them once you have checked the outputs.
 **`refusing symlinked specs directory <repo>/specs`** or **`refusing symlinked feature <repo>/specs/01-clamp.feature.md`.**
 Keep `specs/` and every feature file inside it as a regular directory and regular file in the
 repository, rather than a symbolic link. Both `compile` and `verify` require regular paths there.
+
+**``formal/Specs/Clamp.lean has no feature, and specs/02-limit.feature.md has its rules or scenarios but no module, so the feature looks renamed. ...``**
+The file name or `@slug` of a feature changed, so its module has a new name. Do not delete the
+old files, because they hold your model, proofs and parity adapter. Either keep the old name with
+the `@slug` tag the message shows, or run the commands it lists to move the files, then run
+`bluffproof compile`. The agent hooks do not let an agent move a generated module, so an agent
+uses the tag or asks you to run the commands.
 
 **``formal/Specs/Clamp.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/Clamp.lean, formal/Specs/ClampCheck.lean, and any generated parity test for Clamp under tests/, then run `bluffproof compile`.``**
 A Gherkin feature under `specs/` was deleted or given a new `@slug`, leaving its old
@@ -559,11 +614,12 @@ your implementation. For each input, append one line to the file that
 **`spec "Clamp" needs at least 100 non-error oracle replies, found 3`.** The same suite must
 also get at least 100 non-error replies through `BLUFFPROOF_ORACLE_BIN`.
 
-**`spec "01-clamp" needs at least 1005 non-error oracle replies, found 1003`.** With a
-Gherkin feature, each suite that covers it needs one non-error reply per scenario row plus
-the generated inputs, counted only for requests whose `spec` is the full slug. `01-clamp`
-has number fields, so it generates 1,000 inputs and the minimum is 1,000 plus the scenario
-rows. A feature of only booleans, enums and objects of those, with at most 1,000
+**`spec "01-clamp" needs at least 3113 non-error oracle replies, found 3103`.** With a
+compiled feature, each suite that covers it needs one non-error reply per scenario row,
+[guided or saved input](reference/evidence.md#which-inputs-are-compared) and generated input, counted
+only for requests whose `spec` is the full slug. `01-clamp` has number fields, so it generates 1,000
+inputs and the minimum is 1,000 plus 5 scenario rows and 2,108 guided inputs. A feature of only
+booleans, enums and objects of those, with at most 1,000
 combinations, generates each combination once: 128 combinations and 5 scenarios need 133
 replies. Requests to the
 `clamp` alias, wire rejections and generated inputs that the oracle rejects do not count.
@@ -572,7 +628,17 @@ was changed to produce invalid input. A hand-written suite in a project with Ghe
 features is held to the same minimum for every feature, or only for the one that its
 `spec` key in `.bluffproof.toml` names.
 
-**`spec "01-clamp" needs at least 1005 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
+**`the typescript parity test of spec "01-clamp" did not finish, although the suite exited 0`.**
+The generated test wrote its first line and never its last one, so inputs were left out.
+Usually the code under test ended the process, for example with `process.exit(0)`, at the
+input that the message names. The same happens when the suite's command hides a failure, such
+as `npm test || true`, or stops the test early.
+
+**`the rust parity test of spec "01-clamp" wrote no start record for its final record or its comparisons`.**
+The generated test is older than this version of Bluffproof, so run `bluffproof compile`. In a
+hand-written test, leave `harness` out of the lines.
+
+**`spec "01-clamp" needs at least 3113 suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found 0`.**
 The oracle answered, but no test reported its comparisons. The generated parity test
 appends one line per comparison, `{"spec":"01-clamp","input":<input>,"actual":<actual>}`,
 to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when the oracle
@@ -598,12 +664,21 @@ Related failures from the same check:
 | `asking the oracle again for the inputs the suite reported: <error>` | The oracle crashed or ran out of time on a reported input. The message names the first request without a reply. |
 
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
-The code between the two generated blocks of the parity test still names `SCENARIOS`,
+The code outside the two generated blocks of the parity test still names `SCENARIOS`,
 usually because the scaffolded `evaluate` adapter was never connected to your code.
 `verify` checks this before it starts any suite, whenever it runs suites for a Gherkin
 feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
 call to your implementation, as in
 the [tutorial](getting-started.md#5-connect-your-code).
+
+**``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
+Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation
+there, and move other tests that ask the oracle to a file of their own.
+
+**The actual value ends in `(evaluate must return plain objects and arrays, without undefined fields or -0)`.**
+In TypeScript, `evaluate` returned a value that prints like the expected JSON but is not equal
+to it: a class instance, a field set to `undefined`, or `-0`. Build a plain object in the
+adapter.
 
 **``the Lake configuration declares no `bluffproof-oracle` or `spec-oracle` executable``.**
 `formal/lakefile.toml` needs a `[[lean_exe]]` named `bluffproof-oracle`, or the
@@ -621,7 +696,7 @@ inside `formal/`.
 
 **`suite "sample" targets spec "Alpha", but no oracle route can be credited to a spec:`**
 followed by a reason. For a hand-written spec, a reply counts only when the route that
-produced it is proven to evaluate that spec. The reasons are:
+produced it leads to the `evalWireJson` of that spec. The reasons are:
 
 - ``no route table is reachable from `main` in formal/Main.lean``: no declaration that
   `main` calls holds a `match` on string routes.

@@ -15,7 +15,7 @@ function arbitrary(shape: Shape, guide: InputGuide): fc.Arbitrary<Json> {
 @int@  }
   if (shape === 'Bool') return fc.boolean();
   if (shape === 'String') {
-    return fc.oneof(fc.string(), fc.constantFrom('', 'a"b\\é\n😀', ...guide.strings));
+    return fc.oneof(fc.string(), fc.string({ unit: 'binary' }), fc.constantFrom('', 'a"b\\é\n😀', ...guide.strings));
   }
   if (Array.isArray(shape)) {
     return fc.array(arbitrary(shape[0], guide), { maxLength: 15, size: 'max' });

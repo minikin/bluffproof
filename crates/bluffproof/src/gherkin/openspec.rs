@@ -51,6 +51,8 @@ pub(crate) struct Coverage {
     pub(crate) pending: Vec<String>,
     /// Listed changes that are archived already.
     pub(crate) archived: Vec<String>,
+    /// Parts of the listed changes that have no effect, with their file and line.
+    pub(crate) warnings: Vec<String>,
 }
 
 impl Coverage {
@@ -78,7 +80,7 @@ impl Coverage {
 
     /// What `compile` tells the user it left out.
     pub(crate) fn notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
+        let mut notes = self.warnings.clone();
         if !self.unverified.is_empty() {
             notes.push(format!(
                 "OpenSpec capabilities not compiled or verified: {}. List them under [openspec] capabilities in .bluffproof.toml.",
@@ -500,14 +502,16 @@ pub(crate) fn load_from(
     let mut selection = select(tree, config)?;
     names(&selection.ids)?;
     let mut capabilities = Vec::new();
+    let mut warnings = Vec::new();
     for id in &selection.ids {
-        if let Some(capability) = read_capability(tree, &selection, id)? {
+        if let Some(capability) = read_capability(tree, &selection, id, &mut warnings)? {
             capabilities.push(capability);
         } else {
             selection.coverage.unverified.push(id.clone());
         }
     }
     selection.coverage.unverified.sort();
+    selection.coverage.warnings = warnings;
     selection.coverage.capabilities = capabilities
         .iter()
         .map(|capability| capability.id.clone())
@@ -523,6 +527,7 @@ fn read_capability(
     tree: Tree<'_>,
     selection: &Selection,
     id: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<Capability>, String> {
     let (slug, _) = slug(id)?;
     let mut sources = parse::Sources::default();
@@ -537,6 +542,7 @@ fn read_capability(
             spec = Some(parse::overlay(&mut sources, spec, path.clone(), &source)?);
         }
     }
+    warnings.append(&mut sources.1);
     let path = selection.specs.join(id).join(SPEC_FILE);
     match spec {
         Some(spec) if !spec.is_empty() => Ok(Some(Capability {
@@ -656,7 +662,7 @@ pub(crate) fn verified(root: &Path) -> Verified {
     }
     if let Ok(selection) = select(tree, &config) {
         for id in &selection.ids {
-            if let Ok(Some(capability)) = read_capability(tree, &selection, id) {
+            if let Ok(Some(capability)) = read_capability(tree, &selection, id, &mut Vec::new()) {
                 found
                     .requirements
                     .insert(id.to_lowercase(), capability.text.verified);
