@@ -83,7 +83,9 @@ Bluffproof is made to catch mistakes, including confident ones by a coding agent
 to contain an author who wants to fake a pass.
 
 **`verify` is not a sandbox.** Your test suites run with your permissions. Code that runs in a
-suite can write the files that `verify` reads as evidence.
+suite can write the files that `verify` reads as evidence. Most other commands run nothing from the
+project. [Commands on code you have not reviewed](../../SECURITY.md#commands-on-code-you-have-not-reviewed)
+lists them.
 
 **The agent hooks are a guard rail, not a sandbox.** They stop an agent from editing generated
 code by accident and remind it to verify. A determined agent can get around them, for example

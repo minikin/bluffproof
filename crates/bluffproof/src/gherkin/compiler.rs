@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -21,9 +21,10 @@ use crate::lean_audit::{
     runtime_initializer, split_lean_dots, strip_lean_comments, strip_lean_comments_and_literals,
     strip_lean_decl_suffix,
 };
+use crate::project_fs::{Entry, ProjectRoot, describe, is_same_file, read_regular, writing};
 use crate::verify::{
     DEFAULT_LEAN_TOOLCHAIN, EMPTY_LAKE_MANIFEST, InitLanguage, LAKEFILE_TEMPLATE,
-    ORACLE_WIRE_TEMPLATE, canonical_target, create_dir_all_for, is_valid_slug, render_dispatch_arm,
+    ORACLE_WIRE_TEMPLATE, canonical_target, is_valid_slug, render_dispatch_arm,
     render_main_lean_template, strip_numeric_prefix,
 };
 
@@ -337,12 +338,27 @@ fn plan_compile_outputs(
     })
 }
 
-fn apply_planned_compile(planned: &PlannedCompile) -> Result<(), String> {
-    ensure_writable_planned(planned)?;
+fn apply_planned_compile(root: &Path, planned: &PlannedCompile) -> Result<(), String> {
+    let project = ProjectRoot::new(root);
+    ensure_writable_planned(&project, planned)?;
     preflight_file_size_limit(planned_write_size(planned, std::iter::empty()))?;
-    let mut tx = WriteTransaction::default();
+    let mut tx = WriteTransaction::new(project);
     let res = apply_planned_compile_with_tx(&mut tx, planned);
     commit_or_rollback(tx, res)
+}
+
+/// Writes the agent files alone, for `bluffproof agents`.
+pub(crate) fn apply_installation(
+    root: &Path,
+    installation: agents::Installation,
+) -> Result<(), String> {
+    let planned = PlannedCompile {
+        files: Vec::new(),
+        removals: Vec::new(),
+        installation: Some(installation),
+        metadata_from: BTreeMap::new(),
+    };
+    apply_planned_compile(root, &planned)
 }
 
 /// Largest file a transaction writes: new contents, plus the staged copy or recovery backup of
@@ -561,171 +577,219 @@ pub(crate) fn feature_index(root: &Path, config_path: Option<&Path>) -> Vec<Feat
         .collect()
 }
 
-fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
-    let mut notes = Vec::new();
-    let (features, siblings) = if opts.features.is_empty() {
+/// The features to compile, and those that only take up a name.
+struct Loaded {
+    features: Vec<FeatureSpec>,
+    siblings: Vec<SiblingIdentity>,
+    notes: Vec<String>,
+}
+
+impl Loaded {
+    fn all(root: &Path) -> Result<Self, Failure> {
         let (mut features, project) = load_features(root, None)
             .map_err(|err| load_failure(root, None, Stage::Compile)(err))?;
-        notes = project.coverage.notes();
-        features.extend(
-            project
-                .capabilities
-                .into_iter()
-                .map(|capability| capability.feature),
-        );
-        (features, Vec::new())
-    } else {
-        for path in &opts.features {
-            ensure_regular_feature(path)
-                .and_then(|()| reject_openspec_path(path))
-                .map_err(failed(Code::Feature))?;
+        let notes = project.coverage.notes();
+        let compiled = project.capabilities.into_iter();
+        features.extend(compiled.map(|capability| capability.feature));
+        Ok(Self {
+            features,
+            siblings: Vec::new(),
+            notes,
+        })
+    }
+
+    fn selected(root: &Path, paths: &[PathBuf]) -> Result<Self, String> {
+        for path in paths {
+            ensure_regular_feature(path)?;
+            reject_openspec_path(path)?;
         }
-        let features = opts
-            .features
+        Ok(Self {
+            features: paths
+                .iter()
+                .map(|path| read_feature(path))
+                .collect::<Result<_, _>>()?,
+            siblings: load_siblings(root, paths)?,
+            notes: Vec::new(),
+        })
+    }
+
+    fn identities(&self) -> impl Iterator<Item = FeatureIdentity<'_>> {
+        let siblings = self.siblings.iter().map(SiblingIdentity::identity);
+        self.features
             .iter()
-            .map(|path| read_feature(path))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(failed(Code::Feature))?;
-        let siblings = load_siblings(root, &opts.features).map_err(failed(Code::Feature))?;
-        (features, siblings)
+            .map(FeatureSpec::identity)
+            .chain(siblings)
+    }
+}
+
+fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
+    let loaded = if opts.features.is_empty() {
+        Loaded::all(root)?
+    } else {
+        Loaded::selected(root, &opts.features).map_err(failed(Code::Feature))?
     };
     let languages =
         super::harness::compile_languages(root, opts.language).map_err(failed(Code::Config))?;
-    validate_feature_set(
-        root,
-        features
-            .iter()
-            .map(FeatureSpec::identity)
-            .chain(siblings.iter().map(SiblingIdentity::identity)),
-        &languages,
-    )
-    .map_err(failed(Code::Feature))?;
+    validate_feature_set(root, loaded.identities(), &languages).map_err(failed(Code::Feature))?;
 
-    let all_modules: BTreeSet<String> = features
-        .iter()
-        .map(|feature| feature.module.to_ascii_lowercase())
-        .chain(
-            siblings
-                .iter()
-                .map(|sibling| sibling.module.to_ascii_lowercase()),
-        )
+    let modules: BTreeSet<String> = loaded
+        .identities()
+        .map(|identity| identity.module.to_ascii_lowercase())
         .collect();
-    let all_slugs: BTreeSet<&str> = features
-        .iter()
-        .map(|feature| feature.slug.as_str())
-        .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
-        .collect();
-    check_orphan_marker_files(root, &all_modules, &features)
+    let slugs: BTreeSet<&str> = loaded.identities().map(|identity| identity.slug).collect();
+    check_orphan_marker_files(root, &modules, &loaded.features)
         .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
-    for note in &notes {
+    for note in &loaded.notes {
         eprintln!("note: {note}");
     }
-
     if opts.check {
-        check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)
-            .map_err(failed(Code::OutOfSync))?;
-        for feature in &features {
-            let source = check_generated(root, feature, None, opts.language)
-                .map_err(failed(Code::OutOfSync))?;
-            bdd_theorem_rules(&source, &feature.module, &feature.rules)
-                .and_then(|matched| require_bdd_rule_coverage(&feature.rules, &matched))
-                .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))
-                .map_err(failed(Code::RuleMissing))?;
-        }
-        super::harness::check_no_orphan_harnesses(root, &all_slugs)
-            .map_err(failed(Code::OutOfSync))?;
-        let stale = placeholder::stale_edits(root, &features).map_err(failed(Code::Internal))?;
-        return if stale.is_empty() {
-            Ok(Outcome::default())
-        } else {
-            Err(failed(Code::StaleEdit)(stale.join("\n")))
-        };
+        return check_compiled(root, &loaded.features, &modules, &slugs, opts.language);
     }
 
-    if features.is_empty() {
-        let planned =
-            plan_empty_compile(root, &all_slugs, opts).map_err(failed(Code::OutOfSync))?;
+    if loaded.features.is_empty() {
+        let planned = plan_empty_compile(root, &slugs, opts).map_err(failed(Code::OutOfSync))?;
         let outcome = Outcome::planned(&planned, std::iter::empty());
-        apply_planned_compile(&planned).map_err(failed(Code::Internal))?;
+        apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
         return Ok(outcome);
     }
-    let planned = plan_compile_outputs(root, &features, &siblings, &languages, opts)
+    write_compiled(root, &loaded, &languages, opts)
+}
+
+/// Writes what the features compile to.
+fn write_compiled(
+    root: &Path,
+    loaded: &Loaded,
+    languages: &[InitLanguage],
+    opts: &CompileOptions,
+) -> Result<Outcome, Failure> {
+    let Loaded {
+        features,
+        siblings,
+        notes,
+    } = loaded;
+    let planned = plan_compile_outputs(root, features, siblings, languages, opts)
         .map_err(failed(Code::OutOfSync))?;
     let mut outcome = Outcome::planned(&planned, std::iter::empty());
-    outcome.notes = placeholder::kept_models(root, &features).map_err(failed(Code::Internal))?;
-    outcome.openspec_notes = notes;
-    apply_planned_compile(&planned).map_err(failed(Code::Internal))?;
+    outcome.notes = placeholder::kept_models(root, features).map_err(failed(Code::Internal))?;
+    outcome.openspec_notes.clone_from(notes);
+    apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
     outcome
-        .finish(root, &features)
+        .finish(root, features)
         .map_err(failed(Code::Internal))?;
     Ok(outcome)
 }
 
+/// `compile --check`: whether the files on disk are what `compile` would write.
+fn check_compiled(
+    root: &Path,
+    features: &[FeatureSpec],
+    modules: &BTreeSet<String>,
+    slugs: &BTreeSet<&str>,
+    language: Option<InitLanguage>,
+) -> Result<Outcome, Failure> {
+    check_entrypoint_imports(root, &root.join("formal/Specs"), modules)
+        .map_err(failed(Code::OutOfSync))?;
+    let sources = features
+        .iter()
+        .map(|feature| check_generated(root, feature, None, language))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed(Code::OutOfSync))?;
+    check_entrypoints(root, features, modules).map_err(failed(Code::OutOfSync))?;
+    for (feature, source) in features.iter().zip(sources) {
+        bdd_theorem_rules(&source, &feature.module, &feature.rules)
+            .and_then(|matched| require_bdd_rule_coverage(&feature.rules, &matched))
+            .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))
+            .map_err(failed(Code::RuleMissing))?;
+    }
+    super::harness::check_no_orphan_harnesses(root, slugs).map_err(failed(Code::OutOfSync))?;
+    let stale = placeholder::stale_edits(root, features).map_err(failed(Code::Internal))?;
+    if stale.is_empty() {
+        Ok(Outcome::default())
+    } else {
+        Err(failed(Code::StaleEdit)(stale.join("\n")))
+    }
+}
+
+/// The feature `init` works on, and its text when the file still has to be written.
 fn resolve_init_target(
     root: &Path,
     slug: Option<&str>,
     from: Option<&Path>,
 ) -> Result<(PathBuf, FeatureSpec, Option<String>), String> {
-    let (path, created) = if let Some(path) = from {
-        reject_openspec_path(path)?;
-        let source = read_feature_source(path)?;
-        let (stem, dialect) = super::dialect_and_stem(path);
-        let feature = super::parse_feature_with_dialect(slug.or(stem), &source, dialect)
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        if slug.is_some_and(|slug| slug != feature.slug) {
-            return Err(format!(
-                "the requested slug differs from @slug({})",
-                feature.slug
-            ));
-        }
-        let (classic, markdown) = feature_paths(root, &feature.slug);
-        let (destination, opposite) = match dialect {
-            Dialect::Classic => (classic, markdown),
-            Dialect::Markdown => (markdown, classic),
-        };
-        if exists_or_symlink(&opposite) {
-            return Err(feature_path_conflict(&destination, &opposite));
-        }
-        (destination, Some((feature, source)))
+    let (path, feature, source) = if let Some(from) = from {
+        imported_feature(root, slug, from)?
     } else {
         let slug = slug.ok_or("--bdd requires a slug or --name <slug>")?;
-        let module = super::module_name(slug)?;
-        let (classic, markdown) = feature_paths(root, slug);
-        if exists_or_symlink(&classic) && exists_or_symlink(&markdown) {
-            return Err(feature_path_conflict(&classic, &markdown));
+        if let Some((path, feature)) = existing_feature(root, slug)? {
+            return Ok((path, feature, None));
         }
-        if exists_or_symlink(&classic) {
-            (classic, None)
-        } else if exists_or_symlink(&markdown) {
-            (markdown, None)
-        } else {
-            let source = format!(
-                "`@slug({slug})`\n# Feature: {module}\n\n## Rule: The result equals the input value\n\n### Scenario: Identity round trip\n\n- Given value is 3\n- When the input is evaluated\n- Then result is 3\n"
-            );
-            let feature =
-                super::parse_feature_with_dialect(Some(slug), &source, Dialect::Markdown)?;
-            (markdown, Some((feature, source)))
-        }
+        let (feature, source) = example_feature(slug)?;
+        (feature_paths(root, slug).1, feature, source)
     };
-    let (feature, pending_write) = if let Some((feature, source)) = created {
-        let mut pending = Some(source);
-        if exists_or_symlink(&path) {
-            ensure_regular_feature(&path)?;
-            let existing = read_feature_source(&path)?;
-            if from.is_some() && pending.as_ref() != Some(&existing) {
-                return Err(format!(
-                    "refusing to overwrite existing feature {}.",
-                    path.display()
-                ));
-            }
-            pending = None;
-        }
-        (feature, pending)
-    } else {
-        ensure_regular_feature(&path)?;
-        (read_feature(&path)?, None)
+    if !exists_or_symlink(&path) {
+        return Ok((path, feature, Some(source)));
+    }
+    ensure_regular_feature(&path)?;
+    if read_feature_source(&path)? != source {
+        return Err(format!(
+            "refusing to overwrite existing feature {}.",
+            path.display()
+        ));
+    }
+    Ok((path, feature, None))
+}
+
+/// The feature that `specs/` already holds for `slug`.
+fn existing_feature(root: &Path, slug: &str) -> Result<Option<(PathBuf, FeatureSpec)>, String> {
+    let (classic, markdown) = feature_paths(root, slug);
+    let path = match [&classic, &markdown].map(|path| exists_or_symlink(path)) {
+        [true, true] => return Err(feature_path_conflict(&classic, &markdown)),
+        [true, false] => classic,
+        [false, true] => markdown,
+        [false, false] => return Ok(None),
     };
-    Ok((path, feature, pending_write))
+    super::module_name(slug)?;
+    ensure_regular_feature(&path)?;
+    let feature = read_feature(&path)?;
+    Ok(Some((path, feature)))
+}
+
+/// The feature in `from`, with its text and its place in `specs/`.
+fn imported_feature(
+    root: &Path,
+    slug: Option<&str>,
+    from: &Path,
+) -> Result<(PathBuf, FeatureSpec, String), String> {
+    reject_openspec_path(from)?;
+    let source = read_feature_source(from)?;
+    let (stem, dialect) = super::dialect_and_stem(from);
+    let feature = super::parse_feature_with_dialect(slug.or(stem), &source, dialect)
+        .map_err(|err| format!("{}: {err}", from.display()))?;
+    if slug.is_some_and(|slug| slug != feature.slug) {
+        return Err(format!(
+            "the requested slug differs from @slug({})",
+            feature.slug
+        ));
+    }
+    let (classic, markdown) = feature_paths(root, &feature.slug);
+    let (destination, opposite) = match dialect {
+        Dialect::Classic => (classic, markdown),
+        Dialect::Markdown => (markdown, classic),
+    };
+    if exists_or_symlink(&opposite) {
+        return Err(feature_path_conflict(&destination, &opposite));
+    }
+    Ok((destination, feature, source))
+}
+
+/// The feature `init` starts a new spec with.
+fn example_feature(slug: &str) -> Result<(FeatureSpec, String), String> {
+    let module = super::module_name(slug)?;
+    let source = format!(
+        "`@slug({slug})`\n# Feature: {module}\n\n## Rule: The result equals the input value\n\n### Scenario: Identity round trip\n\n- Given value is 3\n- When the input is evaluated\n- Then result is 3\n"
+    );
+    let feature = super::parse_feature_with_dialect(Some(slug), &source, Dialect::Markdown)?;
+    Ok((feature, source))
 }
 
 pub(crate) fn init_bdd(
@@ -786,7 +850,7 @@ pub(crate) fn init_bdd(
     let mut outcome = Outcome::planned(&planned, extra);
     outcome.notes = placeholder::kept_models(root, std::slice::from_ref(&feature))
         .map_err(failed(Code::Internal))?;
-    apply_init_write_plan(&path, pending_write, project_files, &planned)
+    apply_init_write_plan(root, &path, pending_write, project_files, &planned)
         .map_err(failed(Code::Internal))?;
     outcome
         .finish(root, std::slice::from_ref(&feature))
@@ -795,20 +859,22 @@ pub(crate) fn init_bdd(
 }
 
 fn apply_init_write_plan(
+    root: &Path,
     path: &Path,
     pending_write: Option<String>,
     project_files: Vec<(PathBuf, String)>,
     planned: &PlannedCompile,
 ) -> Result<(), String> {
+    let project = ProjectRoot::new(root);
     if pending_write.is_some() && !exists_or_symlink(path) {
-        ensure_writable_target(path)?;
+        ensure_writable_target(&project, path)?;
     }
     for (file, _) in &project_files {
         if !exists_or_symlink(file) {
-            ensure_writable_target(file)?;
+            ensure_writable_target(&project, file)?;
         }
     }
-    ensure_writable_planned(planned)?;
+    ensure_writable_planned(&project, planned)?;
     let extra = pending_write
         .as_deref()
         .map(|source| (path, source))
@@ -819,7 +885,7 @@ fn apply_init_write_plan(
                 .map(|(file, content)| (file.as_path(), content.as_str())),
         );
     preflight_file_size_limit(planned_write_size(planned, extra))?;
-    let mut tx = WriteTransaction::default();
+    let mut tx = WriteTransaction::new(project);
     let result = (|| -> Result<(), String> {
         if let Some(source) = pending_write {
             tx.write_new(path, &source)?;
@@ -832,57 +898,54 @@ fn apply_init_write_plan(
     commit_or_rollback(tx, result)
 }
 
-fn ensure_writable_planned(planned: &PlannedCompile) -> Result<(), String> {
+fn ensure_writable_planned(project: &ProjectRoot, planned: &PlannedCompile) -> Result<(), String> {
     for (path, content) in &planned.files {
-        if read_optional(path)?.as_deref() != Some(content.as_str()) {
-            ensure_writable_target(path)?;
-        }
+        ensure_writable_unless_current(project, path, content)?;
     }
     for path in &planned.removals {
         if exists_or_symlink(path) {
-            ensure_writable_removable(path)?;
+            ensure_writable_removable(project, path)?;
         }
     }
     if let Some(installation) = &planned.installation {
         for (path, content) in installation.write_targets() {
-            if read_optional(path)?.as_deref() != Some(content) {
-                ensure_writable_target(path)?;
-            }
+            ensure_writable_unless_current(project, path, content)?;
         }
         if let Some(wrapper) = installation.wrapper_chmod_target()
             && !exists_or_symlink(wrapper)
         {
-            ensure_writable_parent(wrapper)?;
+            ensure_writable_parent(project, wrapper)?;
         }
     }
     Ok(())
 }
 
-fn ensure_writable_removable(path: &Path) -> Result<(), String> {
-    ensure_writable_parent(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            Err(format!("{} is not a regular file", path.display()))
-        }
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+/// A file that already holds `content` is not written, so it may be read-only.
+fn ensure_writable_unless_current(
+    project: &ProjectRoot,
+    path: &Path,
+    content: &str,
+) -> Result<(), String> {
+    if read_optional(path)?.as_deref() == Some(content) {
+        return Ok(());
+    }
+    ensure_writable_target(project, path)
+}
+
+fn ensure_writable_removable(project: &ProjectRoot, path: &Path) -> Result<(), String> {
+    ensure_writable_parent(project, path)?;
+    match project.entry(path) {
+        Ok(Entry::File { .. } | Entry::Missing) => Ok(()),
+        Ok(_) => Err(format!("{} is not a regular file", path.display())),
         Err(err) => Err(format!("checking {}: {err}", path.display())),
     }
 }
 
-fn ensure_writable_target(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!("{} is not a regular file", path.display()));
-            }
-            fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map(|_| ())
-                .map_err(|err| format!("writing {}: {err}", path.display()))
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => ensure_writable_parent(path),
+fn ensure_writable_target(project: &ProjectRoot, path: &Path) -> Result<(), String> {
+    match project.entry(path) {
+        Ok(Entry::File { .. }) => project.open_to_write(path).map(drop).map_err(writing(path)),
+        Ok(Entry::Missing) => ensure_writable_parent(project, path),
+        Ok(_) => Err(format!("{} is not a regular file", path.display())),
         Err(err) => Err(format!("checking {}: {err}", path.display())),
     }
 }
@@ -891,7 +954,6 @@ struct FileBackup {
     path: PathBuf,
     bytes: Vec<u8>,
     recovery: PathBuf,
-    #[cfg(unix)]
     permissions: fs::Permissions,
 }
 
@@ -906,15 +968,15 @@ enum RollbackOp {
         original: PathBuf,
         staged: PathBuf,
     },
-    #[cfg(unix)]
     Chmod {
         path: PathBuf,
         permissions: fs::Permissions,
     },
 }
 
-#[derive(Default)]
 struct WriteTransaction {
+    /// Every path in the project is reached through this, so no write follows a link.
+    project: ProjectRoot,
     seen: BTreeSet<PathBuf>,
     created_dirs: Vec<PathBuf>,
     ops: Vec<RollbackOp>,
@@ -937,8 +999,12 @@ fn write_temp_file_raw(temp: &Path, bytes: &[u8]) -> Result<(), std::io::Error> 
 /// Refuses to replace a file that carries an access control list: the staged copy keeps mode
 /// and extended attributes, but not every platform carries the ACL over, and a silent loss of
 /// access rules is worse than an error.
-fn refuse_acl(path: &Path) -> Result<(), String> {
-    match has_acl(path) {
+fn refuse_acl(path: &Path, file: &fs::File) -> Result<(), String> {
+    acl_verdict(path, has_acl(path, file))
+}
+
+fn acl_verdict(path: &Path, found: Result<bool, String>) -> Result<(), String> {
+    match found {
         Ok(false) => Ok(()),
         Ok(true) => Err(format!(
             "{} has an access control list, which regenerating it could drop. Remove the ACL, run the command again, then restore it.",
@@ -968,7 +1034,7 @@ fn ls_output(program: &str, flags: &str, path: &Path) -> Result<Vec<u8>, String>
 }
 
 #[cfg(target_os = "macos")]
-fn has_acl(path: &Path) -> Result<bool, String> {
+fn has_acl(path: &Path, _file: &fs::File) -> Result<bool, String> {
     // `ls -lde` prints one line for the file and one more per ACL entry.
     let out = ls_output("/bin/ls", "-lde", path)?;
     Ok(out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count() > 1)
@@ -977,15 +1043,14 @@ fn has_acl(path: &Path) -> Result<bool, String> {
 // uutils `ls`, the default on Ubuntu 26.04, marks any extended attribute with `+`, so Linux
 // reads the attribute names the kernel stores ACLs under instead.
 #[cfg(target_os = "linux")]
-fn has_acl(path: &Path) -> Result<bool, String> {
+fn has_acl(_path: &Path, file: &fs::File) -> Result<bool, String> {
     const ACL_NAMES: [&[u8]; 4] = [
         b"system.posix_acl_access",
         b"system.posix_acl_default",
         b"system.nfs4_acl",
         b"system.richacl",
     ];
-    let file = fs::File::open(path).map_err(|err| err.to_string())?;
-    match xattr_names(&file) {
+    match xattr_names(file) {
         Ok(names) => Ok(names
             .split(|&byte| byte == 0)
             .any(|name| ACL_NAMES.contains(&name))),
@@ -995,40 +1060,24 @@ fn has_acl(path: &Path) -> Result<bool, String> {
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn has_acl(path: &Path) -> Result<bool, String> {
+fn has_acl(path: &Path, _file: &fs::File) -> Result<bool, String> {
     // `ls -ld` marks a file with an ACL by a `+` after the mode bits.
     let out = ls_output("ls", "-ld", path)?;
-    match out.get(10) {
-        Some(&mark) => Ok(mark == b'+'),
-        None => Err("ls -ld printed no mode string".to_owned()),
-    }
-}
-
-#[cfg(not(unix))]
-fn has_acl(_path: &Path) -> Result<bool, String> {
-    Ok(false)
+    let mark = out.get(10).ok_or("ls -ld printed no mode string")?;
+    Ok(*mark == b'+')
 }
 
 /// Creates a fresh `.bluffproof-tx-*` file beside `target`. `create_new` fails on any existing
 /// entry, a symlink included, so a name another process took in the meantime is skipped rather
 /// than written through.
 fn create_staged_file(
+    project: &ProjectRoot,
     target: &Path,
     counter: &mut usize,
 ) -> Result<(PathBuf, fs::File), std::io::Error> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Without FILE_SHARE_DELETE nobody can rename or delete the staged name while this
-        // handle is open, so it cannot be swapped for a link or junction during the fill.
-        const FILE_SHARE_READ: u32 = 0x1;
-        options.share_mode(FILE_SHARE_READ);
-    }
     loop {
         let candidate = staged_name(target, counter);
-        match options.open(&candidate) {
+        match project.create_new(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
@@ -1039,9 +1088,9 @@ fn create_staged_file(
 /// Renames `from` to `to` in one call that fails with `AlreadyExists` when `to` exists, so a file
 /// another process put there is never replaced.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+fn rename_no_replace(project: &ProjectRoot, from: &Path, to: &Path) -> std::io::Result<()> {
+    project
+        .rename_no_replace(from, to)?
         .map_err(|err| no_replace_rename_error(from, err))
 }
 
@@ -1058,7 +1107,7 @@ fn no_replace_rename_error(from: &Path, err: rustix::io::Errno) -> std::io::Erro
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_no_replace(from: &Path, _to: &Path) -> std::io::Result<()> {
+fn rename_no_replace(_project: &ProjectRoot, from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(no_replace_rename_unsupported(
         from,
         "not available on this platform",
@@ -1082,15 +1131,18 @@ fn staged_name(target: &Path, counter: &mut usize) -> PathBuf {
     name
 }
 
-fn stage_new(target: &Path, counter: &mut usize, source: &str) -> Result<PathBuf, std::io::Error> {
-    let (staged, mut file) = create_staged_file(target, counter)?;
+fn stage_new(
+    project: &ProjectRoot,
+    target: &Path,
+    counter: &mut usize,
+    source: &str,
+) -> Result<PathBuf, std::io::Error> {
+    let (staged, mut file) = create_staged_file(project, target, counter)?;
     if let Err(err) = file
         .write_all(source.as_bytes())
         .and_then(|()| file.flush())
     {
-        // Windows refuses to delete a name while a handle without FILE_SHARE_DELETE is open.
-        drop(file);
-        let _ = fs::remove_file(&staged);
+        let _ = project.remove_file(&staged);
         return Err(err);
     }
     Ok(staged)
@@ -1099,15 +1151,15 @@ fn stage_new(target: &Path, counter: &mut usize, source: &str) -> Result<PathBuf
 /// Stages `source` beside `target` with the mode and extended attributes of `original`, which a
 /// plain new file would drop.
 fn stage_replacement(
-    original: &Path,
+    project: &ProjectRoot,
+    original: &fs::File,
     target: &Path,
     counter: &mut usize,
     source: &str,
-    meta: &fs::Metadata,
 ) -> Result<PathBuf, std::io::Error> {
-    let (staged, file) = create_staged_file(target, counter)?;
-    if let Err(err) = fill_replacement(original, &staged, file, source, meta, || {}) {
-        let _ = fs::remove_file(&staged);
+    let (staged, file) = create_staged_file(project, target, counter)?;
+    if let Err(err) = fill_replacement(project, original, &staged, file, source, || {}) {
+        let _ = project.remove_file(&staged);
         return Err(err);
     }
     Ok(staged)
@@ -1117,46 +1169,33 @@ fn stage_replacement(
 /// mode and extended attributes of `original` over descriptors. Nothing reopens the staged path,
 /// so a symlink swapped in there is never followed. ACLs are not copied: every caller refuses a
 /// file with an ACL first (`refuse_acl`).
-#[cfg(unix)]
 fn fill_replacement(
-    original: &Path,
+    project: &ProjectRoot,
+    original: &fs::File,
     staged: &Path,
     mut file: fs::File,
     source: &str,
-    meta: &fs::Metadata,
     created: impl FnOnce(),
 ) -> Result<(), std::io::Error> {
     use std::os::unix::fs::PermissionsExt;
     created();
     // Narrow the umask default to the original mode before the new contents land, keeping
     // owner write until the attributes are copied.
-    let mut writable = meta.permissions();
+    let permissions = original.metadata()?.permissions();
+    let mut writable = permissions.clone();
     writable.set_mode(writable.mode() | 0o200);
     file.set_permissions(writable)?;
     file.write_all(source.as_bytes())?;
     file.flush()?;
     copy_xattrs(original, &file)?;
-    file.set_permissions(meta.permissions())?;
-    ensure_staged_identity(staged, &file)
-}
-
-/// Fails with `ErrorKind::Other`, never `PermissionDenied`, so a swapped staged path stops the
-/// transaction instead of falling back to an in-place write.
-#[cfg(unix)]
-fn ensure_staged_identity(staged: &Path, file: &fs::File) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::MetadataExt;
-    let held = file.metadata()?;
-    let on_disk = match fs::symlink_metadata(staged) {
-        Ok(meta) => Some(meta),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    if on_disk.is_some_and(|meta| {
-        meta.file_type().is_file() && meta.dev() == held.dev() && meta.ino() == held.ino()
-    }) {
-        return Ok(());
+    file.set_permissions(permissions)?;
+    // An error of another kind, never `PermissionDenied`, so a swapped staged path stops the
+    // transaction instead of falling back to an in-place write.
+    if is_same_file(project.entry(staged)?, &file.metadata()?) {
+        Ok(())
+    } else {
+        Err(staged_replaced(staged))
     }
-    Err(staged_replaced(staged))
 }
 
 fn staged_replaced(staged: &Path) -> std::io::Error {
@@ -1167,75 +1206,14 @@ fn staged_replaced(staged: &Path) -> std::io::Error {
     ))
 }
 
-/// Fills the staged file only through `file`, the handle `create_new` returned, and carries the
-/// permissions of `original` through that handle. std documents only the read-only bit of
-/// Windows permissions, so that is the only attribute this relies on carrying. Its
-/// `set_permissions` happens to write back the whole attribute word `metadata` read, so hidden,
-/// system and archive usually follow, but nothing checks that. The ACL, compression, encryption
-/// and alternate data streams of `original` are not carried. Nothing reopens the staged path for
-/// writing, so a link or junction placed there is never followed.
-#[cfg(not(unix))]
-fn fill_replacement(
-    _original: &Path,
-    staged: &Path,
-    mut file: fs::File,
-    source: &str,
-    meta: &fs::Metadata,
-    created: impl FnOnce(),
-) -> Result<(), std::io::Error> {
-    created();
-    file.write_all(source.as_bytes())?;
-    file.flush()?;
-    ensure_staged_identity(staged, &file)?;
-    file.set_permissions(meta.permissions())
-}
-
-/// Fails with `ErrorKind::Other`, never `PermissionDenied`, so a swapped staged path stops the
-/// transaction instead of falling back to an in-place write. On Windows the swap itself is
-/// prevented by the share mode `create_staged_file` opens with. `MetadataExt::file_index` is
-/// still unstable, so this check compares only creation time and size, as a second line.
-#[cfg(not(unix))]
-fn ensure_staged_identity(staged: &Path, file: &fs::File) -> Result<(), std::io::Error> {
-    let held = file.metadata()?;
-    // On Windows `symlink_metadata` opens with FILE_FLAG_OPEN_REPARSE_POINT, so a link or
-    // junction at the staged name is reported as itself, not followed.
-    let on_disk = match fs::symlink_metadata(staged) {
-        Ok(meta) => Some(meta),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    if on_disk.is_some_and(|meta| same_staged_file(&meta, &held)) {
-        return Ok(());
-    }
-    Err(staged_replaced(staged))
-}
-
-#[cfg(windows)]
-fn same_staged_file(on_disk: &fs::Metadata, held: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    on_disk.file_type().is_file()
-        && on_disk.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        && on_disk.file_size() == held.file_size()
-        && on_disk.creation_time() == held.creation_time()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn same_staged_file(on_disk: &fs::Metadata, held: &fs::Metadata) -> bool {
-    on_disk.file_type().is_file()
-        && on_disk.len() == held.len()
-        && matches!((on_disk.created(), held.created()), (Ok(a), Ok(b)) if a == b)
-}
-
 /// Copies every extended attribute of `original` to `staged`. An attribute that cannot be set is
 /// tolerated only when `staged` already holds the same value (as `security.selinux` often does).
 /// Failures are `ErrorKind::Other`, so a refused attribute never falls back to an in-place write.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error> {
+fn copy_xattrs(source: &fs::File, staged: &fs::File) -> Result<(), std::io::Error> {
     use rustix::fs::{XattrFlags, fsetxattr};
-    let refuse = |what: String| std::io::Error::other(format!("{}: {what}", original.display()));
-    let source = fs::File::open(original)?;
-    let names = match xattr_names(&source) {
+    let refuse = |what: String| std::io::Error::other(what);
+    let names = match xattr_names(source) {
         Ok(names) => names,
         Err(rustix::io::Errno::NOTSUP) => return Ok(()),
         Err(err) => {
@@ -1246,7 +1224,7 @@ fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error>
     };
     for name in names.split(|&b| b == 0).filter(|name| !name.is_empty()) {
         let label = String::from_utf8_lossy(name);
-        let value = xattr_value(&source, name)
+        let value = xattr_value(source, name)
             .map_err(|err| refuse(format!("cannot read extended attribute {label} ({err})")))?;
         if let Err(err) = fsetxattr(staged, name, &value, XattrFlags::empty())
             && xattr_value(staged, name).ok().as_deref() != Some(value.as_slice())
@@ -1262,7 +1240,7 @@ fn copy_xattrs(original: &Path, staged: &fs::File) -> Result<(), std::io::Error>
 // rustix has no extended attribute calls on the other Unix systems, and `fs::copy` never carried
 // them there either.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn copy_xattrs(_original: &Path, _staged: &fs::File) -> Result<(), std::io::Error> {
+fn copy_xattrs(_original: &fs::File, _staged: &fs::File) -> Result<(), std::io::Error> {
     Ok(())
 }
 
@@ -1296,9 +1274,41 @@ fn xattr_value(file: &fs::File, name: &[u8]) -> rustix::io::Result<Vec<u8>> {
     }
 }
 
-fn rollback_single_op(op: RollbackOp) -> Result<(), String> {
+/// Puts the saved bytes and mode back into a file that was written in place.
+fn restore_backup(project: &ProjectRoot, backup: &FileBackup) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let kept = |err: std::io::Error| {
+        format!(
+            "restoring {} (backup preserved at {}): {err}",
+            backup.path.display(),
+            backup.recovery.display()
+        )
+    };
+    if backup.permissions.readonly() {
+        let mut writable = backup.permissions.clone();
+        writable.set_mode(writable.mode() | 0o200);
+        project
+            .open(&backup.path)
+            .and_then(|file| file.set_permissions(writable))
+            .map_err(kept)?;
+    }
+    // Overwrite before truncating so a restore that fails on its first write leaves the file as
+    // it was rather than empty.
+    let mut file = project.open_to_write(&backup.path).map_err(kept)?;
+    file.write_all(&backup.bytes)
+        .and_then(|()| file.set_len(backup.bytes.len() as u64))
+        .and_then(|()| file.flush())
+        .map_err(kept)?;
+    file.set_permissions(backup.permissions.clone())
+        .map_err(|err| format!("restoring permissions on {}: {err}", backup.path.display()))?;
+    // The recovery copy is in the system's temporary directory, not in the project.
+    let _ = fs::remove_file(&backup.recovery);
+    Ok(())
+}
+
+fn rollback_single_op(project: &ProjectRoot, op: RollbackOp) -> Result<(), String> {
     match op {
-        RollbackOp::Created(path) => match fs::remove_file(&path) {
+        RollbackOp::Created(path) => match project.remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(err) => Err(format!("removing {}: {err}", path.display())),
@@ -1307,58 +1317,17 @@ fn rollback_single_op(op: RollbackOp) -> Result<(), String> {
         | RollbackOp::StagedRemoval {
             original: target,
             staged,
-        } => fs::rename(&staged, &target).map_err(|err| {
+        } => project.rename(&staged, &target).map_err(|err| {
             format!(
                 "restoring {} from retained backup {}: {err}",
                 target.display(),
                 staged.display()
             )
         }),
-        RollbackOp::InPlaceBackup(backup) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if backup.permissions.readonly() {
-                    let mut writable = backup.permissions.clone();
-                    writable.set_mode(writable.mode() | 0o200);
-                    if let Err(err) = fs::set_permissions(&backup.path, writable) {
-                        return Err(format!(
-                            "restoring {} (backup preserved at {}): {err}",
-                            backup.path.display(),
-                            backup.recovery.display()
-                        ));
-                    }
-                }
-            }
-            // Overwrite before truncating so a restore that fails on its first write leaves the
-            // file as it was rather than empty.
-            let restored = fs::OpenOptions::new()
-                .write(true)
-                .open(&backup.path)
-                .and_then(|mut file| {
-                    file.write_all(&backup.bytes)?;
-                    file.set_len(backup.bytes.len() as u64)?;
-                    file.flush()
-                });
-            if let Err(err) = restored {
-                return Err(format!(
-                    "restoring {} (backup preserved at {}): {err}",
-                    backup.path.display(),
-                    backup.recovery.display()
-                ));
-            }
-            #[cfg(unix)]
-            if let Err(err) = fs::set_permissions(&backup.path, backup.permissions) {
-                return Err(format!(
-                    "restoring permissions on {}: {err}",
-                    backup.path.display()
-                ));
-            }
-            let _ = fs::remove_file(&backup.recovery);
-            Ok(())
-        }
-        #[cfg(unix)]
-        RollbackOp::Chmod { path, permissions } => fs::set_permissions(&path, permissions)
+        RollbackOp::InPlaceBackup(backup) => restore_backup(project, &backup),
+        RollbackOp::Chmod { path, permissions } => project
+            .open(&path)
+            .and_then(|file| file.set_permissions(permissions))
             .map_err(|err| format!("restoring permissions on {}: {err}", path.display())),
     }
 }
@@ -1375,15 +1344,26 @@ impl Drop for WriteTransaction {
 }
 
 impl WriteTransaction {
+    fn new(project: ProjectRoot) -> Self {
+        Self {
+            project,
+            seen: BTreeSet::new(),
+            created_dirs: Vec::new(),
+            ops: Vec::new(),
+            stage_counter: 0,
+            committed: false,
+        }
+    }
+
     fn rollback(&mut self) -> Vec<String> {
         let mut errs = Vec::new();
         for op in self.ops.drain(..).rev() {
-            if let Err(err) = rollback_single_op(op) {
+            if let Err(err) = rollback_single_op(&self.project, op) {
                 errs.push(err);
             }
         }
         for dir in self.created_dirs.drain(..).rev() {
-            let _ = fs::remove_dir(&dir);
+            let _ = self.project.remove_dir(&dir);
         }
         errs
     }
@@ -1402,22 +1382,11 @@ impl WriteTransaction {
     }
 
     fn create_dirs_for(&mut self, path: &Path) -> Result<(), String> {
-        let Some(parent) = path.parent() else {
-            return Ok(());
-        };
-        let mut missing = Vec::new();
-        let mut cur = parent;
-        while !cur.as_os_str().is_empty() && !cur.exists() {
-            missing.push(cur.to_path_buf());
-            let Some(next) = cur.parent() else {
-                break;
-            };
-            cur = next;
-        }
-        for dir in missing.into_iter().rev() {
-            fs::create_dir(&dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
-            self.created_dirs.push(dir);
-        }
+        let created = self
+            .project
+            .create_parents(path)
+            .map_err(|err| describe("creating the directory of", path, &err))?;
+        self.created_dirs.extend(created);
         Ok(())
     }
 
@@ -1432,16 +1401,24 @@ impl WriteTransaction {
         template: Option<&Path>,
     ) -> Result<(), String> {
         let temp_new = if let Some(template) = template {
-            refuse_acl(template)?;
-            let meta = fs::metadata(template)
-                .map_err(|err| format!("reading {}: {err}", template.display()))?;
-            stage_replacement(template, path, &mut self.stage_counter, source, &meta)
+            let original = self
+                .project
+                .open(template)
+                .map_err(|err| describe("reading", template, &err))?;
+            refuse_acl(template, &original)?;
+            stage_replacement(
+                &self.project,
+                &original,
+                path,
+                &mut self.stage_counter,
+                source,
+            )
         } else {
-            stage_new(path, &mut self.stage_counter, source)
+            stage_new(&self.project, path, &mut self.stage_counter, source)
         }
-        .map_err(|err| format!("writing {}: {err}", path.display()))?;
-        if let Err(err) = fs::rename(&temp_new, path) {
-            let _ = fs::remove_file(&temp_new);
+        .map_err(writing(path))?;
+        if let Err(err) = self.project.rename(&temp_new, path) {
+            let _ = self.project.remove_file(&temp_new);
             return Err(format!("writing {}: {err}", path.display()));
         }
         if self.seen.insert(path.to_path_buf()) {
@@ -1459,43 +1436,34 @@ impl WriteTransaction {
         Ok(true)
     }
 
+    /// Writes over a file whose directory allows no new names, after saving a copy elsewhere.
     fn write_in_place_fallback(
         &mut self,
         path: &Path,
         source: &str,
-        meta: &fs::Metadata,
+        original: &fs::File,
     ) -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 {
-                return Err(format!(
-                    "{} has other hard links and its directory is not writable, so it cannot be replaced without changing them. Make the directory writable or remove the extra links.",
-                    path.display()
-                ));
-            }
+        let meta = original.metadata().map_err(writing(path))?;
+        if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+            return Err(format!(
+                "{} has other hard links and its directory is not writable, so it cannot be replaced without changing them. Make the directory writable or remove the extra links.",
+                path.display()
+            ));
         }
-        let orig_bytes =
-            fs::read(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+        let mut orig_bytes = Vec::new();
+        let mut reader = original;
+        reader
+            .read_to_end(&mut orig_bytes)
+            .map_err(|err| describe("reading", path, &err))?;
         let recovery = self.next_recovery_path("recovery");
-        write_temp_file_raw(&recovery, &orig_bytes)
-            .map_err(|err| format!("writing {}: {err}", path.display()))?;
-        if source.len() > orig_bytes.len() {
-            let probe = self.next_recovery_path("probe");
-            let probe_res = write_temp_file_raw(&probe, source.as_bytes());
-            let _ = fs::remove_file(&probe);
-            if let Err(err) = probe_res {
-                let _ = fs::remove_file(&recovery);
-                return Err(format!("writing {}: {err}", path.display()));
-            }
-        }
-        let mut file = match fs::OpenOptions::new().write(true).open(path) {
-            Ok(file) => file,
-            Err(err) => {
-                let _ = fs::remove_file(&recovery);
-                return Err(format!("writing {}: {err}", path.display()));
-            }
-        };
+        write_temp_file_raw(&recovery, &orig_bytes).map_err(writing(path))?;
+        let opened = self
+            .probe_space(source, orig_bytes.len())
+            .and_then(|()| self.project.open_to_write(path));
+        let mut file = opened.map_err(|err| {
+            let _ = fs::remove_file(&recovery);
+            writing(path)(err)
+        })?;
         // Register the backup before the first byte changes so rollback restores the original,
         // and keeps the recovery copy whenever that restore fails.
         if self.seen.insert(path.to_path_buf()) {
@@ -1503,18 +1471,26 @@ impl WriteTransaction {
                 path: path.to_path_buf(),
                 bytes: orig_bytes,
                 recovery,
-                #[cfg(unix)]
                 permissions: meta.permissions(),
             }));
         } else {
             let _ = fs::remove_file(&recovery);
         }
-        #[cfg(not(unix))]
-        let _ = meta;
         file.write_all(source.as_bytes())
             .and_then(|()| file.set_len(source.len() as u64))
             .and_then(|()| file.flush())
-            .map_err(|err| format!("writing {}: {err}", path.display()))
+            .map_err(writing(path))
+    }
+
+    /// Fails while nothing has changed yet when a longer file could not be written.
+    fn probe_space(&mut self, source: &str, replaced: usize) -> std::io::Result<()> {
+        if source.len() <= replaced {
+            return Ok(());
+        }
+        let probe = self.next_recovery_path("probe");
+        let written = write_temp_file_raw(&probe, source.as_bytes());
+        let _ = fs::remove_file(&probe);
+        written
     }
 
     fn write_if_changed(&mut self, path: &Path, source: &str) -> Result<(), String> {
@@ -1522,59 +1498,73 @@ impl WriteTransaction {
             return Ok(());
         }
         self.create_dirs_for(path)?;
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
+        let original = match self.project.open(path) {
+            Ok(original) => original,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return self.write_new_staged(path, source);
             }
-            Err(err) => return Err(format!("checking {}: {err}", path.display())),
+            Err(err) => return Err(describe("checking", path, &err)),
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
-        }
-        refuse_acl(path)?;
-        let temp_new = match stage_replacement(path, path, &mut self.stage_counter, source, &meta) {
-            Ok(staged) => staged,
+        refuse_acl(path, &original)?;
+        let staged = stage_replacement(
+            &self.project,
+            &original,
+            path,
+            &mut self.stage_counter,
+            source,
+        );
+        match staged {
+            Ok(staged) => self.replace_with(path, &staged),
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return self.write_in_place_fallback(path, source, &meta);
+                self.write_in_place_fallback(path, source, &original)
             }
-            Err(err) => return Err(format!("writing {}: {err}", path.display())),
-        };
-        let staged_orig = if self.seen.insert(path.to_path_buf()) {
-            match self.backup_original_with(
-                path,
-                |from, to| fs::hard_link(from, to),
-                rename_no_replace,
-            ) {
-                Ok(staged) => Some(staged),
+            Err(err) => Err(writing(path)(err)),
+        }
+    }
+
+    /// Moves the staged file to `path`, keeping what stood there for a rollback.
+    fn replace_with(&mut self, path: &Path, staged_new: &Path) -> Result<(), String> {
+        let first = self.seen.insert(path.to_path_buf());
+        let backup = if first {
+            match self.backup_original(path) {
+                Ok(backup) => Some(backup),
                 Err(err) => {
-                    let _ = fs::remove_file(&temp_new);
+                    let _ = self.project.remove_file(staged_new);
                     self.seen.remove(path);
-                    return Err(format!("backing up {}: {err}", path.display()));
+                    return Err(describe("backing up", path, &err));
                 }
             }
         } else {
             None
         };
-        if let Err(err) = fs::rename(&temp_new, path) {
-            let _ = fs::remove_file(&temp_new);
-            if let Some((staged, hardlinked)) = staged_orig {
-                if hardlinked {
-                    let _ = fs::remove_file(&staged);
+        if let Err(err) = self.project.rename(staged_new, path) {
+            let _ = self.project.remove_file(staged_new);
+            if let Some((staged, hardlinked)) = backup {
+                let _ = if hardlinked {
+                    self.project.remove_file(&staged)
                 } else {
-                    let _ = fs::rename(&staged, path);
-                }
+                    self.project.rename(&staged, path)
+                };
                 self.seen.remove(path);
             }
-            return Err(format!("writing {}: {err}", path.display()));
+            return Err(writing(path)(err));
         }
-        if let Some((staged, _)) = staged_orig {
+        if let Some((staged, _)) = backup {
             self.ops.push(RollbackOp::StagedReplace {
                 target: path.to_path_buf(),
                 staged,
             });
         }
         Ok(())
+    }
+
+    fn backup_original(&mut self, path: &Path) -> std::io::Result<(PathBuf, bool)> {
+        let project = self.project.clone();
+        self.backup_original_with(
+            path,
+            |from, to| project.hard_link(from, to),
+            |from, to| rename_no_replace(&project, from, to),
+        )
     }
 
     /// Links `path` to a fresh `.bluffproof-tx-*` name beside it, and reports whether it was
@@ -1607,22 +1597,20 @@ impl WriteTransaction {
     }
 
     fn remove_file(&mut self, path: &Path) -> Result<(), String> {
-        if !exists_or_symlink(path) {
-            return Ok(());
-        }
-        let meta = fs::symlink_metadata(path)
-            .map_err(|err| format!("checking {}: {err}", path.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
+        match self.project.entry(path) {
+            Ok(Entry::File { .. }) => {}
+            Ok(Entry::Missing) => return Ok(()),
+            Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+            Err(err) => return Err(describe("checking", path, &err)),
         }
         // Stage retired files under a same-directory name that keeps the inode, so rollback
         // preserves hard links and xattrs.
         let (staged, linked) = self
-            .backup_original_with(path, |from, to| fs::hard_link(from, to), rename_no_replace)
-            .map_err(|err| format!("removing {}: {err}", path.display()))?;
-        if linked && let Err(err) = fs::remove_file(path) {
-            let _ = fs::remove_file(&staged);
-            return Err(format!("removing {}: {err}", path.display()));
+            .backup_original(path)
+            .map_err(|err| describe("removing", path, &err))?;
+        if linked && let Err(err) = self.project.remove_file(path) {
+            let _ = self.project.remove_file(&staged);
+            return Err(describe("removing", path, &err));
         }
         self.ops.push(RollbackOp::StagedRemoval {
             original: path.to_path_buf(),
@@ -1632,23 +1620,20 @@ impl WriteTransaction {
     }
 
     fn apply_installation(&mut self, installation: &agents::Installation) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
         for (path, content) in installation.write_targets() {
             self.write_if_changed(path, content)?;
         }
-        #[cfg(unix)]
         if let Some(wrapper) = installation.wrapper_chmod_target() {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = fs::symlink_metadata(wrapper)
-                .map_err(|err| format!("checking {}: {err}", wrapper.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!("{} is not a regular file", wrapper.display()));
-            }
+            let failed = |err| describe("setting permissions on", wrapper, &err);
+            let file = self.project.open(wrapper).map_err(failed)?;
+            let permissions = file.metadata().map_err(failed)?.permissions();
             self.ops.push(RollbackOp::Chmod {
                 path: wrapper.to_path_buf(),
-                permissions: meta.permissions(),
+                permissions,
             });
-            fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755))
-                .map_err(|err| format!("setting permissions on {}: {err}", wrapper.display()))?;
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .map_err(failed)?;
         }
         Ok(())
     }
@@ -1659,18 +1644,20 @@ impl WriteTransaction {
         self.committed = true;
         let mut retained = Vec::new();
         for op in self.ops.drain(..) {
-            let cleanup_path = match op {
+            let (path, removed) = match op {
                 RollbackOp::StagedRemoval { staged, .. }
-                | RollbackOp::StagedReplace { staged, .. } => Some(staged),
-                RollbackOp::InPlaceBackup(backup) => Some(backup.recovery),
-                RollbackOp::Created(_) => None,
-                #[cfg(unix)]
-                RollbackOp::Chmod { .. } => None,
+                | RollbackOp::StagedReplace { staged, .. } => {
+                    let removed = self.project.remove_file(&staged);
+                    (staged, removed)
+                }
+                RollbackOp::InPlaceBackup(backup) => {
+                    let removed = fs::remove_file(&backup.recovery);
+                    (backup.recovery, removed)
+                }
+                RollbackOp::Created(_) | RollbackOp::Chmod { .. } => continue,
             };
-            if let Some(staged) = cleanup_path
-                && let Err(err) = fs::remove_file(&staged)
-            {
-                retained.push(format!("{}: {err}", staged.display()));
+            if let Err(err) = removed {
+                retained.push(format!("{}: {err}", path.display()));
             }
         }
         if retained.is_empty() {
@@ -1684,49 +1671,30 @@ impl WriteTransaction {
     }
 }
 
-fn ensure_writable_parent(path: &Path) -> Result<(), String> {
-    let mut probe_dir = None;
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        match fs::symlink_metadata(ancestor) {
-            Ok(_) => match fs::metadata(ancestor) {
-                Ok(meta) if meta.is_dir() => {
-                    probe_dir.get_or_insert(ancestor);
-                }
-                Ok(_) => {
-                    return Err(format!(
-                        "cannot create {}: {} is not a directory",
-                        path.display(),
-                        ancestor.display()
-                    ));
-                }
-                Err(err) => return Err(format!("checking {}: {err}", ancestor.display())),
-            },
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("checking {}: {err}", ancestor.display())),
-        }
-    }
-    match probe_dir {
-        Some(dir) => probe_writable(dir, |probe| fs::remove_file(probe)),
-        None => Ok(()),
-    }
+fn ensure_writable_parent(project: &ProjectRoot, path: &Path) -> Result<(), String> {
+    let dir = project
+        .existing_parent(path)
+        .map_err(|err| describe("cannot create", path, &err))?;
+    probe_writable(
+        &dir,
+        |probe| project.create_new(probe).map(drop),
+        |probe| project.remove_file(probe),
+    )
 }
 
-fn probe_writable(dir: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<(), String> {
+fn probe_writable(
+    dir: &Path,
+    create: impl Fn(&Path) -> std::io::Result<()>,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let mut attempt = 0usize;
     loop {
         let probe = dir.join(format!(
             ".bluffproof-write-probe-{}-{attempt}",
             std::process::id()
         ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-        {
-            Ok(_) => {
+        match create(&probe) {
+            Ok(()) => {
                 return remove(&probe).map_err(|err| {
                     format!(
                         "could not remove the write probe {}: {err}",
@@ -1980,6 +1948,20 @@ pub(crate) struct CheckedFeatures {
     pub(crate) openspec: Option<crate::report::OpenSpecReport>,
 }
 
+/// The Lean module of each feature in lower case, which no two features may share.
+fn distinct_modules(features: &[FeatureSpec]) -> Result<BTreeSet<String>, String> {
+    let mut modules = BTreeSet::new();
+    for feature in features {
+        if !modules.insert(feature.module.to_ascii_lowercase()) {
+            return Err(format!(
+                "multiple feature files share Lean module {}",
+                feature.module
+            ));
+        }
+    }
+    Ok(modules)
+}
+
 /// Checks the compiled features. `specs_root` is the `Specs` directory Lake builds the spec
 /// library from, `formal/Specs` unless a library `srcDir` moves it.
 pub(crate) fn verify_features(
@@ -1989,8 +1971,6 @@ pub(crate) fn verify_features(
     config_path: Option<&Path>,
 ) -> Result<CheckedFeatures, Failure> {
     let failed = |code| Failure::at(Stage::SpecDiscovery, code);
-    let mut discovered = Vec::new();
-    let mut modules = BTreeSet::new();
     let filter = filter.map(str::to_ascii_lowercase);
     let matches_filter = |module: &str| {
         filter.as_ref().is_none_or(|needle| {
@@ -1999,7 +1979,7 @@ pub(crate) fn verify_features(
                 .contains(needle)
         })
     };
-    let (features, project) = load_features(root, config_path)
+    let (mut discovered, project) = load_features(root, config_path)
         .map_err(|err| load_failure(root, config_path, Stage::SpecDiscovery)(err))?;
     let openspec = project.coverage.report(|id| {
         project
@@ -2007,19 +1987,9 @@ pub(crate) fn verify_features(
             .iter()
             .any(|capability| capability.id == id && matches_filter(&capability.feature.module))
     });
-    let compiled = project
-        .capabilities
-        .into_iter()
-        .map(|capability| capability.feature);
-    for feature in features.into_iter().chain(compiled) {
-        if !modules.insert(feature.module.to_ascii_lowercase()) {
-            return Err(failed(Code::Feature)(format!(
-                "multiple feature files share Lean module {}",
-                feature.module
-            )));
-        }
-        discovered.push(feature);
-    }
+    let compiled = project.capabilities.into_iter();
+    discovered.extend(compiled.map(|capability| capability.feature));
+    let modules = distinct_modules(&discovered).map_err(failed(Code::Feature))?;
     let all_slugs: Vec<String> = discovered
         .iter()
         .map(|feature| feature.slug.clone())
@@ -2030,14 +2000,8 @@ pub(crate) fn verify_features(
         .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
     check_entrypoint_imports(root, specs_root, &modules).map_err(failed(Code::OutOfSync))?;
     if !discovered.is_empty() {
-        let wire = root.join("formal/Specs/OracleWire.lean");
-        let current = read_optional(&wire).map_err(failed(Code::Internal))?;
-        if current.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
-            return Err(failed(Code::OutOfSync)(out_of_sync(&wire)));
-        }
-        for feature in &discovered {
-            check_entrypoints(root, feature, &modules).map_err(failed(Code::OutOfSync))?;
-        }
+        check_wire(root).map_err(failed(Code::OutOfSync))?;
+        check_entrypoints(root, &discovered, &modules).map_err(failed(Code::OutOfSync))?;
     }
 
     let mut features = Vec::new();
@@ -2201,11 +2165,11 @@ fn check_orphan_marker_files(
 ) -> Result<(), String> {
     let specs_root = root.join("formal/Specs");
     for path in lean_files_in_dir(&specs_root)? {
-        let Ok(rel) = path.strip_prefix(&specs_root) else {
+        let Ok(relative) = path.strip_prefix(&specs_root) else {
             continue;
         };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let Some(stem) = rel_str.strip_suffix(".lean") else {
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let Some(stem) = relative.strip_suffix(".lean") else {
             continue;
         };
         if stem == "OracleWire" {
@@ -2213,32 +2177,46 @@ fn check_orphan_marker_files(
         }
         let source = read(&path)?;
         if has_generated_markers(&source) && !modules.contains(&stem.to_ascii_lowercase()) {
-            if let Some(advice) = super::rename::advice(root, features, stem, &source) {
-                return Err(advice);
-            }
-            return Err(format!(
-                "formal/Specs/{stem}.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/{stem}.lean, formal/Specs/{stem}Check.lean, and any generated parity test for {stem} under tests/, then run `bluffproof compile`."
-            ));
+            return Err(super::rename::advice(root, features, stem, &source).unwrap_or_else(|| {
+                format!(
+                    "formal/Specs/{stem}.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/{stem}.lean, formal/Specs/{stem}Check.lean, and any generated parity test for {stem} under tests/, then run `bluffproof compile`."
+                )
+            }));
         }
-        if let Some(base) = stem.strip_suffix("Check")
-            && !base.is_empty()
-            && !stem.contains('/')
-            && !modules.contains(&base.to_ascii_lowercase())
-            && !specs_root.join(format!("{base}.lean")).is_file()
-            && !specs_root.join(format!("{stem}Check.lean")).is_file()
-            && {
-                let stripped = strip_lean_comments_and_literals(&source)?;
-                collect_spec_imports(&source, &stripped)
-                    .iter()
-                    .any(|imp| imp.fs_stem == base)
-            }
-        {
+        if let Some(base) = orphaned_check(&specs_root, modules, stem, &source)? {
             return Err(format!(
                 "formal/Specs/{stem}.lean is an orphaned check module without formal/Specs/{base}.lean or a matching feature in specs/. Delete formal/Specs/{stem}.lean, then run `bluffproof compile`."
             ));
         }
     }
     Ok(())
+}
+
+/// The spec module that the check module `stem` belongs to, when neither it nor a feature for it
+/// exists any more.
+fn orphaned_check<'s>(
+    specs_root: &Path,
+    modules: &BTreeSet<String>,
+    stem: &'s str,
+    source: &str,
+) -> Result<Option<&'s str>, String> {
+    let Some(base) = stem
+        .strip_suffix("Check")
+        .filter(|base| !base.is_empty() && !stem.contains('/'))
+    else {
+        return Ok(None);
+    };
+    if modules.contains(&base.to_ascii_lowercase())
+        || specs_root.join(format!("{base}.lean")).is_file()
+        || specs_root.join(format!("{stem}Check.lean")).is_file()
+    {
+        return Ok(None);
+    }
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let imports_base = collect_spec_imports(source, &stripped)
+        .iter()
+        .any(|import| import.fs_stem == base);
+    Ok(imports_base.then_some(base))
 }
 
 struct SpecsEntry {
@@ -3129,6 +3107,17 @@ fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|err| format!("reading {}: {err}", path.display()))
 }
 
+fn check_wire(root: &Path) -> Result<(), String> {
+    let wire = root.join("formal/Specs/OracleWire.lean");
+    if read_optional(&wire)?.as_deref() == Some(ORACLE_WIRE_TEMPLATE) {
+        Ok(())
+    } else {
+        Err(out_of_sync(&wire))
+    }
+}
+
+/// Checks the files that belong to one feature, and returns its Lean module.
+/// [`check_entrypoints`] checks the ones all features share.
 fn check_generated(
     root: &Path,
     feature: &FeatureSpec,
@@ -3160,23 +3149,7 @@ fn check_generated(
             path.display()
         ));
     }
-    let wire = root.join("formal/Specs/OracleWire.lean");
-    if read_optional(&wire)?.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
-        return Err(out_of_sync(&wire));
-    }
-    let mut active_modules = discover_features(root)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| read_feature(p).ok().map(|f| f.module.to_ascii_lowercase()))
-        .chain(
-            super::openspec::identities(root)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, module)| module.to_ascii_lowercase()),
-        )
-        .collect::<BTreeSet<_>>();
-    active_modules.insert(feature.module.to_ascii_lowercase());
-    check_entrypoints(root, feature, &active_modules)?;
+    check_wire(root)?;
     super::harness::check(root, feature, config_path, extra_language)?;
     Ok(source)
 }
@@ -3227,11 +3200,43 @@ fn shadows_evaluate(source: &str, stripped: &str) -> Result<bool, String> {
     }))
 }
 
+/// Checks the generated files that name every feature. They are read once, because reading them
+/// for each feature would take quadratic time.
 fn check_entrypoints(
     root: &Path,
-    feature: &FeatureSpec,
+    features: &[FeatureSpec],
     active_modules: &BTreeSet<String>,
 ) -> Result<(), String> {
+    if features.is_empty() {
+        return Ok(());
+    }
+    check_lakefile(root)?;
+    check_specs_entry(&root.join("formal/Specs.lean"), features)?;
+    let formal_dir = root.join("formal");
+    let spec_sources = load_spec_sources(&formal_dir.join("Specs"))?;
+    let specs_entry = load_specs_entry(&formal_dir)?;
+    let main = formal_dir.join("Main.lean");
+    let dispatch = main_dispatch(
+        &read(&main)?,
+        &spec_sources,
+        specs_entry.as_ref(),
+        active_modules,
+    )
+    .ok_or_else(|| out_of_sync(&main))?;
+    let imported = imported_stems(&dispatch.spec_imports);
+    let routed = features.iter().all(|feature| {
+        imported.contains(feature.module.as_str())
+            && dispatch.routes(feature)
+            && (dispatch.signed || !feature.uses_int())
+    });
+    if routed {
+        Ok(())
+    } else {
+        Err(out_of_sync(&main))
+    }
+}
+
+fn check_lakefile(root: &Path) -> Result<(), String> {
     let lakefile = root.join("formal/lakefile.toml");
     if read_optional(&lakefile)?
         .is_none_or(|source| source.trim_end() != LAKEFILE_TEMPLATE.trim_end())
@@ -3246,50 +3251,39 @@ fn check_entrypoints(
             lakefile.display()
         ));
     }
-
-    let specs = root.join("formal/Specs.lean");
-    let raw_specs = read(&specs)?;
-    let stripped_specs = strip_lean_comments_and_literals(&raw_specs)?;
-    let (specs_preamble, header_imports, after_imports) = parse_header(&raw_specs, &stripped_specs);
-    let check_module = format!("{}Check", feature.module);
-    let has_stem = |target: &str| {
-        header_imports
-            .iter()
-            .any(|imp| imp.spec.as_ref().is_some_and(|s| s.fs_stem == target))
-    };
-    if specs_preamble.has_module
-        || !stripped_specs[after_imports..].trim().is_empty()
-        || header_imports
-            .iter()
-            .any(|imp| imp.spec.is_none() || !imp.modifiers.is_empty() || imp.has_all)
-        || !has_stem("OracleWire")
-        || !has_stem(&feature.module)
-        || !has_stem(&check_module)
-    {
-        return Err(out_of_sync(&specs));
-    }
-
-    let formal_dir = root.join("formal");
-    let spec_sources = load_spec_sources(&formal_dir.join("Specs"))?;
-    let specs_entry = load_specs_entry(&formal_dir)?;
-    let main = formal_dir.join("Main.lean");
-    let dispatch = main_dispatch(
-        &read(&main)?,
-        &spec_sources,
-        specs_entry.as_ref(),
-        active_modules,
-    )
-    .ok_or_else(|| out_of_sync(&main))?;
-    if !dispatch.spec_imports.iter().any(|imp| {
-        imp.spec
-            .as_ref()
-            .is_some_and(|s| s.fs_stem == feature.module)
-    }) || !dispatch.arms.iter().any(|arm| arm.matches_feature(feature))
-        || (feature.uses_int() && !dispatch.signed)
-    {
-        return Err(out_of_sync(&main));
-    }
     Ok(())
+}
+
+/// The file names of the imported spec modules.
+fn imported_stems(imports: &[HeaderImport]) -> BTreeSet<&str> {
+    imports
+        .iter()
+        .filter_map(|import| import.spec.as_ref())
+        .map(|spec| spec.fs_stem.as_str())
+        .collect()
+}
+
+/// `Specs.lean` holds nothing but plain imports, of each feature and its check module.
+fn check_specs_entry(path: &Path, features: &[FeatureSpec]) -> Result<(), String> {
+    let source = read(path)?;
+    let stripped = strip_lean_comments_and_literals(&source)?;
+    let (preamble, imports, after_imports) = parse_header(&source, &stripped);
+    let only_plain_imports = !preamble.has_module
+        && stripped[after_imports..].trim().is_empty()
+        && imports
+            .iter()
+            .all(|import| import.spec.is_some() && import.modifiers.is_empty() && !import.has_all);
+    let imported = imported_stems(&imports);
+    let complete = imported.contains("OracleWire")
+        && features.iter().all(|feature| {
+            imported.contains(feature.module.as_str())
+                && imported.contains(format!("{}Check", feature.module).as_str())
+        });
+    if only_plain_imports && complete {
+        Ok(())
+    } else {
+        Err(out_of_sync(path))
+    }
 }
 
 fn significant_lines(source: &str) -> impl Iterator<Item = &str> {
@@ -3951,6 +3945,18 @@ const UNSIGNED_TOKENS: &str = "    validateRawNumberTokens false line\n";
 const SIGNED_TOKENS: &str = "    validateRawNumberTokens true line\n";
 
 impl MainDispatch {
+    /// The same routes, able to read the numbers of `features`, or `None` when one has no route.
+    fn covering(mut self, features: &[FeatureSpec]) -> Option<Self> {
+        // Another feature may need the sign already, so it is never turned off here.
+        self.signed |= features.iter().any(FeatureSpec::uses_int);
+        let routed = features.iter().all(|feature| self.routes(feature));
+        routed.then_some(self)
+    }
+
+    fn routes(&self, feature: &FeatureSpec) -> bool {
+        self.arms.iter().any(|arm| arm.matches_feature(feature))
+    }
+
     fn render(&self) -> String {
         let mut imports = vec![
             String::from("import Lean.Data.Json"),
@@ -6081,53 +6087,9 @@ fn legacy_regions(source: &str) -> Result<Option<(&str, &str, &str, &str)>, Stri
 
 fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2], String> {
     let path = spec_path(root, feature);
-    let source = match fs::read_to_string(&path) {
-        Ok(existing) => {
-            // The legacy layout has its own stub, which stays as it is.
-            let mut old_examples = "";
-            let (prefix, model, between, tail) =
-                if let Some([types, wire, examples]) = regions(&existing) {
-                    old_examples = &existing[examples.clone()];
-                    (
-                        &existing[..types.start],
-                        &existing[types.end..wire.start],
-                        &existing[wire.end..examples.start],
-                        &existing[examples.end..],
-                    )
-                } else {
-                    legacy_regions(&existing)?.ok_or_else(|| out_of_sync(&path))?
-                };
-            let stub = placeholder::is_untouched_model(old_examples, model)
-                .then(|| render_stub(feature))
-                .transpose()?;
-            let model = stub.as_deref().unwrap_or(model);
-            let live = strip_lean_comments_and_literals(&existing)?;
-            let tail_start = existing.len() - tail.len();
-            let tail = placeholder::drop_stale_stubs(feature, tail, &live[tail_start..]);
-            let covered_by = format!("{}{tail}", &existing[..tail_start]);
-            let tail = append_rules(feature, &tail, &covered_by)?;
-            format!(
-                "{prefix}{}{model}{}{between}{}{tail}",
-                render_types(feature),
-                render_wire(feature),
-                render_examples(feature)?,
-            )
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let module = &feature.module;
-            let prelude = format!(
-                "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{module}\n\nopen Lean (FromJson Json ToJson)\n\n"
-            );
-            let tail = append_rules(feature, &format!("\nend Specs.{module}\n"), "")?;
-            format!(
-                "{prelude}{}{}{}{}{tail}",
-                render_types(feature),
-                render_stub(feature)?,
-                render_wire(feature),
-                render_examples(feature)?
-            )
-        }
-        Err(err) => return Err(format!("reading {}: {err}", path.display())),
+    let source = match read_optional(&path)? {
+        Some(existing) => updated_spec(&path, feature, &existing)?,
+        None => new_spec(feature)?,
     };
 
     let stripped = strip_lean_comments_and_literals(&source)?;
@@ -6150,6 +6112,53 @@ fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2
     // Preflight readability of any existing check file before returning planned writes.
     read_optional(&check_path)?;
     Ok([(path, source), (check_path, check)])
+}
+
+/// `existing` with new generated regions, and with the model and proofs around them kept.
+fn updated_spec(path: &Path, feature: &FeatureSpec, existing: &str) -> Result<String, String> {
+    // The legacy layout has its own stub, which stays as it is.
+    let mut old_examples = "";
+    let (prefix, model, between, tail) = if let Some([types, wire, examples]) = regions(existing) {
+        old_examples = &existing[examples.clone()];
+        (
+            &existing[..types.start],
+            &existing[types.end..wire.start],
+            &existing[wire.end..examples.start],
+            &existing[examples.end..],
+        )
+    } else {
+        legacy_regions(existing)?.ok_or_else(|| out_of_sync(path))?
+    };
+    let stub = placeholder::is_untouched_model(old_examples, model)
+        .then(|| render_stub(feature))
+        .transpose()?;
+    let model = stub.as_deref().unwrap_or(model);
+    let live = strip_lean_comments_and_literals(existing)?;
+    let tail_start = existing.len() - tail.len();
+    let tail = placeholder::drop_stale_stubs(feature, tail, &live[tail_start..]);
+    let covered_by = format!("{}{tail}", &existing[..tail_start]);
+    let tail = append_rules(feature, &tail, &covered_by)?;
+    Ok(format!(
+        "{prefix}{}{model}{}{between}{}{tail}",
+        render_types(feature),
+        render_wire(feature),
+        render_examples(feature)?,
+    ))
+}
+
+fn new_spec(feature: &FeatureSpec) -> Result<String, String> {
+    let module = &feature.module;
+    let prelude = format!(
+        "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{module}\n\nopen Lean (FromJson Json ToJson)\n\n"
+    );
+    let tail = append_rules(feature, &format!("\nend Specs.{module}\n"), "")?;
+    Ok(format!(
+        "{prelude}{}{}{}{}{tail}",
+        render_types(feature),
+        render_stub(feature)?,
+        render_wire(feature),
+        render_examples(feature)?
+    ))
 }
 
 fn append_rules(feature: &FeatureSpec, tail: &str, existing: &str) -> Result<String, String> {
@@ -6378,6 +6387,56 @@ fn check_module_import_all_migration(
     Ok(())
 }
 
+/// The routes that stay: those of `features`, and what is left of each retired one.
+fn active_routes<'f>(root: &Path, features: &'f [FeatureSpec]) -> Result<ActiveRoutes<'f>, String> {
+    let slugs: BTreeSet<&str> = features
+        .iter()
+        .map(|feature| feature.slug.as_str())
+        .collect();
+    let retired = super::harness::scan_retired_harnesses(root, &slugs)?;
+    Ok(ActiveRoutes {
+        features,
+        retired_slugs: retired.into_iter().map(|retired| retired.slug).collect(),
+    })
+}
+
+/// `Main.lean` with a route for each of `features`, starting from what is there.
+fn with_routes(
+    mut source: Option<String>,
+    features: &[FeatureSpec],
+) -> Result<Option<String>, String> {
+    for feature in features {
+        let arm = dispatch_arm(feature);
+        source = Some(match source {
+            Some(existing) => insert_dispatch(&existing, &arm, feature)?,
+            None => render_main_lean_template(&arm, &feature.module),
+        });
+    }
+    Ok(source)
+}
+
+fn module_stems(features: &[FeatureSpec]) -> BTreeSet<String> {
+    features
+        .iter()
+        .map(|feature| feature.module.to_ascii_lowercase())
+        .collect()
+}
+
+/// The modules `Main.lean` uses, by their lowercase names.
+fn wired_modules(features: &[FeatureSpec]) -> BTreeSet<String> {
+    let mut modules = module_stems(features);
+    modules.insert(String::from("oraclewire"));
+    modules
+}
+
+/// The names of the modules `features` compile to.
+fn module_pairs(features: &[FeatureSpec]) -> BTreeSet<String> {
+    features
+        .iter()
+        .flat_map(|feature| [feature.module.clone(), format!("{}Check", feature.module)])
+        .collect()
+}
+
 fn plan_wire_project(
     root: &Path,
     features: &[FeatureSpec],
@@ -6386,81 +6445,74 @@ fn plan_wire_project(
     let formal_dir = root.join("formal");
     let specs_root = formal_dir.join("Specs");
     let spec_sources = load_spec_sources(&specs_root)?;
-    let specs_entry = load_specs_entry(&formal_dir)?;
-    let active_stems: BTreeSet<String> = features
-        .iter()
-        .map(|feature| feature.module.to_ascii_lowercase())
-        .collect();
-    let mut plan_active_modules = active_stems.clone();
-    plan_active_modules.insert(String::from("oraclewire"));
-    let mut active_specs = BTreeSet::new();
-    for feature in features {
-        active_specs.insert(feature.module.clone());
-        active_specs.insert(format!("{}Check", feature.module));
-    }
     let (specs_entry_path, specs_entry_content) =
-        plan_specs_entry_file(&formal_dir, &specs_root, features, &active_specs)?;
+        plan_specs_entry_file(&formal_dir, &specs_root, features, &module_pairs(features))?;
     let planned_specs_entry = parse_specs_entry(&specs_entry_content)?;
     files.push((specs_entry_path, specs_entry_content));
-    let active_slugs: BTreeSet<&str> = features.iter().map(|f| f.slug.as_str()).collect();
-    let active_routes = ActiveRoutes {
-        features,
-        retired_slugs: super::harness::scan_retired_harnesses(root, &active_slugs)?
-            .into_iter()
-            .map(|retired| retired.slug)
-            .collect(),
-    };
     let main = formal_dir.join("Main.lean");
-    let mut source = read_optional(&main)?
-        .map(|existing| {
-            if !is_generated_bdd_main(&existing)? {
-                return Ok::<_, String>(existing);
-            }
-            let pruned = prune_main_lean(
-                &existing,
-                &active_stems,
-                &specs_root,
-                specs_entry.as_ref(),
-                &spec_sources,
-                Some(&active_routes),
-            )?;
-            check_module_import_all_migration(
-                &main,
-                &pruned,
-                specs_entry.as_ref(),
-                &spec_sources,
-                &plan_active_modules,
-            )?;
-            let downgraded = strip_module_mode_for_active_main(&pruned)?;
-            let stripped = strip_lean_comments_and_literals(&downgraded)?;
-            Ok(rewrite_dispatch_input_binder(&downgraded, &stripped, true))
-        })
-        .transpose()?;
-    for feature in features {
-        let arm = dispatch_arm(feature);
-        source = Some(match source {
-            Some(existing) => insert_dispatch(&existing, &arm, feature)?,
-            None => render_main_lean_template(&arm, &feature.module),
-        });
-    }
-    if let Some(source) = source {
-        let mut dispatch = main_dispatch(
+    let kept = match read_optional(&main)? {
+        Some(existing) if is_generated_bdd_main(&existing)? => {
+            Some(kept_main(root, &existing, &spec_sources, features)?)
+        }
+        existing => existing,
+    };
+    if let Some(source) = with_routes(kept, features)? {
+        let rendered = render_dispatch(
             &source,
             &spec_sources,
-            Some(&planned_specs_entry),
-            &plan_active_modules,
-        )
-        .filter(|dispatch| {
-            features
-                .iter()
-                .all(|feature| dispatch.arms.iter().any(|arm| arm.matches_feature(feature)))
-        })
-        .ok_or_else(|| out_of_sync(&main))?;
-        // Another feature may need the sign already, so it is never turned off here.
-        dispatch.signed |= features.iter().any(FeatureSpec::uses_int);
-        files.push((main, dispatch.render()));
+            &planned_specs_entry,
+            &wired_modules(features),
+            features,
+        );
+        files.push((main.clone(), rendered.ok_or_else(|| out_of_sync(&main))?));
     }
     Ok(files)
+}
+
+/// `Main.lean` as `compile` writes it, or `None` when `source` has no route for a feature.
+fn render_dispatch(
+    source: &str,
+    spec_sources: &[SpecSource],
+    specs_entry: &SpecsEntry,
+    active_modules: &BTreeSet<String>,
+    features: &[FeatureSpec],
+) -> Option<String> {
+    let dispatch = main_dispatch(source, spec_sources, Some(specs_entry), active_modules)?;
+    Some(dispatch.covering(features)?.render())
+}
+
+/// What stays of a generated `Main.lean`: the routes in use, in an ordinary file.
+fn kept_main(
+    root: &Path,
+    existing: &str,
+    spec_sources: &[SpecSource],
+    features: &[FeatureSpec],
+) -> Result<String, String> {
+    let formal_dir = root.join("formal");
+    let specs_entry = load_specs_entry(&formal_dir)?;
+    let pruned = prune_main_lean(
+        existing,
+        &module_stems(features),
+        &formal_dir.join("Specs"),
+        specs_entry.as_ref(),
+        spec_sources,
+        Some(&active_routes(root, features)?),
+    )?;
+    check_module_import_all_migration(
+        &formal_dir.join("Main.lean"),
+        &pruned,
+        specs_entry.as_ref(),
+        spec_sources,
+        &wired_modules(features),
+    )?;
+    without_module_mode(&pruned)
+}
+
+/// A pruned `Main.lean` as an ordinary file, with a name for the input that the new routes use.
+fn without_module_mode(pruned: &str) -> Result<String, String> {
+    let downgraded = strip_module_mode_for_active_main(pruned)?;
+    let stripped = strip_lean_comments_and_literals(&downgraded)?;
+    Ok(rewrite_dispatch_input_binder(&downgraded, &stripped, true))
 }
 
 fn strip_module_mode_for_active_main(source: &str) -> Result<String, String> {
@@ -7491,34 +7543,35 @@ fn empty_generated_main_body() -> Result<String, String> {
     Ok(template[after_imports..].replace("(_inputJson : Json)", "(inputJson : Json)"))
 }
 
+/// Whether the imports are those of a generated `Main.lean`: Lean's JSON, and the wire module or
+/// the entry that imports it, with any specs and nothing else.
+fn has_generated_imports(imports: &[HeaderImport]) -> bool {
+    const JSON: &str = "Lean.Data.Json";
+    let is_wire = |import: &HeaderImport| match &import.spec {
+        Some(spec) => spec.fs_stem == "OracleWire",
+        None => import.is_root_specs,
+    };
+    imports
+        .iter()
+        .all(|import| import.spec.is_some() || import.module_path == JSON || import.is_root_specs)
+        && imports.iter().any(is_wire)
+        && imports
+            .iter()
+            .any(|import| import.spec.is_none() && import.module_path == JSON)
+}
+
 fn is_generated_bdd_main(existing: &str) -> Result<bool, String> {
     let stripped_all = strip_lean_comments_and_literals(existing)?;
     let comments_only = strip_comments_keep_idents(existing)?;
     let (preamble, imports, _) = parse_header(existing, &stripped_all);
-    let mut has_json = false;
-    let mut has_wire = false;
-    let mut has_root_specs = false;
+    if !has_generated_imports(&imports) {
+        return Ok(false);
+    }
     let mut drop_spans: Vec<Range<usize>> = Vec::new();
     if preamble.span_end > 0 {
         drop_spans.push(0..preamble.span_end);
     }
-    for imp in imports {
-        if imp.spec.is_some() {
-            if imp.spec.as_ref().is_some_and(|s| s.fs_stem == "OracleWire") {
-                has_wire = true;
-            }
-        } else if imp.module_path == "Lean.Data.Json" {
-            has_json = true;
-        } else if imp.is_root_specs {
-            has_root_specs = true;
-        } else {
-            return Ok(false);
-        }
-        drop_spans.push(imp.span);
-    }
-    if !has_json || !(has_wire || has_root_specs) {
-        return Ok(false);
-    }
+    drop_spans.extend(imports.into_iter().map(|import| import.span));
     if let Some((arms, _)) = parse_dispatch_arms(existing, &stripped_all, &comments_only) {
         drop_spans.extend(
             arms.into_iter()
@@ -7698,19 +7751,13 @@ fn add_import(source: &str, import: &str) -> Result<String, String> {
 }
 
 pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
+    match read_regular(path) {
+        Ok(content) => String::from_utf8(content)
+            .map(Some)
+            .map_err(|_| describe("reading", path, &"it is not UTF-8")),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("reading {}: {err}", path.display())),
+        Err(err) => Err(describe("reading", path, &err)),
     }
-}
-
-pub(crate) fn write_if_changed(path: &Path, source: &str) -> Result<(), String> {
-    if read_optional(path)?.as_deref() == Some(source) {
-        return Ok(());
-    }
-    create_dir_all_for(path)?;
-    fs::write(path, source).map_err(|err| format!("writing {}: {err}", path.display()))
 }
 
 fn lean_string(value: &str) -> String {
@@ -7995,1411 +8042,4 @@ pub(super) fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A name is refused in the feature or gives a module that the forbidden scan accepts.
-    #[test]
-    fn names_the_scan_looks_for_are_quoted_or_refused() {
-        let dir = tempfile::tempdir().expect("formal directory");
-        let mut accepted = 0;
-        for name in crate::lean_audit::scanned_words() {
-            let field = format!(
-                "Feature: F\n  Rule: R\n    Scenario: S\n      Given {name} is 1\n      When run\n      Then ok is true\n"
-            );
-            let variant = format!(
-                "@enum(kind: {name}, other)\nFeature: F\n  Rule: R\n    Scenario: S\n      Given kind is {name}\n      When run\n      Then ok is true\n"
-            );
-            for source in [field, variant] {
-                let Ok(feature) = crate::gherkin::parse_feature(Some("01-names"), &source) else {
-                    continue;
-                };
-                accepted += 1;
-                let module = render_types(&feature)
-                    + &render_wire(&feature)
-                    + &render_examples(&feature).expect("examples");
-                fs::write(dir.path().join("Names.lean"), module).expect("write module");
-                crate::lean_audit::scan_forbidden_tokens_with_main(
-                    dir.path(),
-                    &dir.path().join("Main.lean"),
-                )
-                .unwrap_or_else(|err| panic!("{name}: {err}"));
-            }
-        }
-        assert!(accepted > 50, "{accepted}");
-    }
-
-    #[test]
-    fn unchanged_files_do_not_count_toward_the_size_preflight() {
-        let dir = tempfile::tempdir().expect("size dir");
-        let same = dir.path().join("same");
-        let changed = dir.path().join("changed");
-        fs::write(&same, "x".repeat(9_000)).expect("same");
-        fs::write(&changed, "y".repeat(10)).expect("changed");
-        let planned = PlannedCompile {
-            files: vec![(same, "x".repeat(9_000)), (changed, "z".repeat(20))],
-            removals: Vec::new(),
-            installation: None,
-            metadata_from: BTreeMap::new(),
-        };
-        assert_eq!(planned_write_size(&planned, std::iter::empty()), 20);
-    }
-
-    #[test]
-    fn a_migrated_harness_source_counts_toward_the_size_preflight() {
-        let dir = tempfile::tempdir().expect("size dir");
-        let retired = dir.path().join("01_example_oracle.rs");
-        let renumbered = dir.path().join("02_example_oracle.rs");
-        fs::write(&retired, "x".repeat(9_000)).expect("retired");
-        let planned = PlannedCompile {
-            files: vec![(renumbered.clone(), "z".repeat(20))],
-            removals: vec![retired.clone()],
-            installation: None,
-            metadata_from: BTreeMap::from([(renumbered, retired)]),
-        };
-        assert_eq!(planned_write_size(&planned, std::iter::empty()), 9_000);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_acl_that_cannot_be_read_refuses_the_write() {
-        let dir = tempfile::tempdir().expect("acl dir");
-        let err = refuse_acl(&dir.path().join("missing")).expect_err("unknown ACL is refused");
-        assert!(err.contains("cannot tell"), "{err}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn staging_never_writes_through_a_symlink_at_the_staged_name() {
-        let dir = tempfile::tempdir().expect("stage dir");
-        let original = dir.path().join("harness");
-        let victim = dir.path().join("victim");
-        fs::write(&original, "old").expect("harness");
-        fs::write(&victim, "victim").expect("victim");
-        let planted = dir
-            .path()
-            .join(format!(".bluffproof-tx-{}-0", std::process::id()));
-        std::os::unix::fs::symlink(&victim, &planted).expect("plant symlink");
-        let meta = fs::metadata(&original).expect("meta");
-        let staged = stage_replacement(&original, &original, &mut 0, "new", &meta).expect("staged");
-        assert_ne!(staged, planted);
-        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
-        assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
-        assert!(
-            fs::symlink_metadata(&planted)
-                .expect("planted")
-                .file_type()
-                .is_symlink()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filling_a_replacement_refuses_a_staged_path_swapped_for_a_symlink() {
-        let dir = tempfile::tempdir().expect("swap dir");
-        let original = dir.path().join("harness");
-        let victim = dir.path().join("victim");
-        fs::write(&original, "old").expect("harness");
-        fs::write(&victim, "victim").expect("victim");
-        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
-        fs::remove_file(&staged).expect("unlink staged");
-        std::os::unix::fs::symlink(&victim, &staged).expect("plant symlink");
-        let meta = fs::metadata(&original).expect("meta");
-        let err = fill_replacement(&original, &staged, file, "new", &meta, || {})
-            .expect_err("a swapped staged path is refused");
-        assert_eq!(err.kind(), ErrorKind::Other, "{err}");
-        assert!(err.to_string().contains("was replaced"), "{err}");
-        assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn filling_a_replacement_never_follows_a_symlink_swapped_in_after_creation() {
-        let dir = tempfile::tempdir().expect("swap dir");
-        let original = dir.path().join("harness");
-        let victim = dir.path().join("victim");
-        fs::write(&original, "old").expect("harness");
-        fs::write(&victim, "victim").expect("victim");
-        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
-        let meta = fs::metadata(&original).expect("meta");
-        let err = fill_replacement(&original, &staged, file, "new", &meta, || {
-            fs::remove_file(&staged).expect("unlink staged");
-            std::os::unix::fs::symlink(&victim, &staged).expect("plant symlink");
-        })
-        .expect_err("a swapped staged path is refused");
-        assert_eq!(fs::read_to_string(&victim).expect("victim"), "victim");
-        assert_eq!(err.kind(), ErrorKind::Other, "{err}");
-        assert!(err.to_string().contains("was replaced"), "{err}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_staged_name_cannot_be_moved_or_removed_while_it_is_filled() {
-        let dir = tempfile::tempdir().expect("swap dir");
-        let original = dir.path().join("harness");
-        fs::write(&original, "old").expect("harness");
-        let (staged, file) = create_staged_file(&original, &mut 0).expect("staged");
-        let meta = fs::metadata(&original).expect("meta");
-        let mut swapped = Vec::new();
-        fill_replacement(&original, &staged, file, "new", &meta, || {
-            swapped.push(fs::rename(&staged, dir.path().join("moved")).is_ok());
-            swapped.push(fs::remove_file(&staged).is_ok());
-        })
-        .expect("filled");
-        assert_eq!(swapped, [false, false]);
-        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "Windows only, clears the attribute so the temp dir can be removed"
-    )]
-    fn filling_a_replacement_carries_the_read_only_attribute_through_the_handle() {
-        let dir = tempfile::tempdir().expect("readonly dir");
-        let original = dir.path().join("harness");
-        fs::write(&original, "old").expect("harness");
-        let mut readonly = fs::metadata(&original).expect("meta").permissions();
-        readonly.set_readonly(true);
-        fs::set_permissions(&original, readonly).expect("set read-only");
-        let meta = fs::metadata(&original).expect("meta");
-        let staged = stage_replacement(&original, &original, &mut 0, "new", &meta).expect("staged");
-        let staged_perms = fs::metadata(&staged).expect("staged meta").permissions();
-        assert!(staged_perms.readonly());
-        assert_eq!(fs::read_to_string(&staged).expect("staged"), "new");
-        for path in [&original, &staged] {
-            let mut writable = fs::metadata(path).expect("meta").permissions();
-            writable.set_readonly(false);
-            fs::set_permissions(path, writable).expect("clear read-only");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn filling_a_replacement_refuses_a_staged_name_that_is_no_longer_a_file() {
-        let dir = tempfile::tempdir().expect("swap dir");
-        let staged = dir.path().join("staged");
-        fs::create_dir(&staged).expect("directory at the staged name");
-        let other = fs::File::create(dir.path().join("other")).expect("other");
-        let err = ensure_staged_identity(&staged, &other).expect_err("a directory is refused");
-        assert_eq!(err.kind(), ErrorKind::Other, "{err}");
-        assert!(err.to_string().contains("was replaced"), "{err}");
-    }
-
-    fn no_hard_links(_: &Path, _: &Path) -> std::io::Result<()> {
-        Err(std::io::Error::new(ErrorKind::Unsupported, "no hard links"))
-    }
-
-    #[test]
-    fn a_backup_without_hard_links_never_replaces_a_file_put_at_its_name() {
-        let dir = tempfile::tempdir().expect("nolink race dir");
-        let target = dir.path().join("harness");
-        fs::write(&target, "old").expect("harness");
-        let taken = std::cell::RefCell::new(None);
-        let mut tx = WriteTransaction::default();
-        let (staged, hardlinked) = tx
-            .backup_original_with(&target, no_hard_links, |from, to| {
-                if taken.borrow().is_none() {
-                    fs::write(to, "foreign")?;
-                    *taken.borrow_mut() = Some(to.to_path_buf());
-                }
-                rename_no_replace(from, to)
-            })
-            .expect("backup");
-        let taken = taken.into_inner().expect("the race ran");
-        assert_eq!(fs::read_to_string(&taken).expect("foreign"), "foreign");
-        assert!(!hardlinked);
-        assert_ne!(staged, taken);
-        assert_eq!(fs::read_to_string(&staged).expect("backup"), "old");
-        assert!(!target.exists());
-    }
-
-    #[test]
-    fn a_backup_without_hard_links_never_leaves_a_placeholder_behind() {
-        let dir = tempfile::tempdir().expect("nolink fail dir");
-        let target = dir.path().join("harness");
-        fs::write(&target, "old").expect("harness");
-        let mut tx = WriteTransaction::default();
-        tx.backup_original_with(&target, no_hard_links, |_, _| {
-            Err(std::io::Error::new(ErrorKind::Unsupported, "no rename"))
-        })
-        .expect_err("backup fails");
-        assert_eq!(fs::read_to_string(&target).expect("kept"), "old");
-        let names: Vec<_> = fs::read_dir(dir.path())
-            .expect("list")
-            .map(|entry| entry.expect("entry").file_name())
-            .collect();
-        assert_eq!(names, [target.file_name().expect("name")]);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn a_file_system_without_a_no_replace_rename_fails_with_a_named_error() {
-        use rustix::io::Errno;
-        let from = Path::new("harness");
-        for errno in [Errno::INVAL, Errno::NOTSUP, Errno::NOSYS] {
-            let err = no_replace_rename_error(from, errno);
-            assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
-            assert!(
-                err.to_string()
-                    .contains("no rename that refuses to replace an existing name"),
-                "{err}"
-            );
-        }
-        assert_eq!(
-            no_replace_rename_error(from, Errno::EXIST).kind(),
-            ErrorKind::AlreadyExists
-        );
-    }
-
-    /// Plays another process that takes the first backup name between the pick and the link.
-    fn racing_link(
-        taken: &std::cell::RefCell<Option<PathBuf>>,
-        from: &Path,
-        to: &Path,
-    ) -> std::io::Result<()> {
-        if taken.borrow().is_none() {
-            fs::write(to, "foreign")?;
-            *taken.borrow_mut() = Some(to.to_path_buf());
-        }
-        fs::hard_link(from, to)
-    }
-
-    #[test]
-    fn a_backup_name_another_process_takes_is_never_replaced() {
-        let dir = tempfile::tempdir().expect("backup dir");
-        let target = dir.path().join("harness");
-        fs::write(&target, "old").expect("harness");
-        let taken = std::cell::RefCell::new(None);
-        let mut tx = WriteTransaction::default();
-        let (staged, hardlinked) = tx
-            .backup_original_with(
-                &target,
-                |from, to| racing_link(&taken, from, to),
-                rename_no_replace,
-            )
-            .expect("backup");
-        let taken = taken.into_inner().expect("the race ran");
-        assert_ne!(staged, taken);
-        assert_eq!(fs::read_to_string(&taken).expect("foreign"), "foreign");
-        assert_eq!(fs::read_to_string(&staged).expect("backup"), "old");
-        assert!(hardlinked);
-        assert_eq!(fs::read_to_string(&target).expect("kept"), "old");
-    }
-
-    #[test]
-    fn a_removed_file_comes_back_on_rollback_without_stray_staged_names() {
-        let dir = tempfile::tempdir().expect("removal dir");
-        let target = dir.path().join("01_example_oracle.rs");
-        fs::write(&target, "old").expect("harness");
-        let mut tx = WriteTransaction::default();
-        tx.remove_file(&target).expect("remove");
-        assert!(!target.exists());
-        assert_eq!(tx.rollback(), Vec::<String>::new());
-        assert_eq!(fs::read_to_string(&target).expect("restored"), "old");
-        let names: Vec<_> = fs::read_dir(dir.path())
-            .expect("list")
-            .map(|entry| entry.expect("entry").file_name())
-            .collect();
-        assert_eq!(names, [target.file_name().expect("name")]);
-    }
-
-    #[test]
-    fn a_backup_without_hard_links_claims_a_fresh_name_first() {
-        let dir = tempfile::tempdir().expect("nolink dir");
-        let target = dir.path().join("harness");
-        fs::write(&target, "old").expect("harness");
-        let planted = dir
-            .path()
-            .join(format!(".bluffproof-tx-{}-1", std::process::id()));
-        let mut tx = WriteTransaction::default();
-        let (staged, hardlinked) = tx
-            .backup_original_with(
-                &target,
-                |_, _| {
-                    if !exists_or_symlink(&planted) {
-                        fs::write(&planted, "foreign")?;
-                    }
-                    Err(std::io::Error::new(ErrorKind::Unsupported, "no hard links"))
-                },
-                rename_no_replace,
-            )
-            .expect("backup");
-        assert!(!hardlinked);
-        assert_ne!(staged, planted);
-        assert_eq!(fs::read_to_string(&planted).expect("foreign"), "foreign");
-        assert_eq!(fs::read_to_string(&staged).expect("backup"), "old");
-        assert!(!target.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owned_temp_dirs_never_reuse_an_existing_path() {
-        let first = create_owned_temp_dir("owned-test").expect("first");
-        let second = create_owned_temp_dir("owned-test").expect("second");
-        assert_ne!(first, second);
-        fs::remove_dir(first).expect("rm first");
-        fs::remove_dir(second).expect("rm second");
-    }
-
-    #[test]
-    fn a_staged_backup_left_behind_fails_the_commit() {
-        let dir = tempfile::tempdir().expect("commit dir");
-        let target = dir.path().join("target");
-        let staged = dir.path().join("staged");
-        fs::write(&target, "new").expect("target");
-        fs::create_dir(&staged).expect("staged dir cannot be removed as a file");
-        let mut tx = WriteTransaction::default();
-        tx.ops.push(RollbackOp::StagedReplace {
-            target: target.clone(),
-            staged: staged.clone(),
-        });
-        let err = tx.commit().expect_err("retained backup is an error");
-        assert!(err.contains(&staged.display().to_string()), "{err}");
-        assert_eq!(fs::read_to_string(target).expect("kept"), "new");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn in_place_fallback_refuses_a_hard_linked_file() {
-        let dir = tempfile::tempdir().expect("link dir");
-        let file = dir.path().join("harness");
-        let snapshot = dir.path().join("snapshot");
-        fs::write(&file, "old").expect("harness");
-        fs::hard_link(&file, &snapshot).expect("link");
-        let meta = fs::metadata(&file).expect("meta");
-        let mut tx = WriteTransaction::default();
-        let err = tx
-            .write_in_place_fallback(&file, "new", &meta)
-            .expect_err("hard link refused");
-        assert!(err.contains("hard links"), "{err}");
-        assert_eq!(fs::read_to_string(snapshot).expect("snapshot"), "old");
-    }
-
-    #[test]
-    fn a_write_probe_that_cannot_be_removed_is_reported_with_its_path() {
-        let dir = tempfile::tempdir().expect("probe dir");
-        let err = probe_writable(dir.path(), |_| Err(std::io::Error::other("busy")))
-            .expect_err("a retained probe is an error");
-        let probe = dir
-            .path()
-            .join(format!(".bluffproof-write-probe-{}-0", std::process::id()));
-        assert!(err.contains(&probe.display().to_string()), "{err}");
-        assert!(probe.is_file());
-        probe_writable(dir.path(), |probe| fs::remove_file(probe)).expect("removable probe");
-    }
-
-    const HEADER: &str =
-        "import Lean.Data.Json\nimport Specs.Alpha\nimport Specs.Beta\nopen Lean\n";
-    const MAIN: &str = r#"def processPayload (j : Json) : Except String Json := do
-  let specJson ← getObjField "envelope" "spec" j
-  let slug ← specJson.getStr?
-  let inputJson ← getObjField "envelope" "input" j
-  dispatchSpec slug inputJson
-
-private def processLine (line : String) : String :=
-  let outcome : Except String Json := do
-    let j ← Json.parse line
-    processPayload j
-  match outcome with
-  | Except.ok out => out.compress
-  | Except.error msg => (Json.mkObj [("error", toJson msg)]).compress
-
-private partial def loop (stdin stdout : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then
-    pure ()
-  else
-    let trimmed := line.trimAscii.toString
-    stdout.putStrLn (processLine trimmed)
-    stdout.flush
-    loop stdin stdout
-
-def main : IO Unit := do
-  let stdin ← IO.getStdin
-  let stdout ← IO.getStdout
-  loop stdin stdout
-"#;
-
-    fn dispatcher(name: &str, arms: &str) -> String {
-        format!(
-            "private def {name} (slug : String) (inputJson : Json) : Except String Json :=\n  match slug with\n{arms}  | other => Except.error s!\"unknown '{{other}}'\"\n\n"
-        )
-    }
-
-    fn project(entries: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("route project");
-        let specs = dir.path().join("formal/Specs");
-        fs::create_dir_all(&specs).expect("create formal/Specs");
-        for name in ["Alpha", "Beta"] {
-            fs::write(
-                specs.join(format!("{name}.lean")),
-                format!("namespace Specs.{name}\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.{name}\n"),
-            )
-            .expect("write spec");
-        }
-        for (path, source) in entries {
-            fs::write(dir.path().join(path), source).expect("write entry");
-        }
-        dir
-    }
-
-    fn route(map: &MainRouteMap, slug: &str) -> Option<String> {
-        map.routes.get(slug).cloned().flatten()
-    }
-
-    #[test]
-    fn routes_come_from_the_dispatcher_main_reaches() {
-        let legacy = dispatcher(
-            "dispatchLegacy",
-            "  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n",
-        );
-        let current = dispatcher(
-            "dispatchCurrent",
-            "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n",
-        );
-        let source = format!(
-            "{HEADER}{legacy}{current}{}",
-            MAIN.replace("dispatchSpec", "dispatchCurrent")
-        );
-        let dir = project(&[("formal/Main.lean", &source)]);
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"));
-
-        let both = format!(
-            "{HEADER}{legacy}{current}{}",
-            MAIN.replace(
-                "dispatchSpec slug inputJson",
-                "let _ := dispatchLegacy slug inputJson\n  dispatchCurrent slug inputJson"
-            )
-        );
-        fs::write(dir.path().join("formal/Main.lean"), both).expect("rewrite Main");
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert!(map.routes.is_empty(), "{:?}", map.routes);
-        assert!(
-            map.unproven
-                .as_deref()
-                .is_some_and(|why| why.contains("several")),
-            "{:?}",
-            map.unproven
-        );
-    }
-
-    #[test]
-    fn a_transformed_request_slug_credits_no_route() {
-        let arms = "  | \"Alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n";
-        for call in [
-            "dispatchSpec slug.toLower inputJson",
-            "dispatchSpec (slug.drop 3) inputJson",
-            "let s := slug.toLower\n  dispatchSpec s inputJson",
-        ] {
-            let source = format!(
-                "{HEADER}{}{}",
-                dispatcher("dispatchSpec", arms),
-                MAIN.replace("dispatchSpec slug inputJson", call)
-            );
-            let dir = project(&[("formal/Main.lean", &source)]);
-            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-            assert!(map.routes.is_empty(), "{call}: {:?}", map.routes);
-            assert!(map.unproven.is_some(), "{call}");
-        }
-        let transformed =
-            dispatcher("dispatchSpec", arms).replace("match slug with", "match slug.toLower with");
-        let dir = project(&[("formal/Main.lean", &format!("{HEADER}{transformed}{MAIN}"))]);
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert!(map.unproven.is_some(), "{:?}", map.routes);
-    }
-
-    #[test]
-    fn helpers_behind_an_open_or_a_local_binding_are_not_credited() {
-        let helper = "namespace Old\ndef runModel (j : Json) : Except String Json := Specs.Alpha.evalWireJson j\nend Old\n\n";
-        let opened = format!(
-            "{HEADER}open Specs.Beta\n{helper}{}{MAIN}",
-            dispatcher("dispatchSpec", "  | \"alpha\" => runModel inputJson\n")
-        );
-        let dir = project(&[("formal/Main.lean", &opened)]);
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_not_a_route(&map);
-
-        let alpha = "def helper (j : Json) := Specs.Alpha.evalWireJson j\n\n";
-        let shadowed = format!(
-            "{HEADER}{alpha}{}{MAIN}",
-            dispatcher(
-                "dispatchSpec",
-                "  | \"custom\" =>\n    let helper := Specs.Beta.evalWireJson\n    helper inputJson\n"
-            )
-        );
-        fs::write(dir.path().join("formal/Main.lean"), shadowed).expect("rewrite Main");
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_not_a_route(&map);
-    }
-
-    #[test]
-    fn escaped_route_literals_decode_like_lean() {
-        assert_eq!(
-            parse_route_literal("\"\\x72ate-limit\"").as_deref(),
-            Some("rate-limit")
-        );
-        assert_eq!(
-            parse_route_literal("\"r\\u0061te\"").as_deref(),
-            Some("rate")
-        );
-        assert_eq!(parse_route_literal("\"rate\\q\""), None);
-        assert_eq!(parse_route_literal("\"rate\\x7\""), None);
-    }
-
-    #[test]
-    fn custom_helper_arms_are_not_credited() {
-        let helper = "namespace Adapters\ndef alphaImpl (j : Json) : Except String Json := Specs.Alpha.evalWireJson j\nend Adapters\n\n";
-        let arms = "  | \"01-alpha\" => Adapters.alphaImpl inputJson\n  | \"alpha\" => Specs.Beta.evalWireJson inputJson\n";
-        let source = format!("{HEADER}{helper}{}{MAIN}", dispatcher("dispatchSpec", arms));
-        let dir = project(&[("formal/Main.lean", &source)]);
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_not_a_route(&map);
-    }
-
-    fn assert_not_a_route(map: &MainRouteMap) {
-        assert!(map.routes.is_empty(), "{:?}", map.routes);
-        assert_eq!(
-            map.unproven.as_deref(),
-            Some(
-                "dispatchSpec has a branch that is not a route to a spec evaluator or the unknown-route error, so parity cannot prove that each reply comes from the evaluator in formal/Main.lean"
-            )
-        );
-    }
-
-    #[test]
-    fn every_branch_of_the_route_match_must_reach_an_evaluator_or_the_unknown_route_error() {
-        let alpha = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
-        let with_branches = |arms: &str, fallback: &str| {
-            let table = dispatcher("dispatchSpec", arms).replace(
-                "  | other => Except.error s!\"unknown '{other}'\"",
-                fallback,
-            );
-            format!("{HEADER}{table}{MAIN}")
-        };
-        let generated = "  | other => Except.error s!\"unknown spec '{other}'\"";
-        let dir = project(&[]);
-        let main = dir.path().join("formal/Main.lean");
-        for fallback in [
-            generated,
-            "  | _ => Except.error \"unknown\"",
-            "  | other =>\n    Except.error s!\"no route {other} here\"",
-        ] {
-            fs::write(&main, with_branches(alpha, fallback)).expect("write Main");
-            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-            assert_eq!(map.unproven, None, "{fallback}");
-            assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"), "{fallback}");
-        }
-        let next_header = with_branches(alpha, generated).replace(
-            "\ndef processPayload",
-            "\n@[inline]\nprivate def processPayload",
-        );
-        fs::write(&main, next_header).expect("write Main");
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(
-            route(&map, "alpha").as_deref(),
-            Some("Alpha"),
-            "{:?}",
-            map.unproven
-        );
-        let constant = "  | \"alpha\" => .ok (Json.mkObj [(\"result\", 5)])\n";
-        for (arms, fallback) in [
-            (&format!("{constant}{alpha}")[..], generated),
-            (&format!("{alpha}  | \"x\" => .ok Json.null\n"), generated),
-            (alpha, "  | _ => .ok (Json.mkObj [(\"result\", 5)])"),
-            (alpha, "  | _ => Except.ok Json.null"),
-            (
-                alpha,
-                "  | other => if other == \"beta\" then .ok Json.null else Except.error \"unknown\"",
-            ),
-            (
-                alpha,
-                "  | other => Except.error s!\"{other}\" <|> .ok Json.null",
-            ),
-            (
-                alpha,
-                "  | other => Except.error s!\"{(Json.null).compress}\"",
-            ),
-            (
-                alpha,
-                "  | other => Except.error \"x\"\n  where helper := 5",
-            ),
-            (alpha, "  | _ => Except.error \"x\"\n<|> .ok Json.null"),
-        ] {
-            fs::write(&main, with_branches(arms, fallback)).expect("write Main");
-            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-            assert_not_a_route(&map);
-        }
-        for arms in [
-            format!("  | \"alpha\" | \"x\" => Specs.Beta.evalWireJson inputJson\n{alpha}"),
-            format!("{alpha}  | \"\\x61lpha\" => Specs.Beta.evalWireJson inputJson\n"),
-        ] {
-            fs::write(&main, with_branches(&arms, generated)).expect("write Main");
-            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-            assert!(map.routes.is_empty(), "{arms}: {:?}", map.routes);
-            assert_eq!(
-                map.unproven.as_deref(),
-                Some(
-                    "dispatchSpec matches \"alpha\" in more than one branch, so parity cannot prove which branch replies in formal/Main.lean"
-                ),
-                "{arms}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_the_generated_envelope_binding_and_input_binder_are_credited() {
-        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
-        let generated = format!("{HEADER}{}{MAIN}", dispatcher("dispatchSpec", arms));
-        let dir = project(&[("formal/Main.lean", &generated)]);
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"));
-        let other_field = MAIN.replace("\"envelope\" \"spec\" j", "\"envelope\" \"kind\" j");
-        let other_input = dispatcher(
-            "dispatchSpec",
-            "  | \"alpha\" => Specs.Alpha.evalWireJson slug.toJson\n",
-        );
-        let local_spec = "namespace Specs.Alpha\ndef evalWireJson (j : Json) : Except String Json := .ok j\nend Specs.Alpha\n\n";
-        for source in [
-            format!("{HEADER}{}{other_field}", dispatcher("dispatchSpec", arms)),
-            format!(
-                "{HEADER}{local_spec}{}{MAIN}",
-                dispatcher("dispatchSpec", arms)
-            ),
-            format!("{HEADER}{other_input}{MAIN}"),
-            format!(
-                "{HEADER}namespace Inner\n{}end Inner\n{}",
-                dispatcher("dispatchSpec", arms),
-                MAIN.replace("dispatchSpec", "Inner.dispatchSpec")
-            ),
-        ] {
-            fs::write(dir.path().join("formal/Main.lean"), &source).expect("rewrite Main");
-            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-            assert_eq!(route(&map, "alpha"), None, "{source}");
-        }
-    }
-
-    #[test]
-    fn only_the_envelope_bindings_passed_unchanged_are_credited() {
-        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
-        let with_call = |call: &str| {
-            format!(
-                "{HEADER}{}{}",
-                dispatcher("dispatchSpec", arms),
-                MAIN.replace("dispatchSpec slug inputJson", call)
-            )
-        };
-        let dir = project(&[]);
-        for call in [
-            "dispatchSpec slug inputJson",
-            "dispatchSpec (slug) (inputJson)",
-            "dispatchSpec ((slug)) inputJson",
-            "(dispatchSpec slug inputJson)",
-            "dispatchSpec slug\n    inputJson",
-        ] {
-            fs::write(dir.path().join("formal/Main.lean"), with_call(call)).expect("write Main");
-            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-            assert_eq!(
-                route(&map, "alpha").as_deref(),
-                Some("Alpha"),
-                "{call}: {:?}",
-                map.unproven
-            );
-        }
-        let spec = "`spec` string";
-        let input = "`input` value";
-        for (call, blamed) in [
-            ("dispatchSpec (slug).flipped inputJson", spec),
-            ("dispatchSpec (slug) |>.flipped inputJson", spec),
-            ("dispatchSpec (slug)[0] inputJson", spec),
-            ("dispatchSpec inputJson slug", spec),
-            ("dispatchSpec slug (inputJson).flipped", input),
-            ("dispatchSpec slug inputJson |>.map id", input),
-            ("dispatchSpec slug inputJson >>= pure", input),
-            ("(dispatchSpec slug inputJson).map id", input),
-            ("dispatchSpec slug Json.null", input),
-            ("dispatchSpec slug (Json.num 0)", input),
-            ("dispatchSpec slug j", input),
-            (
-                "let other ← getObjField \"envelope\" \"kind\" j\n  dispatchSpec slug other",
-                input,
-            ),
-            (
-                "let inputJson := Json.null\n  dispatchSpec slug inputJson",
-                input,
-            ),
-        ] {
-            fs::write(dir.path().join("formal/Main.lean"), with_call(call)).expect("write Main");
-            let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-            assert_eq!(route(&map, "alpha"), None, "{call}: {:?}", map.routes);
-            let why = map.unproven.unwrap_or_default();
-            assert!(why.contains(blamed), "{call}: {why}");
-        }
-    }
-
-    #[test]
-    fn only_the_spec_module_that_owns_an_evaluator_answers_for_it() {
-        let arms = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
-        let source = |header: &str| format!("{header}{}{MAIN}", dispatcher("dispatchSpec", arms));
-        let dir = project(&[]);
-        let specs = dir.path().join("formal/Specs");
-        let alpha_in_beta = "namespace Specs.Alpha\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n";
-        fs::write(specs.join("Beta.lean"), alpha_in_beta).expect("write Beta");
-        let beta_only = "import Lean.Data.Json\nimport Specs.Beta\nopen Lean\n";
-        fs::write(dir.path().join("formal/Main.lean"), source(beta_only)).expect("write Main");
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(route(&map, "alpha"), None, "{:?}", map.routes);
-        assert!(map.unproven.is_some(), "{:?}", map.routes);
-
-        fs::write(
-            specs.join("Alpha.lean"),
-            "namespace Specs.Alpha\nprivate def evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n",
-        )
-        .expect("write private Alpha");
-        fs::write(dir.path().join("formal/Main.lean"), source(HEADER)).expect("write Main");
-        let map = main_route_stems(dir.path(), Path::new("formal/Main.lean"));
-        assert_eq!(route(&map, "alpha"), None, "{:?}", map.routes);
-    }
-
-    #[test]
-    fn routes_are_credited_only_when_main_prints_the_compressed_dispatcher_result() {
-        let source = |main: &str| {
-            format!(
-                "{HEADER}{}{main}",
-                dispatcher(
-                    "dispatchSpec",
-                    "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n"
-                )
-            )
-        };
-        let dir = project(&[("formal/Main.lean", &source(MAIN))]);
-        let read = |main: &str| {
-            fs::write(dir.path().join("formal/Main.lean"), source(main)).expect("write Main");
-            main_route_stems(dir.path(), Path::new("formal/Main.lean"))
-        };
-        for credited in [
-            MAIN.to_owned(),
-            MAIN.replace("Except.ok out", ".ok out")
-                .replace("Except.error msg", ".error msg"),
-        ] {
-            let map = read(&credited);
-            assert_eq!(
-                route(&map, "alpha").as_deref(),
-                Some("Alpha"),
-                "{:?}",
-                map.unproven
-            );
-        }
-        let no_reply = "processLine does not reply with the compressed result of processPayload, so parity cannot prove";
-        let no_print = "loop does not print the result of processLine to standard output, so parity cannot prove";
-        for (from, to, why) in [
-            (
-                "  | Except.ok out => out.compress",
-                "  | Except.ok _ => Json.null.compress",
-                no_reply,
-            ),
-            (
-                "  | Except.ok out => out.compress",
-                "  | Except.ok out => (Json.arr #[out]).compress",
-                no_reply,
-            ),
-            (
-                "    processPayload j\n",
-                "    if line.isEmpty then return Json.null\n    processPayload j\n",
-                no_reply,
-            ),
-            (
-                "    let j ← Json.parse line\n",
-                "    let processPayload := fun (_ : Json) => (pure Json.null : Except String Json)\n    let j ← Json.parse line\n",
-                no_reply,
-            ),
-            (
-                "    processPayload j\n",
-                "    pure Json.null <*\n    processPayload j\n",
-                no_reply,
-            ),
-            (
-                "    processPayload j\n",
-                "    if line.isEmpty then pure Json.null else\n    processPayload j\n",
-                no_reply,
-            ),
-            (
-                "private def processLine",
-                "namespace Shadow\ndef processPayload (_ : Json) : Except String Json := .ok Json.null\nend Shadow\n\nopen Shadow in\nprivate def processLine",
-                no_reply,
-            ),
-            (
-                "    processPayload j\n  match outcome with\n  | Except.ok out => out.compress\n  | Except.error msg => (Json.mkObj [(\"error\", toJson msg)]).compress\n",
-                "    Json.parse line\n  match outcome >>= processPayload with\n  | Except.ok out => out.compress\n  | Except.error msg => (Json.mkObj [(\"error\", toJson msg)]).compress\n",
-                no_reply,
-            ),
-            (
-                "  let stdin ← IO.getStdin\n",
-                "  let _ := processPayload Json.null\n  let stdin ← IO.getStdin\n",
-                "main does not reply with the compressed result of processPayload",
-            ),
-            (
-                "    stdout.putStrLn (processLine trimmed)\n",
-                "    let _ := processLine trimmed\n    stdout.putStrLn \"{}\"\n",
-                no_print,
-            ),
-            (
-                "  let stdout ← IO.getStdout\n",
-                "  let stdout ← IO.getStderr\n",
-                no_print,
-            ),
-            (
-                "    loop stdin stdout\n\ndef",
-                "    loop stdin stdin\n\ndef",
-                no_print,
-            ),
-        ] {
-            assert!(MAIN.contains(from), "{from}");
-            let map = read(&MAIN.replacen(from, to, 1));
-            assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
-            let reason = map.unproven.unwrap_or_default();
-            assert!(reason.contains(why), "{to}: {reason}");
-        }
-    }
-
-    const PLAIN_PRINT: &str = "    let trimmed := line.trimAscii.toString\n    stdout.putStrLn (processLine trimmed)\n    stdout.flush\n";
-    const GUARDED_PRINT: &str = "    let trimmed := line.trimAscii.toString\n    if trimmed.isEmpty then\n      stdout.putStrLn (Json.mkObj [(\"error\", toJson \"empty request line\")]).compress\n      stdout.flush\n    else\n      stdout.putStrLn (processLine trimmed)\n      stdout.flush\n";
-
-    fn alpha_entry(main: &str) -> String {
-        format!(
-            "{HEADER}{}{main}",
-            dispatcher(
-                "dispatchSpec",
-                "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n"
-            )
-        )
-    }
-
-    fn alpha_routes(dir: &tempfile::TempDir, main: &str) -> MainRouteMap {
-        fs::write(dir.path().join("formal/Main.lean"), alpha_entry(main)).expect("write Main");
-        main_route_stems(dir.path(), Path::new("formal/Main.lean"))
-    }
-
-    #[test]
-    fn routes_stay_credited_for_the_generated_read_loop() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        assert!(MAIN.contains(PLAIN_PRINT));
-        let split = MAIN.find("private partial def loop").expect("loop");
-        let (head, tail) = MAIN.split_at(split);
-        let renamed = format!(
-            "{head}{}",
-            tail.replacen(PLAIN_PRINT, GUARDED_PRINT, 1)
-                .replace("stdin", "input")
-                .replace("stdout", "output")
-                .replace("line", "raw")
-                .replace("empty request raw", "empty request line")
-                .replace("trimmed", "request")
-                .replace("loop", "serve")
-        );
-        let mut wide = head.to_owned();
-        for line in tail.lines() {
-            let indent = line.len() - line.trim_start().len();
-            writeln!(wide, "{}{}", " ".repeat(indent * 2), line.trim_start()).expect("indent");
-        }
-        for credited in [
-            MAIN.to_owned(),
-            MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1),
-            renamed,
-            MAIN.replace("private partial def loop", "partial def loop"),
-            MAIN.replace("  loop stdin stdout\n", "  loop stdin stdout -- serve\n"),
-            wide,
-        ] {
-            let map = alpha_routes(&dir, &credited);
-            assert_eq!(
-                route(&map, "alpha").as_deref(),
-                Some("Alpha"),
-                "{credited}\n{:?}",
-                map.unproven
-            );
-        }
-    }
-
-    #[test]
-    fn routes_are_credited_only_when_every_request_line_reaches_the_print() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        let guarded = MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1);
-        let unreached = "loop does not print the result of processLine for every request line, so parity cannot prove that each reply is the evaluator's result unchanged";
-        let print = "    stdout.putStrLn (processLine trimmed)\n";
-        // A print that shares its line with a branch was already rejected by the statement check.
-        assert_unproven(
-            &dir,
-            MAIN,
-            print,
-            "    if false then stdout.putStrLn (processLine trimmed) else stdout.putStrLn \"{}\"\n",
-            "loop does not print the result of processLine to standard output, so parity cannot prove",
-        );
-        for (base, from, to, why) in [
-            (
-                MAIN,
-                print,
-                "    if false then\n      stdout.putStrLn (processLine trimmed)\n    else\n      stdout.putStrLn \"{}\"\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                print,
-                "    match trimmed with\n    | \"\" => stdout.putStrLn \"{}\"\n    | _ =>\n      stdout.putStrLn (processLine trimmed)\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                print,
-                "    when false do\n      stdout.putStrLn (processLine trimmed)\n    stdout.putStrLn \"{}\"\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                print,
-                "    unless true do\n      stdout.putStrLn (processLine trimmed)\n    stdout.putStrLn \"{}\"\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                print,
-                "    stdout.putStrLn \"{}\"\n    if true then return\n    stdout.putStrLn (processLine trimmed)\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                print,
-                "    for _ in [0:1] do\n      continue\n      stdout.putStrLn (processLine trimmed)\n    stdout.putStrLn \"{}\"\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                "    stdout.putStrLn (processLine trimmed)\n    stdout.flush\n    loop stdin stdout\n",
-                "    stdout.putStrLn \"{}\"\n    loop stdin stdout\n    stdout.putStrLn (processLine trimmed)\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                "  if line.isEmpty then\n",
-                "  if line.isEmpty || true then\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                "    pure ()\n",
-                "    pure ()\n  else if true then\n    stdout.putStrLn \"{}\"\n    loop stdin stdout\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                "    let trimmed := line.trimAscii.toString\n",
-                "    let trimmed := \"{}\"\n",
-                unreached,
-            ),
-            (
-                MAIN,
-                "    loop stdin stdout\n\ndef",
-                "    loop stdin stdout\n    stdout.putStrLn \"{}\"\n\ndef",
-                unreached,
-            ),
-            (
-                guarded.as_str(),
-                "    if trimmed.isEmpty then\n",
-                "    if trimmed.length < 4096 then\n",
-                unreached,
-            ),
-            (
-                guarded.as_str(),
-                "toJson \"empty request line\"",
-                "toJson \"busy\"",
-                unreached,
-            ),
-        ] {
-            assert_unproven(&dir, base, from, to, why);
-        }
-    }
-
-    #[test]
-    fn routes_are_credited_only_when_main_runs_the_read_loop_alone() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        let bypassed = "main does not hand every request line to loop, so parity cannot prove that each reply is the evaluator's result unchanged";
-        let call = "  let stdout ← IO.getStdout\n  loop stdin stdout\n";
-        for (base, from, to, why) in [
-            (
-                MAIN,
-                call,
-                "  let stdout ← IO.getStdout\n  if false then\n    loop stdin stdout\n  else\n    stdout.putStrLn \"{}\"\n",
-                bypassed,
-            ),
-            (
-                MAIN,
-                call,
-                "  let stdout ← IO.getStdout\n  stdout.putStrLn \"{}\"\n  loop stdin stdout\n",
-                bypassed,
-            ),
-            (
-                MAIN,
-                "def main : IO Unit := do\n  let stdin ← IO.getStdin\n  let stdout ← IO.getStdout\n  loop stdin stdout\n",
-                "def serve (stdin stdout : IO.FS.Stream) : IO Unit := do\n  if false then loop stdin stdout\n\ndef main : IO Unit := do\n  let stdin ← IO.getStdin\n  let stdout ← IO.getStdout\n  serve stdin stdout\n",
-                "does not hand every request line to loop",
-            ),
-        ] {
-            assert_unproven(&dir, base, from, to, why);
-        }
-    }
-
-    fn assert_unproven(dir: &tempfile::TempDir, base: &str, from: &str, to: &str, why: &str) {
-        assert!(base.contains(from), "{from}");
-        let map = alpha_routes(dir, &base.replacen(from, to, 1));
-        assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
-        let reason = map.unproven.unwrap_or_default();
-        assert!(reason.contains(why), "{to}: {reason}");
-    }
-
-    /// Runs `read` on its own thread and aborts the test binary when it outlives `limit`: a
-    /// scanner that stops advancing allocates tokens without bound, so a plain failed test would
-    /// leave it running.
-    fn finishes_within<T: Send + 'static>(
-        limit: std::time::Duration,
-        read: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || sender.send(read()));
-        receiver.recv_timeout(limit).unwrap_or_else(|_| {
-            eprintln!("route scanning did not finish within {limit:?}");
-            std::process::abort()
-        })
-    }
-
-    fn alpha_routes_in_time(dir: &tempfile::TempDir, entry: String) -> MainRouteMap {
-        fs::write(dir.path().join("formal/Main.lean"), entry).expect("write Main");
-        let root = dir.path().to_path_buf();
-        finishes_within(std::time::Duration::from_secs(20), move || {
-            main_route_stems(&root, Path::new("formal/Main.lean"))
-        })
-    }
-
-    #[test]
-    fn an_unclosed_guillemet_in_a_loop_string_is_rejected_by_name() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        let loop_string = MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1).replacen(
-            "\"empty request line\"",
-            "\"empty «request line\"",
-            1,
-        );
-        let map = alpha_routes_in_time(&dir, alpha_entry(&loop_string));
-        assert!(map.routes.is_empty(), "{:?}", map.routes);
-        let reason = map.unproven.unwrap_or_default();
-        assert!(
-            reason.contains("loop does not print the result of processLine for every request line"),
-            "{reason}"
-        );
-    }
-
-    #[test]
-    fn an_unclosed_guillemet_in_a_process_line_string_keeps_the_route() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        let reply = MAIN.replacen(
-            "[(\"error\", toJson msg)]",
-            "[(\"error «\", toJson msg)]",
-            1,
-        );
-        let map = alpha_routes_in_time(&dir, alpha_entry(&reply));
-        assert_eq!(
-            route(&map, "alpha").as_deref(),
-            Some("Alpha"),
-            "{:?}",
-            map.unproven
-        );
-    }
-
-    #[test]
-    fn an_unclosed_guillemet_in_a_dispatcher_string_keeps_the_route() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        let alpha = "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n";
-        for fallback in [
-            "  | other => Except.error s!\"unknown «spec '{other}'\"\n\n",
-            "  | _ => Except.error \"unknown «spec \\\"x\\\"\"\n\n",
-        ] {
-            let entry = format!(
-                "{HEADER}private def dispatchSpec (slug : String) (inputJson : Json) : Except String Json :=\n  match slug with\n{alpha}{fallback}{MAIN}"
-            );
-            let map = alpha_routes_in_time(&dir, entry);
-            assert_eq!(
-                route(&map, "alpha").as_deref(),
-                Some("Alpha"),
-                "{fallback}: {:?}",
-                map.unproven
-            );
-        }
-    }
-
-    #[test]
-    fn an_unclosed_guillemet_in_a_route_pattern_or_arm_string_finishes() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        for arms in [
-            "  | \"al«pha\" => Specs.Alpha.evalWireJson inputJson\n",
-            "  | \"alpha\" => Specs.Alpha.evalWireJson (if \"«\" == \"\" then inputJson else inputJson)\n",
-            "  | \"alpha\" => Specs.Alpha.evalWireJson inputJson\n  | \"beta\" => Except.error \"«\"\n",
-        ] {
-            let entry = format!("{HEADER}{}{MAIN}", dispatcher("dispatchSpec", arms));
-            let map = alpha_routes_in_time(&dir, entry);
-            assert!(
-                map.unproven.is_some() == map.routes.is_empty(),
-                "{arms}: {:?} {:?}",
-                map.routes,
-                map.unproven
-            );
-        }
-    }
-
-    #[test]
-    fn string_literals_are_single_tokens_and_every_scan_step_advances() {
-        let code = "f \"a\\\"«b\" s!\"n{g \"«\" 1}m{x}\" r#\"«\"# '\"' '«' «unclosed y";
-        let tokens = finishes_within(std::time::Duration::from_secs(20), move || {
-            code_subtokens(code, 0)
-                .into_iter()
-                .map(|tok| match tok.kind {
-                    CodeTokKind::Word(text) | CodeTokKind::Op(text) => text.to_owned(),
-                    CodeTokKind::Open => String::from("("),
-                    CodeTokKind::Close => String::from(")"),
-                    _ => String::from("?"),
-                })
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(
-            tokens,
-            [
-                "f",
-                "\"a\\\"«b\"",
-                "s!",
-                "\"n",
-                "(",
-                "g",
-                "\"«\"",
-                "1",
-                ")",
-                "m",
-                "(",
-                "x",
-                ")",
-                "\"",
-                "r#\"«\"#",
-                "'\"'",
-                "'«'",
-                "«",
-                "unclosed",
-                "y",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_runtime_initializer_leaves_every_route_unproven() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        let at = "private partial def loop";
-        for (before, kw) in [
-            (
-                "initialize do (← IO.getStdout).putStrLn \"{}\"\n\n",
-                "initialize",
-            ),
-            (
-                "builtin_initialize do (← IO.getStdout).putStrLn \"{}\"\n\n",
-                "builtin_initialize",
-            ),
-            (
-                "@[init] def canned : IO Unit := (← IO.getStdout).putStrLn \"{}\"\n\n",
-                "@[init]",
-            ),
-            (
-                "@[builtin_init canned] def cannedRef : IO Unit := pure ()\n\n",
-                "@[builtin_init]",
-            ),
-        ] {
-            let entry = MAIN.replacen(at, &format!("{before}{at}"), 1);
-            let map = alpha_routes(&dir, &entry);
-            assert!(map.routes.is_empty(), "{before}: {:?}", map.routes);
-            assert_eq!(
-                map.unproven.as_deref(),
-                Some(
-                    format!("formal/Main.lean declares `{kw}`, which runs before `main` and can print replies ahead of the evaluator's, so parity cannot prove that each reply is the evaluator's result unchanged").as_str()
-                ),
-                "{before}"
-            );
-        }
-        fs::write(
-            dir.path().join("formal/Specs/Alpha.lean"),
-            "namespace Specs.Alpha\ninitialize do (← IO.getStdout).putStrLn \"{}\"\ndef evalWireJson (j : Lean.Json) : Except String Lean.Json := .ok j\nend Specs.Alpha\n",
-        )
-        .expect("write Alpha");
-        let map = alpha_routes(&dir, MAIN);
-        assert!(map.routes.is_empty(), "{:?}", map.routes);
-        assert_eq!(
-            map.unproven.as_deref(),
-            Some(
-                "formal/Specs/Alpha.lean declares `initialize`, which runs before `main` and can print replies ahead of the evaluator's, so parity cannot prove that each reply is the evaluator's result unchanged"
-            ),
-        );
-    }
-
-    #[test]
-    fn an_initializer_ends_the_declaration_before_it() {
-        let decls = top_level_decls(
-            "def a : Nat := 1\ninitialize helper\ndef b : Nat := 2\nbuiltin_initialize other\n",
-        );
-        let regions: Vec<(&str, usize)> = decls
-            .iter()
-            .map(|decl| (decl.qualified.as_str(), decl.region.end))
-            .collect();
-        assert_eq!(regions, [("a", 17), ("b", 52)]);
-        assert!(
-            decls
-                .iter()
-                .all(|decl| !decl.callees.iter().any(|c| c == "helper" || c == "other"))
-        );
-    }
-
-    #[test]
-    fn a_read_loop_or_main_that_differs_outside_its_body_is_a_shape_mismatch() {
-        let dir = project(&[("formal/Main.lean", &alpha_entry(MAIN))]);
-        let loop_shape = "loop is not the read loop `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged in formal/Main.lean";
-        let main_shape = "main is not the entry point `bluffproof compile` generates, so parity cannot prove that each reply is the evaluator's result unchanged in formal/Main.lean";
-        let header = "private partial def loop (stdin stdout : IO.FS.Stream) : IO Unit := do\n";
-        let guarded = MAIN.replacen(PLAIN_PRINT, GUARDED_PRINT, 1);
-        for (base, from, to, why) in [
-            (
-                MAIN,
-                header,
-                "private partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do\n",
-                loop_shape,
-            ),
-            (
-                guarded.as_str(),
-                header,
-                "private partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do\n",
-                loop_shape,
-            ),
-            (
-                MAIN,
-                "    loop stdin stdout\n\ndef main",
-                "    loop stdin stdout\nwhere\n  unused : Nat := 0\n\ndef main",
-                loop_shape,
-            ),
-            (
-                MAIN,
-                "\ndef main",
-                "\nset_option maxRecDepth 1000 in\ndef main",
-                loop_shape,
-            ),
-            (
-                MAIN,
-                "def main : IO Unit := do\n",
-                "def main : IO Unit :=\n do\n",
-                main_shape,
-            ),
-        ] {
-            assert!(base.contains(from), "{from}");
-            let map = alpha_routes(&dir, &base.replacen(from, to, 1));
-            assert!(map.routes.is_empty(), "{to}: {:?}", map.routes);
-            assert_eq!(map.unproven.as_deref(), Some(why), "{to}");
-        }
-        let map = alpha_routes(&dir, &format!("{MAIN}where\n  unused : Nat := 0\n"));
-        assert_eq!(map.unproven.as_deref(), Some(main_shape));
-    }
-
-    #[test]
-    fn shipped_oracle_entries_credit_every_route() {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for root in [
-            repo.clone(),
-            repo.join("examples/bdd-rate-limit"),
-            repo.join("examples/python-cidr-acl"),
-            repo.join("examples/rust-semver"),
-            repo.join("examples/typescript-lru-cache"),
-        ] {
-            let map = main_route_stems(&root, Path::new("formal/Main.lean"));
-            assert_eq!(map.unproven, None, "{}", root.display());
-            assert!(!map.routes.is_empty(), "{}", root.display());
-            assert!(
-                map.routes.values().all(Option::is_some),
-                "{}: {:?}",
-                root.display(),
-                map.routes
-            );
-        }
-    }
-
-    #[test]
-    fn shipped_oracle_entries_have_the_generated_read_loop() {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut entries = vec![(
-            "template".to_owned(),
-            crate::verify::render_main_lean_template("| \"alpha\" => x", "Alpha"),
-        )];
-        for path in [
-            "formal/Main.lean",
-            "examples/bdd-rate-limit/formal/Main.lean",
-            "examples/python-cidr-acl/formal/Main.lean",
-            "examples/rust-semver/formal/Main.lean",
-            "examples/typescript-lru-cache/formal/Main.lean",
-        ] {
-            let source = fs::read_to_string(repo.join(path)).expect("oracle entry");
-            entries.push((path.to_owned(), source));
-        }
-        for (label, source) in entries {
-            let code = strip_comments_keep_idents(&source).expect("strip comments");
-            let loop_at = code.find("def loop").expect("loop");
-            let main_at = code.find("def main").expect("main");
-            let names = match_layout(
-                &code[loop_at..main_at],
-                GENERATED_LOOP,
-                BTreeMap::from([("REPLY", "processLine")]),
-            )
-            .unwrap_or_else(|| panic!("{label}: loop"));
-            assert_eq!(names.get("LOOP"), Some(&"loop"), "{label}");
-            match_layout(
-                &code[main_at..],
-                GENERATED_MAIN,
-                BTreeMap::from([("LOOP", "loop")]),
-            )
-            .unwrap_or_else(|| panic!("{label}: main"));
-        }
-    }
-
-    #[test]
-    fn routes_are_read_from_the_given_oracle_entry() {
-        let to = |spec: &str| {
-            format!(
-                "{HEADER}{}{MAIN}",
-                dispatcher(
-                    "dispatchSpec",
-                    &format!("  | \"alpha\" => Specs.{spec}.evalWireJson inputJson\n")
-                )
-            )
-        };
-        let dir = project(&[
-            ("formal/Main.lean", &to("Beta")),
-            ("formal/OracleEntry.lean", &to("Alpha")),
-        ]);
-        let map = main_route_stems(dir.path(), Path::new("formal/OracleEntry.lean"));
-        assert_eq!(map.entry, "formal/OracleEntry.lean");
-        assert_eq!(route(&map, "alpha").as_deref(), Some("Alpha"));
-    }
-
-    #[test]
-    fn outer_input_binder_stays_live_through_let_initializers_and_if_let_else() {
-        for rhs in [
-            "let inputJson := if True then inputJson else Json.null; Specs.Custom.evalWireJson inputJson",
-            "if let some inputJson := some Json.null then Specs.Custom.evalWireJson inputJson else Specs.Custom.evalWireJson inputJson",
-        ] {
-            assert!(arm_uses_outer_input_json(rhs, 0), "{rhs}");
-        }
-        for rhs in [
-            "let inputJson := Json.null; Specs.Custom.evalWireJson inputJson",
-            "if let some inputJson := some Json.null then Specs.Custom.evalWireJson inputJson else Specs.Custom.evalWireJson Json.null",
-            "(λ | some inputJson => Specs.Custom.evalWireJson inputJson | none => Specs.Custom.evalWireJson Json.null) none",
-        ] {
-            assert!(!arm_uses_outer_input_json(rhs, 0), "{rhs}");
-        }
-    }
-}
+mod tests;

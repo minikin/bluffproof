@@ -70,7 +70,7 @@ Bluffproof changes only the text between its own markers in those files.
 | Edits a generated block, the Lean project files or the hook files | Refuses, and says what to do instead |
 | Runs a command that the hook cannot read and that could reach a protected file | Asks you. Codex refuses. |
 | Edits a feature or a Lean file | Reminds it to compile or verify |
-| Changes a feature through a script or a build tool | Sends it back once to show you the diff |
+| Changes a feature or deletes a saved failing input through a script or a build tool | Sends it back once to show you the diff |
 | Stops without a passing `verify` for its edits | Sends it back once with the command to run |
 
 A new feature file needs no approval.

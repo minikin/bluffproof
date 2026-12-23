@@ -117,12 +117,16 @@ The download is large: Lean 4.36.0 takes 3.1 GB on disk on Linux x86_64.
 `verify` and `doctor` find without any `PATH` change. Add `.elan/` to `.gitignore`.
 Whoever can change the project can also change a toolchain in it, so `verify` prints a warning with
 its path. Where that matters, install Lean outside the project and use `verify --fresh`.
+Never commit `.elan/`: `toolchain --local`, `doctor` and `verify` refuse one that Git tracks,
+because it would come with a clone or a pull request and could accept any proof. `toolchain
+--local` also refuses a `.elan` that is a symbolic link, and one that already exists in a directory
+without a Git repository, where nothing shows who put it there.
 Without `--local`, the toolchain goes into `$ELAN_HOME`, or `~/.elan` when that is unset.
 When elan is not installed yet, `toolchain` downloads a pinned elan release with `curl`,
 checks its SHA-256 with `sha256sum` or `shasum`, and only then runs it. It does this on
 Linux and macOS, x86_64 and arm64. Elsewhere, install elan yourself first.
 
-The command is idempotent. A second run prints
+The command is idempotent. A second run in a Git repository prints
 `leanprover/lean4:v4.36.0 is already installed.`
 
 To share one elan cache across worktrees or CI jobs, set `BLUFFPROOF_ELAN_HOME`
@@ -158,7 +162,8 @@ The parity test of a hand-written spec uses the usual runners. Install them as y
 | Python | `pytest` and `hypothesis` on `PATH` or in `.venv/bin` at the project root | [Python](guides/python.md) |
 | Rust | `cargo`, and `proptest` and `serde_json` as dev-dependencies | [Rust](guides/rust.md) |
 
-A virtual environment in `.venv/` works without activation.
+A virtual environment in `.venv/` works without activation. It is used for the test suites only:
+`elan`, `lean` and `lake` never come from a virtual environment.
 
 ```bash
 uv venv .venv
