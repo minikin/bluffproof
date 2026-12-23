@@ -98,7 +98,7 @@ from pathlib import Path
 import pytest
 
 DEFAULT_ORACLE_BIN = Path(__file__).parent.parent / "formal/.lake/build/bin/bluffproof-oracle"
-REPLY_TIMEOUT_SECONDS = 10
+REPLY_TIMEOUT_SECONDS = 30
 
 
 class OracleClient:

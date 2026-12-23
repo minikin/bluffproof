@@ -79,7 +79,7 @@ import { fileURLToPath } from "node:url";
 type Waiter = { resolve: (line: string) => void; reject: (err: Error) => void };
 type OracleProcess = ChildProcessByStdio<Writable, Readable, null>;
 
-const REPLY_TIMEOUT_MS = 5_000;
+const REPLY_TIMEOUT_MS = 30_000;
 
 export function oracleBin(): string {
   return (

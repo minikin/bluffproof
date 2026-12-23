@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Generated parity tests wait up to 30 seconds for one oracle answer instead of 5, which a busy
+  build machine could exceed. Run `bluffproof compile` to update them.
 - `doctor` no longer sends you to `npm ci` for Vitest when `package.json` does not name it. It says
   that a generated parity test runs without it.
 - `compile` prints the type of every field in one line per feature, and lists them under

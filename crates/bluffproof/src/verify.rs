@@ -1138,7 +1138,7 @@ const TYPESCRIPT_PARITY_TEMPLATE: &str = r#"import { spawnSync } from "node:chil
 import { appendFileSync } from "node:fs";
 import { expect, test } from "vitest";
 
-const ORACLE_TIMEOUT_MS = 10_000;
+const ORACLE_TIMEOUT_MS = 30_000;
 
 function evaluate(value: number) {
   return { result: value };
@@ -1178,7 +1178,7 @@ import subprocess
 
 import pytest
 
-ORACLE_TIMEOUT_SECONDS = 10
+ORACLE_TIMEOUT_SECONDS = 30
 
 
 def evaluate(value):
