@@ -1847,6 +1847,38 @@ WHEN an order is light the system SHALL say so.
     }
 
     #[test]
+    fn a_range_is_read_in_the_purpose_and_in_a_requirement() {
+        let purpose = |tag: &str| edited("Price orders", &format!("{tag}\n\nPrice orders"));
+        let requirement = |tag: &str| edited("WHEN an order", &format!("\n{tag}\n\nWHEN an order"));
+        let whole = shown(&purpose("`@range(weightGrams, 0..30000)`"));
+        assert!(whole.contains("30000"), "{whole}");
+        assert_eq!(
+            whole,
+            shown(&requirement("`@range(weightGrams, 0..30000)`"))
+        );
+        assert_eq!(whole, shown(&purpose("@range(weightGrams, 0..30000)")));
+        for (source, line, message) in [
+            (
+                purpose("- `@range(weightGrams, 0..30000)`"),
+                5,
+                "on its own line",
+            ),
+            (purpose("`@range(weightGrams, 0..499)`"), 16, "500"),
+            (purpose("`@range(weightGrams, 9..1)`"), 5, "9..1"),
+            (
+                edited(
+                    "Price orders by",
+                    "Use `@range(weightGrams, 0..9)` to price orders by",
+                ),
+                5,
+                "on its own line",
+            ),
+        ] {
+            refused(&source, line, message);
+        }
+    }
+
+    #[test]
     fn incomplete_requirements_and_scenarios_are_refused() {
         let scenario = &SPEC[SPEC.find("#### Scenario").expect("scenario")..];
         refused(&SPEC.replace(scenario, ""), 9, "has no scenario");
