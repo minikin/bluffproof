@@ -55,6 +55,8 @@ The system SHALL refuse a parcel that weighs more than 30000 grams.
 - Declare a field that can be negative or absent in the same places, with
   `` `@int(balance)` `` or `` `@optional(note)` ``, each on its own line. The absent value is
   `null`, as in `note is null`. A tag applies to the whole capability.
+- Declare the numbers a field can hold in the same places, with `` `@range(minutes, 0..525600)` ``.
+  [Nothing outside is compared](../reference/gherkin.md#number-ranges).
 - Put free text in double quotes, as in `reason is "over the limit"`. Only a single word can
   stand without them. `ok is not true` or `count is >= 5` stops the run instead of becoming text.
 

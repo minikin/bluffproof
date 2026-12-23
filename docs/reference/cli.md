@@ -314,12 +314,14 @@ says how the counterexample is found.
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
 | `warnings` | array | What to look at although the run does not fail for it, one text each, such as `<path>:<line>: this code catches every error, ...` for a parity adapter. Omitted when there is none. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
+| `ranges` | array | Each `@range` of the checked features: `spec`, `field`, `min`, `max`, and `input` and `output`, which say where the feature has the field. Nothing outside is compared. Omitted when there is none. |
+| `codeConstants` | array | For each sampled spec the [constants from the code](evidence.md#constants-from-the-code): `spec`, `numbers` and `texts` that are in an input, `leftOut`, which are in none, `partlyTried`, which the limit kept from some fields, `files` read, `skippedFiles`, and the `inputs` they added. Omitted when no suite ran. |
 | `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
 | `strength` | array | The [strength score](json-report.md#strength-score) of each spec that a suite compared. Omitted when it is off or the run failed before it. |
 | `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
-| `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites`, `warnings` or `strength` to stay short, such as `{"specs": 30}`. Omitted when none. |
+| `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites`, `warnings`, `ranges`, `codeConstants` or `strength` to stay short, such as `{"specs": 30}`. Omitted when none. |
 | `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
@@ -664,7 +666,7 @@ change means. A renamed rule, scenario, theorem or file is listed as removed and
 
 | Kind | What is compared |
 |---|---|
-| `rule`, `scenario`, `enum`, `type` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, `@enum` variants, and the `@int` and `@optional` tags of each field, matched by name |
+| `rule`, `scenario`, `enum`, `type`, `range` | In each feature under `specs/`: rule titles with their description, the input and output values of every scenario row, `@enum` variants, the `@int` and `@optional` tags of each field, and its `@range`, matched by name |
 | `feature` | The whole feature file when it is added or removed, or when one version does not parse. Also other text in it, such as the feature description |
 | `theorem` | The text of every public theorem statement in `formal/` and in each Lake package it requires by `path`, without comments and proof |
 | `lean` | Whole Lean files: definitions, proofs and private theorems. A change of comments or spacing alone is listed as such |
@@ -672,7 +674,7 @@ change means. A renamed rule, scenario, theorem or file is listed as removed and
 | `corpus` | Lines of `specs/corpus/*.jsonl` |
 | `suite`, `setting` | The `[suites.<name>]` tables and every other key of `.bluffproof.toml` and of the `--config` file |
 | `toolchain`, `lakefile`, `manifest` | `formal/lean-toolchain`, and `lakefile.toml`, `lakefile.lean` and `lake-manifest.json` in `formal/` and in each required package. `toolchain` is also a Lean toolchain in `.elan/`, in the project or in a directory of the repository above it, because `verify` takes `lean` from there |
-| `requirement`, `scenario`, `enum`, `type` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values, `@enum` variants, and `@int` and `@optional` tags |
+| `requirement`, `scenario`, `enum`, `type`, `range` | In each capability that [`[openspec]`](config.md#keys) lists, with its listed changes applied: requirement names with their text, scenario values, `@enum` variants, and `@int`, `@optional` and `@range` tags |
 | `openspec` | Every other file in the OpenSpec directory, by file. Also a listed spec whose text changed outside the requirements and scenario values |
 | `file` | Any other file under `specs/`, `formal/` or a required Lake package |
 
@@ -680,8 +682,8 @@ Each change has one class:
 
 | Class | Changes |
 |---|---|
-| `weakening` | Anything above that was removed or reads differently, except as listed under `other`. Also a loosened setting, a setting `diff` does not know, a first `[suites]` table (it turns suite detection off), a second lakefile, a capability taken off `[openspec] capabilities`, and a version whose OpenSpec specs cannot be read |
-| `other` | Changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files of OpenSpec changes, the `[openspec]` keys `changes` and `root`, kind `file`, files that differ only in comments, spacing or the order of entries, and a toolchain in `.elan/` that is not in a commit or was removed |
+| `weakening` | Anything above that was removed or reads differently, except as listed under `other`. Also a loosened setting, a setting `diff` does not know, a first `[suites]` table (it turns suite detection off), a second lakefile, a capability taken off `[openspec] capabilities`, a version whose OpenSpec specs cannot be read, a new, narrower or shifted `@range`, and any change that lets the model return numbers that a `@range` refused |
+| `other` | A `@range` of inputs that became wider or was removed, because more is compared then. Also changes `diff` cannot place: edited Lean definitions and proofs, feature text outside rules and scenarios, `specs/README.md`, files of OpenSpec changes, the `[openspec]` keys `changes` and `root`, kind `file`, files that differ only in comments, spacing or the order of entries, and a toolchain in `.elan/` that is not in a commit or was removed |
 | `addition` | New items, and settings made stricter |
 
 Read the `other` changes too. A theorem keeps its text when a definition it uses changes,

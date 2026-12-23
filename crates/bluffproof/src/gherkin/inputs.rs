@@ -1,6 +1,7 @@
 //! The inputs `bluffproof verify` makes every parity suite compare: saved failing inputs, and
-//! inputs at the constants of the Lean model, the theorem statements and the feature.
+//! inputs at the constants of the Lean model, the theorem statements, the feature and the code.
 
+pub(crate) mod code;
 mod guided;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +12,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use self::code::{CodeConstants, CodeReader};
 use super::harness::exhaustive_inputs;
+use super::ranges::NumberRange;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
 
@@ -116,6 +119,8 @@ fn numbers_in(text: &str) -> Vec<u64> {
 pub(crate) struct ParityInputs {
     guides: BTreeMap<String, Value>,
     required: BTreeMap<String, Vec<String>>,
+    /// What the production code of each feature added.
+    pub(crate) code: Vec<CodeConstants>,
 }
 
 impl ParityInputs {
@@ -139,6 +144,7 @@ impl ParityInputs {
             return Ok(planned);
         }
         let models = extract(&sampled)?;
+        let mut reader = CodeReader::new(root);
         for feature in sampled {
             let model = models.get(&feature.module).ok_or_else(|| {
                 format!("the Lean model constants of {} are missing", feature.module)
@@ -147,6 +153,9 @@ impl ParityInputs {
             constants.merge(model);
             let mut inputs = saved.remove(feature.slug.as_str()).unwrap_or_default();
             inputs.extend(guided::guided_inputs(feature, model));
+            let (code, mut report) = reader.read(root, feature, &constants);
+            inputs.extend(guided::code_inputs(feature, &code, &inputs, &mut report));
+            planned.code.push(report);
             planned.required.insert(
                 feature.slug.clone(),
                 inputs.iter().map(canonical_json).collect(),
@@ -316,6 +325,17 @@ fn check_items(element: &KnownWireType, value: &Value, at: &str) -> Result<(), S
     Ok(())
 }
 
+fn check_range(range: NumberRange, value: &Value, at: &str) -> Result<(), String> {
+    let inside = matches!(value, Value::Number(number) if super::is_safe_int(number))
+        && (value.as_i64()).is_some_and(|number| range.contains(number.into()));
+    if inside {
+        return Ok(());
+    }
+    Err(format!(
+        "{at} is not a whole number in its range {range}, both ends included"
+    ))
+}
+
 fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String> {
     let (matches, wanted) = match ty {
         KnownWireType::Nat => (
@@ -326,6 +346,7 @@ fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String
             matches!(value, Value::Number(number) if super::is_safe_int(number)),
             "a whole number from -9007199254740991 to 9007199254740991",
         ),
+        KnownWireType::Ranged { range, .. } => return check_range(*range, value, at),
         KnownWireType::Option(_) if value.is_null() => return Ok(()),
         KnownWireType::Option(inner) => return check_value(inner, value, at),
         KnownWireType::Bool => (value.is_boolean(), "true or false"),
@@ -383,6 +404,18 @@ pub(crate) fn save_failing_inputs(
     Ok(format!(
         "Saved the failing input to {name}. Commit that file: every later run compares it first."
     ))
+}
+
+#[cfg(test)]
+pub(super) fn guided_for_tests(feature: &FeatureSpec, nats: &[u64]) -> Vec<Value> {
+    let nats = nats.iter().copied().collect();
+    let strings = BTreeSet::new();
+    guided::guided_inputs(feature, &Constants { nats, strings })
+}
+
+#[cfg(test)]
+pub(super) fn check_for_tests(feature: &FeatureSpec, input: &Value) -> Result<(), String> {
+    check_object(&feature.input, input, "input")
 }
 
 #[cfg(test)]
@@ -524,6 +557,137 @@ Feature: Signed
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn constants_from_the_code_only_add_inputs() {
+        let feature = feature(
+            r#"@int(delta) @range(delta, -800..5000)
+Feature: Code
+  Scenario: One
+    Given this value:
+      """json
+      {"delta": 1, "count": 2, "plan": "free", "tags": ["a"]}
+      """
+    Then ok is true
+  Scenario: Two
+    Given this value:
+      """json
+      {"delta": 2, "count": 7, "plan": "gold", "tags": []}
+      """
+    Then ok is true
+"#,
+        );
+        let model = Constants::of_feature(&feature);
+        let known = guided_inputs(&feature, &model);
+        let code = Constants {
+            nats: BTreeSet::from([777, 6000]),
+            strings: BTreeSet::from(["promo".to_owned()]),
+        };
+        let code_inputs = |code: &Constants| {
+            let mut report = CodeConstants::default();
+            let added = guided::code_inputs(&feature, code, &known, &mut report);
+            assert_eq!(added.len(), report.inputs);
+            (added, report)
+        };
+        let (added, report) = code_inputs(&code);
+        let counts = (
+            report.numbers,
+            report.texts,
+            report.left_out,
+            report.partly_tried,
+        );
+        assert_eq!(counts, (2, 1, 0, 0));
+        let row = |delta: i64, count: u64, plan: &str| json!({"delta": delta, "count": count, "plan": plan, "tags": ["a"]});
+        for expected in [
+            row(777, 2, "free"),
+            row(-777, 2, "free"),
+            row(776, 2, "free"),
+            row(-778, 2, "free"),
+            row(1, 777, "free"),
+            row(1, 6001, "free"),
+            row(1, 2, "promo"),
+            json!({"delta": 2, "count": 6000, "plan": "gold", "tags": []}),
+        ] {
+            assert!(added.contains(&expected), "{expected}");
+        }
+        for input in &added {
+            assert_eq!(check_object(&feature.input, input, "input"), Ok(()));
+            assert!(!known.contains(input), "{input}");
+        }
+        assert_eq!(code_inputs(&Constants::default()).0, Vec::<Value>::new());
+
+        // At the limit every scenario still has the exact constants.
+        let many = Constants {
+            nats: (10_000..10_100).collect(),
+            strings: BTreeSet::new(),
+        };
+        let (added, _) = code_inputs(&many);
+        assert!(added.len() <= 3_000, "{}", added.len());
+        for number in 10_000..10_100 {
+            assert_eq!(
+                added
+                    .iter()
+                    .filter(|input| input["count"] == number)
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn every_constant_of_the_code_gets_a_turn_or_is_counted() {
+        let numbers: Vec<_> = (1..=35)
+            .map(|field| format!("\"f{field:02}\": 1"))
+            .collect();
+        let source = |numbers: &str| {
+            format!(
+                "@range(small, 0..9)\nFeature: Wide\n  Scenario: One\n    Given this value:\n      \"\"\"json\n      {{{numbers}, \"small\": 1}}\n      \"\"\"\n    Then ok is true\n"
+            )
+        };
+        let wide = feature(&source(&numbers.join(", ")));
+        let code = Constants {
+            nats: (0..99)
+                .map(|index| 1_000 + index * 13)
+                .chain([777_777])
+                .collect(),
+            strings: BTreeSet::from(["promo".to_owned()]),
+        };
+        let mut report = CodeConstants::default();
+        let added = guided::code_inputs(&wide, &code, &[], &mut report);
+        assert_eq!((added.len(), report.inputs), (3_000, 3_000));
+        let fields = |number: u64| {
+            (added.iter())
+                .filter(|input| {
+                    input
+                        .as_object()
+                        .expect("input")
+                        .values()
+                        .any(|value| *value == number)
+                })
+                .count()
+        };
+        // 100 numbers in 35 fields are 3,500 inputs, so each gets 30 of the fields.
+        for number in &code.nats {
+            assert_eq!(fields(*number), 30, "{number}");
+        }
+        for field in 1..=35 {
+            let name = format!("f{field:02}");
+            let tried = added.iter().filter(|input| input[&name] != 1).count();
+            assert!((80..=95).contains(&tried), "{name}: {tried}");
+        }
+        assert_eq!((report.numbers, report.texts), (100, 0));
+        assert_eq!((report.left_out, report.partly_tried), (1, 100));
+
+        // No field can hold these.
+        let narrow = feature(&source("\"on\": true"));
+        let mut report = CodeConstants::default();
+        let added = guided::code_inputs(&narrow, &code, &[], &mut report);
+        assert_eq!(added, Vec::<Value>::new());
+        assert_eq!(
+            (report.numbers, report.left_out, report.partly_tried),
+            (0, 101, 0)
+        );
     }
 
     #[test]

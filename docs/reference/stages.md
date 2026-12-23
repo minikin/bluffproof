@@ -67,7 +67,8 @@ file, the line and what to write instead. A file may hold:
 So `notation`, `infix`, `macro`, `variable`, `include`, `omit`, `export`, `#guard_msgs`,
 `local`, `scoped`, `attribute [-simp]` and `include_str` are all refused. They can make the text of a
 theorem mean something else than a reader sees, hide an error, or read a file that Lake does
-not watch. None of the allowed commands can add syntax, so the build reads each file the same way
+not watch. An `import` names a module: one that is a path, such as `import «/data/Order»`, is refused
+too, because Lean would read a compiled file that nothing checks. None of the allowed commands can add syntax, so the build reads each file the same way
 as this check did. Characters that a reader cannot see and letters of another alphabet that look
 like ASCII letters are refused too. A quoted name such as `«größe»` with a letter outside
 ASCII, with a space at an end, or with other spaces between the words of another name must be a field or an enum value of a feature. The Axiom Audit fails when a module was built from a file

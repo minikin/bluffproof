@@ -430,13 +430,13 @@ impl Lookalike {
                 "a delta heading belongs only in openspec/changes/<change>/specs/; a main spec uses `## Requirements`"
             }
             Self::Tag => {
-                "write `@enum(field: first, second)`, `@int(field)` or `@optional(field)` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
+                "write `@enum(field: first, second)`, `@int(field)`, `@optional(field)` or `@range(field, 0..100)` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
             }
         }
     }
 }
 
-const TAG_CALLS: [&str; 4] = ["@enum(", "@slug(", "@int(", "@optional("];
+const TAG_CALLS: [&str; 5] = ["@enum(", "@slug(", "@int(", "@optional(", "@range("];
 
 /// Whether a line reads as a requirement or scenario heading once the decoration around it is
 /// ignored: indentation, quote and list markers, emphasis, HTML tags, a wrong heading level, a
@@ -1843,6 +1843,38 @@ WHEN an order is light the system SHALL say so.
                 5,
                 "on its own line",
             );
+        }
+    }
+
+    #[test]
+    fn a_range_is_read_in_the_purpose_and_in_a_requirement() {
+        let purpose = |tag: &str| edited("Price orders", &format!("{tag}\n\nPrice orders"));
+        let requirement = |tag: &str| edited("WHEN an order", &format!("\n{tag}\n\nWHEN an order"));
+        let whole = shown(&purpose("`@range(weightGrams, 0..30000)`"));
+        assert!(whole.contains("30000"), "{whole}");
+        assert_eq!(
+            whole,
+            shown(&requirement("`@range(weightGrams, 0..30000)`"))
+        );
+        assert_eq!(whole, shown(&purpose("@range(weightGrams, 0..30000)")));
+        for (source, line, message) in [
+            (
+                purpose("- `@range(weightGrams, 0..30000)`"),
+                5,
+                "on its own line",
+            ),
+            (purpose("`@range(weightGrams, 0..499)`"), 16, "500"),
+            (purpose("`@range(weightGrams, 9..1)`"), 5, "9..1"),
+            (
+                edited(
+                    "Price orders by",
+                    "Use `@range(weightGrams, 0..9)` to price orders by",
+                ),
+                5,
+                "on its own line",
+            ),
+        ] {
+            refused(&source, line, message);
         }
     }
 

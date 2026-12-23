@@ -135,6 +135,16 @@ Files and toolchain:
 
 ### Added
 
+- `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
+  can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
+  refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
+  `verify` lists each range in its reports (`ranges` in JSON), and `diff` lists a new or narrower
+  one as a possible weakening. See [Number ranges](docs/reference/gherkin.md#number-ranges).
+- `verify` reads the numbers and short strings in the Rust, TypeScript, JavaScript and Python code
+  behind each parity adapter and compares the implementation at each of them, so a branch such as
+  `if minutes == 777` is found. The report says how many there were, and how many could not be tried
+  or not in every field (`codeConstants` in JSON). See
+  [Constants from the code](docs/reference/evidence.md#constants-from-the-code).
 - After a pass, `verify` makes small faults in copies of the model and reports how many of them the
   compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
   names the change and an input that catches it. The JSON report has them in `strength`. The score is
@@ -264,6 +274,13 @@ Files and toolchain:
   `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
   that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
   `formal/.lake` came from a cache.
+- `verify` refuses compiled declarations that `leanchecker` accepts without looking at them, such as
+  a constructor that is stored under another name. Lean does not write them, but someone who can
+  write to `formal/.lake` could prove anything with one.
+- `verify` refuses an `import` that is a path, such as `import «/data/Order»` or
+  `import Init.«../Order»`. Lean reads any compiled file through one, and `verify` could take it for
+  a module of Lean that needs no check. So a project with a compiled file could pass with a wrong
+  proof, also with `--fresh`, and the file could run code before the first check.
 - No command passes escape sequences from the project to the terminal.
 - The GitHub Action puts `human` and `json` reports into a code block, so text printed by a test
   cannot render as Markdown there. It refuses a toolchain that is not an official Lean release, and
