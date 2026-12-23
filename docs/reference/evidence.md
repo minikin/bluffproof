@@ -85,6 +85,10 @@ For each feature that the suite covers:
 | Only booleans, enums and objects of those, with at most 1,000 combinations | One per combination, plus one per scenario row | Every combination and every scenario row. A repeated input cannot stand in for a missing one. |
 | Anything else | 1,000 generated, plus one per scenario row, saved failing input and [guided input](#which-inputs-are-compared) | Every scenario row, every saved failing input, every guided input, and at least 200 distinct inputs |
 
+- A `@stateful` feature needs the second row, with whole sequences as inputs. The sequences must also
+  hold every command, every pair of commands one after the other for up to 16 commands, and at least
+  100 of them must have 10 commands or more. Only an adapter can compare them, so report lines of
+  the suite do not count.
 - Each kind counts on its own, so many guided inputs do not make up for generated ones that are
   missing.
 - There must be as many non-error oracle replies to requests that name the full slug, such as
@@ -188,6 +192,9 @@ medium and large ones are equally likely, or taken from the constants and from o
 of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
 A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run.
 
+For a `@stateful` feature, `verify` builds
+[sequences of commands](../guides/stateful.md#5-verify) instead.
+
 ## Mistakes parity can miss
 
 A passing run means that no compared input showed a difference. We measure what that is worth
@@ -217,7 +224,8 @@ These kinds can still pass, so look for them in review:
   shows the mistake earlier
 - constants that `verify` cannot read as a number, for example one computed from an input
 - anything outside the result of `evaluate`: time, files, network, other threads, state kept
-  between calls, and how much time or memory the code takes
+  between calls, and how much time or memory the code takes. Describe state between calls as a
+  [sequence of commands](../guides/stateful.md)
 - code that is written to deceive the test. It runs in the test's process, so it can ask the
   oracle itself and copy the answers. The record that a test finished stops accidents and
   simple tricks, not that.

@@ -106,3 +106,10 @@ echo "==> Verifying examples/go-rate-limit"
   go vet ./...
   "$BLUFFPROOF_BIN" verify --require-suites
 )
+
+echo "==> Verifying examples/python-lease"
+(
+  cd "$REPO_ROOT/examples/python-lease"
+  "$BLUFFPROOF_BIN" compile --check
+  "$BLUFFPROOF_BIN" verify --require-suites
+)

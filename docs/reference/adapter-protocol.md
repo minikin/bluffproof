@@ -185,6 +185,21 @@ command = ["python3", "tests/shipping_adapter.py"]
 A project in a language that `compile` does not know has no generated parity test. With a
 `[suites]` table, `verify` does not ask for one.
 
+## Sequences of commands
+
+For a [`@stateful` feature](../guides/stateful.md), one case is a whole sequence. Start with a new
+object for each case, run the commands in order, and answer with one step for each:
+
+```text
+<- {"type":"case","id":71,"input":{"setup":{"ttl":30},"commands":[{"name":"acquire","args":{"client":"a","now":0}},{"name":"reset","args":{}}]}}
+-> {"type":"result","id":71,"output":{"steps":[{"result":{"granted":true},"state":{"held":true}},{"result":{},"state":{"held":false}}]}}
+```
+
+- `setup` and `args` are objects, `{}` when the feature gives them no values. So is `result`.
+- `state` holds what the `state:` steps name. Leave the field out when the feature has none.
+- Start the message of a `panic` with `command 2 (reset): ` when the second command failed, so that the
+  report shows it at that step.
+
 ## What verify sends
 
 First every scenario, then every input saved in `specs/corpus/`, then the

@@ -145,6 +145,11 @@ Files and toolchain:
   answers inputs that `verify` sends over a local socket. `verify` picks the inputs, compares the
   outputs and finds the simplest failing input. In JSON reports these suites have the
   `comparisonMode` `runner`.
+- `@stateful` features describe a sequence of commands, such as acquiring and releasing a lock. Lean
+  proves each rule for every state that commands can lead to, and `verify` compares 1,000 or more
+  sequences with Rust, TypeScript, Python and Go code. A failure shows the shortest sequence it
+  found, step by step. See [the guide](docs/guides/stateful.md) and
+  [examples/python-lease](examples/python-lease).
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
   prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written specs,
