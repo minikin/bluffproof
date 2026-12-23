@@ -1,7 +1,7 @@
 //! Compiles Bluffproof's own Lean programs, so that Lean does not read thousands of lines again in
 //! every run. The compiled programs stay in the user's cache directory. A run without that cache,
-//! in CI, with `--fresh` and with `--no-cache`, needs each program once, and then compiling takes
-//! longer than it saves.
+//! in CI, with `--fresh` and with `--no-cache`, compiles only what it may start several times. For
+//! one start, compiling takes longer than it saves.
 //!
 //! The compiler comes from the toolchain that checks the proofs. It runs in a private directory
 //! without the environment of the caller, so nothing in the project and no variable takes part.
@@ -66,6 +66,18 @@ pub(super) const CONSTANTS: Program = Program {
     name: "constants",
     text: inputs::EXTRACTOR,
     repeated: false,
+};
+
+/// Runs copies of the model, once for each group of specs and again after a fault that ended it.
+pub(super) const STRENGTH: Program = Program {
+    name: "strength",
+    text: concat!(
+        include_str!("../lean_audit/common.lean"),
+        include_str!("../lean_audit/strength_faults.lean"),
+        include_str!("../lean_audit/strength.lean"),
+        "\nunsafe def main := Strength.run\n"
+    ),
+    repeated: true,
 };
 
 /// `0` makes Lean interpret the programs in every run, and `1` compiles them in every run.

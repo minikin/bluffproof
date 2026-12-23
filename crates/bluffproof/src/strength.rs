@@ -1,0 +1,591 @@
+//! The strength score in the reports: how many small faults in the model the inputs that the
+//! suites compared would notice. `verify::strength` computes it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::report::{clip_line, group_digits};
+use crate::spec_diff::sanitize;
+
+const LISTED: usize = 5;
+const VALUE: usize = 300;
+
+/// The score of one spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SpecStrength {
+    pub(crate) module_name: String,
+    pub(crate) status: StrengthStatus,
+    /// Why there is no score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    /// Each suite that compared the spec.
+    pub(crate) suites: Vec<SuiteStrength>,
+    /// How many faults every run finds an input for, whichever inputs it draws. Not known for a
+    /// hand-written spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) decided_every_run: Option<usize>,
+    /// The faults that no tried input tells from the model, or that `verify` could not run.
+    pub(crate) undecided: usize,
+    /// Those of them that `verify` could not run. An input may well show them, so they count as not
+    /// noticed for `min_percent`.
+    pub(crate) not_run: usize,
+    /// The faults that were not tried because there are so many.
+    pub(crate) untried: usize,
+    /// The faults that a suite missed or that are undecided.
+    pub(crate) faults: Vec<FaultReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum StrengthStatus {
+    Scored,
+    /// The model has nothing that a fault can change, or no change matters.
+    NoFaults,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SuiteStrength {
+    pub(crate) suite: String,
+    pub(crate) noticed: usize,
+    pub(crate) missed: usize,
+    /// How many of the noticed faults an input notices that every run compares. Not known for a
+    /// hand-written spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) noticed_every_run: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct FaultReport {
+    pub(crate) status: FaultStatus,
+    /// The suites whose inputs do not notice it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) missed_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<Undecided>,
+    /// What was changed, in words.
+    pub(crate) change: String,
+    pub(crate) definition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line: Option<usize>,
+    /// An input that notices a missed fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) catching: Option<Catching>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum FaultStatus {
+    Missed,
+    Undecided,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Undecided {
+    /// No tried input changes the answer. The fault may change nothing.
+    NoInput,
+    /// The model with the fault takes too many steps.
+    DidNotFinish,
+    /// The model with the fault needs a proof that no longer holds, and it is not safe to run it
+    /// without that proof.
+    Rejected,
+    /// Lean cannot compile the model with the fault.
+    NotBuilt,
+    /// The model with the fault crashed, or ran out of memory.
+    Crashed,
+}
+
+impl Undecided {
+    /// Whether the fault never ran to an end, for a reason that lies in `verify` and not in the
+    /// fault. A fault that takes too many steps is mostly an endless loop, which would stop a suite.
+    pub(crate) const fn is_not_run(self) -> bool {
+        matches!(self, Self::Rejected | Self::NotBuilt | Self::Crashed)
+    }
+
+    const fn text(self) -> &'static str {
+        match self {
+            Self::NoInput => "without an input that shows a difference",
+            Self::DidNotFinish => "did not finish",
+            Self::Rejected => "rejected by Lean",
+            Self::NotBuilt => "could not be compiled",
+            Self::Crashed => "crashed or ran out of memory",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Catching {
+    pub(crate) input: Value,
+    /// What the model gives.
+    pub(crate) model: Value,
+    /// What the model with the fault gives.
+    pub(crate) fault: Value,
+    /// Where a line with the input makes every later run compare it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_inputs: Option<String>,
+}
+
+impl SpecStrength {
+    pub(crate) fn unavailable(module_name: String, reason: &str) -> Self {
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        Self {
+            module_name,
+            status: StrengthStatus::Unavailable,
+            reason: Some(reason),
+            suites: Vec::new(),
+            decided_every_run: None,
+            undecided: 0,
+            not_run: 0,
+            untried: 0,
+            faults: Vec::new(),
+        }
+    }
+
+    pub(crate) fn shrink(&mut self, bytes: usize, items: usize) {
+        self.module_name = clip_line(&self.module_name, bytes);
+        if let Some(reason) = &mut self.reason {
+            *reason = clip_line(reason, bytes);
+        }
+        self.suites.truncate(items);
+        self.faults.truncate(items);
+        for fault in &mut self.faults {
+            fault.shrink(bytes, items);
+        }
+    }
+}
+
+impl FaultReport {
+    fn shrink(&mut self, bytes: usize, items: usize) {
+        self.missed_by.truncate(items);
+        self.change = clip_line(&self.change, bytes);
+        self.definition = clip_line(&self.definition, bytes);
+        // Half an input would not catch anything.
+        self.catching = self.catching.take().filter(|found| {
+            let values = [&found.input, &found.model, &found.fault];
+            values.iter().all(|value| value.to_string().len() <= bytes)
+        });
+    }
+
+    fn place(&self) -> String {
+        match (&self.file, self.line) {
+            (Some(file), Some(line)) => format!("{}, {file}:{line}", self.definition),
+            (Some(file), None) => format!("{}, {file}", self.definition),
+            _ => self.definition.clone(),
+        }
+    }
+}
+
+/// The noticed faults and all decided ones of each suite, over all specs.
+fn totals(specs: &[SpecStrength]) -> BTreeMap<&str, (usize, usize)> {
+    let mut totals: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for suite in specs.iter().flat_map(|spec| &spec.suites) {
+        let total = totals.entry(&suite.suite).or_default();
+        total.0 += suite.noticed;
+        total.1 += suite.noticed + suite.missed;
+    }
+    totals
+}
+
+/// The score in a few words, such as `11 of 12 faults noticed, 2 undecided`, or `None` when no
+/// spec has one.
+pub(crate) fn summary(specs: &[SpecStrength]) -> Option<String> {
+    let totals = totals(specs);
+    let several = totals.len() > 1;
+    let parts: Vec<_> = totals
+        .iter()
+        .map(|(suite, (noticed, all))| {
+            let score = format!("{} of {}", group_digits(*noticed), group_digits(*all));
+            if several {
+                format!("{} {score}", clip_line(suite, 40))
+            } else {
+                score
+            }
+        })
+        .collect();
+    let mut text = match parts.as_slice() {
+        [] => return None,
+        parts => format!("{} faults noticed", parts.join(", ")),
+    };
+    let undecided: usize = specs.iter().map(|spec| spec.undecided).sum();
+    if undecided > 0 {
+        let _ = write!(text, ", {} undecided", group_digits(undecided));
+    }
+    let untried: usize = specs.iter().map(|spec| spec.untried).sum();
+    if untried > 0 {
+        let _ = write!(text, ", {} not tried", group_digits(untried));
+    }
+    Some(text)
+}
+
+/// The score, the faults that a suite missed and the specs without a score, one line each.
+pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(summary) = summary(specs) {
+        lines.push(format!("Strength: {summary}"));
+        missed_lines(specs, &mut lines);
+        not_run_lines(specs, &mut lines);
+        lines.extend(undecided_line(specs));
+    } else if specs
+        .iter()
+        .any(|spec| spec.status == StrengthStatus::NoFaults)
+    {
+        lines.push("Strength: the model has nothing that a small fault would change".into());
+    }
+    let missing: Vec<_> = specs
+        .iter()
+        .filter(|spec| spec.status == StrengthStatus::Unavailable)
+        .collect();
+    for spec in missing.iter().take(LISTED) {
+        let reason = spec.reason.as_deref().unwrap_or("unknown reason");
+        lines.push(format!(
+            "No strength score for {}: {}",
+            clip_line(&spec.module_name, 80),
+            clip_line(reason, VALUE)
+        ));
+    }
+    lines.extend(more(missing.len(), "specs without a score", ""));
+    lines.iter().map(|line| sanitize(line)).collect()
+}
+
+fn more(count: usize, what: &str, indent: &str) -> Option<String> {
+    (count > LISTED).then(|| format!("{indent}and {} more {what}", group_digits(count - LISTED)))
+}
+
+fn missed_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
+    let several = totals(specs).len() > 1;
+    let missed: Vec<_> = specs
+        .iter()
+        .flat_map(|spec| &spec.faults)
+        .filter(|fault| fault.status == FaultStatus::Missed)
+        .collect();
+    for fault in missed.iter().take(LISTED) {
+        let suites = if several {
+            format!(" by {}", clip_line(&fault.missed_by.join(", "), 80))
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "  Not noticed{suites}: {}",
+            clip_line(&fault.change, 2 * VALUE)
+        ));
+        lines.push(format!("    in {}", clip_line(&fault.place(), VALUE)));
+        if let Some(found) = &fault.catching {
+            let shown = |value: &Value| clip_line(&value.to_string(), VALUE);
+            lines.push(format!(
+                "    Caught by {}: the model gives {}, the fault {}",
+                shown(&found.input),
+                shown(&found.model),
+                shown(&found.fault)
+            ));
+            lines.push(match &found.saved_inputs {
+                Some(file) => {
+                    format!("    Add this input as a scenario, or as a line of {file}.")
+                }
+                None => "    Add this input to the suite.".into(),
+            });
+        }
+    }
+    lines.extend(more(missed.len(), "faults that were not noticed", "  "));
+}
+
+/// The faults that `verify` could not run. Nobody knows whether an input would show them.
+fn not_run_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
+    let faults = specs.iter().flat_map(|spec| &spec.faults);
+    let not_run: Vec<_> = faults
+        .filter_map(|fault| Some((fault, fault.reason.filter(|reason| reason.is_not_run())?)))
+        .collect();
+    for (fault, reason) in not_run.iter().take(LISTED) {
+        let change = clip_line(&fault.change, 2 * VALUE);
+        lines.push(format!("  Not tested, {}: {change}", reason.text()));
+        lines.push(format!("    in {}", clip_line(&fault.place(), VALUE)));
+    }
+    lines.extend(more(not_run.len(), "faults that were not tested", "  "));
+}
+
+fn undecided_line(specs: &[SpecStrength]) -> Option<String> {
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    let faults = specs.iter().flat_map(|spec| &spec.faults);
+    for reason in faults.filter_map(|fault| fault.reason.filter(|reason| !reason.is_not_run())) {
+        *reasons.entry(reason.text()).or_default() += 1;
+    }
+    let parts: Vec<_> = reasons
+        .iter()
+        .map(|(reason, count)| format!("{} {reason}", group_digits(*count)))
+        .collect();
+    (!parts.is_empty()).then(|| format!("  Undecided and left out: {}", parts.join(", ")))
+}
+
+/// Why the scores do not reach `min_percent`, one line for each spec or suite.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Shortfall {
+    /// The specs without a percentage. Nothing says that they reach it.
+    pub(crate) unscored: Vec<String>,
+    pub(crate) below: Vec<String>,
+}
+
+/// Compares the score of each of `modules` with `min_percent`. The percentage counts only what
+/// every run finds out, so that the inputs which this run drew cannot decide the result.
+pub(crate) fn shortfall(
+    specs: &[SpecStrength],
+    modules: &BTreeSet<String>,
+    min_percent: u8,
+) -> Shortfall {
+    let mut found = Shortfall::default();
+    for module in modules {
+        let spec = specs.iter().find(|spec| spec.module_name == *module);
+        match spec.map_or(Err("no suite compared it"), basis) {
+            Ok((spec, decided)) => found.below.extend(below(spec, decided, min_percent)),
+            Err(reason) => found.unscored.push(format!(
+                "{module} has no strength score to compare with `min_percent = {min_percent}`: {reason}"
+            )),
+        }
+    }
+    found
+}
+
+/// The number of faults that the percentages of `spec` are computed from. A fault that did not run
+/// counts, because nothing says that it would be noticed.
+fn basis(spec: &SpecStrength) -> Result<(&SpecStrength, usize), &str> {
+    let reason = spec.reason.as_deref();
+    match (spec.status, spec.decided_every_run) {
+        (StrengthStatus::Unavailable, _) => Err(reason.unwrap_or("unknown reason")),
+        (StrengthStatus::NoFaults, _) => Err("no small fault changes its model"),
+        (StrengthStatus::Scored, None) => Err("it is written by hand"),
+        (StrengthStatus::Scored, Some(0)) => {
+            Err(reason
+                .unwrap_or("only inputs that change from run to run tell a fault from the model"))
+        }
+        (StrengthStatus::Scored, Some(decided)) => Ok((spec, decided + spec.not_run)),
+    }
+}
+
+fn below(spec: &SpecStrength, all: usize, min_percent: u8) -> Vec<String> {
+    let not_run = match spec.not_run {
+        0 => String::new(),
+        count => format!(", {count} of which could not be tested"),
+    };
+    let suites = spec.suites.iter().filter_map(|suite| {
+        let noticed = suite.noticed_every_run.unwrap_or(0);
+        let percent = noticed * 100 / all;
+        (percent < usize::from(min_percent)).then(|| {
+            format!(
+                "The inputs that suite {:?} compares in every run notice {noticed} of {all} faults in {}{not_run} ({percent}%), below `min_percent = {min_percent}`",
+                suite.suite, spec.module_name
+            )
+        })
+    });
+    suites.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn suite(name: &str, noticed: usize, missed: usize, every_run: usize) -> SuiteStrength {
+        SuiteStrength {
+            suite: name.into(),
+            noticed,
+            missed,
+            noticed_every_run: Some(every_run),
+        }
+    }
+
+    fn fault(missed_by: &[&str]) -> FaultReport {
+        FaultReport {
+            status: FaultStatus::Missed,
+            missed_by: missed_by.iter().map(|&name| name.into()).collect(),
+            reason: None,
+            change: "`a ≤ 3` became `a < 3`".into(),
+            definition: "Specs.Fee.evaluate".into(),
+            file: Some("formal/Specs/Fee.lean".into()),
+            line: Some(12),
+            catching: Some(Catching {
+                input: json!({"a": 3}),
+                model: json!({"ok": true}),
+                fault: json!({"ok": false}),
+                saved_inputs: Some("specs/corpus/01-fee.jsonl".into()),
+            }),
+        }
+    }
+
+    fn scored(suites: Vec<SuiteStrength>, faults: Vec<FaultReport>) -> SpecStrength {
+        SpecStrength {
+            module_name: "Specs.Fee".into(),
+            status: StrengthStatus::Scored,
+            reason: None,
+            decided_every_run: suites
+                .iter()
+                .filter_map(|suite| suite.noticed_every_run)
+                .max(),
+            suites,
+            undecided: 0,
+            not_run: 0,
+            untried: 0,
+            faults,
+        }
+    }
+
+    #[test]
+    fn one_suite_needs_no_name_and_several_do() {
+        let one = [scored(
+            vec![suite("Rust", 11, 1, 11)],
+            vec![fault(&["Rust"])],
+        )];
+        assert_eq!(
+            lines(&one),
+            [
+                "Strength: 11 of 12 faults noticed",
+                "  Not noticed: `a ≤ 3` became `a < 3`",
+                "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12",
+                "    Caught by {\"a\":3}: the model gives {\"ok\":true}, the fault {\"ok\":false}",
+                "    Add this input as a scenario, or as a line of specs/corpus/01-fee.jsonl.",
+            ]
+        );
+        let mut two = [scored(
+            vec![suite("Python", 12, 0, 12), suite("Rust", 11, 1, 11)],
+            vec![fault(&["Rust"])],
+        )];
+        two[0].undecided = 2;
+        two[0].untried = 1_015;
+        let text = lines(&two);
+        assert_eq!(
+            text[0],
+            "Strength: Python 12 of 12, Rust 11 of 12 faults noticed, 2 undecided, 1,015 not tried"
+        );
+        assert!(text[1].starts_with("  Not noticed by Rust: "), "{text:?}");
+    }
+
+    #[test]
+    fn a_missing_score_says_why_and_long_lists_are_cut() {
+        assert_eq!(lines(&[]), [""; 0]);
+        let missing: Vec<_> = (0..7)
+            .map(|index| SpecStrength::unavailable(format!("Specs.S{index}"), "a\n  b\u{1b}[0m"))
+            .collect();
+        let text = lines(&missing);
+        assert_eq!(text[0], "No strength score for Specs.S0: a b\\u{1b}[0m");
+        assert_eq!(text.len(), 6);
+        assert_eq!(text[5], "and 2 more specs without a score");
+        let many = [scored(
+            vec![suite("Rust", 0, 8, 0)],
+            vec![fault(&["Rust"]); 8],
+        )];
+        let last = lines(&many).pop().expect("a line");
+        assert_eq!(last, "  and 3 more faults that were not noticed");
+    }
+
+    #[test]
+    fn a_fault_that_did_not_run_is_named() {
+        let undecided = |reason| FaultReport {
+            status: FaultStatus::Undecided,
+            reason: Some(reason),
+            ..fault(&[])
+        };
+        let mut faults = vec![
+            undecided(Undecided::Rejected),
+            undecided(Undecided::NoInput),
+        ];
+        faults.extend(vec![undecided(Undecided::Crashed); LISTED]);
+        let text = lines(&[scored(vec![suite("Rust", 3, 0, 3)], faults)]);
+        assert_eq!(
+            text[1],
+            "  Not tested, rejected by Lean: `a ≤ 3` became `a < 3`"
+        );
+        assert_eq!(
+            text[2],
+            "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12"
+        );
+        assert_eq!(
+            text[text.len() - 2..],
+            [
+                "  and 1 more faults that were not tested",
+                "  Undecided and left out: 1 without an input that shows a difference"
+            ]
+        );
+    }
+
+    fn check(mut spec: SpecStrength, min_percent: u8) -> Shortfall {
+        let modules = BTreeSet::from(["Specs.Fee".to_owned()]);
+        spec.untried = 7;
+        shortfall(&[spec], &modules, min_percent)
+    }
+
+    #[test]
+    fn the_weakest_suite_decides_with_what_every_run_notices() {
+        let spec = scored(
+            vec![suite("Python", 4, 0, 3), suite("Rust", 4, 0, 1)],
+            Vec::new(),
+        );
+        let found = check(spec.clone(), 34);
+        assert_eq!(found.unscored, [""; 0]);
+        let [below] = found.below.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert!(
+            below.contains("\"Rust\"") && below.contains("1 of 3"),
+            "{below}"
+        );
+        assert_eq!(check(spec.clone(), 33), Shortfall::default());
+
+        // Nobody knows whether an input notices a fault that did not run.
+        let hidden = SpecStrength {
+            not_run: 1,
+            undecided: 1,
+            ..spec
+        };
+        let found = check(hidden, 33);
+        assert_eq!(found.below.len(), 1);
+        assert!(found.below[0].contains("1 of 4"), "{found:?}");
+        assert!(found.below[0].contains("1 of which"), "{found:?}");
+    }
+
+    #[test]
+    fn a_spec_without_a_percentage_does_not_reach_any_threshold() {
+        let decided = |count| SpecStrength {
+            decided_every_run: count,
+            undecided: 4,
+            ..scored(vec![suite("Rust", 2, 0, 0)], Vec::new())
+        };
+        let no_faults = SpecStrength {
+            status: StrengthStatus::NoFaults,
+            ..scored(Vec::new(), Vec::new())
+        };
+        for (spec, reason) in [
+            (
+                SpecStrength::unavailable("Specs.Fee".into(), "it crashed"),
+                "it crashed",
+            ),
+            (no_faults, "no small fault"),
+            (decided(Some(0)), "change from run to run"),
+            (decided(None), "by hand"),
+            (
+                SpecStrength::unavailable("Specs.Other".into(), ""),
+                "no suite compared it",
+            ),
+        ] {
+            let found = check(spec, 0);
+            assert_eq!(found.below, [""; 0]);
+            assert_eq!(found.unscored.len(), 1);
+            assert!(found.unscored[0].contains(reason), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_report_never_shows_half_an_input() {
+        let mut spec = scored(vec![suite("Rust", 0, 3, 0)], vec![fault(&["Rust"]); 3]);
+        spec.shrink(8, 2);
+        assert_eq!(spec.faults.len(), 2);
+        assert_eq!(spec.faults[0].catching, None);
+    }
+}

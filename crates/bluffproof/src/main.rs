@@ -20,6 +20,7 @@ mod proof_key;
 mod report;
 mod repository;
 mod spec_diff;
+mod strength;
 mod verify;
 
 use std::env;

@@ -108,8 +108,16 @@ A bug that appears only at a value unrelated to any constant in the model can pa
 [Mistakes parity can miss](../reference/evidence.md#mistakes-parity-can-miss) lists what we measured
 and what to look for in review.
 
+The [strength score](../reference/evidence.md#strength-score) shows how sharp the inputs were: how
+many small faults in the model they would notice. No check depends on it, unless the project sets a
+[threshold](../reference/evidence.md#threshold). To compute it, `verify`
+runs the project's compiled model once more, after all checks have passed, in a process of its own.
+That process refuses compiled modules that could run code while they are loaded, as the audit does.
+It is not a sandbox either.
+
 For a **hand-written spec**, `verify` compares in the same way, but requires only 100 distinct
-inputs. It does not judge whether they reach the interesting cases. Read the generator in review.
+inputs. Whether they reach the interesting cases shows only in the strength score. Read the generator in
+review.
 
 ## Trusted without a check
 

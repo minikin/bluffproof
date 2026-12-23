@@ -339,10 +339,7 @@ impl ProofCache {
         if local.is_none() && self.save.is_none() {
             return Ok(false);
         }
-        build.unchanged()?;
-        if cacheable(check.repo_root, opts.suites.config_path.as_deref())? != *key {
-            return Err("the proof inputs changed during the run. Lake writes formal/lake-manifest.json when it is missing: commit it, then run `verify` again".into());
-        }
+        inputs_unchanged(key, build, check, opts)?;
         let lean = tools.version()?;
         let key = stored_key(key, check);
         let proven = |toolchain| Proven {
@@ -377,6 +374,21 @@ impl ProofCache {
         };
         cache.built(packages, &Err("no oracle".into()));
         cache
+    }
+}
+
+/// Fails when the build or anything the key names changed since the run read it.
+fn inputs_unchanged(
+    key: &str,
+    build: &Build,
+    check: &LeanCheck<'_>,
+    opts: &VerifyOptions,
+) -> Result<(), String> {
+    build.unchanged()?;
+    if cacheable(check.repo_root, opts.suites.config_path.as_deref())? == key {
+        Ok(())
+    } else {
+        Err("the proof inputs changed during the run. Lake writes formal/lake-manifest.json when it is missing: commit it, then run `verify` again".into())
     }
 }
 

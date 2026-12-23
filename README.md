@@ -97,6 +97,7 @@ tool can check that they are what you meant.
 | No proof is skipped or assumed | A source scan and an audit of the compiled modules | Lean's three standard axioms are allowed |
 | The scenarios match the model | Lean checks each one, then the built oracle replays them | Only the scenarios you wrote |
 | Your code gives the model's answers | Your test suite, on generated inputs and on the values next to each constant in the model | Only the inputs tried |
+| The inputs would notice a small mistake | After a pass, `verify` breaks the model on purpose and counts how many faults the inputs notice | A score, not a proof. It fails a run only if you set a threshold. |
 | The test calls your real code | Not checked | You write the adapter, the few lines that call your code |
 | The rules are what you meant | Not checked | A person reviews the spec and the theorems |
 

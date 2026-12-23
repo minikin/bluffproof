@@ -71,7 +71,16 @@ are booleans or enums and there are at most 1,000 combinations, it tries all of 
 
 [Parity evidence](../reference/evidence.md) has the minimums and the full input rules.
 
-<!-- pending: strength score, stateful testing -->
+## How much the inputs would notice
+
+A pass says that no compared input showed a difference. It does not say whether the inputs could
+have shown one. So after a pass `verify` breaks the model on purpose, one small change at a time,
+and counts how many of these faults the compared inputs notice. For each one they miss, it names the
+change and an input that would catch it. This says something about the tests, not about your code,
+so it fails no run unless you set a threshold.
+[Strength score](../reference/evidence.md#strength-score) has the details.
+
+<!-- pending: stateful testing -->
 
 ## One oracle process per suite
 
@@ -138,8 +147,8 @@ untrusted code, and mount it read-only.
 
 ## Compiled checks
 
-The source check, the Axiom Audit and the search for constants are Lean programs that come with
-Bluffproof. Lean can interpret them, but then it reads thousands of lines again in every run. So
+The source check, the Axiom Audit, the search for constants and the
+[strength score](../reference/evidence.md#strength-score) are Lean programs that come with Bluffproof. Lean can interpret them, but then it reads thousands of lines again in every run. So
 `verify` compiles each of them with the C compiler of the pinned toolchain and keeps the result in
 `programs`, next to the proof cache, for later runs and other projects. The first run with a toolchain
 does this while Lake builds. It stops the compiler when the build or a check fails.
@@ -151,8 +160,9 @@ does this while Lake builds. It stops the compiler when the build or a check fai
   restored counts as another one.
 - A kept program must be a regular file of yours that nobody else can write to, with the hash that
   was recorded for it. Each run copies it into a private directory first and starts the copy.
-- In CI, with `--fresh` and with `--no-cache` nothing is read or kept. Such a run needs each program
-  once, and compiling would take longer than it saves, so Lean interprets them.
+- In CI, with `--fresh` and with `--no-cache` nothing is read or kept. Such a run needs each check
+  once, and compiling would take longer than it saves, so Lean interprets them. It compiles only the
+  program for the strength score, which can start many times.
 
 When compiling fails, for example because macOS has no command line tools or the temporary directory
 does not allow programs, `verify` prints one `note:` with the reason, and Lean interprets the same

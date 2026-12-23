@@ -1431,6 +1431,24 @@ mod tests {
     }
 
     #[test]
+    fn programs_are_kept_only_outside_the_project_and_not_for_a_fresh_run() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let kept = Store::programs_in(false, Some(home.path().join("proofs")), project.path());
+        assert_eq!(kept.expect("a store").dir, home.path().join("programs"));
+        let inside = project.path().join("cache/proofs");
+        assert!(Store::programs_in(false, Some(inside), project.path()).is_none());
+
+        let options = CacheOptions::default();
+        assert!(Store::programs(&options, true, project.path()).is_none());
+        let disabled = CacheOptions {
+            disabled: true,
+            ..options
+        };
+        assert!(Store::programs(&disabled, false, project.path()).is_none());
+    }
+
+    #[test]
     fn a_directory_in_the_project_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
         let top = dir.path().canonicalize().expect("canonical");
