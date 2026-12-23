@@ -1482,11 +1482,20 @@ impl Shrink for CommandReport {
 /// GitHub workflow commands that show the first diagnostics on the lines they name.
 pub(crate) fn annotations(root: &Path, diagnostics: &[Diagnostic]) -> String {
     let workspace = std::env::var_os("GITHUB_WORKSPACE").map(PathBuf::from);
-    let prefix = workspace
-        .as_deref()
-        .and_then(|workspace| root.strip_prefix(workspace).ok())
-        .unwrap_or(Path::new(""));
-    annotate(prefix, diagnostics)
+    annotate(&below_workspace(root, workspace.as_deref()), diagnostics)
+}
+
+/// The project directory relative to the workspace, whichever links lead to either.
+fn below_workspace(root: &Path, workspace: Option<&Path>) -> PathBuf {
+    let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    workspace
+        .and_then(|workspace| {
+            let root = resolved(root);
+            root.strip_prefix(resolved(workspace))
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_default()
 }
 
 fn annotate(prefix: &Path, diagnostics: &[Diagnostic]) -> String {
@@ -1579,6 +1588,27 @@ end Specs.Shipping
         ] {
             assert_eq!(lean_item(source, line), expected, "line {line}");
         }
+    }
+
+    #[test]
+    fn the_workspace_may_be_named_through_a_link() {
+        let dir = tempfile::tempdir().expect("directory");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(dir.path().join("work/app")).expect("project");
+        std::os::unix::fs::symlink("work", &link).expect("link");
+        let root = dir.path().join("work/app");
+        for workspace in [&link, &dir.path().join("work")] {
+            assert_eq!(below_workspace(&root, Some(workspace)), Path::new("app"));
+        }
+        assert_eq!(
+            below_workspace(&link.join("app"), Some(&dir.path().join("work"))),
+            Path::new("app")
+        );
+        assert_eq!(
+            below_workspace(&root, Some(&dir.path().join("other"))),
+            Path::new("")
+        );
+        assert_eq!(below_workspace(&root, None), Path::new(""));
     }
 
     #[test]

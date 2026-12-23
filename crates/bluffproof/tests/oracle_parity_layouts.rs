@@ -856,10 +856,21 @@ fn a_fresh_run_reports_a_broken_proof_in_the_project_file() {
     let broken = ALPHA.replace("evaluate n = n :=", "evaluate n = n + 1 :=");
     assert_ne!(broken, ALPHA);
     let project = toml_project(".", &[("Alpha", &broken)], ORACLE);
-    let Some((ok, json)) = verify(project.path(), None, &["--fresh"]) else {
+    let Some(mut command) = bluffproof(project.path()) else {
         return;
     };
-    assert!(!ok, "{json:#}");
+    // Lake names the copy with the links to it resolved, such as `/var` on macOS.
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let link = temporary.path().join("link");
+    fs::create_dir(temporary.path().join("real")).expect("directory");
+    std::os::unix::fs::symlink("real", &link).expect("link");
+    let output = command
+        .args(["verify", "--fresh", "--format", "json"])
+        .env("TMPDIR", &link)
+        .output()
+        .expect("run verify --fresh");
+    let json = report(&output);
+    assert!(!output.status.success(), "{json:#}");
     assert_eq!(json["lakeBuild"], "failed", "{json:#}");
     let text = json.to_string();
     assert!(!text.contains("bluffproof-fresh"), "{json:#}");

@@ -11,7 +11,9 @@ use crate::config::Config;
 use crate::lake_policy;
 
 pub(super) struct FreshProject {
-    dir: TempDirGuard,
+    _dir: TempDirGuard,
+    /// Both directories with their links resolved, which is how Lake names them.
+    copy: PathBuf,
     original: PathBuf,
 }
 
@@ -23,9 +25,11 @@ impl FreshProject {
         config_path: Option<&Path>,
         lakefile: &toml::Table,
     ) -> Result<Self, String> {
-        let original = root
-            .canonicalize()
-            .map_err(|err| format!("resolving {}: {err}", root.display()))?;
+        let resolved = |path: &Path| {
+            path.canonicalize()
+                .map_err(|err| format!("resolving {}: {err}", path.display()))
+        };
+        let original = resolved(root)?;
         let formal = original.join("formal");
         let mut builds = vec![
             formal.join(
@@ -50,21 +54,23 @@ impl FreshProject {
             .iter()
             .map(|path| path.components().collect())
             .collect();
+        let dir = TempDirGuard::new("bluffproof-fresh")?;
         let project = Self {
-            dir: TempDirGuard::new("bluffproof-fresh")?,
+            copy: resolved(dir.path())?,
+            _dir: dir,
             original,
         };
         for source in sources {
             let relative = source
                 .strip_prefix(&project.original)
                 .map_err(|_| format!("{} is outside the project", source.display()))?;
-            copy(&source, &project.dir.path().join(relative), &builds)?;
+            copy(&source, &project.copy.join(relative), &builds)?;
         }
         Ok(project)
     }
 
     pub(super) fn root(&self) -> &Path {
-        self.dir.path()
+        &self.copy
     }
 
     /// `message` with the paths of the copy replaced by those of the project.
