@@ -1326,6 +1326,61 @@ Feature: Literal placeholders
     assert!(source.contains(r#"value := "a\"b\\path""#), "{source}");
 }
 
+/// `compile` leaves the header of a spec alone, so telling the user to run it would never help.
+#[test]
+fn a_spec_in_module_mode_gets_the_reason_and_the_fix() {
+    let project =
+        setup("Feature: tiers\n  Scenario: a\n    Given value is 1\n    Then result is 0\n");
+    let root = project.path();
+    succeeded(&run(root, &["compile", "--no-agents"]));
+    let spec = root.join("formal/Specs/Example.lean");
+    let source = fs::read_to_string(&spec).expect("read spec");
+    let public = source.replace("\nimport ", "\npublic import ");
+    let public = public
+        .strip_prefix("import ")
+        .map_or(public.clone(), |rest| format!("public import {rest}"));
+    for (source, reason, fix) in [
+        (
+            format!("module\n{source}"),
+            "starts with `module`",
+            "Remove the line `module`",
+        ),
+        (
+            format!("module\n{public}"),
+            "starts with `module`",
+            "Remove the line `module`",
+        ),
+        (public, "with `public`, `meta` or `all`", "Write `import "),
+    ] {
+        fs::write(&spec, &source).expect("write spec");
+        for args in [&["compile", "--no-agents"][..], &["compile", "--check"]] {
+            let problem = error(&run(root, args));
+            assert!(
+                problem.contains(reason) && problem.contains(fix),
+                "{args:?}: {problem}"
+            );
+            assert!(!problem.contains("is out of sync"), "{args:?}: {problem}");
+        }
+    }
+    fs::write(&spec, &source).expect("restore spec");
+    let output = run(root, &["compile", "--check"]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_field_that_is_a_keyword_is_told_to_be_renamed() {
+    for name in ["end", "from", "at", "in", "open", "class", "match", "rec"] {
+        let feature =
+            format!("Feature: keys\n  Scenario: a\n    Given {name} is 1\n    Then result is 0\n");
+        let project = setup(&feature);
+        let problem = error(&run(project.path(), &["compile", "--no-agents"]));
+        let expected = format!(
+            "line 3: invalid or reserved Lean field name \"{name}\". Lean uses this word itself. Rename the field, for example to `{name}Value`"
+        );
+        assert!(problem.contains(&expected), "{name}: {problem}");
+    }
+}
+
 #[test]
 fn gherkin_rejects_duplicate_and_reserved_keys_and_reports_the_background_line() {
     for (given, then, detail) in [

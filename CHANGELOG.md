@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `verify` reads names the way Lean does in `theorem Money.rule_1` and
+  `def Money.half`: a plain `min` there means `Money.min` when that exists, and is refused when Lean
+  or an outer namespace has a `min` too. Write `Money.min`. The same counts for functions in `where`
+  and `let rec` that hide a function of the project, for variables that hide a value of the
+  project, and for a function that calls itself by a short name that Lean also has.
+- A project type without parameters may be called `Task`, `Stream`, `Vector`, `Id` or `Option` when
+  its members do not collide with those of Lean's type.
+- `NAME` errors give the file and the line, suggest a new name for a type, and no longer report the
+  constructor of a type that is refused itself. With several errors, the headline, the file and
+  `--spec` in the next step belong to the same one.
+- A feature field named like a Lean keyword gets a message that says to rename it, and a spec file
+  with a `module` header gets the reason and the fix instead of `out of sync`.
+- `verify` warns when a parity adapter catches every error, in the text and as `warnings` in the JSON
+  report. The run does not fail for it.
 - Generated examples can be proved for models with recursion that ends by a measure, and for
   functions such as `String.toLower`. Run `bluffproof compile` to update them.
 - When an example fails, `verify` shows what the model returned, or says that the result is right
