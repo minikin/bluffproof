@@ -342,8 +342,8 @@ names the part that says nothing and what to state instead.
 
 | Reason | Meaning |
 |---|---|
-| `missing model reference` | The theorem does not apply `Specs.Clamp.evaluate` itself, or only in an assumption that says nothing, such as `(h : evaluate input = out)` for an `out` that is not used. A theorem about a decoy definition with the same body does not count. |
-| `missing universal input parameter` | Every input of `evaluate` is written out, as in `(evaluate { value := 5, low := 2, high := 10 }).result = 5` or under `(h : input = { value := 5, low := 2, high := 10 })`. The theorem says nothing about other inputs. State conditions on the fields instead. |
+| `missing model reference` | The theorem does not apply `Specs.Clamp.evaluate` itself, or only in an assumption that says nothing, such as `(h : evaluate input = out)` for an `out` that is not used. A theorem about a decoy definition with the same body does not count, and neither does one that applies `evaluate` only inside another definition. The message names that definition. |
+| `missing universal input parameter` | Every input of `evaluate` is written out, as in `(evaluate { value := 5, low := 2, high := 10 }).result = 5` or under `(h : input = { value := 5, low := 2, high := 10 })`. The theorem says nothing about other inputs. State conditions on the fields instead. A claim that some input exists has the same problem. Name the input, as in `evaluate { input with low := 0 }`. |
 | `contradictory hypothesis` | No input meets the assumptions, such as `input.high < 0` for a `Nat`, `input.low < input.high` next to `input.high < input.low`, or a structure with two such fields. The message names the assumption, or the ones that exclude each other. |
 | `tautological conclusion` | The statement holds for any function in the place of `evaluate`, as `(evaluate input).result ≤ (evaluate input).result + input.low` does. It also holds when it lists every value of an enum, compares the results of equal inputs, or follows from an assumption about `evaluate` for every input. |
 | `same statement as <theorem>` | Two rules of the feature have one statement. One of the rules is not stated. |
@@ -352,8 +352,9 @@ State which result `evaluate` gives, and for which inputs. "The same input gives
 holds for every function, so it needs no rule. Do not assume a fact about `evaluate`: prove it in a
 `private theorem` and use that in the proof.
 
-Unfolding `evaluate` in the proof does not rescue a vacuous statement. Definitions and structures of
-your own do not hide one either. Mark a helper lemma `private` to keep it out of this check. Its
+Do not unfold `evaluate` in the proof to get a vacuous statement through. The audit searches for a proof
+that does not need it, also through definitions and structures of your own. It can miss one, and [a
+reviewer must find those](explanation/trust-boundary.md#empty-theorems-a-reviewer-must-find). Mark a helper lemma `private` to keep it out of this check. Its
 axioms are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**

@@ -2648,8 +2648,12 @@ fn run_proof_checks(
     }
     report.kernel_check = GateStatus::Passed;
 
-    let result = verify_audit(check.blocks, check.specs, &records)
-        .and_then(|map| check_meaning(&tools, check, sources, &records).map(|()| map));
+    let meaning = || check_meaning(&tools, check, sources, &records);
+    let result = match verify_audit(check.blocks, check.specs, &records) {
+        Ok(map) => meaning().map(|()| map),
+        Err(err) if err.starts_with("VACUOUS_THM:") => Err(with_other_errors(err, meaning())),
+        Err(err) => Err(err),
+    };
     match result {
         Ok(map) => {
             report.axiom_audit = GateStatus::Passed;
@@ -2665,8 +2669,18 @@ fn run_proof_checks(
     }
 }
 
+/// The error about a statement that is empty by its form, with what the meaning check finds, so that
+/// one run reports all empty theorems.
+fn with_other_errors(err: String, meaning: Result<(), String>) -> String {
+    match meaning {
+        Ok(()) => err,
+        Err(others) if others.contains(&err) => others,
+        Err(others) => format!("{err}\n{others}"),
+    }
+}
+
 /// The meaning check loads the project's Lean extensions, so it runs in a process of its own after
-/// the main audit has passed, and its output can only fail the run.
+/// the main audit has refused what is forbidden, and its output can only fail the run.
 fn check_meaning(
     tools: &LeanTools,
     check: &LeanCheck<'_>,

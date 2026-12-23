@@ -161,3 +161,51 @@ theorem twice (input : SpecInput) (h : (evaluate input).outcome = .refused) :
   · split at h
     · cases h
     · next a b => simp [a, b]
+
+-- The model applied to the items of a list, in an assumption only.
+theorem member_of_results (inputs : List SpecInput) (out : SpecOutput) (h : out ∈ inputs.map evaluate) :
+    out.flagged = false → out.outcome = .accepted := by
+  simp only [List.mem_map] at h; obtain ⟨input, _, rfl⟩ := h
+  unfold evaluate; split <;> (try split) <;> simp
+theorem every_result (inputs : List SpecInput) :
+    ∀ out ∈ inputs.map evaluate, out.flagged = false → out.outcome = .accepted :=
+  fun out h => member_of_results inputs out h
+theorem every_result_of_a_function (inputs : List SpecInput) :
+    ∀ out ∈ inputs.map (fun input => evaluate input), out.flagged = false → out.outcome = .accepted :=
+  fun out h => member_of_results inputs out h
+theorem results_and_length (inputs : List SpecInput) : (inputs.map evaluate).length = inputs.length ∧
+    ∀ out ∈ inputs.map evaluate, out.flagged = false → out.outcome = .accepted :=
+  ⟨by simp, fun out h => member_of_results inputs out h⟩
+theorem every_total (inputs : List SpecInput) :
+    ∀ total ∈ inputs.map (fun input => (evaluate input).total), ∃ input ∈ inputs, total ≤ input.amount := by
+  intro total h; simp only [List.mem_map] at h; obtain ⟨input, member, rfl⟩ := h
+  exact ⟨input, member, named_result input _ rfl⟩
+theorem inputs_with_results (inputs : List SpecInput) :
+    ∀ pair ∈ inputs.zip (inputs.map evaluate), pair.2.flagged = false → pair.2.outcome = .accepted := by
+  intro pair h; exact member_of_results inputs pair.2 (List.of_mem_zip h).2
+theorem filtered_inputs (inputs : List SpecInput) (input : SpecInput)
+    (h : input ∈ inputs.filter fun input => (evaluate input).outcome = .accepted) : input.amount ≤ input.limit := by
+  simp only [List.mem_filter, decide_eq_true_eq] at h; exact back_to_the_input input h.2
+theorem all_accepted (inputs : List SpecInput)
+    (h : inputs.all (fun input => (evaluate input).outcome = .accepted) = true) :
+    ∀ input ∈ inputs, input.amount ≤ input.limit := by
+  intro input member; simp only [List.all_eq_true, decide_eq_true_eq] at h
+  exact back_to_the_input input (h input member)
+
+-- What a claim that some input exists should say instead.
+theorem named_input (input : SpecInput) :
+    (evaluate { input with limit := input.amount }).outcome = .accepted := by
+  simp [evaluate]
+
+-- Recursive helpers, products and quotients in statements about the model.
+def sumPrices : List SpecInput_Items_Item → Nat
+  | [] => 0
+  | item :: rest => item.price * item.quantity + sumPrices rest
+theorem sum_within_limit (input : SpecInput) (h : input.amount = sumPrices input.items)
+    (small : sumPrices input.items ≤ input.limit) : (evaluate input).outcome = .accepted := by
+  simp [evaluate, h, small]
+theorem percent_within_limit (input : SpecInput) (percent : Nat) (small : percent ≤ 100)
+    (h : input.amount = input.limit * percent / 100) : (evaluate input).outcome = .accepted := by
+  have : input.limit * percent ≤ input.limit * 100 := Nat.mul_le_mul_left _ small
+  have : input.amount ≤ input.limit := by omega
+  simp [evaluate, this]
