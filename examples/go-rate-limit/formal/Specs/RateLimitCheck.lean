@@ -1,0 +1,5 @@
+import Specs.RateLimit
+
+#print axioms Specs.RateLimit.rule_1_allow_requests_within_the_limit
+#print axioms Specs.RateLimit.rule_2_charge_the_cost_of_accepted_requests
+#print axioms Specs.RateLimit.rule_3_preserve_available_capacity_when_a_request_is_rejected
