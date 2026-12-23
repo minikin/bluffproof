@@ -1101,6 +1101,31 @@ fn pair_spec_files(formal_dir: &Path, specs_root: &Path) -> Result<PairedSpecFil
     Ok((spec_files, check_files))
 }
 
+/// The code of a Lean file: its text with comments and literals blanked.
+fn read_code(path: &Path) -> Result<String, String> {
+    let source = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let stripped = strip_lean_comments_and_literals(&source)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(restore_escaped_idents(&source, &stripped))
+}
+
+/// A line for each theorem whose axioms the check module does not print.
+fn unprinted_theorems(check_path: &Path, theorems: &[String]) -> Result<Vec<String>, String> {
+    let printed = extract_print_axioms_targets(&read_code(check_path)?);
+    let missing = theorems
+        .iter()
+        .filter(|theorem| !printed.contains(*theorem));
+    Ok(missing
+        .map(|theorem| {
+            format!(
+                "{}: missing `#print axioms {theorem}`",
+                check_path.display()
+            )
+        })
+        .collect())
+}
+
 /// Specs and their paired checks under `specs_root`, the `Specs` directory of the source root
 /// Lake builds them from. `rel_path` is relative to that source root, as in `Specs/X.lean`.
 pub(crate) fn discover_specs(
@@ -1129,20 +1154,13 @@ pub(crate) fn discover_specs(
             continue;
         }
 
-        let content = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        let stripped = strip_lean_comments_and_literals(&content)
+        let declarations = scan_declarations(&read_code(&path)?)
             .map_err(|err| format!("{}: {err}", path.display()))?;
-        let decl_code = restore_escaped_idents(&content, &stripped);
-        let declarations =
-            scan_declarations(&decl_code).map_err(|err| format!("{}: {err}", path.display()))?;
         let theorems: Vec<String> = declarations
             .theorems
             .into_iter()
             .map(|decl| decl.name)
             .collect();
-        let example_count = declarations.examples;
-
         let Some(check_path) = check_files.get(&stem) else {
             check_gaps.push(format!(
                 "{}: missing paired check module formal/Specs/{stem}Check.lean",
@@ -1150,21 +1168,7 @@ pub(crate) fn discover_specs(
             ));
             continue;
         };
-
-        let check_src = fs::read_to_string(check_path)
-            .map_err(|err| format!("failed to read {}: {err}", check_path.display()))?;
-        let check_stripped = strip_lean_comments_and_literals(&check_src)
-            .map_err(|err| format!("{}: {err}", check_path.display()))?;
-        let check_code = restore_escaped_idents(&check_src, &check_stripped);
-        let printed = extract_print_axioms_targets(&check_code);
-        for thm in &theorems {
-            if !printed.contains(thm) {
-                check_gaps.push(format!(
-                    "{}: missing `#print axioms {thm}`",
-                    check_path.display()
-                ));
-            }
-        }
+        check_gaps.extend(unprinted_theorems(check_path, &theorems)?);
         let rel_path = path
             .strip_prefix(source_root)
             .unwrap_or(&path)
@@ -1176,7 +1180,7 @@ pub(crate) fn discover_specs(
             rel_path,
             theorems,
             private_theorems: declarations.private_theorems,
-            example_count,
+            example_count: declarations.examples,
         });
     }
 

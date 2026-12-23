@@ -134,11 +134,7 @@ impl ProofCache {
         let Some(store) = &self.store else {
             return Ok(None);
         };
-        let found = match store.source {
-            Source::Local => store.local(key, check.packages)?,
-            Source::Trusted => store.saved(key)?,
-        };
-        let Some(entry) = found else {
+        let Some(entry) = stored_entry(store, key, check.packages)? else {
             return Ok(None);
         };
         let axioms = proven_axioms(&entry, check)?;
@@ -147,15 +143,14 @@ impl ProofCache {
         }
 
         let mut packages = check.packages.to_vec();
-        let unpacked = match store.source {
-            Source::Local => {
-                if needs_oracle && let Ok(target) = &oracle {
-                    check_built_oracle(&entry, &target.binary)?;
-                }
-                None
+        let mut unpacked = None;
+        match (store.source, oracle.as_ref()) {
+            (Source::Local, Ok(target)) if needs_oracle => {
+                check_built_oracle(&entry, &target.binary)?;
             }
-            Source::Trusted => Some(unpack(store, &entry, &mut packages)?),
-        };
+            (Source::Local, _) => {}
+            (Source::Trusted, _) => unpacked = Some(unpack(store, &entry, &mut packages)?),
+        }
         let tools = LeanTools::resolve(check.repo_root, &packages, path_env, elan_home)?;
         check_same_lean(&entry, &tools)?;
         if let (Some(dir), Ok(target)) = (&unpacked, oracle) {
@@ -284,6 +279,17 @@ fn cacheable(root: &Path, config_path: Option<&Path>) -> Result<String, String> 
         .canonicalize()
         .map_err(|err| format!("resolving {}: {err}", root.display()))?;
     package_key(&Repository { top }, b"")
+}
+
+fn stored_entry(
+    store: &Store,
+    key: &str,
+    packages: &[LakePackage],
+) -> Result<Option<Entry>, String> {
+    match store.source {
+        Source::Local => store.local(key, packages),
+        Source::Trusted => store.saved(key),
+    }
 }
 
 /// Fails when the oracle in the build directory is not the one the cached run built.

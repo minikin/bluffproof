@@ -82,17 +82,8 @@ fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(failed(err)),
     };
-    if builds.iter().any(|build| build == from) {
+    if is_build_directory(from, builds)? {
         return Ok(());
-    }
-    // On a file system that ignores case, `.LAKE` is the build directory too.
-    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
-    if let Some(build) = builds.iter().find(|build| lower(build) == lower(from)) {
-        return Err(format!(
-            "{} differs from the build directory {} only in letter case, so --fresh cannot tell whether it holds build output. Delete or rename it.",
-            from.display(),
-            build.display()
-        ));
     }
     if meta.is_dir() {
         fs::create_dir_all(to).map_err(failed)?;
@@ -112,6 +103,23 @@ fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(failed)?;
     }
     fs::copy(from, to).map(drop).map_err(failed)
+}
+
+/// Whether `path` is one of `builds`. On a file system that ignores case, `.LAKE` is `.lake`, and
+/// on another it is a directory of its own, so another spelling is refused.
+fn is_build_directory(path: &Path, builds: &[PathBuf]) -> Result<bool, String> {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    if builds.iter().any(|build| build == path) {
+        return Ok(true);
+    }
+    match builds.iter().find(|build| lower(build) == lower(path)) {
+        Some(build) => Err(format!(
+            "{} differs from the build directory {} only in letter case, so --fresh cannot tell whether it holds build output. Delete or rename it.",
+            path.display(),
+            build.display()
+        )),
+        None => Ok(false),
+    }
 }
 
 #[cfg(test)]

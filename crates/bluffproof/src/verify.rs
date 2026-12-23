@@ -1873,31 +1873,11 @@ fn lake_outputs(root: &Path, lakefile: &toml::Table) -> Result<Option<LakeOutput
     if build.starts_with(formal_dir.join(".lake")) {
         return Ok(None);
     }
-    let output_dir = |key: &str, default: &str| {
-        let mut dir = build.clone();
-        push_relative(
-            &mut dir,
-            &config_text(&package, key, default, "the package")?,
-            &format!("the package `{key}`"),
-        )?;
-        Ok::<_, String>(dir)
-    };
-    let lean_lib_dir = output_dir("leanLibDir", "lib/lean")?;
-    let native_lib_dir = output_dir("nativeLibDir", "lib")?;
-    let bin_dir = output_dir("binDir", "bin")?;
-    let ir_dir = output_dir("irDir", "ir")?;
-    let base = source_dir(&formal_dir, &package, "the package")?;
-    let mut source_roots = vec![base.clone()];
-    for (_, target) in all_lake_targets(lakefile) {
-        let dir = source_dir(&base, target, "a Lake target")?;
-        if !source_roots.contains(&dir) {
-            source_roots.push(dir);
-        }
-    }
+    let [lean_lib_dir, native_lib_dir, bin_dir, ir_dir] = lake_output_dirs(&build, &package)?;
+    let mut source_roots = lake_source_roots(&formal_dir, lakefile)?;
     for output in [&lean_lib_dir, &native_lib_dir, &bin_dir, &ir_dir] {
-        let around_sources = std::iter::once(&formal_dir)
-            .chain(&source_roots)
-            .any(|dir| dir.starts_with(output));
+        let around_sources = formal_dir.starts_with(output)
+            || source_roots.iter().any(|dir| dir.starts_with(output));
         if around_sources || holds_lean_files(output)? {
             return Err(format!(
                 "the package buildDir `{raw}` holds Lake sources, so verification cannot tell build outputs from source edits. Point buildDir at a directory without sources."
@@ -1906,23 +1886,54 @@ fn lake_outputs(root: &Path, lakefile: &toml::Table) -> Result<Option<LakeOutput
     }
     let mut files = lake_executables(lakefile, &bin_dir)?;
     files.extend(lake_native_libraries(lakefile, &native_lib_dir)?);
-    let relative = |path: PathBuf| {
-        path.strip_prefix(root)
-            .map(Path::to_path_buf)
-            .map_err(|_| format!("the Lake output {} is outside the project", path.display()))
-    };
+    let mut dirs = [build, lean_lib_dir, ir_dir, bin_dir, native_lib_dir];
+    // Everything is under `formal/`, because `push_relative` refuses to leave it.
+    let paths = dirs.iter_mut().chain(&mut source_roots).chain(&mut files);
+    for path in paths {
+        *path = path
+            .strip_prefix(root)
+            .map_err(|_| format!("the Lake output {} is outside the project", path.display()))?
+            .to_path_buf();
+    }
+    let [build_dir, lean_lib_dir, ir_dir, bin_dir, native_lib_dir] = dirs;
     Ok(Some(LakeOutputs {
-        build_dir: relative(build)?,
-        lean_lib_dir: relative(lean_lib_dir)?,
-        ir_dir: relative(ir_dir)?,
-        bin_dir: relative(bin_dir)?,
-        native_lib_dir: relative(native_lib_dir)?,
-        source_roots: source_roots
-            .into_iter()
-            .map(relative)
-            .collect::<Result<_, _>>()?,
-        files: files.into_iter().map(relative).collect::<Result<_, _>>()?,
+        build_dir,
+        lean_lib_dir,
+        ir_dir,
+        bin_dir,
+        native_lib_dir,
+        source_roots,
+        files,
     }))
+}
+
+/// The directories of `.olean` files, native libraries, executables and C code in `build`.
+fn lake_output_dirs(build: &Path, package: &toml::Value) -> Result<[PathBuf; 4], String> {
+    let output_dir = |key: &str, default: &str| {
+        let raw = config_text(package, key, default, "the package")?;
+        let mut dir = build.to_path_buf();
+        push_relative(&mut dir, &raw, &format!("the package `{key}`")).map(|()| dir)
+    };
+    Ok([
+        output_dir("leanLibDir", "lib/lean")?,
+        output_dir("nativeLibDir", "lib")?,
+        output_dir("binDir", "bin")?,
+        output_dir("irDir", "ir")?,
+    ])
+}
+
+/// The `srcDir` of the package, and of each target inside it, each once.
+fn lake_source_roots(formal_dir: &Path, lakefile: &toml::Table) -> Result<Vec<PathBuf>, String> {
+    let package = toml::Value::Table(lakefile.clone());
+    let base = source_dir(formal_dir, &package, "the package")?;
+    let mut roots = vec![base.clone()];
+    for (_, target) in all_lake_targets(lakefile) {
+        let dir = source_dir(&base, target, "a Lake target")?;
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
+    }
+    Ok(roots)
 }
 
 fn lake_targets<'a>(
