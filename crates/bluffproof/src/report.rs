@@ -3612,4 +3612,20 @@ mod tests {
         let gh = render_github_output(&discovery, 1, None);
         assert!(gh.contains("failed-stage=Spec Discovery\n"));
     }
+
+    #[test]
+    fn openspec_summary_names_what_was_left_out() {
+        let names = |count: usize| (0..count).map(|n| format!("c{n}")).collect::<Vec<_>>();
+        let summary = OpenSpecReport {
+            capabilities: names(2),
+            unverified_capabilities: names(12),
+            changes: names(1),
+            pending_changes: Vec::new(),
+        }
+        .summary("in this run");
+        assert_eq!(
+            summary,
+            "2 of 14 capabilities in this run; not verified: c0, c1, c2, c3, c4, c5, c6, c7, c8, c9 and 2 more; changes applied: c0"
+        );
+    }
 }

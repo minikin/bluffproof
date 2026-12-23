@@ -1036,3 +1036,48 @@ fn render(report: &PlanReport) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_human_report_names_each_package_and_what_it_needs() {
+        let package = |decision, specs: &[&str], proof_cached| PackagePlan {
+            path: "pkg".into(),
+            decision,
+            reason: "why".into(),
+            proof_needed: false,
+            comparison_needed: false,
+            specs: specs.iter().map(|name| (*name).to_owned()).collect(),
+            proof_key: None,
+            proof_cached,
+            change_count: 0,
+            changes: Vec::new(),
+            warnings: vec!["careful".into()],
+        };
+        let text = render(&PlanReport {
+            schema_version: 1,
+            command: "plan",
+            decision: Decision::NeedsProof,
+            outcome: Outcome::default(),
+            reason: "because".into(),
+            proof_needed: true,
+            comparison_needed: true,
+            base: "main".into(),
+            base_commit: "abc".into(),
+            affected_packages: Vec::new(),
+            packages: vec![
+                package(Decision::NotNeeded, &[], false),
+                package(Decision::NeedsComparison, &["A", "B"], true),
+            ],
+            irrelevant_changes: Vec::new(),
+            irrelevant_change_count: 0,
+            notes: vec!["a note"],
+        });
+        assert_eq!(
+            text,
+            "needs_proof: because\nCompared the working tree with main (abc).\n\nPackage pkg: not_needed\n  why\n  Warning: careful\n\nPackage pkg: needs_comparison\n  why\n  Specs: A, B\n  The proofs are in the proof cache, so verify need not check them again.\n  Warning: careful\n\na note\n"
+        );
+    }
+}

@@ -1595,4 +1595,30 @@ error: build failed
             json!({"diagnostics": 10, "features": 10})
         );
     }
+
+    #[test]
+    fn every_stage_has_the_code_of_its_failures() {
+        use Stage::*;
+        for (stage, code) in [
+            (Config, Code::Config),
+            (Toolchain, Code::Toolchain),
+            (SpecDiscovery, Code::Feature),
+            (ForbiddenScan, Code::Forbidden),
+            (LakeBuild, Code::Build),
+            (KernelCheck, Code::Kernel),
+            (AxiomAudit, Code::Audit),
+            (BddScenarios, Code::Replay),
+            (OracleParity, Code::ParitySetup),
+            (Output, Code::Output),
+            (Stamp, Code::Stamp),
+            (Compile, Code::Internal),
+            (Doctor, Code::Setup),
+            (Agents, Code::Internal),
+            (CheckApproved, Code::Comparison),
+            (Plan, Code::Comparison),
+            (ProofCache, Code::ProofCache),
+        ] {
+            assert_eq!(stage.code(), code, "{stage:?}");
+        }
+    }
 }

@@ -4783,4 +4783,63 @@ second line lazily continues
             assert_eq!(scenario_titles(&feature), ["Real"]);
         }
     }
+
+    #[test]
+    fn outlines_and_types_that_cannot_hold_name_the_reason() {
+        let outline = "Feature: F\n Scenario Outline: <c>\n Given a is <a>\n Then ok is true\n";
+        let plain = "Feature: F\n Scenario: S\n";
+        for (source, reason) in [
+            (outline.to_owned(), "requires Examples"),
+            (
+                format!("{outline} Examples:\n"),
+                "a header and at least one row",
+            ),
+            (format!("{outline} Examples:\n | a |\n"), "distinct columns"),
+            (
+                format!("{outline} Examples:\n | a | a |\n | 1 | 2 |\n"),
+                "distinct columns",
+            ),
+            (
+                format!("{outline} Examples:\n | c | a |\n | x |\n"),
+                "different number of columns",
+            ),
+            (
+                format!("{outline} Examples:\n | c | a |\n | c | a |\n"),
+                "repeats the header",
+            ),
+            (
+                format!("{outline} Examples:\n | c | a |\n | x\\ny | 1 |\n"),
+                "title must fit on one line",
+            ),
+            (
+                format!("{plain} Given a is 1\n Then error is bad\n"),
+                "reserved for wire rejections",
+            ),
+            (
+                format!("@enum(e: x)\n{plain} Given a is 1\n Then r is 1\n"),
+                "@enum field \"e\" has no binding",
+            ),
+            (
+                format!("@optional(o)\n{plain} Given a is 1\n Then r is 1\n"),
+                "@optional field \"o\" has no binding",
+            ),
+            (
+                format!("@enum(a: x) @int(a)\n{plain} Given a is x\n Then r is 1\n"),
+                "declared both @int and @enum",
+            ),
+            (
+                format!("{plain} Given x\n \"\"\"\n {{\"a\": []}}\n \"\"\"\n Then r is 1\n"),
+                "always-empty array",
+            ),
+            (
+                format!(
+                    "@optional(a)\n{plain} Given x\n \"\"\"\n {{\"a\": null}}\n \"\"\"\n Then r is 1\n"
+                ),
+                "null in every scenario",
+            ),
+        ] {
+            let message = parse_feature(Some("01-f"), &source).expect_err(&source);
+            assert!(message.contains(reason), "{source}: {message}");
+        }
+    }
 }

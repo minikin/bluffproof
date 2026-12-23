@@ -1110,3 +1110,72 @@ fn render(report: &ApprovedReport) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_human_report_names_every_kind_of_change_and_what_was_left_out() {
+        let kinds = [
+            (ChangeKind::Added, "added"),
+            (ChangeKind::Deleted, "deleted"),
+            (ChangeKind::Changed, "changed"),
+            (ChangeKind::Mode, "mode"),
+            (ChangeKind::Symlink, "symlink"),
+            (ChangeKind::NotRegular, "not a file"),
+            (ChangeKind::Submodule, "submodule"),
+        ];
+        let mut changes: Vec<_> = kinds
+            .iter()
+            .map(|(kind, label)| Change::new(label.as_bytes(), *kind).of(Class::BuildConfig))
+            .collect();
+        changes[0] = Change::new(b"added", ChangeKind::Added)
+            .of(Class::BuildConfig)
+            .because("why");
+        let text = render(&ApprovedReport {
+            schema_version: 1,
+            command: "check-approved",
+            decision: decision(false),
+            passed: false,
+            outcome: Outcome::default(),
+            changed_classes: BTreeSet::from([Class::BuildConfig]),
+            commit: "abc".into(),
+            repository: "repo".into(),
+            packages: vec![PackageReport {
+                path: ".".into(),
+                decision: decision(false),
+                protected_files: 9,
+                changed_classes: BTreeSet::new(),
+                changes,
+                exclusions: vec![Exclusion {
+                    path: "sub".into(),
+                    kind: "package",
+                    reason: "elsewhere",
+                }],
+                notes: vec!["a note".into()],
+            }],
+            notes: ["one", "two", "three"],
+        });
+        assert!(
+            text.contains("Only build or test configuration differs."),
+            "{text}"
+        );
+        for (_, label) in kinds {
+            assert!(
+                text.contains(&format!(
+                    "  {label:<10} {label} (build or test configuration)"
+                )),
+                "{label}: {text}"
+            );
+        }
+        for line in [
+            "(why)",
+            "  Not compared:\n    sub: elsewhere\n",
+            "  Note: a note\n",
+            "\none\ntwo\nthree\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+    }
+}
