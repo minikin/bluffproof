@@ -111,6 +111,28 @@ Therefore `verify` ignores it in CI and with `--fresh`. Use `--no-cache` where y
 directory for `--proof-cache` is trusted because you name it: fill it from a job that runs no
 untrusted code, and mount it read-only.
 
+## Compiled checks
+
+The source check, the Axiom Audit and the search for constants are Lean programs that come with
+Bluffproof. Lean can interpret them, but then it reads thousands of lines again in every run. So
+`verify` compiles each of them with the C compiler of the pinned toolchain and keeps the result in
+`programs`, next to the proof cache, for later runs and other projects.
+
+- The compiler runs in a private directory and gets no variable of yours, so nothing in the project
+  and nothing in the environment takes part. Your own Lean files are not compiled this way.
+- A program is found by a hash of its text, the compiler flags, the platform and the path, size and
+  last change of every file of the toolchain. A toolchain that was changed for a while and then
+  restored counts as another one.
+- A kept program must be a regular file of yours that nobody else can write to, with the hash that
+  was recorded for it. Each run copies it into a private directory first and starts the copy.
+- In CI, with `--fresh` and with `--no-cache` nothing is read or kept. Such a run needs each program
+  once, and compiling would take longer than it saves, so Lean interprets them.
+
+When compiling fails, for example because macOS has no command line tools or the temporary directory
+does not allow programs, `verify` prints one `note:` with the reason, and Lean interprets the same
+text. The result is the same. `BLUFFPROOF_COMPILE_CHECKS=0` always interprets. With `1` a run without
+the cache compiles the programs for itself, in a private directory.
+
 <a id="what-is-proven-and-what-is-tested"></a>
 
 ## What this adds up to

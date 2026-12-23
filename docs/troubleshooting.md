@@ -916,6 +916,11 @@ an update. `other users can write to <path>` needs `chmod go-w`. `the oracle in 
 is not the one that was built with the cached proofs` means that something other than this project's
 last passing run wrote `formal/.lake`: if you do not know what, run `verify --fresh`.
 
+**`note: Bluffproof's checks could not be compiled, so Lean interprets them. ...`** The result is the
+same, but each run takes some seconds longer. The end of the line has the reason. On macOS, install
+the command line tools with `xcode-select --install`. When programs cannot start from the temporary
+directory, set `TMPDIR` to another one. `BLUFFPROOF_COMPILE_CHECKS=0` skips the attempt.
+
 **`--save-proofs saved nothing: <reason>`.** The directory is inside the project or cannot be
 written, the proofs have no key, or a file changed during the run. Commit
 `formal/lake-manifest.json` if Lake wrote it.
