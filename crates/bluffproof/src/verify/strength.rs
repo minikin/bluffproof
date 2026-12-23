@@ -364,13 +364,10 @@ impl Run {
 
     /// Notes one record of the program. A record that does not fit is an error in the program.
     fn note(&mut self, kind: &str, record: Value) -> Result<(), String> {
-        self.searching = match kind {
-            "search" => Some(number(&record, "condition")?),
-            _ => None,
-        };
+        self.searching = None;
         match kind {
-            "search" | "searched" => {}
-            "start" | "drawn" | "limit" | "spec" => self.prepare(kind, &record)?,
+            "searched" => {}
+            "search" | "start" | "drawn" | "limit" | "spec" => self.prepare(kind, &record)?,
             "fault" => {
                 self.partly = None;
                 self.step = Step::Fault(Box::new(parse(record)?));
@@ -384,6 +381,7 @@ impl Run {
 
     fn prepare(&mut self, kind: &str, record: &Value) -> Result<(), String> {
         match kind {
+            "search" => self.searching = Some(number(record, "condition")?),
             "drawn" => self.step = Step::Drawn,
             "limit" => {
                 self.next_limit = number(record, "index")?;
