@@ -131,14 +131,17 @@ fn after_list(mut text: &str, depth: usize) -> Option<&str> {
     }
 }
 
+fn after_field_name(text: &str) -> Option<&str> {
+    match text.strip_prefix('«') {
+        Some(quoted) => after_name(quoted)?.strip_prefix('»'),
+        None => after_name(text),
+    }
+}
+
 /// `text` after the fields and the type of a record.
 fn after_fields(mut text: &str, depth: usize) -> Option<&str> {
     loop {
-        let name = match text.strip_prefix('«') {
-            Some(quoted) => after_name(quoted)?.strip_prefix('»')?,
-            None => after_name(text)?,
-        };
-        text = after_literal(name.strip_prefix(" := ")?, depth)?;
+        text = after_literal(after_field_name(text)?.strip_prefix(" := ")?, depth)?;
         match text.strip_prefix(", ") {
             Some(next) => text = next,
             None => return after_name(text.strip_prefix(" : ")?)?.strip_prefix(" }"),
