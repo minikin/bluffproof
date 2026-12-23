@@ -242,6 +242,9 @@ Files and toolchain:
 
 ### Fixed
 
+- Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default
+  export nor `check`, which they used.
+- The message for a list or an object written in a step shows all of it.
 - `verify` no longer takes the recorded oracle replies or the test's exit status as proof. It asks
   the oracle for every reported input again and compares the answers itself.
 - Integers in reported comparisons keep all their digits, so 2^64 and 2^64 + 1 differ.

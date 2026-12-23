@@ -35,7 +35,7 @@ edd17ef5f3533f0a bdd-rate-limit plain tests/01_rate_limit.oracle.test.ts
 eeafe92ca29a3374 bdd-rate-limit libraries formal/Specs/RateLimitCheck.lean
 dcba0625fc38a9b2 bdd-rate-limit libraries formal/lake-manifest.json
 0fd45f0149644f07 bdd-rate-limit libraries formal/lakefile.toml
-5de1b421aca0dbf9 bdd-rate-limit libraries tests/01_rate_limit.oracle.test.ts
+4d40e9e79ba2e925 bdd-rate-limit libraries tests/01_rate_limit.oracle.test.ts
 33c3a100a6009701 bdd-rate-limit libraries tests/01_rate_limit_oracle.rs
 2f234c788a4bc451 bdd-rate-limit libraries tests/test_01_rate_limit_oracle.py
 8d1adf6151eb5fa6 openspec-shipping plain formal/Main.lean
@@ -55,7 +55,7 @@ bac81a86d0ea2839 openspec-shipping libraries formal/Specs.lean
 1ac31eb6db404476 openspec-shipping libraries formal/Specs/ShippingQuoteCheck.lean
 dcba0625fc38a9b2 openspec-shipping libraries formal/lake-manifest.json
 0fd45f0149644f07 openspec-shipping libraries formal/lakefile.toml
-40351dd8f8aa9859 openspec-shipping libraries tests/shipping_quote.oracle.test.ts
+423fad62e1dd3835 openspec-shipping libraries tests/shipping_quote.oracle.test.ts
 5ac87519036ade31 openspec-shipping libraries tests/shipping_quote_oracle.rs
 87282f0b11dcc8d3 openspec-shipping libraries tests/test_shipping_quote_oracle.py
 9140c74b4793b7c3 every-type plain formal/Main.lean
@@ -75,7 +75,7 @@ ecce774999b18f6c every-type plain tests/test_every_type_oracle.py
 7af81faa06f138a1 every-type libraries formal/Specs/OracleWire.lean
 dcba0625fc38a9b2 every-type libraries formal/lake-manifest.json
 0fd45f0149644f07 every-type libraries formal/lakefile.toml
-5c0854c2872d276e every-type libraries tests/every_type.oracle.test.ts
+d955607d07816f5e every-type libraries tests/every_type.oracle.test.ts
 3c3119e5e38c8bfb every-type libraries tests/every_type_oracle.rs
 7153d5fb48b6912a every-type libraries tests/test_every_type_oracle.py
 8ee4f7e94e8fae0a nested plain formal/Main.lean
@@ -95,7 +95,7 @@ a9ee4679b269c3d0 nested libraries formal/Specs/NestedCheck.lean
 7af81faa06f138a1 nested libraries formal/Specs/OracleWire.lean
 dcba0625fc38a9b2 nested libraries formal/lake-manifest.json
 0fd45f0149644f07 nested libraries formal/lakefile.toml
-1eef83b14ccc5c6d nested libraries tests/nested.oracle.test.ts
+77168607b825a019 nested libraries tests/nested.oracle.test.ts
 bd6d180a4b6e9b72 nested libraries tests/nested_oracle.rs
 e5d1c29ad9613231 nested libraries tests/test_nested_oracle.py
 edd3947566954df6 finite plain formal/Main.lean

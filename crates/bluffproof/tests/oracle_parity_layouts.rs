@@ -809,15 +809,15 @@ fn a_fresh_run_uses_no_build_output_and_no_toolchain_of_the_project() {
     };
     assert!(ok, "{json:#}");
 
-    // Lake keeps an artifact whose trace fits, so a normal run uses the planted oracle.
+    // Lake would keep a planted oracle, so a normal run removes it and links again.
     let marker = tempfile::tempdir().expect("marker directory");
     let oracle_ran = marker.path().join("oracle");
     let build = root.join("formal/.lake/build");
     let oracle = build.join("bin/bluffproof-oracle");
     plant_program(&oracle, &oracle_ran);
     let (ok, json) = verify(root, None, &[]).expect("toolchain");
-    assert!(!ok && oracle_ran.exists(), "{json:#}");
-    fs::remove_file(&oracle_ran).expect("remove the marker");
+    assert!(ok && !oracle_ran.exists(), "{json:#}");
+    plant_program(&oracle, &oracle_ran);
 
     let olean = build.join("lib/lean/Specs/Alpha.olean");
     let trace = build.join("lib/lean/Specs/Alpha.trace");

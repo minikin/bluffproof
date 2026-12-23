@@ -92,6 +92,10 @@ fn check_module(package: &LakePackage, trace: &Path) -> Result<usize, String> {
     };
     let Some(record) = read(trace)?.and_then(|text| serde_json::from_slice::<Value>(&text).ok())
     else {
+        // Without a module beside it, the file may be data of the project, and Lake builds anyway.
+        if !place("olean").is_file() && !place("ilean").is_file() {
+            return Ok(0);
+        }
         return discard(
             package,
             &[place("olean"), place("ilean"), c_code, trace.to_path_buf()],

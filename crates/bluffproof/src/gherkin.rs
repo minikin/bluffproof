@@ -2239,6 +2239,18 @@ fn read_bindings(
     }
 }
 
+/// A list or an object is refused in a step, but the message must show all of it, not only the
+/// part before its first comma.
+fn whole_list<'t>(text: &'t str, value: &'t str) -> &'t str {
+    let close = match value.chars().next() {
+        Some('[') => ']',
+        Some('{') => '}',
+        _ => return value,
+    };
+    let rest = text.find(value).map_or(value, |start| &text[start..]);
+    rest.rfind(close).map_or(value, |end| &rest[..=end])
+}
+
 /// Where the values of one step are read from, and where they go.
 struct StepReader<'r, 'e> {
     line: usize,
@@ -2271,7 +2283,8 @@ impl StepReader<'_, '_> {
                 .strip_prefix('=')
                 .or_else(|| operation.strip_prefix("is "))
                 .ok_or_else(not_a_binding)?;
-            let value = read_value(key, value.trim(), line, self.enums, self.words)?;
+            let value = whole_list(text, value.trim());
+            let value = read_value(key, value, line, self.enums, self.words)?;
             insert(self.dest, key, value, line)?;
         }
         Ok(())

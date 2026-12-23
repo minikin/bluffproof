@@ -2131,6 +2131,9 @@ fn typescript_fast_check_uses_nested_arbitraries_that_type_check() {
     assert!(generated.contains("fc.record("));
     assert!(generated.contains("fc.constantFrom(...shape.$enum)"));
     assert!(!generated.contains("function random("));
+    // fast-check 5 has neither a default export nor `check`.
+    assert!(generated.contains("import * as fc from"));
+    assert!(!generated.contains("fc.check("));
     let checked = Command::new(root.join("node_modules/.bin/tsc"))
         .current_dir(root)
         .args([

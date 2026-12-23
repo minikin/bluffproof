@@ -871,7 +871,8 @@ impl<'a> Index<'a> {
             let text = value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_owned);
-            clip_line(&text.replace('\n', " "), 160)
+            // A line of a diff can end with the comma of a longer object.
+            clip_line(text.replace('\n', " ").trim_end_matches(','), 160)
         };
         let mut found = Diagnostic::new(
             stage,

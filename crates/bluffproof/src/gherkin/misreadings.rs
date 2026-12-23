@@ -585,3 +585,16 @@ fn line_ends_and_spacing_do_not_change_a_feature() {
         refused(parse_feature(None, &source), 4, &["does not end a line"]);
     }
 }
+
+#[test]
+fn a_refused_list_is_shown_whole() {
+    for (text, shown) in [
+        ("a is [1, 2]", "`[1, 2]`"),
+        ("a is [1, 2] and b is 3", "`[1, 2]`"),
+        ("a is [1, 2", "`[1`"),
+    ] {
+        let error = classic(&format!("Scenario: S\nGiven {text}\nThen ok is true"))
+            .expect_err("a list in a step");
+        assert!(error.contains(&format!("has the value {shown}")), "{error}");
+    }
+}

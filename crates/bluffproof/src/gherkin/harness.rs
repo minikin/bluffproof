@@ -1039,9 +1039,9 @@ fn random_fixture(
 
 fn typescript_imports(root: &Path, framework: bool) -> &'static str {
     match (npm_has_dependency(root, "vitest"), framework) {
-        (true, true) => "import { test } from 'vitest';\nimport fc from 'fast-check';",
+        (true, true) => "import { test } from 'vitest';\nimport * as fc from 'fast-check';",
         (true, false) => "import { test } from 'vitest';",
-        (false, true) => "import { test } from 'node:test';\nimport fc from 'fast-check';",
+        (false, true) => "import { test } from 'node:test';\nimport * as fc from 'fast-check';",
         (false, false) => "import { test } from 'node:test';",
     }
 }
@@ -1414,20 +1414,28 @@ const TS_FAST_CHECK: &str = r"    const guide = loadInputGuide();
     }
     for (const start of [0, seed]) {
       let broken: unknown;
+      const failing: Json[] = [];
       const agrees = fc.asyncProperty(relatedInputs(guide), async (input) => {
         // Once the oracle itself has failed, end the run without more queries.
         if (broken) return true;
         try {
-          return !(await mismatch(input, true));
+          if (!(await mismatch(input, true))) return true;
+          failing.push(input);
+          return false;
         } catch (error) {
           broken = error;
           return true;
         }
       });
-      const result = await fc.check(agrees, { numRuns: 500, seed: start });
+      try {
+        await fc.assert(agrees, { numRuns: 500, seed: start });
+      } catch (error) {
+        // fast-check goes on only from an input that fails, so the last one is the smallest.
+        const smallest = failing.at(-1);
+        if (smallest === undefined) throw error;
+        await failParity(smallest, seed);
+      }
       if (broken) throw broken;
-      if (result.counterexample) await failParity(result.counterexample[0], seed);
-      assert(!result.failed, 'fast-check did not finish its runs');
     }";
 const PY_PRNG: &str = r#"        guide = load_input_guide()
         fresh = fresh_parity_seed()
