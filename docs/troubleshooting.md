@@ -99,6 +99,10 @@ do not fit together. `leanchecker` would read another proof there than Lean does
 not write such files, so find out what did. Then run `lake clean` in `formal/`, or
 `bluffproof verify --fresh`.
 
+**`the compiled module Specs.Foo holds a declaration that the kernel check would not read: ...`**
+Something other than Lean changed the compiled module. Find out what did, then run `lake clean` in
+`formal/`, or `bluffproof verify --fresh`.
+
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,
 `Classical.choice` and `Quot.sound` are allowed. `Lean.ofReduceBool` is the axiom behind
 `native_decide`. The scan forbids `native_decide`, so this appears only when something else
