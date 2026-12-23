@@ -134,48 +134,12 @@ fn resolve_packages(root: &Path, lakefile: &toml::Table) -> Result<Vec<LakePacka
             let owner = format!("{label}: dependency `{name}`");
             let path = text(require, "path").ok_or_else(|| unsupported_dependency(&owner))?;
             let dir = canonical(&packages[next].dir.join(path), &owner)?;
-            let relative = dir.strip_prefix(&root).map_err(|_| {
-                format!("{owner} is outside the project at {}. Verification reads only files in the project: copy the package into it.", dir.display())
-            })?;
-            if relative.as_os_str().is_empty() || agents::ignored_path(relative) {
-                return Err(format!(
-                    "{owner} is in `{}`, which the verification stamp does not cover. Move the package to another directory.",
-                    relative.display()
-                ));
-            }
-            // `specs/corpus` holds data that changes without a new proof.
-            if relative
-                .components()
-                .next()
-                .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case("specs"))
-            {
-                return Err(format!(
-                    "{owner} is in `{}`. The `specs/` directory holds specs and their saved inputs, not Lake packages. Move the package to another directory.",
-                    relative.display()
-                ));
-            }
-            let build = lakefile.get("buildDir").and_then(toml::Value::as_str);
-            if build.is_some_and(|build| dir.starts_with(root.join("formal").join(build))) {
-                return Err(format!(
-                    "{owner} is in the Lake build directory `{}`. Move the package to another directory.",
-                    relative.display()
-                ));
-            }
+            let relative = check_place(&root, lakefile, &dir, &owner)?;
             if packages.iter().any(|package| package.dir == dir) {
                 continue;
             }
             let shown = relative.display().to_string();
-            let config = read_lakefile(&dir, &shown)?;
-            let config_label = format!("{shown}/lakefile.toml");
-            check_lakefile(&config, &config_label)?;
-            if let Some(key) = ["buildDir", "leanLibDir"]
-                .into_iter()
-                .find(|key| config.contains_key(*key))
-            {
-                return Err(format!(
-                    "{config_label}: `{key}` is supported only in formal/lakefile.toml. Remove it."
-                ));
-            }
+            let (config_label, config) = read_dependency(&dir, &shown)?;
             packages.push(LakePackage {
                 lib_dir: lib_dir(&dir, &config),
                 dir,
@@ -185,6 +149,59 @@ fn resolve_packages(root: &Path, lakefile: &toml::Table) -> Result<Vec<LakePacka
         next += 1;
     }
     Ok(packages)
+}
+
+/// Where `dir` is in the project, which must be a place where a dependency may live.
+fn check_place<'d>(
+    root: &Path,
+    lakefile: &toml::Table,
+    dir: &'d Path,
+    owner: &str,
+) -> Result<&'d Path, String> {
+    let relative = dir.strip_prefix(root).map_err(|_| {
+        format!("{owner} is outside the project at {}. Verification reads only files in the project: copy the package into it.", dir.display())
+    })?;
+    if relative.as_os_str().is_empty() || agents::ignored_path(relative) {
+        return Err(format!(
+            "{owner} is in `{}`, which the verification stamp does not cover. Move the package to another directory.",
+            relative.display()
+        ));
+    }
+    // `specs/corpus` holds data that changes without a new proof.
+    if relative
+        .components()
+        .next()
+        .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case("specs"))
+    {
+        return Err(format!(
+            "{owner} is in `{}`. The `specs/` directory holds specs and their saved inputs, not Lake packages. Move the package to another directory.",
+            relative.display()
+        ));
+    }
+    let build = lakefile.get("buildDir").and_then(toml::Value::as_str);
+    if build.is_some_and(|build| dir.starts_with(root.join("formal").join(build))) {
+        return Err(format!(
+            "{owner} is in the Lake build directory `{}`. Move the package to another directory.",
+            relative.display()
+        ));
+    }
+    Ok(relative)
+}
+
+/// The Lake file of a dependency in `shown`, checked, and its name for messages.
+fn read_dependency(dir: &Path, shown: &str) -> Result<(String, toml::Table), String> {
+    let config = read_lakefile(dir, shown)?;
+    let label = format!("{shown}/lakefile.toml");
+    check_lakefile(&config, &label)?;
+    if let Some(key) = ["buildDir", "leanLibDir"]
+        .into_iter()
+        .find(|key| config.contains_key(*key))
+    {
+        return Err(format!(
+            "{label}: `{key}` is supported only in formal/lakefile.toml. Remove it."
+        ));
+    }
+    Ok((label, config))
 }
 
 fn lib_dir(dir: &Path, lakefile: &toml::Table) -> PathBuf {

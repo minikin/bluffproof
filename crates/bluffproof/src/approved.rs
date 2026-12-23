@@ -507,57 +507,7 @@ impl<'a> Scope<'a> {
         let places: Vec<RepoPath> = self.places().collect();
         for start in self.starts() {
             let result = self.repository.walk(&start, &mut |path, node| {
-                let mut exclude = |kind, reason| {
-                    scan.exclusions.insert(Exclusion {
-                        path: shown(path),
-                        kind,
-                        reason,
-                    });
-                    Visit::Skip
-                };
-                if path == b".git" {
-                    return exclude("git", "Git's own files");
-                }
-                if node.kind == NodeKind::Dir {
-                    if self.layout.builds.iter().any(|build| build == path) {
-                        return exclude(
-                            "buildOutput",
-                            "existing Lake build output, not compared and not to be trusted. `bluffproof verify --fresh` does not read it",
-                        );
-                    }
-                    if self
-                        .tree
-                        .get(path)
-                        .is_some_and(|entry| entry.kind == TreeKind::Submodule)
-                    {
-                        exclude(
-                            "submodule",
-                            "a submodule. Build and test configuration in it is not compared",
-                        );
-                    }
-                    if path != self.package.as_slice() && self.packages.contains(path) {
-                        let needed = places.iter().any(|place| {
-                            within(place, path) || within(path, place)
-                        });
-                        let visit = exclude(
-                            "package",
-                            "a package of its own. Check it there or with --all",
-                        );
-                        if !needed {
-                            return visit;
-                        }
-                    }
-                    return Visit::Enter;
-                }
-                if let NodeKind::Link { to_dir } = node.kind {
-                    scan.links.insert(path.to_vec(), to_dir);
-                }
-                if self.protects(path) {
-                    scan.found.insert(path.to_vec(), *node);
-                } else if package_of_marker(path).is_some() && !self.tree.contains_key(path) {
-                    scan.new_markers.insert(path.to_vec());
-                }
-                Visit::Enter
+                self.visit(&places, &mut scan, path, node)
             })?;
             if let Start::Blocked(path) = result
                 && let Some(node) = self.repository.node(&path)?
@@ -577,20 +527,78 @@ impl<'a> Scope<'a> {
                 scan.found.insert(path.clone(), node);
             }
         }
-        // `verify` takes Lean from the closest of these.
+        self.scan_toolchains(&mut scan)?;
+        Ok(scan)
+    }
+
+    /// Records one entry of a protected place, and says whether to look into it.
+    fn visit(&self, places: &[RepoPath], scan: &mut Scan, path: &[u8], node: &Node) -> Visit {
+        if path == b".git" {
+            return exclude(scan, path, "git", "Git's own files");
+        }
+        if node.kind == NodeKind::Dir {
+            return self.visit_dir(places, scan, path);
+        }
+        if let NodeKind::Link { to_dir } = node.kind {
+            scan.links.insert(path.to_vec(), to_dir);
+        }
+        if self.protects(path) {
+            scan.found.insert(path.to_vec(), *node);
+        } else if package_of_marker(path).is_some() && !self.tree.contains_key(path) {
+            scan.new_markers.insert(path.to_vec());
+        }
+        Visit::Enter
+    }
+
+    fn visit_dir(&self, places: &[RepoPath], scan: &mut Scan, path: &[u8]) -> Visit {
+        if self.layout.builds.iter().any(|build| build == path) {
+            return exclude(
+                scan,
+                path,
+                "buildOutput",
+                "existing Lake build output, not compared and not to be trusted. `bluffproof verify --fresh` does not read it",
+            );
+        }
+        if self
+            .tree
+            .get(path)
+            .is_some_and(|entry| entry.kind == TreeKind::Submodule)
+        {
+            exclude(
+                scan,
+                path,
+                "submodule",
+                "a submodule. Build and test configuration in it is not compared",
+            );
+        }
+        if path != self.package.as_slice() && self.packages.contains(path) {
+            let needed = places
+                .iter()
+                .any(|place| within(place, path) || within(path, place));
+            let skip = exclude(
+                scan,
+                path,
+                "package",
+                "a package of its own. Check it there or with --all",
+            );
+            if !needed {
+                return skip;
+            }
+        }
+        Visit::Enter
+    }
+
+    /// `verify` takes Lean from the closest of these.
+    fn scan_toolchains(&self, scan: &mut Scan) -> Result<(), String> {
         let mut dir = Some(&self.package[..]);
         while let Some(at) = dir {
             let elan = join(at, b".elan");
             if self.repository.node(&elan)?.is_some() {
-                scan.exclusions.insert(Exclusion {
-                    path: shown(&elan),
-                    kind: "toolchain",
-                    reason: TOOLCHAIN,
-                });
+                exclude(scan, &elan, "toolchain", TOOLCHAIN);
             }
             dir = (!at.is_empty()).then(|| parent(at));
         }
-        Ok(scan)
+        Ok(())
     }
 
     /// Finds the build configuration in the directories above the package and outside of it, which
@@ -848,6 +856,16 @@ fn holds(tree: &TreeFiles, dir: &[u8]) -> bool {
 
 fn blob(entry: &TreeEntry) -> Option<&str> {
     matches!(entry.kind, TreeKind::File { .. }).then_some(entry.oid.as_str())
+}
+
+/// Notes that `path` is left out of the comparison.
+fn exclude(scan: &mut Scan, path: &[u8], kind: &'static str, reason: &'static str) -> Visit {
+    scan.exclusions.insert(Exclusion {
+        path: shown(path),
+        kind,
+        reason,
+    });
+    Visit::Skip
 }
 
 /// What it means that the file at `path` is not on disk.

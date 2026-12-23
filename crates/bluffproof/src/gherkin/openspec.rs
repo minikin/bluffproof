@@ -117,6 +117,45 @@ enum Node {
 pub(crate) type Files = BTreeMap<String, Option<Vec<u8>>>;
 
 /// Where specs are read from: the project directory, or one side of a comparison.
+fn list_disk(root: &Path, dir: &Path) -> Result<Option<BTreeMap<String, Node>>, String> {
+    let failed = |err: std::io::Error| format!("reading {}: {err}", dir.display());
+    let entries = match fs::read_dir(root.join(dir)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failed(err)),
+    };
+    let mut found = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|name| format!("{} is not a UTF-8 path", dir.join(name).display()))?;
+        let kind = entry.file_type().map_err(failed)?;
+        found.insert(name, node(kind, &entry.path()));
+    }
+    Ok(Some(found))
+}
+
+/// The entries below `dir` in a tree held in memory, which has no empty directory.
+fn list_memory(files: &Files, dir: &Path) -> Option<BTreeMap<String, Node>> {
+    let mut found = BTreeMap::new();
+    let prefix = format!("{}/", dir.display());
+    for (path, content) in files.range(prefix.clone()..) {
+        let Some(rest) = path.strip_prefix(&prefix) else {
+            break;
+        };
+        let (name, node) = match (rest.split_once('/'), content) {
+            (Some((name, _)), _) => (name, Node::Dir),
+            (None, Some(_)) => (rest, Node::File),
+            // Where the link leads is not recorded, so it is refused like a directory.
+            (None, None) => (rest, Node::Other { to_dir: true }),
+        };
+        found.insert(name.to_owned(), node);
+    }
+    (!found.is_empty()).then_some(found)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Tree<'a> {
     Disk(&'a Path),
@@ -126,44 +165,11 @@ pub(crate) enum Tree<'a> {
 impl Tree<'_> {
     /// The entries of `dir`, or `None` when it does not exist.
     fn list(self, dir: &Path) -> Result<Option<Vec<(String, Node)>>, String> {
-        let failed = |err: std::io::Error| format!("reading {}: {err}", dir.display());
-        let mut found = BTreeMap::new();
-        match self {
-            Self::Disk(root) => {
-                let entries = match fs::read_dir(root.join(dir)) {
-                    Ok(entries) => entries,
-                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-                    Err(err) => return Err(failed(err)),
-                };
-                for entry in entries {
-                    let entry = entry.map_err(failed)?;
-                    let name = entry.file_name().into_string().map_err(|name| {
-                        format!("{} is not a UTF-8 path", dir.join(name).display())
-                    })?;
-                    let kind = entry.file_type().map_err(failed)?;
-                    found.insert(name, node(kind, &entry.path()));
-                }
-            }
-            Self::Memory(files) => {
-                let prefix = format!("{}/", dir.display());
-                for (path, content) in files.range(prefix.clone()..) {
-                    let Some(rest) = path.strip_prefix(&prefix) else {
-                        break;
-                    };
-                    let (name, node) = match (rest.split_once('/'), content) {
-                        (Some((name, _)), _) => (name, Node::Dir),
-                        (None, Some(_)) => (rest, Node::File),
-                        // Where the link leads is not recorded, so it is refused like a directory.
-                        (None, None) => (rest, Node::Other { to_dir: true }),
-                    };
-                    found.insert(name.to_owned(), node);
-                }
-                if found.is_empty() {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some(found.into_iter().collect()))
+        let found = match self {
+            Self::Disk(root) => list_disk(root, dir)?,
+            Self::Memory(files) => list_memory(files, dir),
+        };
+        Ok(found.map(|found| found.into_iter().collect()))
     }
 
     fn node(self, path: &Path) -> Result<Option<Node>, String> {
