@@ -830,27 +830,25 @@ impl<'a> Index<'a> {
 
     /// An axiom or kernel error, with the rule whose theorem it names.
     fn proof(&self, stage: Stage, text: &str) -> Diagnostic {
-        let code = if ["tautological", "VACUOUS_THM:"]
-            .iter()
-            .any(|said| text.contains(said))
-            || ["proves nothing", "states nothing about the model"]
-                .iter()
-                .any(|said| text.contains(said))
-        {
-            Code::RuleMissing
-        } else if MEANING_LABELS.iter().any(|label| text.contains(label)) {
+        // Each of these lines names a problem of its own, so everything in the diagnostic has to
+        // come from the first one, which is the headline.
+        let is_meaning = |line: &str| MEANING_LABELS.iter().any(|label| line.starts_with(label));
+        let text = text
+            .lines()
+            .find(|line| is_meaning(line) || line.starts_with("VACUOUS_THM:"))
+            .unwrap_or(text);
+        let says_nothing = [
+            "tautological",
+            "VACUOUS_THM:",
+            "proves nothing",
+            "states nothing about the model",
+        ];
+        let code = if is_meaning(text) {
             Code::Meaning
+        } else if says_nothing.iter().any(|said| text.contains(said)) {
+            Code::RuleMissing
         } else {
             stage.code()
-        };
-        // Each line of a meaning error names a problem of its own, so everything else in the
-        // diagnostic has to come from the line in the headline.
-        let text = match code {
-            Code::Meaning => text
-                .lines()
-                .find(|line| MEANING_LABELS.iter().any(|label| line.starts_with(label)))
-                .unwrap_or(text),
-            _ => text,
         };
         let mut found = Diagnostic::new(stage, code, headline(text));
         let place = stated_place(text)
@@ -1682,6 +1680,15 @@ end Specs.Shipping
                 let next = next_action(Path::new("/nowhere"), None, &found);
                 assert!(next.ends_with(&format!("--spec {module}`.")), "{next}");
             }
+        }
+        let empty = "VACUOUS_THM:Specs.Order.rule_1_count:tautological conclusion: `x` holds";
+        for (text, code) in [
+            (format!("{other}\n{empty}"), Code::Meaning),
+            (format!("{empty}\n{other}"), Code::RuleMissing),
+        ] {
+            let found = index.proof(Stage::AxiomAudit, &text);
+            assert_eq!(found.code, code, "{text}");
+            assert_eq!(text.lines().next(), Some(found.message.as_str()));
         }
         let text = "leanchecker: Specs.CartItems.rule_2_count_all fails after Specs.Cart";
         let found = index.proof(Stage::KernelCheck, text);
