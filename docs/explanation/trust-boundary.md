@@ -68,8 +68,8 @@ happens with:
   to the length of the name, or a condition on a text that no text meets
 - **recursive functions and list functions** when the fact needs induction, or a step that no theorem
   of the project states
-- **products of variables** when the fact needs more than the comparison of one factor, such as
-  `2 * a * b ≤ a * a + b * b`
+- **products of variables** when the fact needs more than comparing one factor at a time, such
+  as `2 * a * b ≤ a * a + b * b`
 - **a theorem that needs more work than the limit**, such as one with a list of hundreds of values.
 
 `verify` does not look for the following, because each does say something about the model. Look for

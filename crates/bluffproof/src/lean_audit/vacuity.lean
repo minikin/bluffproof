@@ -315,7 +315,7 @@ private def Context.closesByFields (ctx : Context) (goal : MVarId) : MetaM Bool 
     return some goal | return false
   closesOutright (← substVars goal)
 
-/-- The proposition that `proof` shows, with the instances that a user's text gives. -/
+/-- What the theorem `lemma_` of Lean says about `args`. -/
 private def fact? (lemma_ : Name) (args : Array (Option Expr)) : MetaM (Option Expr) :=
   try some <$> mkAppOptM lemma_ args catch _ => return none
 
@@ -359,6 +359,7 @@ private def arithmeticFacts (goal : MVarId) : MetaM (Array Expr) := do
         facts := facts.push (← fact? name #[some lhs, some rhs])
   return facts.filterMap id |>.extract 0 24
 
+/-- `goal` with these facts as assumptions. -/
 private def withFacts (goal : MVarId) : MetaM MVarId := goal.withContext do
   let mut goal := goal
   for fact in ← arithmeticFacts goal do
