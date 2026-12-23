@@ -2139,30 +2139,30 @@ done
         let temp = TempDirGuard::new("scenario-query-test").expect("create query directory");
         let binary = temp.path().join("oracle");
         let request = [oracle_request("example", "{}")];
-        let query = || {
-            query_oracle(
-                temp.path(),
-                &binary,
-                temp.path(),
-                &request,
-                SCENARIO_TIMEOUT,
-            )
-        };
+        let query = |limit| query_oracle(temp.path(), &binary, temp.path(), &request, limit);
         write_script(
             &binary,
             "#!/bin/sh\nIFS= read -r request; if IFS= read -r extra; then exit 7; fi\nprintf '{\"result\":0}\\n'\n",
         );
-        assert_eq!(query().expect("clean EOF"), [json!({"result": 0})]);
-        for (script, expected) in [
-            ("printf '{}\\n{}\\n'", "2 replies to 1 requests"),
-            ("printf '{}\\n'; exit 7", "exit status: 7"),
+        assert_eq!(
+            query(SCENARIO_TIMEOUT).expect("clean EOF"),
+            [json!({"result": 0})]
+        );
+        for (script, limit, expected) in [
             (
-                "exec /bin/sleep 9",
-                "did not exit within 5 seconds; first request without a reply: {\"spec\":\"example\"",
+                "printf '{}\\n{}\\n'",
+                SCENARIO_TIMEOUT,
+                "2 replies to 1 requests",
+            ),
+            ("printf '{}\\n'; exit 7", SCENARIO_TIMEOUT, "exit status: 7"),
+            (
+                "exec /bin/sleep 30",
+                Duration::from_secs(2),
+                "did not exit within 2 seconds; first request without a reply: {\"spec\":\"example\"",
             ),
         ] {
             write_script(&binary, &format!("#!/bin/sh\n{script}\n"));
-            let error = query().expect_err("query must reject malformed execution");
+            let error = query(limit).expect_err("query must reject malformed execution");
             assert!(error.contains(expected), "{error}");
         }
     }

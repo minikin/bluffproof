@@ -357,7 +357,7 @@ spec "01-clamp", route "01-clamp", scenario "A value inside the bounds is unchan
 
 The `example` proofs already check `evaluate`, and Spec Discovery rejects a hand-edited
 `formal/Main.lean`, so a mismatch here points at the compiled binary itself. A reply that
-takes longer than 5 seconds, a crash, or more than one reply line fails the same way, as
+takes longer than 30 seconds, a crash, or more than one reply line fails the same way, as
 in a model too slow to run compiled. The same stage sends `{"__bluffproof_probe__": null}`
 on each route and fails with `invalid-wire probe: expected a string error` when the reply
 is not `{"error":"<message>"}`. Check that the compiled `evaluate` answers each scenario

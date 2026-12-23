@@ -60,7 +60,7 @@ use parity::{
 const CLASSIC_MIN_REPLIES: usize = 100;
 /// Distinct accepted inputs a suite must report for each hand-written spec it covers.
 const CLASSIC_MIN_DISTINCT: usize = 100;
-const SCENARIO_TIMEOUT: Duration = Duration::from_secs(5);
+const SCENARIO_TIMEOUT: Duration = Duration::from_secs(30);
 const REASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Added to the timeout of a batch for each request in it.
 const TIMEOUT_PER_REQUEST: Duration = Duration::from_millis(10);
@@ -1130,10 +1130,10 @@ fn matches_lean_oracle() {
         let input = format!(r#""spec":"@slug@","input":{{"value":{value}}}"#);
         writeln!(requests, "{{{input}}}").expect("write oracle request");
         let expected = replies
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|err| {
                 let _ = oracle.kill();
-                panic!("no oracle reply for input {value} within 5 seconds: {err}")
+                panic!("no oracle reply for input {value} within 30 seconds: {err}")
             });
         let actual = evaluate(value);
         if let Some(report) = &mut report {

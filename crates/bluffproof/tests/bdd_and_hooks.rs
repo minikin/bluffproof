@@ -1963,6 +1963,49 @@ fn supports_typescript() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Runs each generated harness against an oracle that stays open after its input ends. `verify`
+/// refuses an edited harness, so the suites run without it, with a limit shorter than 30 seconds.
+#[cfg(unix)]
+fn assert_harnesses_bound_the_shutdown(root: &Path, oracle: &Path) {
+    let suites: [(&str, &str, &str, &[&str]); 3] = [
+        (
+            "tests/01_example_oracle.rs",
+            "Duration::from_secs(30)",
+            "Duration::from_secs(5)",
+            &["cargo", "test", "--locked"],
+        ),
+        (
+            "tests/01_example.oracle.test.ts",
+            "TIMEOUT_MS = 30_000",
+            "TIMEOUT_MS = 5_000",
+            &["node", "--test", "tests/01_example.oracle.test.ts"],
+        ),
+        (
+            "tests/test_01_example_oracle.py",
+            "TIMEOUT_SECONDS = 30",
+            "TIMEOUT_SECONDS = 5",
+            &["python3", "-m", "unittest", "discover", "-s", "tests"],
+        ),
+    ];
+    for (path, limit, shorter, command) in suites {
+        let harness = text(root, path);
+        assert!(harness.contains(limit), "{path} has its limit");
+        fs::write(root.join(path), harness.replace(limit, shorter)).expect("shorten limit");
+        let output = Command::new(command[0])
+            .args(&command[1..])
+            .current_dir(root)
+            .env("BLUFFPROOF_ORACLE_BIN", oracle)
+            .env("FIXTURE_ORACLE_MODE", "timeout")
+            .output()
+            .expect("run suite");
+        fs::write(root.join(path), harness).expect("restore harness");
+        let printed = [output.stdout, output.stderr].concat();
+        let printed = String::from_utf8_lossy(&printed);
+        assert!(!output.status.success(), "{path}: {printed}");
+        assert!(printed.contains("within 30 seconds"), "{path}: {printed}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracle_eof() {
@@ -2005,27 +2048,18 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
     // Each of the three suites closes its oracle, and verify asks the oracle once more after each.
     assert_eq!(text(root, "target/oracle-eof"), "EOF\n".repeat(6));
 
-    for (mode, expected) in [
-        ("nonzero", "oracle exited unsuccessfully"),
-        ("timeout", "within 5 seconds"),
-    ] {
-        lean.env("FIXTURE_ORACLE_MODE", mode);
-        let failed = lean.output().expect("verify unsuccessful shutdown");
-        assert_eq!(failed.status.code(), Some(13), "{failed:?}");
-        let report: Value = serde_json::from_slice(&failed.stdout).expect("parity report");
-        let suites = report["suites"].as_array().expect("all suites reported");
-        assert_eq!(suites.len(), 3);
-        for suite in suites {
-            assert_eq!(suite["passed"], false);
-            assert!(
-                suite["detail"]
-                    .as_str()
-                    .expect("shutdown error")
-                    .contains(expected),
-                "{suite}"
-            );
-        }
+    lean.env("FIXTURE_ORACLE_MODE", "nonzero");
+    let failed = lean.output().expect("verify unsuccessful shutdown");
+    assert_eq!(failed.status.code(), Some(13), "{failed:?}");
+    let report: Value = serde_json::from_slice(&failed.stdout).expect("parity report");
+    let suites = report["suites"].as_array().expect("all suites reported");
+    assert_eq!(suites.len(), 3);
+    for suite in suites {
+        assert_eq!(suite["passed"], false);
+        let detail = suite["detail"].as_str().expect("shutdown error");
+        assert!(detail.contains("oracle exited unsuccessfully"), "{suite}");
     }
+    assert_harnesses_bound_the_shutdown(root, &oracle);
 
     fs::write(
         root.join("src/lib.rs"),
