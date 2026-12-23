@@ -60,6 +60,22 @@ struct Found {
     links: Vec<PathBuf>,
 }
 
+impl Found {
+    /// Keeps a file or link, and returns a directory for the walk to read. Sockets, pipes and
+    /// devices are no inputs.
+    fn sort_in(&mut self, path: PathBuf, kind: fs::FileType) -> Option<PathBuf> {
+        if kind.is_dir() {
+            return Some(path);
+        }
+        if kind.is_symlink() {
+            self.links.push(path);
+        } else if kind.is_file() {
+            self.files.push(path);
+        }
+        None
+    }
+}
+
 /// The inputs at or below `base`, which is `root` or a path its configuration names. Fails when
 /// there are more than `max_entries`.
 pub(super) fn walk(
@@ -204,13 +220,7 @@ impl Walk<'_> {
                     return Ok(None);
                 }
                 let kind = entry.file_type().map_err(failed)?;
-                if kind.is_dir() {
-                    dirs.push(path);
-                } else if kind.is_symlink() {
-                    found.links.push(path);
-                } else if kind.is_file() {
-                    found.files.push(path);
-                }
+                dirs.extend(found.sort_in(path, kind));
             }
         }
         // The order decides which of two links to one directory is followed.

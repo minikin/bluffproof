@@ -1870,29 +1870,30 @@ pub(crate) fn has_matching_feature_for_lean(root: &Path, lean_path: &Path) -> bo
         let Ok(entry) = entry else {
             return true;
         };
-        let path = entry.path();
-        if super::feature_stem(&path).is_none() {
-            continue;
-        }
-        if ensure_regular_feature(&path).is_err() {
+        if may_own_module(&entry.path(), stem) {
             return true;
-        }
-        match load_sibling_identity(&path) {
-            Ok(Some(identity)) if identity.module.eq_ignore_ascii_case(stem) => return true,
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                if super::dialect_and_stem(&path)
-                    .0
-                    .and_then(|s| super::module_name(s).ok())
-                    .is_none_or(|module| module.eq_ignore_ascii_case(stem))
-                {
-                    return true;
-                }
-            }
-            Err(_) => return true,
         }
     }
     false
+}
+
+/// Whether the file at `path` is a feature whose model is `stem`, or one that cannot be read, so
+/// that its model is not known.
+fn may_own_module(path: &Path, stem: &str) -> bool {
+    if super::feature_stem(path).is_none() {
+        return false;
+    }
+    if ensure_regular_feature(path).is_err() {
+        return true;
+    }
+    match load_sibling_identity(path) {
+        Ok(Some(identity)) => identity.module.eq_ignore_ascii_case(stem),
+        Ok(None) => super::dialect_and_stem(path)
+            .0
+            .and_then(|name| super::module_name(name).ok())
+            .is_none_or(|module| module.eq_ignore_ascii_case(stem)),
+        Err(_) => true,
+    }
 }
 
 fn discover_features(root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -4028,12 +4029,11 @@ fn main_dispatch(
     if uses_input == has_underscore {
         return None;
     }
-    let mut routes = BTreeSet::new();
-    for arm in &parsed_arms {
-        if arm.imps.is_empty()
-            || arm.imps.iter().any(|target| {
-                target.fs_stem != "OracleWire"
-                    && !declares_eval_wire_target(
+    let reaches_a_spec = |arm: &DispatchArm| {
+        !arm.imps.is_empty()
+            && arm.imps.iter().all(|target| {
+                target.fs_stem == "OracleWire"
+                    || declares_eval_wire_target(
                         spec_sources,
                         &reachable,
                         active_modules,
@@ -4041,14 +4041,13 @@ fn main_dispatch(
                         Some((source, &stripped_all)),
                     )
             })
-        {
-            return None;
-        }
-        for route in &arm.routes {
-            if !routes.insert(route.clone()) {
-                return None;
-            }
-        }
+    };
+    let mut routes = BTreeSet::new();
+    let sound = parsed_arms.iter().all(|arm| {
+        reaches_a_spec(arm) && arm.routes.iter().all(|route| routes.insert(route.clone()))
+    });
+    if !sound {
+        return None;
     }
     Some(MainDispatch {
         spec_imports: header_imports,

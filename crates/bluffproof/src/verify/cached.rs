@@ -50,6 +50,19 @@ pub(super) struct Hit {
     pub(super) tools: LeanTools,
 }
 
+/// What the run proved for each spec.
+fn proven_specs(check: &LeanCheck<'_>, axioms: &SpecAxioms) -> Vec<ProvenSpec> {
+    let specs = check.specs.iter();
+    specs
+        .map(|spec| ProvenSpec {
+            module: spec.module_name.clone(),
+            theorems: spec.theorems.len(),
+            examples: spec.example_count,
+            axioms: axioms.get(&spec.module_name).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
 impl ProofCache {
     /// Only a `--save-proofs` directory that cannot be used is an error. Without a cache the
     /// proofs are checked.
@@ -228,29 +241,19 @@ impl ProofCache {
         if cacheable(check.repo_root, opts.suites.config_path.as_deref())? != *key {
             return Err("the proof inputs changed during the run. Lake writes formal/lake-manifest.json when it is missing: commit it, then run `verify` again".into());
         }
-        let proven = |toolchain| -> Result<Proven, String> {
-            Ok(Proven {
-                key: key.clone(),
-                lean: tools.version()?,
-                toolchain,
-                specs: check
-                    .specs
-                    .iter()
-                    .map(|spec| ProvenSpec {
-                        module: spec.module_name.clone(),
-                        theorems: spec.theorems.len(),
-                        examples: spec.example_count,
-                        axioms: axioms.get(&spec.module_name).cloned().unwrap_or_default(),
-                    })
-                    .collect(),
-            })
+        let lean = tools.version()?;
+        let proven = |toolchain| Proven {
+            key: key.clone(),
+            lean: lean.clone(),
+            toolchain,
+            specs: proven_specs(check, axioms),
         };
         if let Some(store) = local {
             let toolchain = Some(tools.installation()?);
-            store.keep(&Entry::new(proven(toolchain)?, build)?)?;
+            store.keep(&Entry::new(proven(toolchain), build)?)?;
         }
         if let Some(store) = &self.save {
-            store.save(&Entry::new(proven(None)?, build)?, build)?;
+            store.save(&Entry::new(proven(None), build)?, build)?;
         }
         Ok(true)
     }
