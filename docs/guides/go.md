@@ -78,6 +78,9 @@ Counterexample (Go suite)
 A panic counts as a wrong answer and shows the message and the line in your code. The same holds for
 `runtime.Goexit`, for `os.Exit` and for a call that takes longer than 10 seconds.
 
+A panic in a goroutine that your code started ends the whole test, maybe some cases later. The report
+then names the case that was running and says that an earlier one can be the cause.
+
 ## What Go does differently
 
 - **Overflow.** `uint64` and `int64` wrap around without an error, while numbers in Lean have no
@@ -91,8 +94,7 @@ A panic counts as a wrong answer and shows the message and the line in your code
 
 ## Other layouts
 
-The `go.mod` has to be in the directory where you run `bluffproof`. When it is in a subdirectory, or
-when the tests need build tags or other flags, name the command in `.bluffproof.toml`:
+When the tests need build tags or other flags, name the command in `.bluffproof.toml`:
 
 ```toml
 [suites.go]
@@ -100,6 +102,28 @@ command = ["go", "test", "-count=1", "-tags", "parity", "./tests/..."]
 ```
 
 Keep `-count=1`. Without it, Go can repeat the result of an earlier run and start no test.
+
+When your `go.mod` is in a subdirectory such as `svc/`, the tests are outside its module. Give them a
+module of their own, `tests/go.mod`, that points to yours:
+
+```text
+module example.com/parity
+
+go 1.21
+
+require example.com/shop v0.0.0
+
+replace example.com/shop => ../svc
+```
+
+Then start the tests from there in `.bluffproof.toml`. Create or update them with
+`bluffproof compile --lang go`.
+
+```toml
+[suites.go]
+command = ["go", "test", "-count=1", "./..."]
+cwd = "tests"
+```
 
 A suite in a container cannot reach the socket. Run `verify` inside the container instead.
 

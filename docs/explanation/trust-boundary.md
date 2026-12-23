@@ -116,6 +116,7 @@ inputs. It does not judge whether they reach the interesting cases. Read the gen
 | What | If it is wrong |
 |---|---|
 | The rules, scenarios and theorem statements | You prove the wrong thing |
+| The command of each suite | It decides which adapter answers. With a filter such as `-run`, that can be another test than the generated one, which calls other code |
 | The adapter in the parity test | It can report answers that your production code never gave, or repeat the oracle's own |
 | JSON decoding and routing in `OracleWire.lean` and `Main.lean`, beyond the replayed scenarios | The oracle answers a different question |
 | Lean's kernel, compiler, runtime, `leanchecker`, Lake and the C toolchain | A proof or the oracle is wrong |
@@ -179,6 +180,7 @@ an unconfined coding agent is such a program. `--fresh` and `--no-cache` ignore 
 ## Check it yourself
 
 1. Read each rule and the statement of its theorem in `formal/Specs/`. You can skip the proofs.
-2. Read the `evaluate` adapter in the parity test. It should only call the production code.
+2. Read the `evaluate` adapter in the parity test. It should only call the production code. Check
+   that the suite's command in `.bluffproof.toml`, if there is one, runs this test and no copy of it.
 3. Run `bluffproof verify --fresh --require-suites`.
 4. Break your code on purpose and check that `verify` fails.

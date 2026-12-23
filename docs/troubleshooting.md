@@ -900,8 +900,8 @@ the repository root to `PATH`, so a virtual environment there is found without
 activation.
 
 **`no differential test suites were selected (--require-suites or require_suites)`.** No
-`[suites]` table, and none of `Cargo.toml`, `package.json` or `pyproject.toml` at the
-repository root. Add a `[suites.<name>]` table, or run with `--proof-only` while
+`[suites]` table, and none of `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` with a
+generated test at the repository root. The message names a manifest in a subfolder. Add a `[suites.<name>]` table, or run with `--proof-only` while
 there is no harness yet.
 
 **The oracle replies `{"error":"unknown spec 'rate-limit'"}`.** `formal/Main.lean` has no
