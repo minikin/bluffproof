@@ -2624,48 +2624,14 @@ fn run_parity(
         return empty_suite_parity(plan.require_suites, report);
     }
 
-    let mut aliases = BTreeMap::new();
-    for feature in features {
-        let slug = feature.slug.as_str();
-        aliases.insert(slug, slug);
-        aliases.insert(strip_numeric_prefix(slug), slug);
-    }
-    if let Err(err) = check_cargo_targets(root, features) {
-        return parity_failed(report, err);
-    }
-    let suite_runs =
-        match plan_suite_requirements(&plan.suites, specs, &aliases, plan.filtered_by_name) {
-            Ok(runs) => runs,
-            Err(err) => {
-                return parity_failed(report, err);
-            }
-        };
-    let active_slugs: BTreeSet<&str> = specs.all_slugs.iter().map(String::as_str).collect();
-    if let Err(err) = gherkin::harness::check_no_orphan_harnesses(root, &active_slugs) {
-        return parity_failed(report, err);
-    }
+    let aliases = slug_aliases(features.iter().map(|feature| feature.slug.as_str()));
+    let suite_runs = match prepare_suites(root, plan, specs, &aliases) {
+        Ok(runs) => runs,
+        Err(err) => return parity_failed(report, err),
+    };
     if suite_runs.is_empty() {
         return empty_suite_parity(plan.require_suites, report);
     }
-    let mut covered_features = Vec::new();
-    let mut seen_covered = BTreeSet::new();
-    for (_, requirements) in &suite_runs {
-        for &feature in &requirements.targets {
-            if seen_covered.insert(feature.slug.as_str()) {
-                covered_features.push(feature);
-            }
-        }
-    }
-    if !covered_features.is_empty()
-        && let Err(err) = gherkin::harness::check_production_adapters(
-            root,
-            &covered_features,
-            plan.config_path.as_deref(),
-        )
-    {
-        return parity_failed(report, err);
-    }
-
     let oracle = match oracle_bin.and_then(|binary| TrustedOracle::new(root, binary)) {
         Ok(oracle) => oracle,
         Err(err) => return parity_failed(report, err),
@@ -2673,6 +2639,68 @@ fn run_parity(
     let runs = run_in_order(&suite_runs, plan.max_parallel, |(suite, requirements)| {
         run_suite(suite, &oracle, path_env, elan_home, requirements)
     });
+    let tested = record_suites(root, specs, runs, report);
+    report.uncompared = uncompared(specs, report);
+    let all_suites_ok = report.suites.iter().all(|s| s.passed);
+    if all_suites_ok
+        && !plan.filtered_by_name
+        && let Err(err) = check_generated_tests_ran(root, features, &tested)
+    {
+        return parity_failed(report, err);
+    }
+    report.passed = all_suites_ok;
+    if all_suites_ok {
+        report.oracle_parity = GateStatus::Passed;
+        return 0;
+    }
+    report.oracle_parity = GateStatus::Failed;
+    if report.failure_excerpt.is_none() {
+        report.failure_excerpt = Some(failed_suites(report));
+    }
+    1
+}
+
+/// Each slug by itself and by its name without the number in front.
+fn slug_aliases<'a>(slugs: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, &'a str> {
+    let mut aliases = BTreeMap::new();
+    for slug in slugs {
+        aliases.insert(slug, slug);
+        aliases.insert(strip_numeric_prefix(slug), slug);
+    }
+    aliases
+}
+
+/// The suites to run with what each must show, after the checks of the parity tests themselves.
+fn prepare_suites<'a>(
+    root: &Path,
+    plan: &'a SuitePlan,
+    specs: ParityFeatures<'a>,
+    aliases: &'a BTreeMap<&'a str, &'a str>,
+) -> Result<Vec<(&'a Suite, ParityRequirements<'a>)>, String> {
+    check_cargo_targets(root, specs.selected)?;
+    let runs = plan_suite_requirements(&plan.suites, specs, aliases, plan.filtered_by_name)?;
+    let active_slugs: BTreeSet<&str> = specs.all_slugs.iter().map(String::as_str).collect();
+    gherkin::harness::check_no_orphan_harnesses(root, &active_slugs)?;
+    let mut seen = BTreeSet::new();
+    let covered: Vec<&FeatureSpec> = runs
+        .iter()
+        .flat_map(|(_, requirements)| requirements.targets.iter().copied())
+        .filter(|feature| seen.insert(feature.slug.as_str()))
+        .collect();
+    if !covered.is_empty() {
+        gherkin::harness::check_production_adapters(root, &covered, plan.config_path.as_deref())?;
+    }
+    Ok(runs)
+}
+
+/// Adds the finished suites to the report. Returns the slug and language of each generated parity
+/// test that ran.
+fn record_suites(
+    root: &Path,
+    specs: ParityFeatures<'_>,
+    runs: Vec<(SuiteReportEntry, SuiteObservations)>,
+    report: &mut VerifyReport,
+) -> BTreeSet<(String, String)> {
     let mut tested = BTreeSet::new();
     for (mut entry, observed) in runs {
         report.suite_facts.insert(
@@ -2682,7 +2710,7 @@ fn run_parity(
                 exited_zero: observed.exited_zero,
             },
         );
-        for note in save_failing_inputs(root, features, &observed.failing) {
+        for note in save_failing_inputs(root, specs.selected, &observed.failing) {
             entry.detail.push('\n');
             entry.detail.push_str(&note);
         }
@@ -2690,34 +2718,16 @@ fn run_parity(
         tested.extend(observed.tested);
         report.suites.push(entry);
     }
+    tested
+}
 
-    report.uncompared = uncompared(specs, report);
-    let all_suites_ok = report.suites.iter().all(|s| s.passed);
-    if all_suites_ok
-        && !plan.filtered_by_name
-        && let Err(err) = check_generated_tests_ran(root, features, &tested)
-    {
-        return parity_failed(report, err);
-    }
-    report.oracle_parity = if all_suites_ok {
-        GateStatus::Passed
-    } else {
-        GateStatus::Failed
-    };
-    report.passed = all_suites_ok;
-
-    if !report.passed && report.failure_excerpt.is_none() {
-        let details = report
-            .suites
-            .iter()
-            .filter(|s| !s.passed)
-            .map(|s| format!("{}\n{}", suite_failure_header(s), s.detail))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        report.failure_excerpt = Some(details);
-    }
-
-    i32::from(!report.passed)
+/// The output of every suite that failed.
+fn failed_suites(report: &VerifyReport) -> String {
+    let failed = report.suites.iter().filter(|suite| !suite.passed);
+    failed
+        .map(|suite| format!("{}\n{}", suite_failure_header(suite), suite.detail))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// The specs that no passing suite compared, which `--suite` allows. A module that only supports
@@ -3069,28 +3079,15 @@ fn plan_suite_requirements<'a>(
     aliases: &'a BTreeMap<&'a str, &'a str>,
     filtered_by_name: bool,
 ) -> Result<Vec<(&'a Suite, ParityRequirements<'a>)>, String> {
-    let mut all_aliases = BTreeMap::new();
-    for slug in specs.all_slugs {
-        all_aliases.insert(slug.as_str(), slug.as_str());
-        all_aliases.insert(strip_numeric_prefix(slug.as_str()), slug.as_str());
-    }
+    let all_aliases = slug_aliases(specs.all_slugs.iter().map(String::as_str));
     let mut covered = BTreeSet::new();
     let mut covered_classic = BTreeSet::new();
     let mut planned = Vec::with_capacity(suites.len());
     for suite in suites {
-        let targets: Vec<_> = specs
-            .selected
-            .iter()
-            .filter(|feature| {
-                suite
-                    .spec
-                    .as_deref()
-                    .is_none_or(|spec| aliases.get(spec) == Some(&feature.slug.as_str()))
-            })
-            .collect();
-        if let Some(spec) = suite.spec.as_deref()
-            && let Some(&full_slug) = all_aliases.get(spec)
-            && targets.is_empty()
+        let targets = suite_targets(suite, specs.selected, aliases);
+        if targets.is_empty()
+            && let Some(spec) = suite.spec.as_deref()
+            && let Some(full_slug) = all_aliases.get(spec)
         {
             if filtered_by_name {
                 return Err(format!(
@@ -3110,9 +3107,7 @@ fn plan_suite_requirements<'a>(
         else {
             continue;
         };
-        for feature in &targets {
-            covered.insert(feature.slug.as_str());
-        }
+        covered.extend(targets.iter().map(|feature| feature.slug.as_str()));
         let min_valid_replies = if targets.is_empty() {
             CLASSIC_MIN_REPLIES
         } else {
@@ -3134,31 +3129,51 @@ fn plan_suite_requirements<'a>(
             },
         ));
     }
-    if (!filtered_by_name || specs.filtered_by_spec)
-        && let Some(uncovered) = specs
-            .selected
-            .iter()
-            .find(|feature| !covered.contains(feature.slug.as_str()))
-    {
-        return Err(format!(
-            "no selected parity suite covers feature {:?}",
-            uncovered.slug
-        ));
-    }
-    // With no suite selected at all, `run_parity` reports the empty selection instead.
-    if (!filtered_by_name || specs.filtered_by_spec)
-        && !planned.is_empty()
-        && let Some(classic) = specs.classic_scope
-        && let Some(uncovered) = classic
-            .selected
-            .iter()
-            .find(|stem| !covered_classic.contains(*stem) && !classic.support.contains(*stem))
-    {
-        return Err(format!(
-            "no selected parity suite covers spec {uncovered:?}"
-        ));
+    if !filtered_by_name || specs.filtered_by_spec {
+        // With no suite selected at all, `run_parity` reports the empty selection instead.
+        let classic = specs.classic_scope.filter(|_| !planned.is_empty());
+        check_every_spec_covered(specs.selected, &covered, classic, &covered_classic)?;
     }
     Ok(planned)
+}
+
+/// The features a suite must cover: the one its `spec` key names, or else every selected one.
+fn suite_targets<'a>(
+    suite: &Suite,
+    selected: &'a [FeatureSpec],
+    aliases: &BTreeMap<&str, &str>,
+) -> Vec<&'a FeatureSpec> {
+    let named = |feature: &&FeatureSpec| {
+        let spec = suite.spec.as_deref();
+        spec.is_none_or(|spec| aliases.get(spec) == Some(&feature.slug.as_str()))
+    };
+    selected.iter().filter(named).collect()
+}
+
+/// Fails for the first selected feature or hand-written spec that no suite covers.
+fn check_every_spec_covered(
+    features: &[FeatureSpec],
+    covered: &BTreeSet<&str>,
+    classic: Option<ClassicScope<'_>>,
+    covered_classic: &BTreeSet<String>,
+) -> Result<(), String> {
+    let uncovered = features
+        .iter()
+        .find(|feature| !covered.contains(feature.slug.as_str()));
+    if let Some(feature) = uncovered {
+        return Err(format!(
+            "no selected parity suite covers feature {:?}",
+            feature.slug
+        ));
+    }
+    let uncovered = classic.and_then(|classic| {
+        let mut owed = classic.selected.iter();
+        owed.find(|stem| !covered_classic.contains(*stem) && !classic.support.contains(*stem))
+    });
+    match uncovered {
+        Some(stem) => Err(format!("no selected parity suite covers spec {stem:?}")),
+        None => Ok(()),
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -3242,38 +3257,9 @@ fn run_lean_gates(
         Ok(_) => lake_policy::packages(repo_root),
         Err(err) => Err(err.clone()),
     };
-    let dependencies = packages.as_deref().unwrap_or_default().iter().skip(1);
-    let scanned = scan_forbidden_tokens_with_main(&formal_dir, &main_path)
-        .and_then(|()| dependencies.into_iter().try_for_each(scan_dependency));
-    if let Err(err) = scanned {
-        report.forbidden_scan = GateStatus::Failed;
-        report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
-        return None;
-    }
-    report.forbidden_scan = GateStatus::Passed;
-
-    let preflight_specs = preflight_specs_dir(&formal_dir, lakefile.as_ref().ok());
-    let checked = match gherkin::compiler::verify_features(
-        repo_root,
-        &preflight_specs,
-        spec_filter,
-        opts.suites.config_path.as_deref(),
-    ) {
-        Ok(features) => features,
-        Err(err) => {
-            let cause = lakefile
-                .as_ref()
-                .ok()
-                .and_then(|lakefile| relocated_feature_layout(repo_root, lakefile, &oracle));
-            report.failure_excerpt = Some(match cause {
-                Some(cause) => format!("Spec discovery failed:\n{err}\n{cause}"),
-                None => format!("Spec discovery failed:\n{err}"),
-            });
-            report.failure = Some(err);
-            return None;
-        }
-    };
-    report.openspec.clone_from(&checked.openspec);
+    let packages_found = packages.as_deref().unwrap_or_default();
+    scan_sources(&formal_dir, &main_path, packages_found, report)?;
+    let checked = check_features(repo_root, opts, lakefile.as_ref().ok(), &oracle, report)?;
     let configured = lakefile
         .as_ref()
         .map_err(Clone::clone)
@@ -3330,6 +3316,56 @@ fn run_lean_gates(
         oracle,
         report,
     ))
+}
+
+/// Scans the project and its dependencies for forbidden Lean, and records the result.
+fn scan_sources(
+    formal_dir: &Path,
+    main_path: &Path,
+    packages: &[lake_policy::LakePackage],
+    report: &mut VerifyReport,
+) -> Option<()> {
+    let scanned = scan_forbidden_tokens_with_main(formal_dir, main_path)
+        .and_then(|()| packages.iter().skip(1).try_for_each(scan_dependency));
+    if let Err(err) = scanned {
+        report.forbidden_scan = GateStatus::Failed;
+        report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+        return None;
+    }
+    report.forbidden_scan = GateStatus::Passed;
+    Some(())
+}
+
+/// Reads the features and checks that their compiled files are current.
+fn check_features(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    lakefile: Option<&toml::Table>,
+    oracle: &Result<OracleTarget, String>,
+    report: &mut VerifyReport,
+) -> Option<gherkin::compiler::CheckedFeatures> {
+    let checked = gherkin::compiler::verify_features(
+        repo_root,
+        &preflight_specs_dir(&repo_root.join("formal"), lakefile),
+        opts.spec_filter.as_deref(),
+        opts.suites.config_path.as_deref(),
+    );
+    match checked {
+        Ok(checked) => {
+            report.openspec.clone_from(&checked.openspec);
+            Some(checked)
+        }
+        Err(err) => {
+            let cause =
+                lakefile.and_then(|lakefile| relocated_feature_layout(repo_root, lakefile, oracle));
+            report.failure_excerpt = Some(match cause {
+                Some(cause) => format!("Spec discovery failed:\n{err}\n{cause}"),
+                None => format!("Spec discovery failed:\n{err}"),
+            });
+            report.failure = Some(err);
+            None
+        }
+    }
 }
 
 /// Takes the results of the build, the kernel check and the audits from the proof cache, or runs
@@ -5108,7 +5144,38 @@ fn check_parity_logs(
     let mut observed = logs.observe(requirements)?;
     let rows = logs.reported_rows(requirements)?;
     logs.check_finished(&rows, &observed)?;
-    let total: usize = observed.counts.values().sum();
+    let oracle_replies = check_reply_counts(&observed, requirements)?;
+    let comparisons =
+        ParityLogs::verify_comparisons(rows.comparisons, requirements, &mut observed, oracle)?;
+    check_classic_comparisons(&comparisons, requirements)?;
+    let none = VerifiedComparisons::default();
+    let mut tested = BTreeSet::new();
+    for feature in &requirements.targets {
+        let evidence = comparisons.get(&feature.slug).unwrap_or(&none);
+        check_feature_comparisons(feature, evidence, requirements.inputs)?;
+        let minimum = comparison_minimum(feature, requirements.inputs);
+        let enough = evidence
+            .harnesses
+            .iter()
+            .filter(|&(_, &count)| count >= minimum);
+        tested.extend(enough.map(|(harness, _)| (feature.slug.clone(), harness.clone())));
+    }
+    Ok(SuiteEvidence {
+        oracle_replies,
+        comparisons: comparisons.values().map(|evidence| evidence.count).sum(),
+        tested,
+        compared: comparisons
+            .into_iter()
+            .map(|(route, found)| (route, found.count))
+            .collect(),
+    })
+}
+
+/// Checks that the oracle answered enough requests of each spec, and returns how many count.
+fn check_reply_counts(
+    observed: &OracleObservations,
+    requirements: &ParityRequirements<'_>,
+) -> Result<usize, String> {
     for feature in &requirements.targets {
         let slug = &feature.slug;
         let minimum = comparison_minimum(feature, requirements.inputs);
@@ -5119,8 +5186,9 @@ fn check_parity_logs(
             ));
         }
     }
+    let total: usize = observed.counts.values().sum();
     let required = requirements.min_valid_replies;
-    let scoped_total = check_route_groups(&observed, requirements)?;
+    let scoped_total = check_route_groups(observed, requirements)?;
     if total == 0 && required > 0 {
         return Err("test runner exited 0 without any non-error reply from BLUFFPROOF_ORACLE_BIN; wire-rejection checks or idle oracle processes do not establish Oracle Parity".into());
     }
@@ -5129,68 +5197,52 @@ fn check_parity_logs(
             "suite needs at least {required} non-error oracle replies, found {total}"
         ));
     }
+    Ok(if requirements.targets.is_empty() {
+        scoped_total
+    } else {
+        total
+    })
+}
 
-    let comparisons =
-        ParityLogs::verify_comparisons(rows.comparisons, requirements, &mut observed, oracle)?;
-    check_classic_comparisons(&comparisons, requirements)?;
-    let empty = VerifiedComparisons::default();
-    let mut tested = BTreeSet::new();
-    for feature in &requirements.targets {
-        let slug = &feature.slug;
-        let evidence = comparisons.get(slug).unwrap_or(&empty);
-        let minimum = comparison_minimum(feature, requirements.inputs);
-        if evidence.count < minimum {
+/// Checks that a suite compared enough inputs of `feature`: every scenario, every input the guide
+/// lists, and as many others as a generated test would.
+fn check_feature_comparisons(
+    feature: &FeatureSpec,
+    evidence: &VerifiedComparisons,
+    inputs: &ParityInputs,
+) -> Result<(), String> {
+    let slug = &feature.slug;
+    let minimum = comparison_minimum(feature, inputs);
+    if evidence.count < minimum {
+        return Err(format!(
+            "spec {slug:?} needs at least {minimum} suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found {}",
+            evidence.count
+        ));
+    }
+    for scenario in &feature.scenarios {
+        let input = canonical_json(&Value::Object(scenario.input.clone()));
+        if !evidence.inputs.contains_key(&input) {
             return Err(format!(
-                "spec {slug:?} needs at least {minimum} suite-reported comparisons matching the oracle in BLUFFPROOF_PARITY_REPORT, found {}",
-                evidence.count
-            ));
-        }
-        for scenario in &feature.scenarios {
-            let input = canonical_json(&Value::Object(scenario.input.clone()));
-            if !evidence.inputs.contains_key(&input) {
-                return Err(format!(
-                    "spec {slug:?} is missing the implementation comparison for scenario {:?}",
-                    scenario.title
-                ));
-            }
-        }
-        check_exhaustive_coverage(feature, evidence)?;
-        if let Some(missing) = requirements
-            .inputs
-            .required(slug)
-            .iter()
-            .find(|input| !evidence.inputs.contains_key(*input))
-        {
-            return Err(format!(
-                "spec {slug:?} has no comparison for the guided input {missing}. A suite must compare every input listed for its spec in the file BLUFFPROOF_PARITY_INPUTS names. Run `bluffproof compile` to update a generated parity test."
-            ));
-        }
-        for (harness, &count) in &evidence.harnesses {
-            if count >= minimum {
-                tested.insert((slug.clone(), harness.clone()));
-            }
-        }
-        let minimum = gherkin::harness::min_distinct_bdd_inputs(feature);
-        if evidence.inputs.len() < minimum {
-            return Err(format!(
-                "spec {slug:?} needs at least {minimum} distinct parity inputs, found {}",
-                evidence.inputs.len()
+                "spec {slug:?} is missing the implementation comparison for scenario {:?}",
+                scenario.title
             ));
         }
     }
-    Ok(SuiteEvidence {
-        oracle_replies: if requirements.targets.is_empty() {
-            scoped_total
-        } else {
-            total
-        },
-        comparisons: comparisons.values().map(|evidence| evidence.count).sum(),
-        tested,
-        compared: comparisons
-            .into_iter()
-            .map(|(route, found)| (route, found.count))
-            .collect(),
-    })
+    check_exhaustive_coverage(feature, evidence)?;
+    let mut guided = inputs.required(slug).iter();
+    if let Some(missing) = guided.find(|input| !evidence.inputs.contains_key(*input)) {
+        return Err(format!(
+            "spec {slug:?} has no comparison for the guided input {missing}. A suite must compare every input listed for its spec in the file BLUFFPROOF_PARITY_INPUTS names. Run `bluffproof compile` to update a generated parity test."
+        ));
+    }
+    let minimum = gherkin::harness::min_distinct_bdd_inputs(feature);
+    if evidence.inputs.len() < minimum {
+        return Err(format!(
+            "spec {slug:?} needs at least {minimum} distinct parity inputs, found {}",
+            evidence.inputs.len()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

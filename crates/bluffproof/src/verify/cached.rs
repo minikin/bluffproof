@@ -147,37 +147,17 @@ impl ProofCache {
         }
 
         let mut packages = check.packages.to_vec();
-        let mut unpacked = None;
-        match store.source {
+        let unpacked = match store.source {
             Source::Local => {
                 if needs_oracle && let Ok(target) = &oracle {
-                    let build = Build::read(&[], Some(&target.binary));
-                    if !build.is_ok_and(|build| build.oracle == entry.oracle) {
-                        return Err(
-                            "the oracle in the build directory is not the one that was built with the cached proofs"
-                                .into(),
-                        );
-                    }
+                    check_built_oracle(&entry, &target.binary)?;
                 }
+                None
             }
-            Source::Trusted => {
-                let dir = TempDirGuard::new("bluffproof-proofs")?;
-                let libs = store.unpack(&entry, packages.len(), dir.path())?;
-                for (package, lib) in packages.iter_mut().zip(libs) {
-                    package.lib_dir = lib;
-                }
-                unpacked = Some(dir);
-            }
-        }
+            Source::Trusted => Some(unpack(store, &entry, &mut packages)?),
+        };
         let tools = LeanTools::resolve(check.repo_root, &packages, path_env, elan_home)?;
-        if tools.version()? != entry.lean {
-            return Err("the cached proofs were checked by another Lean".into());
-        }
-        if let Some(installation) = &entry.toolchain
-            && *installation != tools.installation()?
-        {
-            return Err("the cached proofs were checked by another installation of Lean".into());
-        }
+        check_same_lean(&entry, &tools)?;
         if let (Some(dir), Ok(target)) = (&unpacked, oracle) {
             target.binary = dir.path().join("oracle");
         }
@@ -304,6 +284,44 @@ fn cacheable(root: &Path, config_path: Option<&Path>) -> Result<String, String> 
         .canonicalize()
         .map_err(|err| format!("resolving {}: {err}", root.display()))?;
     package_key(&Repository { top }, b"")
+}
+
+/// Fails when the oracle in the build directory is not the one the cached run built.
+fn check_built_oracle(entry: &Entry, binary: &Path) -> Result<(), String> {
+    let build = Build::read(&[], Some(binary));
+    if build.is_ok_and(|build| build.oracle == entry.oracle) {
+        return Ok(());
+    }
+    Err(
+        "the oracle in the build directory is not the one that was built with the cached proofs"
+            .into(),
+    )
+}
+
+/// Unpacks the build output of a saved entry and makes the packages use it.
+fn unpack(
+    store: &Store,
+    entry: &Entry,
+    packages: &mut [LakePackage],
+) -> Result<TempDirGuard, String> {
+    let dir = TempDirGuard::new("bluffproof-proofs")?;
+    let libs = store.unpack(entry, packages.len(), dir.path())?;
+    for (package, lib) in packages.iter_mut().zip(libs) {
+        package.lib_dir = lib;
+    }
+    Ok(dir)
+}
+
+fn check_same_lean(entry: &Entry, tools: &LeanTools) -> Result<(), String> {
+    if tools.version()? != entry.lean {
+        return Err("the cached proofs were checked by another Lean".into());
+    }
+    if let Some(installation) = &entry.toolchain
+        && *installation != tools.installation()?
+    {
+        return Err("the cached proofs were checked by another installation of Lean".into());
+    }
+    Ok(())
 }
 
 /// The axioms of the selected specs, when the entry covers exactly the specs there are.
