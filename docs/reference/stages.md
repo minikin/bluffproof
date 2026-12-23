@@ -127,7 +127,8 @@ cannot stand in for either.
 `verify` runs a Lean program that imports only the toolchain and loads the compiled modules
 as data. No code of the project runs in it. The program reports every theorem with the
 axioms it depends on and every declaration that breaks a rule, and ends with a record that
-counts the others, so output that was cut short fails. It takes each theorem from the
+counts the others, so output that was cut short fails. It refuses compiled files that do not
+belong to their module, before the Kernel Check reads them. It takes each theorem from the
 module that declares it, so a private `Shared.sound` in `Specs.Basic` and a public
 `Shared.sound` in `Specs.Other` are audited separately. The axioms of private theorems
 appear in the module's `axioms` in the JSON report. The stage fails when:

@@ -186,6 +186,25 @@ private def importClosure (env : Environment) (roots : Array Name) : NameSet := 
         pending := pending.push used.module
   return seen
 
+/-- Refuses compiled files beside a module that do not belong to it. A `module` has three `.olean`
+parts, which repeat the header of the main one, and any other file has one. `leanchecker` takes the
+declarations from the last part that exists and the imports from the main part, while Lean imports
+the last part of a `module` and only the main part of any other file. So where the parts do not fit
+together, the kernel would check something else than what this audit reads. Lake's own record of
+the files does not help here: whoever adds a part can change that too. -/
+private def checkParts (module : Name) (data : ModuleData) : IO Unit := do
+  let main ← findOLean module
+  let refuse (file : System.FilePath) (reason : String) : IO Unit := throw <| IO.userError
+    s!"{file} does not belong to the compiled module {module}, {reason}. Something other than Lean wrote it, so nothing is proved. Run `lake clean` in formal/, or `bluffproof verify --fresh`, which does not use the build directory."
+  let parts := #[main, main.addExtension "server", main.addExtension "private"]
+  if data.isModule then
+    for file in parts, (part, _) in ← readModuleDataParts parts do
+      unless part.isModule && part.imports == data.imports do
+        refuse file "whose parts name different imports"
+  else
+    for file in #[parts[1]!, parts[2]!, main.withExtension "ir.sig", main.withExtension "ir"] do
+      if ← file.pathExists then refuse file "which is not a `module` and has one file only"
+
 /-- What the compiled `main` can run, by the names in its definitions. Lean compiles a recursive
 definition from `f._unsafe_rec`. The walk stops at each spec's `evalWireJson`, and what it finds
 outside the entry module, `Specs.OracleWire` and the toolchain fails. -/
@@ -216,6 +235,8 @@ def main (args : List String) : IO UInt32 := do
   let selected := importClosure env proofs
   let mut roots := #[]
   let mut modules : Nat := 0
+  for module in env.header.moduleNames, data in env.header.moduleData, isToolchain in fromToolchain do
+    unless isToolchain do checkParts module data
   for module in env.header.moduleNames, data in env.header.moduleData, position in [0:env.header.moduleNames.size] do
     if fromToolchain[position]! then continue
     modules := modules + 1

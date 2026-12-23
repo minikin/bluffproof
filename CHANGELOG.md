@@ -260,6 +260,10 @@ Files and toolchain:
   directory with Lake's record of it, and takes nothing from Lake's shared artifact cache. It
   fails when it cannot read a directory of Lean sources, and when `Cargo.toml` keeps Cargo from
   running a generated parity test.
+- `verify` refuses compiled parts that do not belong to a module, such as an empty
+  `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
+  that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
+  `formal/.lake` came from a cache.
 - No command passes escape sequences from the project to the terminal.
 - The GitHub Action puts `human` and `json` reports into a code block, so text printed by a test
   cannot render as Markdown there. It refuses a toolchain that is not an official Lean release, and

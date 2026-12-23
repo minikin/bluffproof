@@ -3137,6 +3137,101 @@ macro_rules | `($a + $_) => `($a)
         }
     }
 
+    /// Writes the parts of the compiled module `Helper` again: `decoy` puts empty parts beside a
+    /// file that is no `module`, and `imports` leaves an import out of the private part.
+    const PLANT_PARTS: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [how, name] := args | throw <| IO.userError "arguments"
+  let file : System.FilePath := name
+  let (data, _) ← readModuleData file
+  let copy := file.addExtension "new"
+  let parts := if how == "decoy" then
+    let nothing := { data with constNames := #[], constants := #[] }
+    #[(copy, data), (copy.addExtension "server", nothing), (copy.addExtension "private", nothing)]
+  else
+    let main := { data with isModule := true }
+    let hidden := { main with imports := main.imports.filter (·.module != `Low) }
+    #[(copy, main), (copy.addExtension "server", main), (copy.addExtension "private", hidden)]
+  saveModuleDataParts `Helper parts
+  for suffix in ["", ".server", ".private"] do
+    IO.FS.rename s!"{copy}{suffix}" s!"{file}{suffix}"
+"#;
+
+    #[test]
+    fn module_parts_that_do_not_belong_fail_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        for (plant, expected) in [
+            (Some("decoy"), "Helper.olean.server"),
+            (Some("imports"), "different imports"),
+            (None, ""),
+        ] {
+            let project = tempfile::tempdir().expect("create formal fixture");
+            let root = project.path();
+            compile_lean_fixture(
+                root,
+                &[
+                    ("Low", "def low : Nat := 7\n"),
+                    ("Helper", "import Low\ntheorem helper : 7 = 7 := rfl\n"),
+                    (
+                        "Specs.Basic",
+                        "import Low\nimport Helper\ntheorem Shared.sound : low = 7 := rfl\n",
+                    ),
+                ],
+            );
+            if let Some(how) = plant {
+                let script = root.join("plant.lean");
+                fs::write(&script, PLANT_PARTS).expect("write script");
+                let mut lean = local_lean();
+                lean.arg("--run").arg(&script).arg(how);
+                let output = lean.arg(root.join("Helper.olean")).output();
+                let output = output.expect("plant module parts");
+                assert!(output.status.success(), "{output:?}");
+            }
+            let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+            let result = run_audit(root, &specs);
+            if plant.is_none() {
+                result.expect("the honest modules pass");
+                continue;
+            }
+            let err = result.expect_err("a part that does not belong");
+            assert!(
+                err.contains(expected) && err.contains("lake clean"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn honest_module_files_with_every_kind_of_import_pass_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        compile_lean_fixture(
+            project.path(),
+            &[
+                (
+                    "Low",
+                    "module\n\npublic def low : Nat := 7\ndef hidden : Nat := 8\n",
+                ),
+                (
+                    "Middle",
+                    "module\n\npublic import Low\nimport all Low\ntheorem own : hidden = 8 := rfl\npublic theorem middle : 0 < low := by simp [low]\n",
+                ),
+                (
+                    "Specs.Basic",
+                    "module\n\npublic import Low\nimport all Low\nimport Middle\npublic theorem Shared.sound : 0 < low := middle\n",
+                ),
+            ],
+        );
+        let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+        run_audit(project.path(), &specs).expect("honest modules pass");
+    }
+
     #[test]
     fn a_helper_module_cannot_add_axioms_or_opaque_code() {
         if !lean_available() {

@@ -173,8 +173,14 @@ file in the build directory with the hash that Lake recorded when it wrote the f
 file that was replaced or damaged. It does not find one that was replaced together with its record:
 Lake would have to build everything again to notice. So someone who can write to `formal/.lake` can still leave
 a compiled module or object file there that does not match your sources, and the oracle would be
-linked from it. `leanchecker` still rejects an invalid proof in it, but it cannot see that a valid
-proof belongs to a different source.
+linked from it. `leanchecker` rejects an invalid proof in it, but it cannot see that a valid proof
+belongs to a different source.
+
+Lean stores a file that starts with `module` in three parts, `.olean`, `.olean.server` and
+`.olean.private`. `leanchecker` reads the proofs from the last part that exists, also beside a file
+that is no `module`, where Lean ignores the other parts. An empty part would hide a wrong proof from
+it. So the Axiom Audit, which runs first, refuses a part that does not belong to its module. It
+decides that from the compiled module, not from Lake's record.
 
 When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
 builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).

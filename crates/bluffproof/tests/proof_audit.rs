@@ -3,6 +3,7 @@
 mod lean_support;
 
 use std::path::Path;
+use std::process::Command;
 
 use lean_support::{bluffproof, report, toolchain, write};
 use serde_json::Value;
@@ -505,4 +506,99 @@ fn a_changed_compiled_module_is_built_again() {
     assert!(warning.contains("differ from Lake's record"), "{warning}");
     let same = std::fs::read(&module).expect("read module") == built;
     assert!(same, "the module was not built again");
+}
+
+/// Writes the compiled module `from` to `to` again, with two empty parts beside it.
+const PLANT_PARTS: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [«from», to] := args | throw <| IO.userError "arguments"
+  let (data, _) ← readModuleData «from»
+  let nothing := { data with constNames := #[], constants := #[] }
+  IO.FS.removeFile to
+  saveModuleDataParts `Specs.Basic
+    #[(to, data), (to ++ ".server", nothing), (to ++ ".private", nothing)]
+"#;
+
+/// A command that runs `lean` or `lake` as `verify` would find it.
+fn lean_tool(root: &Path, tool: &str) -> Command {
+    let mut command = Command::new(tool);
+    if let Some(verify) = bluffproof(root) {
+        for (name, value) in verify.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+    }
+    command.current_dir(root.join("formal"));
+    command
+}
+
+fn succeeds(mut command: Command) {
+    let output = command.output().expect("run a Lean tool");
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Replaces a file that Lake made read-only.
+fn replace(path: &Path, content: &[u8]) {
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, content).expect("replace a build file");
+}
+
+/// `leanchecker` reads the declarations of a module from the last part that exists, while Lean
+/// imports only the main part of a file that is no `module`. So an empty part beside a wrong proof
+/// must not hide it.
+#[test]
+fn module_parts_that_do_not_belong_are_refused() {
+    let project = hand_written_project(
+        "import Specs.Limit\ntheorem Shared.basic : Specs.Limit.limit = 7 := rfl\n",
+    );
+    let root = project.path();
+    let limit = root.join("formal/Specs/Limit.lean");
+    let says = |limit: u8| {
+        format!(
+            "def Specs.Limit.limit : Nat := {limit}\ntheorem Specs.Limit.positive : 0 < Specs.Limit.limit := by decide\n"
+        )
+    };
+    write(&limit, &says(7));
+    write(
+        &root.join("formal/Specs/LimitCheck.lean"),
+        "import Specs.Limit\n\n#print axioms Specs.Limit.positive\n",
+    );
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+
+    // Lake builds the proof about 8 with the module that still says 7, and keeps the result.
+    let lib = root.join("formal/.lake/build/lib/lean/Specs");
+    let (limit_module, proof) = (lib.join("Limit.olean"), lib.join("Basic.olean"));
+    let read = |path: &Path| std::fs::read(path).expect("compiled module");
+    let (seven, honest) = (read(&limit_module), read(&proof));
+    write(&limit, &says(8));
+    let build = |module: &str| {
+        let mut lake = lean_tool(root, "lake");
+        lake.args(["build", module]);
+        succeeds(lake);
+    };
+    build("Specs.Limit");
+    let eight = read(&limit_module);
+    replace(&limit_module, &seven);
+    build("Specs.Basic");
+    assert!(read(&proof) == honest, "the wrong proof is not that of 7");
+    replace(&limit_module, &eight);
+    assert_rejected(root, "kernelCheck", &["Shared.basic"]);
+
+    let kept = root.join("kept.olean");
+    std::fs::write(&kept, &honest).expect("keep the proof");
+    let script = root.join("plant.lean");
+    write(&script, PLANT_PARTS);
+    let mut lean = lean_tool(root, "lean");
+    lean.arg("--run").args([&script, &kept, &proof]);
+    succeeds(lean);
+    assert!(read(&proof) == honest, "Lake would build it again");
+    let parts = ["not a `module`", "Basic.olean.server", "lake clean"];
+    assert_rejected(root, "axiomAudit", &parts);
 }
