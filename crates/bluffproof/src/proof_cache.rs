@@ -455,10 +455,13 @@ fn outside_project(dir: &Path, root: &Path) -> Result<(), String> {
 impl Store {
     /// `None` where the user's cache is not used: in CI, with `--fresh` and with `--no-cache`.
     pub(crate) fn programs(options: &CacheOptions, fresh: bool, root: &Path) -> Option<Self> {
-        if options.disabled || fresh || in_ci() {
-            return None;
-        }
-        let dir = default_dir()?.with_file_name("programs");
+        let unused = options.disabled || fresh || in_ci();
+        Self::programs_in(&default_dir().filter(|_| !unused)?, root)
+    }
+
+    /// The programs next to `proofs`, unless the project at `root` holds that directory.
+    fn programs_in(proofs: &Path, root: &Path) -> Option<Self> {
+        let dir = proofs.with_file_name("programs");
         outside_project(&dir, root).ok()?;
         Some(Self {
             dir,
@@ -1311,6 +1314,24 @@ mod tests {
         }
         let kept = fs::read_dir(&dir).expect("list").count();
         assert!(kept <= MAX_PROGRAMS, "{kept}");
+    }
+
+    #[test]
+    fn programs_are_kept_only_outside_the_project_and_not_for_a_fresh_run() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let kept = Store::programs_in(&home.path().join("proofs"), project.path());
+        assert_eq!(kept.expect("a store").dir, home.path().join("programs"));
+        let inside = project.path().join("cache/proofs");
+        assert!(Store::programs_in(&inside, project.path()).is_none());
+
+        let options = CacheOptions::default();
+        assert!(Store::programs(&options, true, project.path()).is_none());
+        let disabled = CacheOptions {
+            disabled: true,
+            ..options
+        };
+        assert!(Store::programs(&disabled, false, project.path()).is_none());
     }
 
     #[test]
