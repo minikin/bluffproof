@@ -173,10 +173,7 @@ pub(super) fn validate_report_outputs(
             return Err(refuse());
         }
         let path = canonical_target(&absolute).unwrap_or_else(|| absolute.clone());
-        if !seen.insert(path.clone())
-            || protected.holds(&path, metadata.as_ref())
-            || protected.replaces_input(&path, kind, opts)
-        {
+        if !seen.insert(path.clone()) || protected.refuses(&path, metadata.as_ref(), kind, opts) {
             return Err(refuse());
         }
         let Some(metadata) = metadata else {
@@ -224,6 +221,16 @@ impl ProtectedPaths {
             binaries: ProtectedBinaries::resolve(root)?,
             suite_programs: report_suite_programs(root, opts, plan)?,
         })
+    }
+
+    fn refuses(
+        &self,
+        path: &Path,
+        metadata: Option<&fs::Metadata>,
+        kind: ReportOutput,
+        opts: &VerifyOptions,
+    ) -> bool {
+        self.holds(path, metadata) || self.replaces_input(path, kind, opts)
     }
 
     /// Whether `path` is never a place for a report, whatever is there now.
