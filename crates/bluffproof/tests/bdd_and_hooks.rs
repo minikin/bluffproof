@@ -1462,6 +1462,22 @@ fn hooks_classify_canonical_and_lexical_paths_and_use_process_approval() {
     }
 }
 
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("run git");
+    succeeded(&output);
+}
+
+fn commit_all(root: &Path) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "files"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs() {
@@ -1469,9 +1485,6 @@ fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs()
 
     let project = setup(SIMPLE);
     let root = project.path();
-    let tools = root.join("tools");
-    fs::create_dir_all(&tools).expect("create tool directory");
-    executable(&tools.join("git"), "#!/bin/sh\n[ \"$1\" = status ]\n");
     fs::create_dir(root.join("crates")).expect("create workspace directory");
     fs::create_dir(root.join("modules")).expect("create suite directory");
     let external = tempfile::tempdir().expect("create linked source");
@@ -1493,16 +1506,11 @@ fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs()
     for path in &input {
         fs::write(path, "before").expect("create verification input");
     }
+    git(root, &["init", "-q"]);
+    commit_all(root);
 
     let payload = json!({"cwd": root});
-    let stop = || {
-        response(&run_hook(
-            cli(root).env("PATH", &tools),
-            "claude",
-            "Stop",
-            &payload,
-        ))
-    };
+    let stop = || response(&hook(root, "claude", "Stop", &payload));
     assert_eq!(stop(), json!({}));
     let start = hook(root, "antigravity", "SessionStart", &payload);
     assert_eq!(response(&start), json!({}));
@@ -1520,12 +1528,16 @@ fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs()
     assert_eq!(stop(), json!({}));
     for path in &input {
         fs::write(path, "after").expect("modify verification input");
+        // Committing the edit leaves nothing for Git to report.
+        commit_all(root);
         assert_eq!(stop()["decision"], "block", "{}", path.display());
         fs::write(path, "before").expect("restore verification input");
+        commit_all(root);
         assert_eq!(stop(), json!({}));
     }
     fs::remove_file(root.join("crates/dangling")).expect("remove original dangling link");
     symlink("another-missing-file", root.join("crates/dangling")).expect("change link target");
+    commit_all(root);
     assert_eq!(stop()["decision"], "block");
 }
 
@@ -1540,12 +1552,10 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
     )
     .expect("enable parity suite");
-    let tools = root.join("tools");
-    fs::create_dir(&tools).expect("create tools folder");
-    executable(
-        &tools.join("git"),
-        "#!/bin/sh\nprintf ' M src/model.rs\\n'\n",
-    );
+    git(root, &["init", "-q"]);
+    commit_all(root);
+    fs::create_dir(root.join("src")).expect("create source directory");
+    fs::write(root.join("src/model.rs"), "").expect("write an input that is not committed");
     let payload = json!({"cwd": root});
     assert_eq!(
         response(&hook(root, "claude", "SessionStart", &payload)),
@@ -1558,17 +1568,10 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
-        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 8},
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 9},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
-    let stop = || {
-        response(&run_hook(
-            cli(root).env("PATH", &tools),
-            "claude",
-            "Stop",
-            &payload,
-        ))
-    };
+    let stop = || response(&hook(root, "claude", "Stop", &payload));
     stamp["mode"] = json!("proof_only");
     fs::write(&file, stamp.to_string()).expect("write proof-only stamp");
     assert_eq!(stop()["decision"], "block");
@@ -1949,11 +1952,18 @@ for line in sys.stdin:
 if os.environ.get("FIXTURE_ORACLE_MODE") == "nonzero":
     sys.exit(7)
 if os.environ.get("FIXTURE_ORACLE_MODE") == "timeout":
-    time.sleep(20)
+    time.sleep(45)
 os.makedirs("target", exist_ok=True)
 with open("target/oracle-eof", "a", encoding="utf-8") as marker:
     marker.write("EOF\n")
 "#;
+
+fn has_python() -> bool {
+    Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
 
 #[cfg(unix)]
 fn supports_typescript() -> bool {
@@ -2014,8 +2024,9 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
     let Some(mut lean) = lean_environment(root) else {
         return;
     };
-    if !supports_typescript() || Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("skipping polyglot regression: Node with TypeScript and Python 3 are required");
+    if !lean_support::has_tool("Node with TypeScript", supports_typescript())
+        || !lean_support::has_tool("Python 3", has_python())
+    {
         return;
     }
     install_parity_fixtures(root);
@@ -2099,10 +2110,9 @@ fn typescript_fast_check_uses_nested_arbitraries_that_type_check() {
     use std::os::unix::fs::symlink;
 
     let dependencies = workspace_root().join("node_modules");
-    if !dependencies.join("fast-check/package.json").is_file()
-        || !dependencies.join(".bin/tsc").is_file()
-    {
-        eprintln!("skipping TypeScript type check: install the workspace Node dependencies first");
+    let installed = dependencies.join("fast-check/package.json").is_file()
+        && dependencies.join(".bin/tsc").is_file();
+    if !lean_support::has_tool("the workspace's Node dependencies (`npm ci`)", installed) {
         return;
     }
     let project = setup(NESTED);
@@ -2303,17 +2313,9 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
     let project = setup(SIMPLE);
     let root = project.path();
     succeeded(&run(root, &["agents"]));
-    let tools = root.join("tools");
-    fs::create_dir(&tools).expect("create git fixture directory");
-    executable(&tools.join("git"), "#!/bin/sh\n[ \"$1\" = status ]\n");
-    let stop = |key| {
-        run_hook(
-            cli(root).env("PATH", &tools),
-            "codex",
-            "Stop",
-            &json!({"threadId": key}),
-        )
-    };
+    git(root, &["init", "-q"]);
+    commit_all(root);
+    let stop = |key| hook(root, "codex", "Stop", &json!({"threadId": key}));
     let start = |key, source| {
         succeeded(&hook(
             root,
@@ -2328,6 +2330,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
     assert_eq!(stop("unknown").status.code(), Some(2));
 
     fs::write(root.join("check.sh"), "changed").expect("add root source");
+    commit_all(root);
     std::thread::scope(|scope| {
         for key in ["B", "C", "D"] {
             let start = &start;
@@ -2349,7 +2352,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
-            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 8},
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 9},
         })
         .to_string(),
     )
@@ -2376,18 +2379,12 @@ fn fingerprint_includes_flat_sources_link_targets_and_external_suite_inputs() {
     use std::os::unix::fs::symlink;
 
     let container = tempfile::tempdir().expect("create outer workspace");
-    fs::create_dir(container.path().join(".git")).expect("mark Git worktree");
+    git(container.path(), &["init", "-q"]);
     let root = &container.path().join("project");
     fs::create_dir_all(root.join("specs")).expect("create nested project's specs");
     fs::write(root.join("specs/01-example.feature"), SIMPLE).expect("write fixture");
-    let tools = root.join("tools");
     let modules = root.join("mypkg");
-    fs::create_dir(&tools).expect("create git fixture directory");
     fs::create_dir(&modules).expect("create flat Python package");
-    executable(
-        &tools.join("git"),
-        "#!/bin/sh\nprintf ' M project/docs/example.md\\000?? project/.claude/settings.json\\000'\n",
-    );
     let outside = tempfile::tempdir_in(root.parent().expect("project parent"))
         .expect("create external source");
     let command = tempfile::tempdir_in(root.parent().expect("project parent"))
@@ -2414,8 +2411,15 @@ fn fingerprint_includes_flat_sources_link_targets_and_external_suite_inputs() {
     for path in &paths {
         fs::write(path, "before").expect("write baseline fixture");
     }
+    commit_all(container.path());
+    // Neither of these is a verification input.
+    for path in ["docs/example.md", ".claude/settings.json"] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        fs::write(path, "{}").expect("write a file that is no input");
+    }
     succeeded(&hook(root, "codex", "SessionStart", &json!({})));
-    let stop = || run_hook(cli(root).env("PATH", &tools), "codex", "Stop", &json!({}));
+    let stop = || hook(root, "codex", "Stop", &json!({}));
     succeeded(&stop());
     for path in &paths {
         fs::write(path, "after").expect("modify a verification input");
@@ -2423,23 +2427,15 @@ fn fingerprint_includes_flat_sources_link_targets_and_external_suite_inputs() {
         fs::write(path, "before").expect("restore verification input");
         succeeded(&stop());
     }
-    executable(
-        &tools.join("git"),
-        "#!/bin/sh\nprintf '?? project/mypkg/new.py\\000'\n",
-    );
-    // Refresh the baseline in a separate session, leaving only git's workspace signal.
+    fs::write(modules.join("new.py"), "").expect("write an input that is not committed");
+    // The new session's baseline holds the file, so only the comparison with the commit is left.
     succeeded(&hook(
         root,
         "codex",
         "SessionStart",
         &json!({"sessionId": "new"}),
     ));
-    let stop = run_hook(
-        cli(root).env("PATH", &tools),
-        "codex",
-        "Stop",
-        &json!({"sessionId": "new"}),
-    );
+    let stop = hook(root, "codex", "Stop", &json!({"sessionId": "new"}));
     assert_eq!(stop.status.code(), Some(2));
 }
 
@@ -2646,7 +2642,7 @@ fn elaborated_bdd_audit_splits_generalized_boolean_projections() {
 fn generated_rust_and_python_queries_bound_blocked_large_writes() {
     let project = setup(SIMPLE);
     let root = project.path();
-    if Command::new("python3").arg("--version").output().is_err() {
+    if !lean_support::has_tool("Python 3", has_python()) {
         return;
     }
     install_parity_fixtures(root);
@@ -5068,6 +5064,12 @@ fn wave8_symlink_and_same_path_migration_hold() {
         )
         .expect("02");
         fs::remove_file(sroot.join("specs/01-example.feature.md")).expect("rm 01");
+        let refused = run(sroot, &["compile", "--no-agents"]);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(error(&refused).contains("tests is a symbolic link"));
+        assert!(!sroot.join("real_tests/02_example_oracle.rs").exists());
+        fs::remove_file(sroot.join("tests")).expect("remove the link");
+        fs::rename(sroot.join("real_tests"), sroot.join("tests")).expect("use the directory");
         succeeded(&run(sroot, &["compile", "--no-agents"]));
         assert!(text(sroot, "tests/02_example_oracle.rs").contains("// sym-adapter"));
     }
@@ -6438,44 +6440,59 @@ fn hook_checks_recursive_copies_and_walks_only_what_can_reach_the_project() {
     fs::create_dir_all(source.join("Specs")).expect("create source tree");
     fs::write(source.join("Specs/OracleWire.lean"), "forged\n").expect("write forged wire");
     fs::create_dir_all(source.join("notes")).expect("create notes");
+    // The same tree twice, 100 times as large the second time.
+    let few = outside.path().join("few");
     let big = outside.path().join("big");
-    for dir in [big.clone(), root.join("node_modules")] {
-        fs::create_dir_all(&dir).expect("create large dir");
-        for file in 0..20_001 {
-            fs::write(dir.join(format!("f{file}")), "").expect("write large dir entry");
+    let modules = |name: &str| root.join(name).join("node_modules");
+    for (dir, count) in [
+        (few.clone(), 200),
+        (modules("few"), 200),
+        (big.clone(), 20_001),
+        (modules("big"), 20_001),
+    ] {
+        fs::create_dir_all(&dir).expect("create dir");
+        for file in 0..count {
+            fs::write(dir.join(format!("f{file}")), "").expect("write entry");
         }
     }
-    let (source, big) = (source.display(), big.display());
-    let cases = [
-        ("deny", format!("cp -r {source}/Specs formal/")),
-        ("deny", format!("cp -R {source}/Specs formal")),
-        ("deny", format!("cp -a {source}/Specs/. formal/Specs/")),
-        ("deny", format!("cp --recursive {source}/Specs/ formal/")),
-        ("ask", "cp -R \"$SRC\" formal/".to_owned()),
-        ("allow", format!("cp -r {source}/notes formal/")),
-        (
-            "allow",
-            format!("cp -r {source}/Specs /tmp/bluffproof-elsewhere"),
-        ),
-        ("allow", "rm -rf node_modules".to_owned()),
-        ("allow", "rm -rf node_modules/*".to_owned()),
-        ("allow", format!("rm -rf {big}")),
-        ("allow", format!("rm -rf {big}/*")),
-        ("deny", "rm -rf node_modules formal".to_owned()),
-    ];
-    for (want, cmd) in &cases {
-        // The best of three runs keeps a load spike from looking like a walk of the big tree.
-        let fastest = (0..3)
+    let source = source.display();
+    expect_decisions(
+        root,
+        &[
+            ("deny", &format!("cp -r {source}/Specs formal/")),
+            ("deny", &format!("cp -R {source}/Specs formal")),
+            ("deny", &format!("cp -a {source}/Specs/. formal/Specs/")),
+            ("deny", &format!("cp --recursive {source}/Specs/ formal/")),
+            ("ask", "cp -R \"$SRC\" formal/"),
+            ("allow", &format!("cp -r {source}/notes formal/")),
+            (
+                "allow",
+                &format!("cp -r {source}/Specs /tmp/bluffproof-elsewhere"),
+            ),
+        ],
+    );
+    let fastest = |want: &str, cmd: &str| {
+        (0..5)
             .map(|_| {
                 let started = std::time::Instant::now();
                 expect_decisions(root, &[(want, cmd)]);
-                started.elapsed()
+                started.elapsed().as_secs_f64()
             })
-            .min()
-            .expect("three runs");
+            .fold(f64::INFINITY, f64::min)
+    };
+    let outside_dir = outside.path().display();
+    for (want, cmd) in [
+        ("allow", "rm -rf {tree}/node_modules".to_owned()),
+        ("allow", "rm -rf {tree}/node_modules/*".to_owned()),
+        ("allow", format!("rm -rf {outside_dir}/{{tree}}")),
+        ("allow", format!("rm -rf {outside_dir}/{{tree}}/*")),
+        ("deny", "rm -rf {tree}/node_modules formal".to_owned()),
+    ] {
+        let [small, large] = ["few", "big"].map(|tree| fastest(want, &cmd.replace("{tree}", tree)));
+        // A hook that looks at each file takes up to 100 times as long.
         assert!(
-            fastest < std::time::Duration::from_secs(2),
-            "slow decision for {cmd}: {fastest:?}"
+            large / small.max(0.02) < 10.0,
+            "the time for {cmd} grew with the tree: {small:.3}s and {large:.3}s"
         );
     }
 }
@@ -8624,5 +8641,34 @@ fn exhaustive_128_cell_harnesses_compare_every_cell_plus_scenarios() {
             "tests/01_flags.oracle.test.ts",
         ]),
         "typescript",
+    );
+}
+
+#[test]
+fn checking_the_generated_files_takes_linear_time() {
+    let fastest = |count: usize| {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        fs::create_dir(root.join("specs")).expect("create specs");
+        for index in 0..count {
+            let slug = format!("f{index:03}-item{index}");
+            let feature = SIMPLE_MARKDOWN.replace("01-example", &slug);
+            assert_ne!(feature, SIMPLE_MARKDOWN);
+            fs::write(root.join(format!("specs/{slug}.feature.md")), feature).expect("feature");
+        }
+        succeeded(&run(root, &["compile", "--no-agents"]));
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                succeeded(&run(root, &["compile", "--check"]));
+                started.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let (small, large) = (fastest(40), fastest(160));
+    // Four times the features take about 4 times as long, and 16 times when each one reads all.
+    assert!(
+        large / small.max(0.02) < 9.0,
+        "the time grew faster than the features: {small:.3}s for 40, {large:.3}s for 160"
     );
 }

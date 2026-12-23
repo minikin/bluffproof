@@ -1091,7 +1091,7 @@ fn write_log(root: &Path, report: &VerifyReport) -> Option<String> {
     if text.trim().is_empty() || !root.join("formal").is_dir() {
         return None;
     }
-    match crate::agents::write_atomic(&root.join(LOG_PATH), text.as_bytes()) {
+    match crate::agents::write_in_project(root, Path::new(LOG_PATH), text.as_bytes()) {
         Ok(()) => Some(LOG_PATH.into()),
         Err(err) => {
             eprintln!("warning: could not write the complete log: {err}");

@@ -117,7 +117,7 @@ EXIT CODES
 | `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With Gherkin features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
 | `--require-suites` | off, or `require_suites` from the config | Fail with exit 13 when no suite is selected, or when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a binary other than the oracle this run built. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
-| `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error. |
+| `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error, and so is one that is a symbolic link or larger than 1 MiB. |
 | `--spec <filter>` | every spec module | Report and count theorems only for modules whose name (`Specs.TokenBucket`) or file stem (`TokenBucket`) contains `<filter>`, case-insensitively. Kernel Check covers those modules and what they import. The Forbidden Scan still covers every file, Lake still builds every module, and the Axiom Audit still rejects forbidden declarations in every module the oracle imports. |
 
 While you edit one spec, `bluffproof verify --proof-only --spec <Name>` is the fastest check:
@@ -943,6 +943,12 @@ installs it with the pinned version as its default, without editing shell profil
 installs and checks the toolchain the same way. A checksum mismatch installs nothing and
 exits 2. Running it twice is safe.
 
+An elan home inside the project is refused with exit 2 when Git tracks a file in it, when it is or
+lies behind a symbolic link, and, outside a Git repository, when it already holds files. Files that
+came with the project can then never take the place of the checked download. Remove the directory,
+or set `BLUFFPROOF_ELAN_HOME` to one outside the project. Without `--local`, an `elan` on `PATH`
+that lies in the project or in a virtual environment is passed over.
+
 ## doctor
 
 ```text
@@ -971,8 +977,8 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 
 | Line | Checks |
 |---|---|
-| `lean`, `lake` | The binaries are on the `PATH` that `verify` builds |
-| `Toolchain` | elan lists the pinned version as installed, and its `lean --version` and `lake --version` succeed |
+| `lean`, `lake` | The binaries are on the `PATH` that `verify` builds. `in the project, not run` when they lie inside the repository |
+| `Toolchain` | elan lists the pinned version as installed, and its `lean --version` and `lake --version` succeed. For an elan home inside the repository, only that the files of the pinned version exist: `installed in the project, not run` |
 | `Config` | `.bluffproof.toml`, or the `--config` file, parses |
 | `Oracle` | `built` with its path, `ready to build` with the target and its entry file when the Lake configuration declares the oracle executable and its root module exists, the override note when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` is set, or the problem |
 | `Suite <name>` | The working directory exists and the program is found |
@@ -982,6 +988,10 @@ Not ready: program pytest is missing; install pytest in PATH or .venv/bin
 `doctor` resolves the oracle from `formal/lakefile.toml` the way `verify` does, and reports
 what breaks the [Lake configuration](stages.md#lake-configuration) or
 toolchain rules. See [Oracle Parity](stages.md#oracle-parity).
+
+`doctor` runs no program that lies in the repository, so it is safe in a clone you have not
+reviewed. A toolchain that Git tracks is a problem it reports. See
+[Commands on code you have not reviewed](../../SECURITY.md#commands-on-code-you-have-not-reviewed).
 
 `doctor` exits 0 when everything is ready and 2 when something is not. A missing `--config`
 file is `Not ready:` as well.

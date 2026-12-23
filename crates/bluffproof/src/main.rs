@@ -14,6 +14,7 @@ mod history;
 mod lake_policy;
 mod lean_audit;
 mod plan;
+mod project_fs;
 mod proof_cache;
 mod proof_key;
 mod report;

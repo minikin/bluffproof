@@ -34,6 +34,20 @@ installs into `$ELAN_HOME` or `~/.elan` and checks the same commands there. When
 `--config` file does too. When the last line is `Ready.`, Lean, Lake, the oracle and
 the selected suites are all available.
 
+**`Git tracks .elan/bin/elan, so the Lean toolchain at <path> comes with the repository`.** Someone
+committed the toolchain. Whoever did could have changed it to accept any proof, so `verify` and
+`doctor` do not run it. Take it out of Git with the command in the message, add `.elan/` to
+`.gitignore`, delete the directory, and run `bluffproof toolchain --local`.
+
+**`<project>/.elan is a symbolic link`** or **`<project>/.elan already exists, and without a Git
+repository nothing shows whether it came with the project`**, from `toolchain --local`. Remove the
+link or the directory and run the command again, or set `BLUFFPROOF_ELAN_HOME` to a directory
+outside the project.
+
+**`lean: in the project, not run`** in `doctor`. The toolchain is inside the repository, as after
+`toolchain --local`. `doctor` never runs a program from there and checks only that the files of the
+pinned version exist. `verify` does run it.
+
 **A Lean build is slow the first time in CI.** Lake compiles every module once. The GitHub
 Action caches `~/.elan` and `formal/.lake`, so later runs rebuild only changed modules.
 
@@ -421,6 +435,14 @@ it. Nothing is replaced. Find what writes in that directory and run `compile` ag
 The new files are in place. The listed backups are copies of the old files that `compile`
 could not delete, so it exits 1. Delete them once you have checked the outputs.
 
+**`tests is a symbolic link, and Bluffproof does not write through one because it can lead outside the project.`**
+A directory between the project root and a file that `init`, `compile`, `agents` or a hook writes is
+a link, also when it leads to another place in the same repository. Nothing was written. Replace the link
+with a real directory. For `.claude`, `.codex` or `.agents`, as in a monorepo whose packages share
+agent files, run `compile` or `init` with `--no-agents`, and run `bluffproof agents` where the real directory
+is. `compile --check` and `verify` read through such links, so files that are up to date keep
+passing.
+
 **`refusing symlinked specs directory <repo>/specs`** or **`refusing symlinked feature <repo>/specs/01-clamp.feature.md`.**
 Keep `specs/` and every feature file inside it as a regular directory and regular file in the
 repository, rather than a symbolic link. Both `compile` and `verify` require regular paths there.
@@ -543,6 +565,14 @@ file's execute bits, a symbolic link's target and the content it resolves to, an
 path-like `command[0]` from `.bluffproof.toml` when they lie outside the root. Run it again
 once the files are quiet.
 [The verification stamp](reference/hooks.md#the-verification-stamp) lists the exclusions.
+
+**``Run `bluffproof verify` before stopping. Then tell the user that this hook cannot check whether the files are verified: ...``**
+The project is larger than what the hook reads in one go, or a file could not be read. The end of
+the message names the limit or the file. Move generated data to a directory that
+[the stamp skips](reference/hooks.md#the-verification-stamp), such as `target/`.
+
+**`warning: <link> leads to a place outside the project that is too large to track.`** `verify`
+passes, and the hook does not see a later change behind that link. Run `verify` again after one.
 
 **A Codex `apply_patch` edit was denied with exit code 2.** Codex hooks match
 `^(Bash|apply_patch)$`, so native patches go through `PreToolUse` like shell commands. The
@@ -895,6 +925,10 @@ another error writing `formal/.lake/bluffproof-verified.json`, or
 also rewrites any `--output` or `--json-output` report and the `--github-output` lines it
 had already written, so they show the failure too. Remove whatever sits at that path, or
 make `formal/.lake/` writable, and run `verify` again.
+
+**`it is a symbolic link. Replace it with a regular file`** for `.bluffproof.toml` or a `--config` file.
+An error in the file quotes the line it is about, which must not be a line of a file somewhere else
+on the machine. Copy the file, or pass the path of the real one to `--config`.
 
 **`--proof-only conflicts with --require-suites`.** Pick one. `require_suites = true` in
 `.bluffproof.toml` does not conflict: `--proof-only` skips suites and ignores it.

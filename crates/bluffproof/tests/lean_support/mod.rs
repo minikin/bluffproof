@@ -33,6 +33,19 @@ pub(crate) fn lean_unavailable(what: &str) {
     eprintln!("skipping {what}: lake is unavailable");
 }
 
+/// Whether a test can use a tool. Without it the test is skipped locally and fails in CI, like
+/// one that needs Lean.
+pub(crate) fn has_tool(what: &str, found: bool) -> bool {
+    assert!(
+        found || !missing_lean_is_fatal(std::env::var_os("CI").as_deref()),
+        "{what} is unavailable, and CI requires it"
+    );
+    if !found {
+        eprintln!("skipping: {what} is unavailable");
+    }
+    found
+}
+
 /// `bluffproof` in `root` with the workspace Lean toolchain, or `None` when there is none. The
 /// override variables are removed because a parity run of this workspace sets them.
 pub(crate) fn bluffproof(root: &Path) -> Option<Command> {

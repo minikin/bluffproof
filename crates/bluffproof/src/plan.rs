@@ -85,7 +85,7 @@ impl Decision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Action {
+pub(crate) enum Action {
     Added,
     Changed,
     Deleted,
@@ -391,7 +391,7 @@ impl Changes {
     }
 }
 
-fn compare_entry(
+pub(crate) fn compare_entry(
     repository: &Repository,
     path: &RepoPath,
     entry: &TreeEntry,

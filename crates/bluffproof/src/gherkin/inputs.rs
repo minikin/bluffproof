@@ -6,7 +6,7 @@ mod guided;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -375,15 +375,9 @@ pub(crate) fn save_failing_inputs(
     if fs::read(&path).is_ok_and(|old| !old.is_empty() && !old.ends_with(b"\n")) {
         added.insert(0, '\n');
     }
-    let write = || {
-        fs::create_dir_all(root.join(CORPUS))?;
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?
-            .write_all(added.as_bytes())
-    };
-    write().map_err(|err: std::io::Error| format!("writing {name}: {err}"))?;
+    crate::project_fs::ProjectRoot::new(root)
+        .append(&path, added.as_bytes())
+        .map_err(|err| format!("writing {name}: {err}"))?;
     Ok(format!(
         "Saved the failing input to {name}. Commit that file: every later run compares it first."
     ))

@@ -6,7 +6,7 @@
 //! differs from it. This is a guard rail, not a sandbox: a process that can write the project can
 //! also write the record, so a lost record is reported and review in CI stays the real control.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::gherkin::openspec::{self, Verified};
+use crate::project_fs::{ProjectRoot, read_regular};
 
 use super::{Fnv, WRAPPER_PATH, is_executable, is_managed_hook, plan_install, write_record};
 
@@ -22,9 +23,30 @@ use super::{Fnv, WRAPPER_PATH, is_executable, is_managed_hook, plan_install, wri
 pub(super) const GUARD_DIR: &str = "formal/.lake/bluffproof-guard";
 const SCHEMA: u64 = 1;
 const CONFIG: &str = ".bluffproof.toml";
-/// The directories walked for protected features. `lifecycle::is_feature` decides which of the
-/// files below them count. `openspec::verified` adds the specs of listed `OpenSpec` capabilities.
-const FEATURE_ROOTS: [&str; 1] = ["specs"];
+const CORPUS: &str = "specs/corpus";
+/// The directories that hold protected files, and which of their direct entries count.
+/// `PreToolUse` classifies paths with this list and the guard walks it, so both protect the same
+/// files. The specs of verified `OpenSpec` capabilities come from `openspec`.
+const FEATURE_DIRS: [(&str, Counts); 2] = [("specs", is_feature_name), (CORPUS, is_corpus_name)];
+
+/// Whether a file with this path counts, whatever directory it is in.
+type Counts = fn(&Path) -> bool;
+
+fn is_feature_name(path: &Path) -> bool {
+    crate::gherkin::feature_stem(path).is_some()
+}
+
+/// A saved counterexample guards against the bug it found, so removing one needs approval.
+fn is_corpus_name(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
+/// Whether `relative`, a lower-case path, is protected because of the directory it is in.
+pub(super) fn is_in_feature_dir(relative: &Path) -> bool {
+    FEATURE_DIRS
+        .iter()
+        .any(|(dir, counts)| relative.parent() == Some(Path::new(dir)) && counts(relative))
+}
 const HOOK_SETTINGS: [&str; 4] = [
     ".claude/settings.json",
     ".claude/settings.local.json",
@@ -158,9 +180,13 @@ impl<'p> Guard<'p> {
         approved: bool,
         lost: bool,
     ) -> Option<Self> {
-        let path = record_path(root, key);
-        let saved = fs::read(&path)
+        let path = record_path(key);
+        // A record behind a link reads as lost, so the session is told and nothing is written.
+        let stored = ProjectRoot::new(root).read(&path);
+        let exists = !matches!(stored, Ok(None));
+        let saved = stored
             .ok()
+            .flatten()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         let loaded = saved
             .clone()
@@ -170,7 +196,7 @@ impl<'p> Guard<'p> {
             return None;
         }
         let record = loaded.unwrap_or_else(|| Record {
-            missing: lost || path.exists(),
+            missing: lost || exists,
             ..Record::fresh(root)
         });
         Some(Self {
@@ -231,24 +257,23 @@ impl<'p> Guard<'p> {
     /// Records an approval for the other sessions of this project too. A record another session
     /// is writing at this moment may lose it, which only makes that session ask once.
     fn share(&self, accepted: &[(String, String)]) {
-        for entry in fs::read_dir(self.root.join(GUARD_DIR))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let path = entry.path();
-            if path == self.path || path.extension().is_none_or(|ext| ext != "json") {
+        let project = ProjectRoot::new(self.root);
+        for name in project.list(Path::new(GUARD_DIR), is_record) {
+            let path = Path::new(GUARD_DIR).join(name);
+            if path == self.path {
                 continue;
             }
-            let Some(mut record) = fs::read(&path)
+            let Some(mut record) = project
+                .read(&path)
                 .ok()
+                .flatten()
                 .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
             else {
                 continue;
             };
             accept(&mut record, accepted);
             if let Ok(value) = serde_json::to_value(&record) {
-                let _ = write_record(&path, &value);
+                let _ = write_record(self.root, &path, &value);
             }
         }
     }
@@ -276,50 +301,21 @@ impl<'p> Guard<'p> {
                 current.contains_key(path) || !is_openspec(path) || !root.join(path).is_file()
             });
         }
+        let accepted = &self.record.accepted;
         let added: Vec<_> = current
             .iter()
-            .filter(|(path, _)| !self.record.accepted.contains_key(*path))
+            .filter(|(path, state)| {
+                accepted.get(*path).is_none_or(|before| {
+                    before != *state && is_corpus(path) && only_adds_lines(before, state)
+                })
+            })
             .map(|(path, state)| (path.clone(), state.clone()))
             .collect();
-        let mut changes = Vec::new();
-        for (path, before) in &self.record.accepted {
-            let state = current.get(path).cloned().unwrap_or_else(|| {
-                if is_openspec(path) {
-                    file_state(&self.root.join(path))
-                } else {
-                    ABSENT.into()
-                }
-            });
-            if state == *before {
-                continue;
-            }
-            let what = if is_feature_key(path) || path == CONFIG {
-                if state == ABSENT {
-                    // Features have distinct slugs, so the same text elsewhere is this file moved.
-                    // Two OpenSpec capabilities may say the same.
-                    current
-                        .iter()
-                        .find(|(other, state)| {
-                            *state == before && is_feature_key(other) && !is_openspec(path)
-                        })
-                        .map_or_else(
-                            || "was deleted".into(),
-                            |(other, _)| format!("was renamed to {other}"),
-                        )
-                } else if before == ABSENT {
-                    "was created".into()
-                } else {
-                    "was modified".into()
-                }
-            } else {
-                "no longer runs the Bluffproof hook as it did".into()
-            };
-            changes.push(Change {
-                path: path.clone(),
-                state,
-                what,
-            });
-        }
+        let changes: Vec<_> = accepted
+            .iter()
+            .filter(|(path, _)| !added.iter().any(|(name, _)| name == *path))
+            .filter_map(|(path, before)| changed(self.root, path, before, &current))
+            .collect();
         let hooks_changed = changes
             .iter()
             .any(|change| !is_feature_key(&change.path) && change.path != CONFIG);
@@ -410,7 +406,7 @@ impl<'p> Guard<'p> {
                 if self.saved.as_ref() == Some(&record) {
                     return Ok(());
                 }
-                write_record(&self.path, &record)
+                write_record(self.root, &self.path, &record)
             });
         if let Err(err) = &result {
             eprintln!("warning: could not record the protected files: {err}");
@@ -419,21 +415,83 @@ impl<'p> Guard<'p> {
     }
 }
 
-/// Removes records no session has written for a month.
-pub(super) fn prune(root: &Path) {
-    for entry in fs::read_dir(root.join(GUARD_DIR))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > RETENTION));
-        if old {
-            let _ = fs::remove_file(entry.path());
-        }
+/// How a protected file differs from its accepted state, if it does.
+fn changed(
+    root: &Path,
+    path: &str,
+    before: &str,
+    current: &BTreeMap<String, String>,
+) -> Option<Change> {
+    let state = match current.get(path) {
+        Some(state) => state.clone(),
+        None if is_openspec(path) => file_state(&root.join(path)),
+        None => ABSENT.into(),
+    };
+    if state == before {
+        return None;
     }
+    let what = if !is_feature_key(path) && path != CONFIG {
+        "no longer runs the Bluffproof hook as it did".into()
+    } else if state == ABSENT {
+        deleted(path, before, current)
+    } else if before == ABSENT {
+        "was created".into()
+    } else if is_corpus(path) {
+        "lost saved failing inputs".into()
+    } else {
+        "was modified".into()
+    };
+    Some(Change {
+        path: path.to_owned(),
+        state,
+        what,
+    })
+}
+
+/// Features have distinct slugs, so the same text elsewhere is this file moved. Two `OpenSpec`
+/// capabilities may say the same, and two features may have saved the same inputs.
+fn deleted(path: &str, before: &str, current: &BTreeMap<String, String>) -> String {
+    let moved = (!is_openspec(path) && !is_corpus(path))
+        .then(|| {
+            current
+                .iter()
+                .find(|(other, state)| *state == before && is_feature_key(other))
+        })
+        .flatten();
+    moved.map_or_else(
+        || "was deleted".into(),
+        |(other, _)| format!("was renamed to {other}"),
+    )
+}
+
+/// Removes records no session has written for a month, and what an interrupted write left.
+pub(super) fn prune(root: &Path) {
+    ProjectRoot::new(root).remove_older(Path::new(GUARD_DIR), RETENTION, |name| {
+        is_record(name) || is_unfinished_record(name)
+    });
+}
+
+/// Whether `name` is one [`record_path`] gives: 32 hexadecimal digits and `.json`.
+fn is_record(name: &str) -> bool {
+    name.strip_suffix(".json").is_some_and(is_digest)
+}
+
+/// Whether `name` is a record's temporary name: its digest, `.tmp-`, a process and a counter.
+fn is_unfinished_record(name: &str) -> bool {
+    name.split_once(".tmp-").is_some_and(|(digest, rest)| {
+        is_digest(digest)
+            && rest.split('-').count() == 2
+            && rest
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn set(states: &mut BTreeMap<String, String>, path: String, state: String) {
@@ -494,30 +552,66 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:032x}", hash.0)
 }
 
-fn record_path(root: &Path, key: &str) -> PathBuf {
-    root.join(GUARD_DIR)
-        .join(format!("{}.json", digest(key.as_bytes())))
+fn record_path(key: &str) -> PathBuf {
+    Path::new(GUARD_DIR).join(format!("{}.json", digest(key.as_bytes())))
 }
 
 fn file_state(path: &Path) -> String {
-    match fs::read(path) {
+    match read_regular(path) {
         Ok(bytes) => digest(&bytes),
         Err(_) if fs::symlink_metadata(path).is_err() => ABSENT.into(),
         Err(_) => UNREADABLE.into(),
     }
 }
 
+/// Whether a protected feature is a file of saved counterexamples.
+fn is_corpus(path: &str) -> bool {
+    Path::new(path).parent() == Some(Path::new(CORPUS))
+}
+
+fn feature_state(name: &str, path: &Path) -> String {
+    if is_corpus(name) {
+        corpus_state(path)
+    } else {
+        file_state(path)
+    }
+}
+
+/// The digest of each line. A failed `verify` adds lines, and only a line that is gone matters.
+fn corpus_state(path: &Path) -> String {
+    let Ok(bytes) = read_regular(path) else {
+        return file_state(path);
+    };
+    let lines = bytes
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .map(digest);
+    let lines: BTreeSet<_> = lines.collect();
+    format!("lines {}", Vec::from_iter(lines).join(" "))
+}
+
+/// Whether `after` has every line of `before`, both from [`corpus_state`].
+fn only_adds_lines(before: &str, after: &str) -> bool {
+    let (Some(before), Some(after)) = (before.strip_prefix("lines"), after.strip_prefix("lines"))
+    else {
+        return false;
+    };
+    let after: BTreeSet<_> = after.split_whitespace().collect();
+    before.split_whitespace().all(|line| after.contains(line))
+}
+
 /// The state of every protected file. Generated Lean is left out, because `verify` compares it
 /// with the features.
 fn snapshot(root: &Path, verified: &Verified) -> BTreeMap<String, String> {
     let mut states = BTreeMap::from([(CONFIG.to_owned(), file_state(&root.join(CONFIG)))]);
-    for dir in FEATURE_ROOTS {
+    for (dir, _) in FEATURE_DIRS {
         for entry in fs::read_dir(root.join(dir)).into_iter().flatten().flatten() {
             let relative = Path::new(dir).join(entry.file_name());
             if super::lifecycle::is_feature(root, &relative)
                 && let Some(name) = relative.to_str()
             {
-                states.insert(name.replace('\\', "/"), file_state(&entry.path()));
+                states.insert(name.to_owned(), feature_state(name, &entry.path()));
             }
         }
     }
@@ -541,7 +635,7 @@ fn snapshot(root: &Path, verified: &Verified) -> BTreeMap<String, String> {
 /// The part of a settings file that decides whether the Bluffproof hooks run. Agents and users
 /// edit the rest of these files, such as saved permissions, all the time.
 fn hook_state(path: &Path) -> String {
-    let settings = match fs::read(path) {
+    let settings = match read_regular(path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
         Err(_) => Value::Object(serde_json::Map::new()),
     };
@@ -577,7 +671,7 @@ fn installed_hooks(root: &Path) -> Vec<String> {
         return Vec::new();
     };
     let disabled = |path: &Path| {
-        fs::read(path)
+        read_regular(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .is_some_and(|settings| settings["disableAllHooks"] == true)
