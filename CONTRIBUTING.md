@@ -70,9 +70,12 @@ TypeScript example.
 CI, in [.github/workflows/ci.yml](.github/workflows/ci.yml), runs `fmt`, `lint` and `doc`,
 builds the CLI, runs the repository's own Action against it with `require-suites: "true"`,
 runs `cargo test --workspace --locked`, and then runs `verify-examples`. In a pull request the
-tests run as part of the [CRAP check](#complex-code-needs-tests). On macOS, two jobs
-verify the Rust example and share the Rust tests, each with its part of
-[scripts/test-part.sh](scripts/test-part.sh). Another job runs `just deny`, which needs
+tests run as part of the [CRAP check](#complex-code-needs-tests). On macOS, CI verifies
+the Rust example and runs a part of the Rust tests with
+[scripts/test-part.sh](scripts/test-part.sh): a pull request runs `system`, the tests that depend
+on the operating system, on an Intel Mac, and `main` runs all of them on ARM. Start the CI workflow by hand on a branch to
+run all of them there. When GitHub finds no macOS machine, the Retry workflow starts the job again,
+up to three times. Another job runs `just deny`, which needs
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and fails on a dependency with a known
 vulnerability, a yanked version, or a license or source that [deny.toml](deny.toml) does not
 allow. A `v*` tag triggers
