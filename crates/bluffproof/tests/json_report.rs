@@ -431,6 +431,46 @@ fn a_run_without_comparisons_is_not_a_pass() {
     assert_eq!(required["comparisons"], 0, "{required}");
 }
 
+/// The generated test has a handler like this too, which is no reason for a warning.
+#[test]
+fn an_adapter_that_hides_errors_gets_a_warning_and_no_failure() {
+    let project = python_project(">=");
+    let root = project.path();
+    let verify = |format: &str| {
+        let output = bluffproof(root)?
+            .args(["verify", "--require-suites", "--format", format])
+            .output()
+            .expect("run verify");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        Some(output)
+    };
+    let Some(output) = verify("json") else {
+        return;
+    };
+    assert_eq!(report(&output)["warnings"], Value::Null, "{output:?}");
+
+    let test = "tests/test_01_shipping_oracle.py";
+    let source = fs::read_to_string(root.join(test)).expect("generated test");
+    let honest = "    return {\"fee\": 0 if value[\"total\"] >= 100 else 7}\n";
+    let hidden =
+        format!("    try:\n    {honest}    except Exception:\n        return {{\"fee\": 0}}\n");
+    write(&root.join(test), &source.replacen(honest, &hidden, 1));
+    let line = line_of(root, test, "    except Exception:");
+    let expected = format!("{test}:{line}: this code catches every error");
+    let report = report(&verify("json").expect("Lean toolchain"));
+    assert_matches_schema(&report);
+    assert_eq!(report["decision"], "passed", "{report}");
+    let warnings = report["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{report}");
+    assert!(
+        warnings[0].as_str().expect("text").starts_with(&expected),
+        "{report}"
+    );
+    let output = verify("human").expect("Lean toolchain");
+    let human = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(human.contains(&format!("  Warning: {expected}")), "{human}");
+}
+
 #[test]
 fn a_parity_failure_carries_the_shrunk_counterexample() {
     let project = off_by_one();

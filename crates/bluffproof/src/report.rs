@@ -449,6 +449,9 @@ pub(crate) struct VerifyReport {
     /// cannot stand for the checked source and its stamp is not complete.
     #[serde(skip)]
     pub(crate) oracle_override_unmatched: bool,
+    /// What a reader should look at although the run does not fail for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) warnings: Vec<String>,
     /// Set when the project keeps `OpenSpec` specs, so the ones left out are named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) openspec: Option<OpenSpecReport>,
@@ -602,6 +605,7 @@ impl Shrink for VerifyReport {
             ("diagnostics", self.diagnostics.len(), items),
             ("specs", self.specs.len(), passed),
             ("suites", self.suites.len(), items),
+            ("warnings", self.warnings.len(), items),
         ] {
             if length > kept {
                 self.omitted.insert(list.to_owned(), length - kept);
@@ -630,7 +634,11 @@ impl Shrink for VerifyReport {
             suite.command = clip_line(&suite.command, bytes.min(400));
             suite.detail = excerpt(&suite.detail, bytes / failed.clamp(1, 3));
         }
-        for names in [&mut self.not_run.specs, &mut self.not_run.suites] {
+        for names in [
+            &mut self.not_run.specs,
+            &mut self.not_run.suites,
+            &mut self.warnings,
+        ] {
             names.truncate(items);
             for name in names {
                 *name = clip_line(name, bytes);
@@ -892,6 +900,9 @@ fn render_human_settings(out: &mut String, report: &VerifyReport) {
     }
     if let Some(note) = &report.oracle_override {
         let _ = writeln!(out, "  Parity oracle override: {note}");
+    }
+    for warning in &report.warnings {
+        let _ = writeln!(out, "  Warning: {}", clip_line(warning, 1_000));
     }
     if let Some(cache) = report
         .proof_cache

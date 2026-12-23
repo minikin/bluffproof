@@ -308,12 +308,13 @@ says how the counterexample is found.
 | `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `oracleParity` | string | `pending`, `passed` or `failed` |
 | `bddScenarios` | string | The replay of every scenario through the built oracle. Present only once the replay has run, so it is missing without Gherkin features or after an earlier stage failed. |
 | `oracleOverride` | string | Present only when Oracle Parity ran a binary named by `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN`. The note `verify` also prints as a warning, such as `BLUFFPROOF_ORACLE_BIN=<path>, source not checked: Bluffproof did not build this binary and cannot tell which source built it`. |
+| `warnings` | array | What to look at although the run does not fail for it, one text each, such as `<path>:<line>: this code catches every error, ...` for a parity adapter. Omitted when there is none. |
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
 | `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
 | `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
-| `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics` or `suites` to stay short, such as `{"specs": 30}`. Omitted when none. |
+| `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites` or `warnings` to stay short, such as `{"specs": 30}`. Omitted when none. |
 | `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |

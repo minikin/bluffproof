@@ -1,3 +1,4 @@
+mod catch_all;
 pub(crate) mod compiler;
 pub(crate) mod harness;
 pub(crate) mod inputs;
@@ -249,9 +250,23 @@ pub(super) fn error(line: usize, message: impl std::fmt::Display) -> String {
     format!("line {line}: {message}")
 }
 
-fn key_valid(key: &str) -> bool {
+fn key_shape_valid(key: &str) -> bool {
     key.starts_with(|c: char| c.is_ascii_lowercase())
         && key.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Why `key` cannot be a field, and what to write instead.
+fn invalid_key(key: &str) -> String {
+    let fix = if key_shape_valid(key) {
+        format!("Lean uses this word itself. Rename the field, for example to `{key}Value`")
+    } else {
+        "Rename the field: start with a lowercase letter and use only letters and digits, as in `itemCount`".into()
+    };
+    format!("invalid or reserved Lean field name {key:?}. {fix}")
+}
+
+fn key_valid(key: &str) -> bool {
+    key_shape_valid(key)
         && !crate::lean_audit::is_reserved_member(key)
         && !matches!(
             key,
@@ -2386,10 +2401,7 @@ fn check_table_header(rows: &[Row<'_>]) -> Result<(), String> {
 
 fn insert(dest: &mut Bindings, key: &str, value: Value, line: usize) -> Result<(), String> {
     if !key_valid(key) {
-        return Err(error(
-            line,
-            format!("invalid or reserved Lean field name {key:?}"),
-        ));
+        return Err(error(line, invalid_key(key)));
     }
     if dest.contains_key(key) {
         return Err(error(line, format!("duplicate binding for {key:?}")));
@@ -2511,7 +2523,7 @@ fn infer_object(
     let mut fields = InferredFields::new();
     for (key, value) in object {
         if !key_valid(key) {
-            return Err(format!("invalid or reserved Lean field name {key:?}"));
+            return Err(invalid_key(key));
         }
         let child = format!("{name}_{}", to_pascal_case(key));
         let ty = infer_value(value, key, &child, feature, seen)?;
