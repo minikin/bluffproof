@@ -158,6 +158,7 @@ one counts.
 | `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
 | `BP305` | 13 | The inputs that a suite compares notice fewer faults than `min_percent` asks for |
+| `BP306` | 13 | `min_percent` is set, but a spec has no strength score |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
 | `BP402` | 15 | `check-approved` found a protected file that differs |
 
@@ -194,9 +195,10 @@ compared. It is left out when the score is off or the run failed before it.
 | Field | Meaning |
 |---|---|
 | `status` | `scored`, `noFaults` when no small fault changes the model, or `unavailable` with the cause in `reason` |
-| `suites` | The faults each suite noticed and missed. `noticedEveryRun` counts those that an input of every run notices. It is left out for a hand-written spec, where `verify` does not know which inputs come again. `min_percent` compares it, or else `noticed`, with the sum of `noticed` and `missed`. |
-| `undecided` | How many faults no tried input tells from the model |
-| `untried` | How many faults were left out because the model has more than 100 |
+| `suites` | The faults each suite noticed and missed. `noticedEveryRun` counts those that an input of every run notices. It is left out for a hand-written spec, where `verify` does not know which inputs come again. |
+| `decidedEveryRun` | How many faults every run decides, whichever inputs it draws. Left out for a hand-written spec. `min_percent` is compared with `noticedEveryRun * 100 / decidedEveryRun` of each suite, without the fraction. |
+| `undecided` | How many faults no tried input tells from the model. They are in no other number and not in the percentage. |
+| `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |
 | `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |
 | `file`, `line` | Where the changed text stands. `line` is left out when the text is there more than once. |
 | `catching.savedInputs` | The file of [saved failing inputs](evidence.md#saved-failing-inputs) to add the input to. Left out for a hand-written spec. |

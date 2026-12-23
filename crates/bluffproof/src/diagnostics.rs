@@ -146,6 +146,9 @@ codes! {
     Strength "BP305" exit 13:
         "The inputs that a suite compares notice fewer faults than `min_percent` asks for",
         "Add the inputs that the report names, as scenarios or in specs/corpus";
+    Unscored "BP306" exit 13:
+        "`min_percent` is set, but a spec has no strength score",
+        "Fix the cause in the message, or take `min_percent` out of the configuration";
     Weakening "BP401" exit 14:
         "`diff --fail-on-weakening` found something removed, changed or loosened",
         "Ask a human to review the change";
@@ -1268,7 +1271,7 @@ fn next_action(root: &Path, config_path: Option<&Path>, first: &Diagnostic) -> S
             || "bluffproof verify --proof-only".to_owned(),
             |module| format!("bluffproof verify --proof-only --spec {module}"),
         ),
-        Code::Strength => "bluffproof verify --require-suites".to_owned(),
+        Code::Strength | Code::Unscored => "bluffproof verify --require-suites".to_owned(),
         Code::Mismatch | Code::Suite | Code::Evidence => {
             let suite = first
                 .counterexample

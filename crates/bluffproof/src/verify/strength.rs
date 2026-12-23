@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::lean_tools::LeanTools;
 use super::parity::{TrustedOracle, canonical_json};
-use super::suite_process::{Ending, Limits, watched};
+use super::suite_process::{Ending, Limits, available_memory, watched};
 use super::{ParityFeatures, TempDirGuard, lake_name, route_module, run_in_order};
 use crate::digest::{Algorithm, Digest};
 use crate::gherkin::harness::exhaustive_inputs;
@@ -36,11 +37,12 @@ pub(super) const PROGRAM: &str = concat!(
 const MODULE: &str = "BluffproofStrength";
 const STUB: &str = "import BluffproofStrength\n\nunsafe def main := Strength.run\n";
 
-/// Lean itself needs about 600 MB of it.
+/// Lean itself needs about 700 MB of the memory. It maps its library and its modules, up to 1.6 GB.
 const LIMITS: Limits = Limits {
     silence: Duration::from_secs(30),
     unit: Duration::from_secs(120),
     memory: 3 << 30,
+    mapped: 2 << 30,
 };
 /// Each process holds a copy of the environment in memory.
 const MAX_WORKERS: usize = 4;
@@ -84,7 +86,6 @@ pub(super) struct Context<'a> {
     pub(super) oracle: Result<TrustedOracle, String>,
     /// Keeps the compiled program for later runs.
     pub(super) programs: Option<Store>,
-    pub(super) max_parallel: usize,
 }
 
 /// The score of each job, in order.
@@ -104,11 +105,8 @@ pub(super) fn score(context: &Context<'_>, jobs: &[Job]) -> Vec<SpecStrength> {
         Ok(program) => program,
         Err(reason) => return unavailable(&reason),
     };
-    let workers = context.max_parallel.clamp(1, MAX_WORKERS).min(jobs.len());
-    let batches: Vec<Vec<usize>> = (0..workers)
-        .map(|worker| (worker..jobs.len()).step_by(workers).collect())
-        .collect();
-    let runs = run_in_order(&batches, workers, |batch| {
+    let batches = batches(jobs, workers(available_memory()));
+    let runs = run_in_order(&batches, batches.len(), |batch| {
         let mut runs: Vec<Run> = batch.iter().map(|&id| Run::new(id, &jobs[id])).collect();
         run_batch(context, &program, jobs, &mut runs);
         runs
@@ -122,6 +120,36 @@ pub(super) fn score(context: &Context<'_>, jobs: &[Job]) -> Vec<SpecStrength> {
                 .unwrap_or_else(|reason| SpecStrength::unavailable(job.module.clone(), &reason))
         })
         .collect()
+}
+
+/// The suites are done, so the score can use all cores, as long as every process may reach its
+/// memory limit.
+fn workers(memory: Option<u64>) -> usize {
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    let fitting = memory.map_or(2, |memory| memory / LIMITS.memory);
+    let fitting = usize::try_from(fitting).unwrap_or(MAX_WORKERS);
+    cores.min(fitting).clamp(1, MAX_WORKERS)
+}
+
+/// Splits the jobs among at most `workers` processes with about as much input for each. How they
+/// are split changes no score.
+fn batches(jobs: &[Job], workers: usize) -> Vec<Vec<usize>> {
+    let size = |job: &Job| -> usize {
+        let inputs = job.inputs.iter();
+        inputs
+            .map(|(input, compared)| input.len() + compared.answer.len())
+            .sum()
+    };
+    let mut order: Vec<_> = jobs.iter().map(size).enumerate().collect();
+    order.sort_by_key(|&(id, size)| (std::cmp::Reverse(size), id));
+    let mut batches = vec![(0, Vec::new()); workers.min(jobs.len()).max(1)];
+    for (id, size) in order {
+        if let Some((total, ids)) = batches.iter_mut().min_by_key(|(total, _)| *total) {
+            *total += size + 1;
+            ids.push(id);
+        }
+    }
+    batches.into_iter().map(|(_, ids)| ids).collect()
 }
 
 /// The specs that the suites compared, with every input and the oracle's answer to it. Takes the
@@ -241,6 +269,8 @@ struct Run {
     next_limit: usize,
     crashes: usize,
     step: Step,
+    /// What every run finds out about the current fault, when the program got that far.
+    partly: Option<Box<FoundRecord>>,
     found: usize,
     kept: usize,
     faults: Vec<(FaultRecord, Verdict)>,
@@ -278,6 +308,8 @@ struct FoundRecord {
     noticed: u64,
     #[serde(rename = "everyRun")]
     every_run: u64,
+    /// Whether every run finds an input that shows the fault.
+    repeatable: bool,
     input: Value,
     model: Value,
     fault: Value,
@@ -297,6 +329,7 @@ impl Run {
             next_limit: 0,
             crashes: 0,
             step: Step::Waiting,
+            partly: None,
             found: 0,
             kept: 0,
             faults: Vec::new(),
@@ -307,18 +340,29 @@ impl Run {
     /// Notes one record of the program. A record that does not fit is an error in the program.
     fn note(&mut self, kind: &str, record: Value) -> Result<(), String> {
         match kind {
-            "start" => self.step = Step::Preparing,
+            "start" | "limit" | "spec" => self.prepare(kind, &record)?,
+            "fault" => {
+                self.partly = None;
+                self.step = Step::Fault(Box::new(parse(record)?));
+            }
+            "partly" => self.partly = Some(Box::new(parse(record)?)),
+            "result" => self.verdict(record)?,
+            _ => self.outcome = outcome(kind, &record),
+        }
+        Ok(())
+    }
+
+    fn prepare(&mut self, kind: &str, record: &Value) -> Result<(), String> {
+        match kind {
             "limit" => {
-                self.next_limit = number(&record, "index")?;
+                self.next_limit = number(record, "index")?;
                 self.step = Step::Limit;
             }
             "spec" => {
-                self.found = number(&record, "found")?;
-                self.kept = number(&record, "kept")?;
+                self.found = number(record, "found")?;
+                self.kept = number(record, "kept")?;
             }
-            "fault" => self.step = Step::Fault(Box::new(parse(record)?)),
-            "result" => self.verdict(record)?,
-            _ => self.outcome = outcome(kind, &record),
+            _ => self.step = Step::Preparing,
         }
         Ok(())
     }
@@ -362,7 +406,12 @@ impl Run {
                     Ending::Silent => Undecided::DidNotFinish,
                     _ => Undecided::Crashed,
                 };
-                self.faults.push((*fault, Verdict::Undecided(reason)));
+                // It stopped at an input of this run only, which the other runs do not have.
+                let verdict = self
+                    .partly
+                    .take()
+                    .map_or(Verdict::Undecided(reason), Verdict::Found);
+                self.faults.push((*fault, verdict));
             }
             // What earlier faults left in memory may be the cause, so it gets a process of its own.
             Step::Fault(fault) => self.next_fault = fault.index,
@@ -483,19 +532,16 @@ fn write_input(
     pending: &[&Run],
 ) -> std::io::Result<()> {
     let mut file = BufWriter::new(fs::File::create(path)?);
-    write!(
-        file,
-        "{{\"toolchainLib\":{},\"projectLibs\":{},\"specs\":[",
-        json!(tools.toolchain_lib()),
-        json!(tools.project_libs()),
-    )?;
-    for (index, run) in pending.iter().enumerate() {
-        if index > 0 {
-            file.write_all(b",")?;
-        }
+    let modules: Vec<_> = pending.iter().map(|run| &jobs[run.id].module).collect();
+    let header = json!({
+        "toolchainLib": tools.toolchain_lib(),
+        "projectLibs": tools.project_libs(),
+        "modules": modules,
+    });
+    writeln!(file, "{header}")?;
+    for run in pending {
         write_spec(&mut file, run, &jobs[run.id])?;
     }
-    file.write_all(b"]}")?;
     file.flush()
 }
 
@@ -520,7 +566,7 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()
             compared.answer, compared.suites, compared.every_run,
         )?;
     }
-    file.write_all(b"]}")
+    file.write_all(b"]}\n")
 }
 
 /// Turns the records of a job into its score.
@@ -548,6 +594,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         .collect();
     let mut faults = Vec::new();
     let mut undecided = 0;
+    let mut repeatable = 0;
     let decided = run
         .faults
         .iter()
@@ -567,6 +614,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
             }
             Verdict::Found(found) => {
                 report.missed_by = count(&found, &mut suites);
+                repeatable += usize::from(found.repeatable);
                 if !report.missed_by.is_empty() {
                     report.status = FaultStatus::Missed;
                     report.catching = Some(Catching {
@@ -586,6 +634,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         reason: (status == StrengthStatus::Scored && !decided)
             .then(|| "no tried input tells a fault from the model".to_owned()),
         suites,
+        decided_every_run: known.then_some(repeatable),
         undecided,
         untried: run.found - run.kept.min(run.found),
         faults,
@@ -762,6 +811,36 @@ mod tests {
             silent.faults[0].1,
             Verdict::Undecided(Undecided::DidNotFinish)
         ));
+    }
+
+    #[test]
+    fn a_fault_that_ends_the_process_late_keeps_what_every_run_finds() {
+        let mut run = run_at(0);
+        let found = json!({"noticed": 0, "everyRun": 0, "repeatable": true,
+            "input": {}, "model": 1, "fault": 2});
+        run.note("partly", found).expect("partly");
+        run.interrupted(&Ending::TooMuchMemory, "", Some(0));
+        assert!(matches!(&run.faults[0].1, Verdict::Found(found) if found.repeatable));
+        run.note("fault", record(1)).expect("fault");
+        run.interrupted(&Ending::TooMuchMemory, "", Some(1));
+        assert!(matches!(run.faults[1].1, Verdict::Undecided(_)));
+    }
+
+    #[test]
+    fn every_job_gets_one_process_and_the_load_is_even() {
+        let jobs: Vec<Job> = [5, 900, 10, 800, 20, 30]
+            .map(|size| {
+                let mut job = job();
+                job.add("Rust", BTreeMap::from([("x".repeat(size), String::new())]));
+                job
+            })
+            .into();
+        let split = batches(&jobs, 2);
+        assert_eq!(split, [vec![1], vec![3, 5, 4, 2, 0]]);
+        assert_eq!(batches(&jobs[..1], 4), [[0]]);
+        assert_eq!(workers(Some(1)), 1);
+        assert!(workers(Some(u64::MAX)) <= MAX_WORKERS);
+        assert!(workers(None) <= 2);
     }
 
     #[test]

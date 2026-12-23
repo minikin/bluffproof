@@ -509,6 +509,9 @@
                   }
                 }
               },
+              "decidedEveryRun": {
+                "type": "integer"
+              },
               "undecided": {
                 "type": "integer"
               },

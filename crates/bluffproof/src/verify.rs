@@ -1509,6 +1509,11 @@ fn verify_project(
             support: &gates.support_stems,
         }),
     };
+    if let Err(err) = check_threshold(plan.strength.min_percent, parity_specs) {
+        report.preflight_failure = Some("Config");
+        report.failure_excerpt = Some(err);
+        return 2;
+    }
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
     let oracle = parity_oracle_binary(
@@ -1525,12 +1530,10 @@ fn verify_project(
         .ok()
         .filter(|o| o.override_var.is_some())
         .cloned();
-    if let Some(oracle) = &override_used {
-        report.oracle_override_unmatched = !matches_built_oracle(oracle, &gates.oracle);
-        if plan.require_suites && !plan.suites.is_empty() && report.oracle_override_unmatched {
-            mark_oracle_override(report, oracle);
-            return parity_failed(report, unmatched_override_error(oracle, &gates.oracle));
-        }
+    if let Some(oracle) = &override_used
+        && let Err(err) = check_override(oracle, &gates.oracle, plan, report)
+    {
+        return parity_failed(report, err);
     }
     let code = run_parity(
         repo_root,
@@ -1541,13 +1544,7 @@ fn verify_project(
         elan_home.as_deref(),
         report,
     );
-    if let Some(oracle) = &override_used {
-        if report.suites.is_empty() {
-            report.oracle_override_unmatched = false;
-        } else {
-            mark_oracle_override(report, oracle);
-        }
-    }
+    note_override(override_used.as_ref(), report);
     if code != 0 || plan.strength.enabled == Some(false) {
         return code;
     }
@@ -1558,11 +1555,37 @@ fn verify_project(
         tools: &gates.tools,
         oracle: strength_oracle(repo_root, oracle_path, report),
         programs: proof_cache::Store::programs(&opts.cache, opts.fresh, repo_root),
-        max_parallel: plan.max_parallel,
     };
     let jobs = strength::jobs(parity_specs, report);
     report.strength = strength::score(&context, &jobs);
-    check_strength(plan.strength.min_percent, report)
+    check_strength(plan.strength.min_percent, parity_specs, report)
+}
+
+/// Refuses an oracle that this run did not build when the project requires suites.
+fn check_override(
+    oracle: &ParityOracle,
+    built: &Result<OracleTarget, String>,
+    plan: &SuitePlan,
+    report: &mut VerifyReport,
+) -> Result<(), String> {
+    report.oracle_override_unmatched = !matches_built_oracle(oracle, built);
+    if plan.require_suites && !plan.suites.is_empty() && report.oracle_override_unmatched {
+        mark_oracle_override(report, oracle);
+        return Err(unmatched_override_error(oracle, built));
+    }
+    Ok(())
+}
+
+/// Names the oracle that the suites asked, when it is not the one of this run.
+fn note_override(oracle: Option<&ParityOracle>, report: &mut VerifyReport) {
+    let Some(oracle) = oracle else {
+        return;
+    };
+    if report.suites.is_empty() {
+        report.oracle_override_unmatched = false;
+    } else {
+        mark_oracle_override(report, oracle);
+    }
 }
 
 /// The directory of the module `Specs.X` without `Specs/X.lean`.
@@ -1583,19 +1606,38 @@ fn strength_oracle(
     TrustedOracle::new(repo_root, path?)
 }
 
-/// Fails the run when the project asks for more than the suites notice. A spec without a score
-/// never does, because that says nothing about the suites.
-fn check_strength(min_percent: Option<u8>, report: &mut VerifyReport) -> i32 {
+/// Refuses a threshold for hand-written specs, before any suite runs.
+fn check_threshold(min_percent: Option<u8>, specs: ParityFeatures<'_>) -> Result<(), String> {
+    match (min_percent, classic_modules(specs).next()) {
+        (Some(_), Some(stem)) => Err(format!(
+            "[strength] min_percent cannot be used with a hand-written spec such as {}. Its test chooses its own inputs, and they can change from run to run, so the same code could pass once and fail once. Remove `min_percent`, or check the features alone with `--spec` and a configuration file of their own.",
+            format_spec_module_name(stem)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Fails the run when a suite notices less than the project asks for, and when nobody can tell,
+/// because a spec has no score.
+fn check_strength(
+    min_percent: Option<u8>,
+    specs: ParityFeatures<'_>,
+    report: &mut VerifyReport,
+) -> i32 {
     let Some(min_percent) = min_percent else {
         return 0;
     };
-    let below = crate::strength::below(&report.strength, min_percent);
-    if below.is_empty() {
-        return 0;
-    }
+    let found = crate::strength::shortfall(&report.strength, &compared_modules(specs), min_percent);
+    let code = match (found.unscored.is_empty(), found.below.is_empty()) {
+        (true, true) => return 0,
+        (true, false) => Code::Strength,
+        (false, _) => Code::Unscored,
+    };
+    let message = [found.unscored, found.below].concat().join("\n");
     report.passed = false;
     report.preflight_failure = Some("Strength");
-    report.failure_excerpt = Some(below.join("\n"));
+    report.failure_excerpt = Some(message.clone());
+    report.failure = Some(Failure::at(Stage::Strength, code)(message));
     1
 }
 
@@ -1907,23 +1949,27 @@ fn failed_suites(report: &VerifyReport) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+/// The stems of the selected hand-written specs, without the modules that only support others.
+fn classic_modules(specs: ParityFeatures<'_>) -> impl Iterator<Item = &String> {
+    specs.classic_scope.into_iter().flat_map(|classic| {
+        let selected = classic.selected.iter();
+        selected.filter(|stem| !classic.support.contains(*stem))
+    })
+}
+
+/// The selected modules that a suite has to compare.
+fn compared_modules(specs: ParityFeatures<'_>) -> BTreeSet<String> {
+    let features = specs.selected.iter().map(|feature| &feature.module);
+    features
+        .chain(classic_modules(specs))
+        .map(|stem| format_spec_module_name(stem))
+        .collect()
+}
 
 /// The specs that no passing suite compared, which `--suite` allows. A module that only supports
 /// other specs needs no comparison.
 fn uncompared(specs: ParityFeatures<'_>, report: &VerifyReport) -> Vec<String> {
-    let classic = specs.classic_scope.into_iter().flat_map(|classic| {
-        classic
-            .selected
-            .iter()
-            .filter(|stem| !classic.support.contains(*stem))
-    });
-    let expected: BTreeSet<_> = specs
-        .selected
-        .iter()
-        .map(|feature| &feature.module)
-        .chain(classic)
-        .map(|stem| format_spec_module_name(stem))
-        .collect();
+    let expected = compared_modules(specs);
     report
         .specs
         .iter()

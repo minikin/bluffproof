@@ -7,8 +7,10 @@ pub(super) struct Limits {
     pub(super) silence: Duration,
     /// The longest time for one unit of work.
     pub(super) unit: Duration,
-    /// Bytes.
+    /// Bytes of memory of its own, without the files it maps.
     pub(super) memory: u64,
+    /// About how much it maps, in bytes, for systems that only tell both together.
+    pub(super) mapped: u64,
 }
 
 #[derive(Debug)]
@@ -326,33 +328,49 @@ mod unix {
                 return None;
             }
             self.memory = Instant::now();
-            (resident_memory(self.pid)? > limits.memory).then_some(Ending::TooMuchMemory)
+            (resident_memory(self.pid, limits.mapped)? > limits.memory)
+                .then_some(Ending::TooMuchMemory)
         }
     }
 
     /// The memory of a process without the files it maps, in bytes. Compiled modules are such
-    /// files.
-    fn resident_memory(pid: u32) -> Option<u64> {
-        let kilobytes = if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            let line = status
-                .lines()
-                .find_map(|line| line.strip_prefix("RssAnon:"));
-            line?
-                .trim()
-                .strip_suffix("kB")?
-                .trim()
-                .parse::<u64>()
-                .ok()?
-        } else {
-            let pid = pid.to_string();
-            let output = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output();
-            String::from_utf8(output.ok()?.stdout)
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?
-        };
+    /// files. macOS has no `/proc`, and its `ps` counts them as well.
+    fn resident_memory(pid: u32, mapped: u64) -> Option<u64> {
+        match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(status) => kilobytes(&status, "RssAnon:"),
+            Err(_) => Some(resident_by_ps(pid)?.saturating_sub(mapped)),
+        }
+    }
+
+    fn resident_by_ps(pid: u32) -> Option<u64> {
+        let pid = pid.to_string();
+        let kilobytes = first_number(Command::new("ps").args(["-o", "rss=", "-p", &pid]))?;
         Some(kilobytes * 1024)
+    }
+
+    fn first_number(command: &mut Command) -> Option<u64> {
+        let output = command.stdin(Stdio::null()).output().ok()?;
+        String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+    }
+
+    /// A line such as `MemAvailable:  123 kB`, in bytes.
+    fn kilobytes(text: &str, name: &str) -> Option<u64> {
+        let line = text.lines().find_map(|line| line.strip_prefix(name))?;
+        let number = line.trim().strip_suffix("kB")?.trim();
+        Some(number.parse::<u64>().ok()? * 1024)
+    }
+
+    /// The memory that new processes can use, in bytes. macOS does not say how much is free, so there
+    /// it is all that the computer has.
+    pub(super) fn available_memory() -> Option<u64> {
+        let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+            return first_number(Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]));
+        };
+        let free = kilobytes(&text, "MemAvailable:")?;
+        // A container may get less.
+        let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
+        let limit = limit.and_then(|text| text.trim().parse().ok());
+        Some(limit.map_or(free, |limit| free.min(limit)))
     }
 
     pub(super) fn output(
@@ -413,6 +431,7 @@ mod unix {
                 silence: Duration::from_millis(silence),
                 unit: Duration::from_millis(unit),
                 memory: 200 << 20,
+                mapped: 0,
             }
         }
 
@@ -443,6 +462,17 @@ mod unix {
             let (ending, _, lines) = watch(script, &limits(10_000, 1_200));
             assert!(matches!(ending, Ending::Exited(_)), "{ending:?}");
             assert_eq!(lines.len(), 6);
+        }
+
+        #[test]
+        fn both_ways_to_read_the_memory_work() {
+            // Written to, so that all of it is resident.
+            let memory = std::hint::black_box(vec![1_u8; 64 << 20]);
+            let own = std::process::id();
+            assert!(resident_by_ps(own).expect("ps") >= 64 << 20);
+            assert!(resident_memory(own, 0).expect("memory") >= 64 << 20);
+            assert!(available_memory().expect("memory") >= 64 << 20);
+            drop(memory);
         }
 
         #[test]
@@ -510,6 +540,14 @@ pub(super) fn tool_output(
         cmd.output()
             .map_err(|err| format!("failed spawning {what}: {err}"))
     }
+}
+
+/// The memory that new processes can use, in bytes, when the system says so.
+pub(super) fn available_memory() -> Option<u64> {
+    #[cfg(unix)]
+    return unix::available_memory();
+    #[cfg(not(unix))]
+    None
 }
 
 /// Passes each line that `cmd` prints to `record`, which says whether a new unit of work begins.

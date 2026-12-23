@@ -244,17 +244,62 @@ private def addCopies (source : Environment) (tag : String) (names base : Array 
 
 /-! ## Running a copy -/
 
-private unsafe abbrev Decoder := NonScalar → Json → Except String Json
-private unsafe abbrev Runnable := Json → Except String Json
+/-- Stands for a value of any type. Lean stores both cases of this one as it stores all values. -/
+private abbrev Value := Option Nat
+private abbrev Wire := Json → Except String Json
+private abbrev Decoder := (Value → Value) → Wire
+
+private structure Runnable where
+  run : Wire
+  /-- The decoder and the copy of `evaluate`, when the decoder takes one. -/
+  parts? : Option (Decoder × (Value → Value))
 
 private def isRejection (answer : String) : Bool := answer.startsWith "{\"error\":"
 
 /-- The answer of a copy. The step counter starts again with each call. -/
-@[noinline] private unsafe def answer (model : Runnable) (input : Json) : BaseIO String := do
+@[noinline] private def answer (run : Wire) (input : Json) : BaseIO String := do
   IO.setNumHeartbeats 0
-  return match model input with
+  return match run input with
     | .ok output => output.compress
     | .error message => (Json.mkObj [("error", toJson message)]).compress
+
+/-- An input with the model's answer. -/
+private structure Probe where
+  input : Json
+  expected : String
+  /-- The value that the decoder gave to `evaluate`, and what `evaluate` returned. -/
+  call? : Option (Value × Value)
+
+/-- Runs the unchanged model and notes the call of `evaluate`. -/
+private unsafe def probe (model : Runnable) (input : Json) : BaseIO Probe := do
+  let some (decoder, evaluate) := model.parts?
+    | return { input, expected := ← answer model.run input, call? := none }
+  let calls ← IO.mkRef #[]
+  let noted (value : Value) : Value := unsafeBaseIO do
+    let result := evaluate value
+    calls.modify (·.push (value, result))
+    return result
+  let expected ← answer (decoder noted) input
+  let calls ← calls.get
+  return { input, expected, call? := if calls.size == 1 then calls[0]? else none }
+
+/-- Whether two values are the same in memory. Sharing gives equal parts one address, so `true` is
+certain. `false` is not, for example for functions. -/
+private unsafe def isSame (a b : Value) : Bool :=
+  let (a, b) := ShareCommon.shareCommon' (a, b)
+  ptrAddrUnsafe a == ptrAddrUnsafe b
+
+@[noinline] private unsafe def returnsSame (evaluate : Value → Value) (argument result : Value) : BaseIO Bool := do
+  IO.setNumHeartbeats 0
+  return isSame (evaluate argument) result
+
+/-- The answer of a changed model when it differs. The decoder takes most of the time. It is a pure
+function, so it gives the same answer when `evaluate` returns the same value. -/
+private unsafe def otherAnswer? (changed : Runnable) (probe : Probe) : BaseIO (Option String) := do
+  if let (some (argument, result), some (_, evaluate)) := (probe.call?, changed.parts?) then
+    if ← returnsSame evaluate argument result then return none
+  let actual ← answer changed.run probe.input
+  return if actual == probe.expected then none else some actual
 
 /-- Runs `action` in a thread of its own, which can be left behind. `none` when it ran out of
 steps. -/
@@ -317,10 +362,11 @@ private unsafe def Prepared.compile (prepared : Prepared) (tag : String) (change
   | .error error => return .error error
   | .ok (_, env) => return do
     match decoder? with
-    | none => return (← env.evalConst Runnable {} (copyName tag model.wire), env)
+    | none => return ({ run := ← env.evalConst Wire {} (copyName tag model.wire), parts? := none }, env)
     | some decoder =>
       let decoder ← env.evalConst Decoder {} decoder
-      return (decoder (← env.evalConst NonScalar {} (copyName tag model.evaluate)), env)
+      let evaluate ← env.evalConst (Value → Value) {} (copyName tag model.evaluate)
+      return ({ run := decoder evaluate, parts? := some (decoder, evaluate) }, env)
 
 private def prepare (env : Environment) (isProject : Name → Bool) (module : Name) :
     IO (Except String Prepared) := do
@@ -406,7 +452,7 @@ private def Pool.values (pool : Pool) (input : Json) (path : Path) (value : Json
 
 /-- Changes of single values in the compared inputs, with the model's answers. All faults share
 them. They come from many inputs, so that one with many fields does not use up the limit. -/
-private unsafe def findVariations (model : Runnable) (pool : Pool) (inputs : Array Json) : IO (Array (Json × String)) := do
+private unsafe def findVariations (model : Runnable) (pool : Pool) (inputs : Array Json) : IO (Array Probe) := do
   let mut found := #[]
   let mut calls := 0
   let mut seen : Std.HashSet String := .ofArray (inputs.map (·.compress))
@@ -422,8 +468,8 @@ private unsafe def findVariations (model : Runnable) (pool : Pool) (inputs : Arr
       if seen.contains text then continue
       seen := seen.insert text
       calls := calls + 1
-      let expected ← answer model changed
-      unless isRejection expected do found := found.push (changed, expected)
+      let probe ← probe model changed
+      unless isRejection probe.expected do found := found.push probe
   return found
 
 /-- An input that notices a fault, with both answers. -/
@@ -471,8 +517,9 @@ private def searchLimit (model changed forced : Json → BaseIO String) (limit :
 private inductive Status where
   /-- The kernel rejects the change, so nobody can make this mistake. -/
   | impossible
-  /-- The suites that notice the fault, those that do so in every run, and an input that shows it. -/
-  | found (noticed everyRun : Nat) (witness : Witness)
+  /-- The suites that notice the fault, those that do so in every run, whether every run finds an
+  input that shows it, and such an input. -/
+  | found (noticed everyRun : Nat) (repeatable : Bool) (witness : Witness)
   /-- The fault is not one: no input that exists changes the answer. -/
   | harmless
   | undecided (reason : String)
@@ -519,11 +566,15 @@ private unsafe structure Scoring where
   spec : Spec
   prepared : Prepared
   model : Runnable
+  /-- The compared inputs that every run has, or all of them when nobody knows which those are. -/
+  fixed : Array (Compared × Probe)
+  rest : Array (Compared × Probe)
+  /-- The inputs of `fixed`. -/
   inputs : Array Json
   limit : Nat
-  variations : IO.Ref (Option (Array (Json × String)))
+  variations : IO.Ref (Option (Array Probe))
 
-private unsafe def Scoring.sharedVariations (scoring : Scoring) : IO (Array (Json × String)) := do
+private unsafe def Scoring.sharedVariations (scoring : Scoring) : IO (Array Probe) := do
   if let some found ← scoring.variations.get then return found
   let (numbers, texts) := literals scoring.prepared.model scoring.prepared.source
   let pool := scoring.inputs.foldl Pool.add { numbers, texts, seen := {}, limit := scoring.limit }
@@ -531,32 +582,54 @@ private unsafe def Scoring.sharedVariations (scoring : Scoring) : IO (Array (Jso
   scoring.variations.set (some found)
   return found
 
-/-- Runs the model with a fault on the compared inputs, and then looks for another input. -/
-private unsafe def Scoring.judge (scoring : Scoring) (changed : Runnable) (forced? : Option Runnable) : IO Status := do
-  let { spec, model, .. } := scoring
-  let all := 2 ^ spec.suites - 1
-  let mut noticed := 0
-  let mut everyRun := 0
+/-- The suites whose inputs notice the fault, and the first input that does. `noticed` are those that
+are known already. -/
+private unsafe def scan (all noticed : Nat) (changed : Runnable) (inputs : Array (Compared × Probe)) :
+    BaseIO (Nat × Option Witness) := do
+  let mut noticed := noticed
   let mut witness? := none
-  for compared in spec.compared do
-    let open' := if compared.everyRun then everyRun else noticed
-    if compared.suites &&& open' == compared.suites then continue
-    let actual ← answer changed compared.input
-    if actual == compared.answer then continue
+  for (compared, probe) in inputs do
+    if noticed == all then break
+    if compared.suites &&& noticed == compared.suites then continue
+    let some actual ← otherAnswer? changed probe | continue
     noticed := noticed ||| compared.suites
-    if compared.everyRun then everyRun := everyRun ||| compared.suites
-    if witness?.isNone then
-      witness? := some { input := compared.input, expected := compared.answer, actual }
-    if everyRun == all then break
-  if let some witness := witness? then return .found noticed everyRun witness
-  if spec.complete then return .harmless
-  for (input, expected) in ← scoring.sharedVariations do
-    let actual ← answer changed input
-    if actual != expected then return .found 0 0 { input, expected, actual }
-  if let some forced := forced? then
-    if let some witness ← searchLimit (answer model) (answer changed) (answer forced) scoring.limit scoring.inputs then
-      return .found 0 0 witness
-  return .undecided "noInput"
+    if witness?.isNone then witness? := some { input := probe.input, expected := probe.expected, actual }
+  return (noticed, witness?)
+
+/-- Looks for an input that no suite compared. -/
+private unsafe def Scoring.search (scoring : Scoring) (changed : Runnable) (forced? : Option Runnable) :
+    IO (Option Witness) := do
+  for probe in ← scoring.sharedVariations do
+    if let some actual ← otherAnswer? changed probe then
+      return some { input := probe.input, expected := probe.expected, actual }
+  let some forced := forced? | return none
+  searchLimit (answer scoring.model.run) (answer changed.run) (answer forced.run) scoring.limit scoring.inputs
+
+/-- Runs the model with a fault on the compared inputs, and looks for another input. What every run
+does comes first, so that the inputs of this run alone cannot change its result. `partly` gets that
+result before the others are tried. -/
+private unsafe def Scoring.judge (scoring : Scoring) (changed : Runnable) (forced? : Option Runnable)
+    (partly : Status → IO Unit) : IO Status := do
+  let all := 2 ^ scoring.spec.suites - 1
+  let undecided := Status.undecided "didNotFinish"
+  let first ← withinSteps do
+    let (noticed, witness?) ← scan all 0 changed scoring.fixed
+    if let some witness := witness? then return Status.found noticed noticed true witness
+    if scoring.spec.complete then return .harmless
+    let some witness ← scoring.search changed forced? | return .undecided "noInput"
+    return .found 0 0 true witness
+  let some first := first | return undecided
+  if scoring.rest.isEmpty then return first
+  let (noticed, repeatable, witness?) := match first with
+    | .found noticed _ _ witness => (noticed, true, some witness)
+    | _ => (0, false, none)
+  if noticed == all then return first
+  if repeatable then partly first
+  let some (other, found?) ← withinSteps <| scan all noticed changed scoring.rest
+    | return if repeatable then first else undecided
+  match witness? <|> found? with
+  | some witness => return .found other noticed repeatable witness
+  | none => return first
 
 /-- The largest number that the model handles for one of the shortest inputs. The caller goes on with
 the next one when a number stalls the process. -/
@@ -567,7 +640,7 @@ private unsafe def findLimit (spec : Spec) (model : Runnable) (inputs : Array Js
     let handled ← withinSteps do
       for input in inputs.extract 0 3 do
         for (path, value) in places input do
-          if (number? value).isSome then discard <| answer model (replaceAt input path (toJson limit))
+          if (number? value).isSome then discard <| answer model.run (replaceAt input path (toJson limit))
     if handled.isSome then return some limit
   return none
 
@@ -582,16 +655,16 @@ private def printFault (spec : Spec) (env : Environment) (index : Nat) (site : N
   print "fault" <| [("spec", toJson spec.id), ("index", toJson index), ("module", jsonName (module.getD spec.module)),
     ("definition", jsonName (privateToUserName site)), ("lines", toJson lines)] ++ texts
 
-private def printStatus (spec : Spec) (index : Nat) (status : Status) : IO Unit := do
+private def printStatus (kind : String) (spec : Spec) (index : Nat) (status : Status) : IO Unit := do
   let parsed (text : String) := (Json.parse text).toOption.getD (.str text)
   let status := match status with
     | .impossible => [("status", .str "impossible")]
     | .harmless => [("status", .str "harmless")]
     | .undecided reason => [("status", .str "undecided"), ("reason", .str reason)]
-    | .found noticed everyRun witness => [("status", .str "found"), ("noticed", toJson noticed),
-      ("everyRun", toJson everyRun), ("input", witness.input), ("model", parsed witness.expected),
-      ("fault", parsed witness.actual)]
-  print "result" <| [("spec", toJson spec.id), ("index", toJson index)] ++ status
+    | .found noticed everyRun repeatable witness => [("status", .str "found"), ("noticed", toJson noticed),
+      ("everyRun", toJson everyRun), ("repeatable", toJson repeatable), ("input", witness.input),
+      ("model", parsed witness.expected), ("fault", parsed witness.actual)]
+  print kind <| [("spec", toJson spec.id), ("index", toJson index)] ++ status
 
 /-- The faults of the model, without those that change nothing and those that say the same. -/
 private def listFaults (prepared : Prepared) : IO (Except String (Array (Name × Fault × Expr))) := do
@@ -612,19 +685,19 @@ private def listFaults (prepared : Prepared) : IO (Except String (Array (Name ×
 private def isIllTyped (error : String) : Bool := (error.splitOn "(kernel)").length > 1
 
 /-- Checks that the copies compute what the oracle does. Without that a score would mean nothing. -/
-private unsafe def checkCopies (spec : Spec) (model : Runnable) : IO (Option String) := do
-  let differing ← withinSteps do
+private unsafe def checkCopies (spec : Spec) (model : Runnable) : IO (Except String (Array Probe)) := do
+  let checked ← withinSteps do
+    let mut probes := #[]
     for compared in spec.compared do
-      let actual ← answer model compared.input
+      let probe ← probe model compared.input
       -- One number can be printed in several ways.
-      let same := actual == compared.answer ||
-        (Json.parse actual).toOption.any (·.compress == compared.answer)
-      unless same do return some compared.input
-    return none
-  return match differing with
-    | none => some "the model takes too many steps for one of the compared inputs"
-    | some (some input) => some s!"a copy of the model and the oracle answer the input {input.compress} differently"
-    | some none => none
+      let same := probe.expected == compared.answer ||
+        (Json.parse probe.expected).toOption.any (·.compress == compared.answer)
+      unless same do
+        return .error s!"a copy of the model and the oracle answer the input {compared.input.compress} differently"
+      probes := probes.push probe
+    return .ok probes
+  return checked.getD (.error "the model takes too many steps for one of the compared inputs")
 
 /-- Scores one spec. Returns how many calls ran out of steps. -/
 private unsafe def score (env : Environment) (isProject : Name → Bool) (spec : Spec) (stopped : Nat) : IO Nat := do
@@ -639,17 +712,20 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
     | .ok compiled => pure compiled
     | .error error => return ← unavailable s!"a copy of the model does not compile: {error}"
   let prepared := { prepared with env := base }
-  if let some reason ← checkCopies spec model then return ← unavailable reason
+  let probes ← match ← checkCopies spec model with
+    | .ok probes => pure probes
+    | .error reason => return ← unavailable reason
   let faults ← match ← listFaults prepared with
     | .ok faults => pure faults
     | .error error => return ← unavailable error
   let kept := if faults.size ≤ maxFaults then faults else
     (Array.range maxFaults).map fun index => faults[index * faults.size / maxFaults]!
   print "spec" [("spec", spec.id), ("found", faults.size), ("kept", kept.size)]
-  let inputs := spec.compared.map (·.input)
+  let (fixed, rest) := (spec.compared.zip probes).partition (·.1.everyRun)
+  let inputs := fixed.map (·.2.input)
   let some limit ← findLimit spec model inputs
     | return ← unavailable "the model takes too many steps for small numbers"
-  let scoring := { spec, prepared, model, inputs, limit, variations := ← IO.mkRef none : Scoring }
+  let scoring := { spec, prepared, model, fixed, rest, inputs, limit, variations := ← IO.mkRef none : Scoring }
   let mut stopped := stopped
   for index in [spec.nextFault:kept.size] do
     if stopped ≥ maxStopped then
@@ -663,24 +739,24 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
         let forced? ← match fault.forced? with
           | none => pure none
           | some forced => pure <| (← prepared.compile s!"forced{index}" (some (site, forced))).toOption.map (·.1)
-        match ← withinSteps (scoring.judge changed forced?) with
-        | some status => pure status
-        | none =>
-          stopped := stopped + 1
-          pure (.undecided "didNotFinish")
-    printStatus spec index status
+        let status ← scoring.judge changed forced? (printStatus "partly" spec index)
+        if ← outOfSteps then stopped := stopped + 1
+        pure status
+    printStatus "result" spec index status
   print "done" [("spec", spec.id)]
   return stopped
 
 unsafe def run (args : List String) : IO UInt32 := do
   let [path] := args | throw <| IO.userError "expected one input file"
-  let json ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
-  let (toolchainLib, projectLibs, specs) ← IO.ofExcept do
-    let libs ← (← (← json.getObjVal? "projectLibs").getArr?).mapM fun path => return System.FilePath.mk (← path.getStr?)
-    let specs ← (← (← json.getObjVal? "specs").getArr?).mapM readSpec
-    return (System.FilePath.mk (← (← json.getObjVal? "toolchainLib").getStr?), libs, specs)
+  -- The first line names all specs. Each other line holds one, and is read when its turn comes.
+  let file ← IO.FS.Handle.mk path .read
+  let json ← IO.ofExcept (Json.parse (← file.getLine))
+  let (toolchainLib, projectLibs, modules) ← IO.ofExcept do
+    let texts (field : String) : Except String (Array String) := do
+      (← (← json.getObjVal? field).getArr?).mapM (·.getStr?)
+    return (System.FilePath.mk (← (← json.getObjVal? "toolchainLib").getStr?),
+      (← texts "projectLibs").map System.FilePath.mk, (← texts "modules").map (·.toName))
   searchPathRef.set (toolchainLib :: projectLibs.toList)
-  let modules := specs.map (·.module)
   refuseCode toolchainLib modules
   enableInitializersExecution
   let env ← importModules (modules.map fun module => { module }) {} (loadExts := true)
@@ -689,7 +765,8 @@ unsafe def run (args : List String) : IO UInt32 := do
   let isProject (name : Name) := (env.getModuleIdxFor? name).any fun index => ofProject[index.toNat]!
   let env ← withSteps env
   let mut stopped := 0
-  for spec in specs do
+  for _ in modules do
+    let spec ← IO.ofExcept (Json.parse (← file.getLine) >>= readSpec)
     stopped ← score env isProject spec stopped
   print "complete" []
   -- Threads that ran out of steps never end.

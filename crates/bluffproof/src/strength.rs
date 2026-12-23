@@ -1,7 +1,7 @@
 //! The strength score in the reports: how many small faults in the model the inputs that the
 //! suites compared would notice. `verify::strength` computes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,10 @@ pub(crate) struct SpecStrength {
     pub(crate) reason: Option<String>,
     /// Each suite that compared the spec.
     pub(crate) suites: Vec<SuiteStrength>,
+    /// How many faults every run finds an input for, whichever inputs it draws. Not known for a
+    /// hand-written spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) decided_every_run: Option<usize>,
     /// The faults that no tried input tells from the model.
     pub(crate) undecided: usize,
     /// The faults that were not tried because there are so many.
@@ -51,17 +55,6 @@ pub(crate) struct SuiteStrength {
     /// hand-written spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) noticed_every_run: Option<usize>,
-}
-
-impl SuiteStrength {
-    fn sure(&self) -> usize {
-        self.noticed_every_run.unwrap_or(self.noticed)
-    }
-
-    /// The share of the faults that every run notices as far as that is known, rounded down.
-    pub(crate) fn percent(&self) -> Option<usize> {
-        (self.sure() * 100).checked_div(self.noticed + self.missed)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +130,7 @@ impl SpecStrength {
             status: StrengthStatus::Unavailable,
             reason: Some(reason),
             suites: Vec::new(),
+            decided_every_run: None,
             undecided: 0,
             untried: 0,
             faults: Vec::new(),
@@ -305,27 +299,61 @@ fn undecided_line(specs: &[SpecStrength]) -> Option<String> {
     (!parts.is_empty()).then(|| format!("  Undecided: {}", parts.join(", ")))
 }
 
-/// The first line of each score below `min_percent`. A spec without a score or without faults
-/// says nothing about the suites.
-pub(crate) fn below(specs: &[SpecStrength], min_percent: u8) -> Vec<String> {
-    let scores = specs
-        .iter()
-        .flat_map(|spec| spec.suites.iter().map(move |suite| (spec, suite)));
-    scores
-        .filter_map(|(spec, suite)| {
-            let percent = suite.percent()?;
-            (percent < usize::from(min_percent)).then(|| {
-                let every_run = suite.noticed_every_run.map_or("", |_| " in every run");
-                format!(
-                    "The inputs that suite {:?} compares{every_run} notice {} of {} faults in {} ({percent}%), below `min_percent = {min_percent}`",
-                    suite.suite,
-                    suite.sure(),
-                    suite.noticed + suite.missed,
-                    spec.module_name
-                )
-            })
+/// Why the scores do not reach `min_percent`, one line for each spec or suite.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Shortfall {
+    /// The specs without a percentage. Nothing says that they reach it.
+    pub(crate) unscored: Vec<String>,
+    pub(crate) below: Vec<String>,
+}
+
+/// Compares the score of each of `modules` with `min_percent`. The percentage counts only what
+/// every run finds out, so that the inputs which this run drew cannot decide the result.
+pub(crate) fn shortfall(
+    specs: &[SpecStrength],
+    modules: &BTreeSet<String>,
+    min_percent: u8,
+) -> Shortfall {
+    let mut found = Shortfall::default();
+    for module in modules {
+        let spec = specs.iter().find(|spec| spec.module_name == *module);
+        match spec.map_or(Err("no suite compared it"), basis) {
+            Ok((spec, decided)) => found.below.extend(below(spec, decided, min_percent)),
+            Err(reason) => found.unscored.push(format!(
+                "{module} has no strength score to compare with `min_percent = {min_percent}`: {reason}"
+            )),
+        }
+    }
+    found
+}
+
+/// The number of faults that the percentages of `spec` are computed from.
+fn basis(spec: &SpecStrength) -> Result<(&SpecStrength, usize), &str> {
+    let reason = spec.reason.as_deref();
+    match (spec.status, spec.decided_every_run) {
+        (StrengthStatus::Unavailable, _) => Err(reason.unwrap_or("unknown reason")),
+        (StrengthStatus::NoFaults, _) => Err("no small fault changes its model"),
+        (StrengthStatus::Scored, None) => Err("it is written by hand"),
+        (StrengthStatus::Scored, Some(0)) => {
+            Err(reason
+                .unwrap_or("only inputs that change from run to run tell a fault from the model"))
+        }
+        (StrengthStatus::Scored, Some(decided)) => Ok((spec, decided)),
+    }
+}
+
+fn below(spec: &SpecStrength, decided: usize, min_percent: u8) -> Vec<String> {
+    let suites = spec.suites.iter().filter_map(|suite| {
+        let noticed = suite.noticed_every_run.unwrap_or(0);
+        let percent = noticed * 100 / decided;
+        (percent < usize::from(min_percent)).then(|| {
+            format!(
+                "The inputs that suite {:?} compares in every run notice {noticed} of {decided} faults in {} ({percent}%), below `min_percent = {min_percent}`",
+                suite.suite, spec.module_name
+            )
         })
-        .collect()
+    });
+    suites.collect()
 }
 
 #[cfg(test)]
@@ -366,6 +394,10 @@ mod tests {
             module_name: "Specs.Fee".into(),
             status: StrengthStatus::Scored,
             reason: None,
+            decided_every_run: suites
+                .iter()
+                .filter_map(|suite| suite.noticed_every_run)
+                .max(),
             suites,
             undecided: 0,
             untried: 0,
@@ -421,31 +453,59 @@ mod tests {
         assert_eq!(last, "  and 3 more faults that were not noticed");
     }
 
+    fn check(mut spec: SpecStrength, min_percent: u8) -> Shortfall {
+        let modules = BTreeSet::from(["Specs.Fee".to_owned()]);
+        spec.untried = 7;
+        shortfall(&[spec], &modules, min_percent)
+    }
+
     #[test]
-    fn only_scores_count_toward_a_threshold_and_the_weakest_suite_decides() {
-        let mut specs = vec![
-            SpecStrength::unavailable("Specs.A".into(), "no"),
-            scored(vec![suite("Rust", 0, 0, 0)], Vec::new()),
-            scored(vec![suite("Python", 3, 0, 3)], Vec::new()),
-        ];
-        assert_eq!(below(&specs, 100), [""; 0]);
-        // Two of the noticed faults were noticed by inputs that the next run may not have.
-        specs.push(scored(
-            vec![suite("Python", 3, 0, 3), suite("Rust", 3, 0, 1)],
+    fn the_weakest_suite_decides_with_what_every_run_notices() {
+        let spec = scored(
+            vec![suite("Python", 4, 0, 3), suite("Rust", 4, 0, 1)],
             Vec::new(),
-        ));
-        let unknown = SuiteStrength {
-            noticed_every_run: None,
-            ..suite("Web", 3, 0, 0)
-        };
-        specs.push(scored(vec![unknown], Vec::new()));
-        let found = below(&specs, 34);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(
-            found[0].contains("\"Rust\"") && found[0].contains("1 of 3"),
-            "{found:?}"
         );
-        assert_eq!(below(&specs, 33), [""; 0]);
+        let found = check(spec.clone(), 34);
+        assert_eq!(found.unscored, [""; 0]);
+        let [below] = found.below.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert!(
+            below.contains("\"Rust\"") && below.contains("1 of 3"),
+            "{below}"
+        );
+        assert_eq!(check(spec, 33), Shortfall::default());
+    }
+
+    #[test]
+    fn a_spec_without_a_percentage_does_not_reach_any_threshold() {
+        let decided = |count| SpecStrength {
+            decided_every_run: count,
+            undecided: 4,
+            ..scored(vec![suite("Rust", 2, 0, 0)], Vec::new())
+        };
+        let no_faults = SpecStrength {
+            status: StrengthStatus::NoFaults,
+            ..scored(Vec::new(), Vec::new())
+        };
+        for (spec, reason) in [
+            (
+                SpecStrength::unavailable("Specs.Fee".into(), "it crashed"),
+                "it crashed",
+            ),
+            (no_faults, "no small fault"),
+            (decided(Some(0)), "change from run to run"),
+            (decided(None), "by hand"),
+            (
+                SpecStrength::unavailable("Specs.Other".into(), ""),
+                "no suite compared it",
+            ),
+        ] {
+            let found = check(spec, 0);
+            assert_eq!(found.below, [""; 0]);
+            assert_eq!(found.unscored.len(), 1);
+            assert!(found.unscored[0].contains(reason), "{found:?}");
+        }
     }
 
     #[test]
