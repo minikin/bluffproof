@@ -485,4 +485,19 @@ mod tests {
         fs::create_dir(&inside).expect("create");
         assert_eq!(refuse_planted(project.path(), &inside), Ok(()), "empty");
     }
+
+    #[test]
+    fn a_project_reached_through_a_link_is_judged_like_any_other() {
+        let dir = tempfile::tempdir().expect("directory");
+        let project = dir.path().join("linked");
+        fs::create_dir(dir.path().join("project")).expect("project");
+        std::os::unix::fs::symlink("project", &project).expect("link");
+        let inside = project.join(".elan");
+        assert_eq!(refuse_planted(&project, &inside), Ok(()), "missing");
+        fs::create_dir(&inside).expect("create");
+        assert_eq!(refuse_planted(&project, &inside), Ok(()), "empty");
+        fs::write(inside.join("elan"), "").expect("plant");
+        let err = refuse_planted(&project, &inside).expect_err("planted");
+        assert!(err.contains("already exists"), "{err}");
+    }
 }

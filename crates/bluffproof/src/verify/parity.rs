@@ -1593,7 +1593,7 @@ Feature: Example
             &binary,
             r#"#!/usr/bin/env python3
 import json, sys
-for line in sys.stdin:
+for line in sys.stdin.buffer:
     try:
         value = json.loads(line)["input"]["value"]
         reply = {"error": "unlucky"} if value == 13 else {"result": 2 * value}

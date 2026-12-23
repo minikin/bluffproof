@@ -162,7 +162,7 @@ jobs:
         working-directory: formal
         run: lake build
       - name: Run the Rust tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   gnu-coreutils:
     # The hook, the oracle shim and the compile transaction call coreutils. ubuntu-latest ships

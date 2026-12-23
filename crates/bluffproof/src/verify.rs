@@ -1423,9 +1423,15 @@ fn lean_environment(
     Ok((path_env, elan_home, lean_path))
 }
 
-/// The top of the Git repository that holds the project, or the project directory outside of one.
+/// The top of the Git repository that holds the project, or the project directory outside of one,
+/// with its links resolved.
 fn project_top(repo_root: &Path) -> PathBuf {
-    Repository::find(repo_root).map_or_else(|_| repo_root.to_path_buf(), |(found, _)| found.top)
+    let written = || {
+        repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| repo_root.to_path_buf())
+    };
+    Repository::find(repo_root).map_or_else(|_| written(), |(found, _)| found.top)
 }
 
 /// Whether `path` is below `dir` as it is written or with its links followed. A link in the
