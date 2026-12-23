@@ -33,14 +33,16 @@ pub(super) struct Plan<'a> {
 
 pub(super) type Plans<'a> = BTreeMap<&'a str, Plan<'a>>;
 
-/// A new seed, or the one `BLUFFPROOF_PARITY_SEED` asks for.
-fn choose_seed(asked: Option<&str>) -> Result<u32, String> {
+/// The seed that `BLUFFPROOF_PARITY_SEED` asks for, or the one of the last run if that failed, or
+/// else a new one.
+fn choose_seed(asked: Option<&str>, failed: Option<u32>) -> Result<u32, String> {
     match asked {
         Some(seed) => seed
             .trim()
             .parse()
             .map_err(|_| "BLUFFPROOF_PARITY_SEED must be a whole number below 2^32".into()),
-        None => Ok(u32::try_from(RandomState::new().hash_one(0) >> 32).unwrap_or(0)),
+        None => Ok(failed
+            .unwrap_or_else(|| u32::try_from(RandomState::new().hash_one(0) >> 32).unwrap_or(0))),
     }
 }
 
@@ -70,16 +72,16 @@ pub(super) fn plan_all<'a>(
     oracle: &TrustedOracle,
     seed: Option<&str>,
 ) -> Result<Plans<'a>, String> {
-    let seed = choose_seed(seed)?;
     let mut planned = Vec::new();
     let mut questions = BTreeSet::new();
     for &feature in &requirements.targets {
+        let seed = choose_seed(seed, requirements.inputs.failed_seed(&feature.slug))?;
         let inputs = inputs(feature, requirements, seed);
         let invalid = harness::invalid_inputs(feature);
         let route = &feature.slug;
         questions
             .extend((inputs.iter().chain(&invalid)).map(|input| (route.clone(), input.clone())));
-        planned.push((feature, inputs, invalid));
+        planned.push((feature, seed, inputs, invalid));
     }
     let answers = oracle.answers(questions)?;
     let answer = |feature: &FeatureSpec, input: &str| {
@@ -90,7 +92,7 @@ pub(super) fn plan_all<'a>(
         }
     };
     let mut plans = Plans::new();
-    for (feature, inputs, invalid) in planned {
+    for (feature, seed, inputs, invalid) in planned {
         if let Some(input) = (invalid.iter()).find(|input| !answer(feature, input).rejected) {
             return Err(format!(
                 "the oracle of spec {:?} accepts the invalid input {input}. Run `bluffproof compile` to restore the generated parts of its Lean module.",
@@ -117,11 +119,14 @@ mod tests {
 
     #[test]
     fn a_seed_from_the_environment_is_used_or_refused() {
-        assert_eq!(choose_seed(Some("4294967295")), Ok(u32::MAX));
+        assert_eq!(choose_seed(Some("4294967295"), Some(3)), Ok(u32::MAX));
         for wrong in ["4294967296", "-1", "x", ""] {
-            assert!(choose_seed(Some(wrong)).is_err(), "{wrong}");
+            assert!(choose_seed(Some(wrong), None).is_err(), "{wrong}");
         }
-        let fresh: BTreeSet<_> = (0..20).filter_map(|_| choose_seed(None).ok()).collect();
+        assert_eq!(choose_seed(None, Some(3)), Ok(3));
+        let fresh: BTreeSet<_> = (0..20)
+            .filter_map(|_| choose_seed(None, None).ok())
+            .collect();
         assert!(fresh.len() > 1);
     }
 }

@@ -19,7 +19,6 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use std::{env, thread};
 
-use rustix::process::{Pid, getpgid};
 use serde_json::json;
 
 use super::TempDirGuard;
@@ -31,6 +30,9 @@ use session::{OUTLIVED, Session, Verdict};
 use wire::{Connection, Hello, Limits, Lost, PROTOCOL, SuiteState};
 
 pub(super) const SOCKET_VARIABLE: &str = "BLUFFPROOF_ADAPTER_SOCKET";
+/// Holds a text that is new for each suite. The first message repeats it, so that a process which
+/// another suite left behind cannot answer.
+const TOKEN_VARIABLE: &str = "BLUFFPROOF_ADAPTER_TOKEN";
 /// macOS allows 104 bytes with the final NUL, and Linux 108.
 const MAX_SOCKET_PATH: usize = 100;
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(5);
@@ -90,7 +92,11 @@ impl Adapters<'_, '_> {
         cmd: Command,
         timeout: Duration,
     ) -> (Result<Output, String>, AdapterResults) {
-        self.run_with(cmd, timeout, Limits::default())
+        #[cfg(test)]
+        let limits = tests::LIMITS.get();
+        #[cfg(not(test))]
+        let limits = Limits::default();
+        self.run_with(cmd, timeout, limits)
     }
 
     fn run_with(
@@ -100,7 +106,7 @@ impl Adapters<'_, '_> {
         limits: Limits,
     ) -> (Result<Output, String>, AdapterResults) {
         // A verify that runs inside a suite of another one must not hand on the outer socket.
-        cmd.env_remove(SOCKET_VARIABLE);
+        cmd.env_remove(SOCKET_VARIABLE).env_remove(TOKEN_VARIABLE);
         if self.requirements.targets.is_empty() {
             let output = suite_process::output(cmd, timeout);
             return (output, AdapterResults::default());
@@ -115,9 +121,12 @@ impl Adapters<'_, '_> {
                 return (suite_process::output(cmd, timeout), results);
             }
         };
-        cmd.env(SOCKET_VARIABLE, &listener.path);
+        let token = new_token();
+        cmd.env(SOCKET_VARIABLE, &listener.path)
+            .env(TOKEN_VARIABLE, &token);
         let host = Host {
             suite: self,
+            token,
             state: SuiteState::new(limits, timeout),
             plans: OnceLock::new(),
             claimed: Mutex::default(),
@@ -128,9 +137,7 @@ impl Adapters<'_, '_> {
                 scope.spawn(|| host.plans());
             }
             scope.spawn(|| host.accept(&listener.socket, scope));
-            let output = suite_process::output_until(cmd, timeout, &host.state.stop, |group| {
-                let _ = host.state.group.set(group);
-            });
+            let output = suite_process::output_until(cmd, timeout, &host.state.stop);
             host.state.end();
             output
         });
@@ -139,46 +146,15 @@ impl Adapters<'_, '_> {
     }
 }
 
-const GONE: &str = "it closed the connection before `verify` could see which process it belongs to";
-
-/// Why the process at the other end does not belong to the running suite. Every program of this
-/// user can open the socket, also one that an earlier suite left behind.
-fn stranger(stream: &UnixStream, group: Pid) -> Option<String> {
-    // macOS forgets the process as soon as it closes the connection.
-    let Some(peer) = peer_process(stream) else {
-        return Some(GONE.into());
-    };
-    match getpgid(Some(peer)) {
-        Ok(found) if found == group => None,
-        Ok(found) => Some(format!(
-            "process {peer} runs in the process group {found}, not in the group {group} of this suite. Only a process that the command of the suite started can answer, and it must stay in the suite's process group: do not start it with setsid or as a daemon."
-        )),
-        Err(_) => Some(GONE.into()),
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_process(stream: &UnixStream) -> Option<Pid> {
-    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-    let credentials = getsockopt(stream, PeerCredentials).ok()?;
-    Pid::from_raw(credentials.pid())
-}
-
-#[cfg(target_vendor = "apple")]
-fn peer_process(stream: &UnixStream) -> Option<Pid> {
-    use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
-    Pid::from_raw(getsockopt(stream, LocalPeerPid).ok()?)
-}
-
-/// Bluffproof supports only Linux and macOS, so an adapter is refused elsewhere.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn peer_process(_: &UnixStream) -> Option<Pid> {
-    None
+fn new_token() -> String {
+    let part = || RandomState::new().hash_one(std::process::id());
+    format!("{:016x}{:016x}", part(), part())
 }
 
 /// What the connections of one suite share.
 struct Host<'r, 'a> {
     suite: &'r Adapters<'r, 'a>,
+    token: String,
     state: SuiteState,
     plans: OnceLock<Result<Plans<'a>, String>>,
     claimed: Mutex<BTreeSet<String>>,
@@ -226,28 +202,15 @@ impl<'a> Host<'_, 'a> {
     }
 
     fn serve(&self, stream: UnixStream) {
-        // The suite can connect before `verify` has noted its process group.
-        let group = loop {
-            match self.state.group.get() {
-                Some(&group) => break group,
-                None if self.state.has_ended() => return,
-                None => thread::sleep(Duration::from_millis(1)),
-            }
-        };
-        let stranger = stranger(&stream, group);
         match Connection::new(stream, &self.state) {
-            Ok(connection) => self.greet(connection, stranger),
+            Ok(connection) => self.greet(connection),
             Err(err) => self.problem(format!("cannot use the connection of an adapter: {err}")),
         }
     }
 
-    fn greet(&self, mut connection: Connection<'_>, stranger: Option<String>) {
-        if let Some(problem) = stranger {
-            self.refuse(&mut connection, &problem);
-            return self.problem(format!("a connection was refused: {problem}"));
-        }
+    fn greet(&self, mut connection: Connection<'_>) {
         let hello = match connection.read_line(self.state.limits.hello) {
-            Ok(line) => Hello::parse(&line),
+            Ok(line) => Hello::parse(&line, &self.token),
             Err(Lost::Killed) => return,
             Err(Lost::Closed) => Err("it closed the connection before its first message".into()),
             Err(Lost::Silent) => Err(format!(
@@ -331,14 +294,26 @@ impl<'a> Host<'_, 'a> {
         self.change(|results| match verdict {
             Verdict::Passed(evidence) => {
                 results.passed.insert(hello.spec.clone(), evidence);
+                results.seeds.insert(hello.spec.clone(), (plan.seed, true));
             }
-            Verdict::Counterexample { input, detail } => {
-                let input = input.map(|input| (hello.spec.clone(), input));
-                results.failing.extend(input);
+            Verdict::Counterexample {
+                input,
+                before,
+                detail,
+            } => {
+                let slug = || hello.spec.clone();
+                results.failing.push((slug(), input));
+                results.before.extend(before.map(|input| (slug(), input)));
+                results.seeds.insert(slug(), (plan.seed, false));
                 results.problems.push(detail);
             }
-            Verdict::Broken(problem) => results.problems.push(problem),
-            Verdict::Killed => {}
+            Verdict::Broken(problem) => {
+                results.seeds.insert(hello.spec.clone(), (plan.seed, false));
+                results.problems.push(problem);
+            }
+            Verdict::Killed => {
+                results.seeds.insert(hello.spec.clone(), (plan.seed, false));
+            }
         });
     }
 }

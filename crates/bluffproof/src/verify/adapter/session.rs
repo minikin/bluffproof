@@ -27,8 +27,9 @@ const LAST_GROUP: usize = 512;
 pub(super) enum Verdict {
     Passed(VerifiedComparisons),
     Counterexample {
-        /// The input, unless another run can pass it: then it is not worth keeping.
-        input: Option<Value>,
+        input: Value,
+        /// The input before it, when that one can have led to the failure.
+        before: Option<Value>,
         detail: String,
     },
     /// The adapter did not do its part, so nothing is known about the code.
@@ -40,7 +41,7 @@ pub(super) enum Verdict {
 /// A comparison that ends the session at once.
 enum Stop {
     /// The process ended, or did not answer, with this input. No other input can follow.
-    Died(String, &'static str),
+    Died(String, Note),
     Broken(String),
     Killed,
 }
@@ -51,12 +52,56 @@ struct Difference {
     input: String,
     expected: Expected,
     actual: String,
-    note: Option<&'static str>,
+    /// The input that the adapter got before this one.
+    before: Option<String>,
+    note: Option<Note>,
+}
+
+/// Why an input is reported as it was found.
+#[derive(Clone)]
+enum Note {
+    /// Evaluate keeps state. The text tells how that showed.
+    State(String),
+    /// The process ended.
+    Ended,
+    NoAnswer,
 }
 
 impl Difference {
     fn ended_the_session(&self) -> bool {
-        matches!(self.note, Some(PROCESS_ENDED | NO_ANSWER))
+        matches!(self.note, Some(Note::Ended | Note::NoAnswer))
+    }
+
+    /// The same difference, for code whose answers change as `how` tells.
+    fn with_state(self, how: String) -> Self {
+        let note = Some(Note::State(how));
+        Self { note, ..self }
+    }
+
+    /// The first difference of a run in which `later` came after it.
+    fn after(self, later: &Self) -> Self {
+        match later.note {
+            Some(Note::State(_)) => self.with_state(later.changed()),
+            _ => self,
+        }
+    }
+
+    /// How this input shows that the code keeps state.
+    fn changed(&self) -> String {
+        format!(
+            "The input {} gave the expected output earlier in this run, and gives {} now.",
+            self.input, self.actual
+        )
+    }
+}
+
+impl Note {
+    fn text(&self) -> String {
+        match self {
+            Self::State(how) => format!("{how} {KEEPS_STATE}"),
+            Self::Ended => PROCESS_ENDED.into(),
+            Self::NoAnswer => NO_ANSWER.into(),
+        }
     }
 }
 
@@ -71,6 +116,8 @@ pub(super) struct Session<'a, 'c> {
     pub(super) adapter: &'a str,
     ids: RandomState,
     asked: u64,
+    /// The input that was sent last.
+    last: Option<String>,
     /// The inputs that gave the expected output.
     agreed: BTreeSet<String>,
 }
@@ -91,6 +138,7 @@ impl<'a, 'c> Session<'a, 'c> {
             adapter,
             ids: RandomState::new(),
             asked: 0,
+            last: None,
             agreed: BTreeSet::new(),
         }
     }
@@ -136,30 +184,29 @@ impl<'a, 'c> Session<'a, 'c> {
 
     /// Sends one input and compares the answer.
     fn compare(&mut self, input: &str, expected: &Expected) -> Result<Option<Difference>, Stop> {
-        let actual = match self.ask(input) {
-            Ok(Answer::Output(output)) => canonical_json(&output),
-            Ok(Answer::Panicked(message)) => format!("panicked: {message}"),
-            Err(Stop::Died(how, note)) => {
-                let found = Difference {
-                    input: input.to_owned(),
-                    expected: expected.clone(),
-                    actual: how,
-                    note: Some(note),
-                };
-                return Ok(Some(found));
-            }
+        let before = self.last.replace(input.to_owned());
+        let (actual, note) = match self.ask(input) {
+            Ok(Answer::Output(output)) => (canonical_json(&output), None),
+            Ok(Answer::Panicked(message)) => (format!("panicked: {message}"), None),
+            Err(Stop::Died(how, note)) => (how, Some(note)),
             Err(stop) => return Err(stop),
         };
-        if !expected.rejected && actual == expected.json {
+        if note.is_none() && !expected.rejected && actual == expected.json {
             self.agreed.insert(input.to_owned());
             return Ok(None);
         }
-        Ok(Some(Difference {
+        let found = Difference {
             input: input.to_owned(),
             expected: expected.clone(),
             actual,
-            note: self.agreed.contains(input).then_some(KEEPS_STATE),
-        }))
+            before,
+            note,
+        };
+        if found.note.is_none() && self.agreed.contains(input) {
+            let how = found.changed();
+            return Ok(Some(found.with_state(how)));
+        }
+        Ok(Some(found))
     }
 
     /// A number that the adapter cannot guess, so an answer sent before its case never fits.
@@ -188,7 +235,7 @@ impl<'a, 'c> Session<'a, 'c> {
             Lost::Killed => Stop::Killed,
             Lost::Closed if waiting => Stop::Died(
                 "the process ended or closed the connection instead of answering".into(),
-                PROCESS_ENDED,
+                Note::Ended,
             ),
             Lost::Closed => Stop::Broken(format!(
                 "it closed the connection after {} of {} inputs. If its process ended, the cause can be an earlier case, for example a thread that it started and that failed later.",
@@ -199,7 +246,7 @@ impl<'a, 'c> Session<'a, 'c> {
                 // A process that hangs would use up the time of the whole suite.
                 self.state.stop.store(true, Ordering::Relaxed);
                 let limit = self.state.limits.answer;
-                Stop::Died(format!("no answer within {limit:?}"), NO_ANSWER)
+                Stop::Died(format!("no answer within {limit:?}"), Note::NoAnswer)
             }
             Lost::Silent => {
                 self.state.stop.store(true, Ordering::Relaxed);
@@ -210,14 +257,12 @@ impl<'a, 'c> Session<'a, 'c> {
         }
     }
 
-    /// What to report without looking for simpler inputs: an input that gave the expected output at
-    /// one time in this run and another output at another time, or `found` when the process ended.
+    /// `found`, when looking for simpler inputs makes no sense: the code keeps state, or its process
+    /// has ended.
     fn settled(&mut self, found: &Difference) -> Result<Option<Difference>, Stop> {
         let Some(again) = self.compare(&found.input, &found.expected)? else {
-            return Ok(Some(Difference {
-                note: Some(KEEPS_STATE),
-                ..found.clone()
-            }));
+            let how = "The same input gave the expected output right after.".into();
+            return Ok(Some(found.clone().with_state(how)));
         };
         if again.ended_the_session() {
             return Ok(Some(found.clone()));
@@ -228,13 +273,7 @@ impl<'a, 'c> Session<'a, 'c> {
             return Ok(None);
         }
         let changed = self.compare(&first.input, &first.expected)?;
-        Ok(changed.map(|changed| {
-            if changed.ended_the_session() {
-                found.clone()
-            } else {
-                changed
-            }
-        }))
+        Ok(changed.map(|changed| found.clone().after(&changed)))
     }
 
     /// Looks for a simpler input that fails too, again and again until there is none.
@@ -245,18 +284,16 @@ impl<'a, 'c> Session<'a, 'c> {
         if let Some(settled) = self.settled(&found)? {
             return Ok(Some(settled));
         }
-        let mut best = found;
+        let mut best = found.clone();
         let start = Instant::now();
         let mut tried = BTreeSet::new();
-        while best.note.is_none() {
-            let Some(next) = self.simpler(&best.input, &mut tried, start)? else {
-                break;
-            };
-            if next.ended_the_session() {
+        while let Some(next) = self.simpler(&best.input, &mut tried, start)? {
+            match next.note {
+                None => best = next,
                 // What ended the process is not sure. The last difference is.
-                break;
+                Some(Note::Ended | Note::NoAnswer) => break,
+                Some(Note::State(_)) => return Ok(Some(found.after(&next))),
             }
-            best = next;
         }
         Ok(Some(best))
     }
@@ -344,17 +381,24 @@ impl<'a, 'c> Session<'a, 'c> {
             "the {} adapter of spec {:?} disagrees with the model\ncounterexample input: {}\nexpected: {}\nactual: {}\n",
             self.adapter, self.plan.feature.slug, found.input, found.expected.json, found.actual
         );
-        if let Some(note) = found.note {
-            detail.push_str(note);
-            detail.push('\n');
+        let before = found.note.as_ref().and(found.before.as_ref());
+        if let Some(note) = &found.note {
+            let _ = writeln!(detail, "{}", note.text());
+        }
+        if let Some(before) = before {
+            let _ = writeln!(detail, "The input before it: {before}");
         }
         let _ = write!(
             detail,
             "seed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)"
         );
-        let repeatable = !matches!(found.note, Some(KEEPS_STATE | PROCESS_ENDED));
+        // Every run compares the scenarios, so they need no line in the corpus.
+        let scenarios = &self.plan.cases[..self.plan.feature.scenarios.len()];
+        let before = before.filter(|input| scenarios.iter().all(|case| case.input != **input));
+        let value = |input: &String| serde_json::from_str(input).unwrap_or_default();
         Verdict::Counterexample {
-            input: repeatable.then(|| serde_json::from_str(&found.input).unwrap_or_default()),
+            input: value(&found.input),
+            before: before.map(value),
             detail,
         }
     }

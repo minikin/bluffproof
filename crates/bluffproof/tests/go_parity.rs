@@ -280,6 +280,7 @@ fn talk(suite: &mut Command, greeting: &str, messages: &[String]) -> (Vec<Value>
     let listener = UnixListener::bind(&address).expect("listen");
     let suite = suite
         .env("BLUFFPROOF_ADAPTER_SOCKET", &address)
+        .env("BLUFFPROOF_ADAPTER_TOKEN", "t0k")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -294,6 +295,7 @@ fn talk(suite: &mut Command, greeting: &str, messages: &[String]) -> (Vec<Value>
     let hello = read();
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["protocols"], json!([1]));
+    assert_eq!(hello["token"], "t0k");
     writeln!(socket, "{greeting}").expect("greet");
     let mut answers = Vec::new();
     for message in messages {

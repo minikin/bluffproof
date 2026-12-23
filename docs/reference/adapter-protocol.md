@@ -14,7 +14,7 @@ capabilities, not for hand-written specs.
 `->` is a line from the adapter, `<-` a line from `verify`:
 
 ```text
--> {"type":"hello","protocols":[1],"adapter":"go","spec":"01-shipping","schema":"sha256:5a0c..."}
+-> {"type":"hello","protocols":[1],"token":"3f9c...","adapter":"go","spec":"01-shipping","schema":"sha256:5a0c..."}
 <- {"type":"welcome","protocol":1}
 <- {"type":"case","id":4417925380312,"input":{"total":250}}
 -> {"type":"result","id":4417925380312,"output":{"fee":0}}
@@ -36,10 +36,10 @@ stream socket. Without the variable, `verify` is not running: skip the test.
 - Ignore fields that you do not know. Treat an unknown `type` as an error.
 - A key must not appear twice in an object.
 
-Connect from a process that the command of the suite started and that stays in its process group.
-`verify` refuses every other one, so that a program left behind by another suite cannot answer. A
-test runner that puts its tests into groups or sessions of their own cannot connect, for example
-`cargo nextest`, `setsid`, or a server that runs all the time. Neither can a suite in a container.
+`verify` also sets `BLUFFPROOF_ADAPTER_TOKEN` to a text that is new for each suite and run. The first
+message repeats it, so a program that an earlier suite left behind cannot answer by accident. Pass
+both variables on when a test runner cleans the environment of its tests. A server that runs all the
+time does not know the token. A suite in a container cannot reach the socket.
 
 ## Messages from the adapter
 
@@ -51,6 +51,7 @@ The first message. Send it within 10 seconds of connecting.
 |---|---|
 | `type` | `"hello"` |
 | `protocols` | The versions the adapter speaks: `[1]` |
+| `token` | The value of `BLUFFPROOF_ADAPTER_TOKEN`, unchanged |
 | `adapter` | The language, for reports: 1 to 32 lowercase letters, digits or hyphens |
 | `spec` | The full slug of the feature, such as `01-shipping` |
 | `schema` | A hash of the slug and of the input and output fields with their types |
@@ -109,8 +110,7 @@ Send it as well when the output cannot be written as JSON. Do not turn an except
 
 `verify` sends the next `case` after it has read the answer to the last one. The same input can come
 more than once. That is how it finds code that keeps state between calls, and how it repeats a
-failure. An input that gave the expected output at one time and not at another is reported with a
-note, and is not saved to `specs/corpus/`.
+failure.
 
 Numbers in an input go up to 9007199254740991, and signed ones down to its negative. Read them into
 a type that holds all of them.
@@ -121,7 +121,7 @@ a type that holds all of them.
    oracle about a spec that an adapter answers for, `verify` fails.
 2. Answer every case. When the process ends, hangs or closes the connection instead, the suite
    fails and the report names the input that came last. If the process ended, an earlier case can be
-   the cause, so `verify` does not save that input. It stops a suite that does not answer in time.
+   the cause. `verify` stops a suite that does not answer in time.
 3. End everything that you started. A process that still holds the connection a second after the
    suite has ended fails the suite.
 4. Exit with status 0 only when the test passed. `verify` decides by itself, but it also fails a
@@ -164,6 +164,7 @@ def main():
             stream.flush()
 
         send({"type": "hello", "protocols": [1], "adapter": "python-socket",
+              "token": os.environ["BLUFFPROOF_ADAPTER_TOKEN"],
               "spec": "01-shipping", "schema": "copy the hash that verify prints"})
         for line in stream:
             message = json.loads(line)
@@ -253,6 +254,10 @@ them instead of the generated ones. At the end, up to 50 of the inputs come agai
 `verify` asks the oracle for all answers at once before it sends the first case. After the first wrong
 answer it sends simpler inputs, for at most 20 seconds, and reports the simplest one that fails.
 `BLUFFPROOF_PARITY_SEED` repeats a run with the seed that a failure printed.
+
+After a failure `verify` saves the reported input to `specs/corpus/`. When the code keeps state or its
+process ended, it also reports and saves the input before it. The next run on the same computer
+sends the same inputs again, until the feature passes. Their seed is in `formal/.lake/bluffproof/`.
 
 ## Versions
 

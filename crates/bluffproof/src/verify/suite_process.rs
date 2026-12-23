@@ -202,7 +202,6 @@ mod unix {
         timeout: Duration,
         what: &str,
         stop: Option<&AtomicBool>,
-        started: impl FnOnce(Pid),
     ) -> Result<Output, String> {
         let (mut stdout, stdout_writer) = Stream::pipe().map_err(|err| err.to_string())?;
         let (mut stderr, stderr_writer) = Stream::pipe().map_err(|err| err.to_string())?;
@@ -213,7 +212,6 @@ mod unix {
             .stderr(stderr_writer);
         let mut child =
             RunningSuite::spawn(cmd).map_err(|err| format!("failed spawning {what}: {err}"))?;
-        started(Pid::from_child(child.0.as_ref().expect("a new suite")));
 
         match wait(&mut child, &mut stdout, &mut stderr, timeout, what, stop) {
             Ok(status) => Ok(Output {
@@ -279,7 +277,7 @@ pub(super) fn handle_termination() -> Result<(), String> {
 
 pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {
     #[cfg(unix)]
-    return unix::output(cmd, timeout, "suite", None, |_| {});
+    return unix::output(cmd, timeout, "suite", None);
     #[cfg(not(unix))]
     {
         let _ = (cmd, timeout);
@@ -287,16 +285,14 @@ pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> 
     }
 }
 
-/// Like `output`, but gives the process group of the suite to `started`, and also kills the suite
-/// as soon as `stop` is set.
+/// Like `output`, but also kills the suite as soon as `stop` is set.
 #[cfg(unix)]
 pub(super) fn output_until(
     cmd: Command,
     timeout: Duration,
     stop: &std::sync::atomic::AtomicBool,
-    started: impl FnOnce(rustix::process::Pid),
 ) -> Result<Output, String> {
-    unix::output(cmd, timeout, "suite", Some(stop), started)
+    unix::output(cmd, timeout, "suite", Some(stop))
 }
 
 /// Runs a Lean tool named `what` like a suite: in its own process group, which is killed on
@@ -307,7 +303,7 @@ pub(super) fn tool_output(
     what: &str,
 ) -> Result<Output, String> {
     #[cfg(unix)]
-    return unix::output(cmd, timeout, what, None, |_| {});
+    return unix::output(cmd, timeout, what, None);
     #[cfg(not(unix))]
     {
         let _ = timeout;

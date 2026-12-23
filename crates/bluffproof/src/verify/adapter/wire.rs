@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rustix::process::Pid;
 use serde_json::Value;
 
 use crate::gherkin::parse_unique_json;
@@ -32,8 +31,7 @@ pub(super) struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        // Tests wait for these limits, so they are shorter there.
-        let limit = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+        let limit = Duration::from_secs(10);
         Self {
             hello: limit,
             answer: limit,
@@ -49,8 +47,6 @@ pub(super) struct SuiteState {
     pub(super) stop: AtomicBool,
     /// When the suite is killed.
     pub(super) deadline: Instant,
-    /// The process group of the suite, once it runs.
-    pub(super) group: OnceLock<Pid>,
     ended: OnceLock<Instant>,
 }
 
@@ -61,7 +57,6 @@ impl SuiteState {
             limits,
             stop: AtomicBool::new(false),
             deadline: now.checked_add(timeout).unwrap_or(now),
-            group: OnceLock::new(),
             ended: OnceLock::new(),
         }
     }
@@ -278,10 +273,17 @@ fn is_adapter_name(name: &str) -> bool {
 }
 
 impl Hello {
-    pub(super) fn parse(line: &str) -> Result<Self, String> {
+    /// `token` is the one that the running suite got.
+    pub(super) fn parse(line: &str, token: &str) -> Result<Self, String> {
         let message = parse(line)?;
         if message["type"] != "hello" {
             return Err("the first message must have the type \"hello\"".into());
+        }
+        if message["token"] != token {
+            return Err(
+                "its \"token\" is not the one of this suite. An adapter has to send the value of BLUFFPROOF_ADAPTER_TOKEN: run `bluffproof compile` to update a generated one. If yours sends it, a program that another suite left behind has connected. End every process that a test starts."
+                    .into(),
+            );
         }
         let versions = message["protocols"].as_array();
         if !versions.is_some_and(|list| list.iter().any(|v| v.as_u64() == Some(PROTOCOL))) {
@@ -341,12 +343,14 @@ mod tests {
 
     #[test]
     fn a_hello_is_read_strictly_and_says_what_to_correct() {
-        let hello = |text: &str| Hello::parse(text);
-        let good = r#"{"type":"hello","protocols":[1,7],"adapter":"go","spec":"01-a","schema":"x","later":1}"#;
+        let hello = |text: &str| Hello::parse(text, "t0k");
+        let good = r#"{"type":"hello","token":"t0k","protocols":[1,7],"adapter":"go","spec":"01-a","schema":"x","later":1}"#;
         let read = hello(good).expect("hello");
         assert_eq!((read.adapter.as_str(), read.spec.as_str()), ("go", "01-a"));
         for (from, to, problem) in [
             ("\"hello\"", "\"result\"", "must have the type"),
+            ("t0k", "t0", "BLUFFPROOF_ADAPTER_TOKEN"),
+            ("\"token\":\"t0k\",", "", "BLUFFPROOF_ADAPTER_TOKEN"),
             ("[1,7]", "[2]", "speaks version 1"),
             ("[1,7]", "1", "speaks version 1"),
             ("\"go\"", "\"Go!\"", "lowercase letters"),
