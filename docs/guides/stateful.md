@@ -55,10 +55,36 @@ write these:
 | `observe` | What the `state:` steps show of a state |
 
 ```lean
+/-- What the model remembers from one command to the next. -/
+structure State where
+  holder : Option (String × Nat)
+  deriving Repr, DecidableEq
+
+def init (_setup : Setup) : State := { holder := none }
+
+/-- Whether somebody else holds the lease at `now`. -/
+def blocked (setup : Setup) (state : State) (client : String) (now : Nat) : Bool :=
+  match state.holder with
+  | some (holder, since) => holder != client && now < since + setup.ttl
+  | none => false
+
 def onAcquire (setup : Setup) (state : State) (args : AcquireArgs) : State × AcquireResult :=
   if blocked setup state args.client args.now then (state, { granted := false })
   else ({ holder := some (args.client, args.now) }, { granted := true })
+
+def onRelease (_setup : Setup) (state : State) (args : ReleaseArgs) : State × ReleaseResult :=
+  match state.holder with
+  | some (holder, _) =>
+    if holder = args.client then ({ holder := none }, { released := true })
+    else (state, { released := false })
+  | none => (state, { released := false })
+
+def observe (_setup : Setup) (state : State) : Observed := { held := state.holder.isSome }
 ```
+
+The model can use any time that fits in a `Nat`, but `verify` sends and compares only numbers up to
+9007199254740991 (2^53 - 1), the largest that JSON holds safely. When a sum can pass that, give it a
+limit in the model and in your code.
 
 `compile` generates the rest: `evaluate` runs a whole sequence, and `Reachable setup state` says that
 some sequence of commands leads to `state`.
@@ -78,14 +104,26 @@ theorem rule_1_a_held_lease_blocks_other_clients (setup : Setup) (state : State)
 ```
 
 When the proof needs a fact about the state, such as "the count never passes the limit", prove it
-first by induction on `Reachable`: once for `start` and once for `next`.
+first by induction on `Reachable`: once for `start` and once for `next`. Write that helper as a
+`private theorem`. `verify` takes every other theorem for a rule, and a fact about the state alone is
+none.
 
 `verify` refuses a theorem that says nothing about what a command does:
 
 - one that is only about the fields of `State`, because no implementation shows them. Say what a
   command returns, or what `observe` shows.
-- one that is only about the state at the start. For a rule about the first command, use
-  `evaluate { setup, commands := .acquire args :: rest }` with any `rest`.
+- one that does not cover the whole life of the object. A rule has one of two forms. It is about a
+  variable `state`, which it can assume to be `Reachable`. Or it uses `evaluate` with commands of
+  any length: `.acquire args :: rest` for a rule about the first command, or
+  `List.replicate n (.acquire args)` for one about many attempts.
+
+A rule may assume things about `rest` and `n`, but nothing that limits how long the sequence can get.
+`∀ command ∈ rest, command ≠ .reset` and `n ≤ setup.limit` are fine. `rest = []`, `rest.length < 5`
+and a condition of a form that `verify` does not know are refused, and so is every use of `Reachable`
+other than to assume it.
+
+`verify` does not find an assumption about `state` that no reachable state meets, such as a count
+above the limit. Compare each assumption with a scenario when you review the rule.
 
 ## 4. Connect your code
 
@@ -115,7 +153,8 @@ class Adapter:
 
 Each sequence gets a new adapter. Create everything there that the commands change. When code keeps
 its state in a global variable or a database, clear it at the start. `verify` runs some sequences
-twice, and fails when an earlier one left something behind.
+twice, and fails when an earlier one left something behind, or when the clock or a random number
+changes an answer.
 
 ## 5. Verify
 
@@ -144,6 +183,7 @@ covers every sequence, but only for the model.
 ## Limits
 
 - Commands run one after the other. Races between threads are not tested.
+- One object lives at a time. Two that exist together and share something by mistake are not tested.
 - Only the generated test, or an adapter for the
   [adapter protocol](../reference/adapter-protocol.md), can compare a stateful feature. Lines that a
   suite writes to `BLUFFPROOF_PARITY_REPORT` do not count for it.

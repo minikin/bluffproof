@@ -44,6 +44,9 @@ A bug in one of these checks could let a false pass through. They are ordinary c
   capabilities, a theorem fails if it never applies the model, speaks only about inputs that are
   written out, assumes something impossible, would hold for any model at all, or repeats the
   statement of another rule. [Below](#empty-theorems-a-reviewer-must-find) is what this does not find.
+- **Rules about every state.** In a `@stateful` feature, a theorem must hold for any reachable state,
+  or for command sequences of any length. `verify` accepts the
+  [forms that it knows](../guides/stateful.md#3-prove-the-rules) and refuses every other one.
 - **Oracle routing.** The oracle must send each spec name to that spec's own model.
 
 ### Empty theorems a reviewer must find
@@ -79,6 +82,8 @@ them when you read the statements:
   next to conditions under which the model accepts. The conclusion can then be anything.
 - **An assumption that no real input meets**, such as a limit above 2^53 - 1, or a value that your
   system never sends. No scenario of the rule meets such an assumption, so compare the two.
+- **An assumption that no reachable state meets**, in a `@stateful` feature: a count above the limit
+  that the commands never pass, or a holder that no command sets.
 - **A fixed value for each field** in place of a condition, or inputs from a list that a function
   computes.
 - **A copy of the model**, such as `evaluate input = compute input` where `evaluate` is defined as
@@ -104,6 +109,11 @@ by their form, such as `x = x`. Everything in this section is up to the reviewer
 - **All combinations** are compared when the inputs are only booleans and enums with at most
   1,000 combinations. Only then does no untried input remain.
 
+- **Sequences of commands**, for a `@stateful` feature: the scenarios, the saved failing sequences,
+  every command and pair of commands for up to 16 commands, repeated commands, and 1,000 random
+  sequences of up to 50 commands. A mistake that needs a longer sequence, two objects at the same
+  time, or two threads can pass.
+
 A bug that appears only at a value unrelated to any constant in the model can pass.
 [Mistakes parity can miss](../reference/evidence.md#mistakes-parity-can-miss) lists what we measured
 and what to look for in review.
@@ -118,6 +128,7 @@ inputs. It does not judge whether they reach the interesting cases. Read the gen
 | The rules, scenarios and theorem statements | You prove the wrong thing |
 | The command of each suite | It decides which adapter answers. With a filter such as `-run`, that can be another test than the generated one, which calls other code |
 | The adapter in the parity test | It can report answers that your production code never gave, or repeat the oracle's own |
+| The start of the adapter in a `@stateful` feature, which has to create or clear all state | Something left of one sequence can hide or cause a difference in another. `verify` repeats only some sequences to find that |
 | JSON decoding and routing in `OracleWire.lean` and `Main.lean`, beyond the replayed scenarios | The oracle answers a different question |
 | Lean's kernel, compiler, runtime, `leanchecker`, Lake and the C toolchain | A proof or the oracle is wrong |
 | The `bluffproof` binary, the GitHub Action, elan and the Lean download | Any result |

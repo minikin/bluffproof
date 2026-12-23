@@ -71,7 +71,12 @@ are booleans or enums and there are at most 1,000 combinations, it tries all of 
 
 [Parity evidence](../reference/evidence.md) has the minimums and the full input rules.
 
-<!-- pending: strength score, stateful testing -->
+For a `@stateful` feature, one input is a setup and a sequence of commands, and the answer is what
+each command returned and what can be seen of the state after it. The project's test then starts no
+oracle: `verify` chooses the sequences, asks the oracle, sends each sequence to the test and compares
+the answers. [Test a sequence of commands](../guides/stateful.md#5-verify) says which sequences it tries.
+
+<!-- pending: strength score -->
 
 ## One oracle process per suite
 
