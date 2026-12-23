@@ -742,7 +742,7 @@ fn enumerate_type(ty: &KnownWireType) -> Vec<Value> {
 
 /// The number of values in a sampled domain, counted up to twice the distinct-input floor.
 /// Arrays are sampled up to 15 elements long.
-fn sampled_domain_size(fields: &Fields) -> usize {
+pub(super) fn sampled_domain_size(fields: &Fields) -> usize {
     fields.values().fold(1, |size, field| {
         size.saturating_mul(sampled_type_size(field))
             .min(2 * DISTINCT_FLOOR)

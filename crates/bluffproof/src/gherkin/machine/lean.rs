@@ -232,7 +232,11 @@ pub(in crate::gherkin) fn missing(
     let words: Vec<_> = live[..model.end].split_whitespace().collect();
     let defined = |name: &str| {
         words.windows(2).any(|pair| {
-            let found = pair[1].trim_end_matches(':');
+            // The parameters can follow without a space.
+            let found = pair[1]
+                .split(['(', '{', '[', ':'])
+                .next()
+                .unwrap_or_default();
             matches!(pair[0], "def" | "abbrev") && found == name
         })
     };

@@ -22,15 +22,19 @@ const RUST: &str = concat!(
 const PYTHON: &str = include_str!("../templates/stateful.py.txt");
 const TYPESCRIPT: &str = include_str!("../templates/stateful.ts.txt");
 
-const RUST_WORDS: [&str; 34] = [
-    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
-    "dyn", "enum", "extern", "final", "fn", "gen", "impl", "loop", "macro", "mod", "move",
-    "override", "priv", "pub", "ref", "return", "self", "static", "super", "trait", "try",
-    "typeof", "unsized", "yield",
+/// The keywords of Rust 2024, with those that it reserves for later.
+const RUST_WORDS: [&str; 52] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
 ];
-const PYTHON_WORDS: [&str; 18] = [
-    "and", "as", "assert", "async", "await", "break", "continue", "del", "elif", "except",
-    "global", "is", "lambda", "nonlocal", "or", "pass", "raise", "yield",
+const PYTHON_WORDS: [&str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
 ];
 
 /// Whether `source` has the test of a stateful feature.
@@ -116,6 +120,8 @@ fn methods(machine: &Machine, language: InitLanguage) -> Vec<String> {
     let words: &[&str] = match language {
         InitLanguage::Rust => &RUST_WORDS,
         InitLanguage::Python => &PYTHON_WORDS,
+        // A method can have the name of any other keyword. In Go it starts with a capital letter,
+        // and no keyword does.
         InitLanguage::TypeScript | InitLanguage::Go => &["constructor"],
     };
     let mut taken: BTreeSet<String> = words.iter().map(|word| (*word).to_owned()).collect();
@@ -197,14 +203,15 @@ impl Writer<'_> {
             } else {
                 ("", "()")
             };
-            let returns = if command.result.is_empty() {
-                ""
+            // Nothing else tells Rust the type of a value that no one uses.
+            let (returns, unused) = if command.result.is_empty() {
+                ("", "::<_, ()>")
             } else {
-                " -> Json"
+                (" -> Json", "")
             };
             let _ = write!(
                 parts.adapter,
-                "\n    /// {}\n    fn {method}(&mut self{takes}){returns} {{\n        not_connected({given}){}\n    }}\n",
+                "\n    /// {}\n    fn {method}(&mut self{takes}){returns} {{\n        not_connected{unused}({given}){}\n    }}\n",
                 contract(command),
                 if command.result.is_empty() { ";" } else { "" }
             );

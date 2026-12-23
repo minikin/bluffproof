@@ -309,6 +309,10 @@ pub(crate) struct Counterexample {
     pub(crate) suite: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) seed: Option<u64>,
+    /// The steps of a sequence of commands, for the human report. They are made before the values
+    /// are clipped.
+    #[serde(skip)]
+    pub(crate) steps: Option<String>,
 }
 
 /// One entry of `diagnostics` in the JSON report.
@@ -392,6 +396,7 @@ impl Diagnostic {
             for value in [&mut found.input, &mut found.expected, &mut found.actual] {
                 *value = clip_value(std::mem::take(value), max);
             }
+            found.steps = None;
             if let Some(suite) = &mut found.suite {
                 *suite = clip_line(suite, max);
             }
@@ -659,13 +664,16 @@ impl<'a> Index<'a> {
         let source = fs::read_to_string(self.root.join(&file)).ok()?;
         // `evaluate` is generated for a sequence of commands, and the model starts at `init`.
         let start = if feature.machine.is_some() {
-            "def init "
+            "init"
         } else {
-            "def evaluate "
+            "evaluate"
         };
-        let line = source
-            .lines()
-            .position(|line| line.trim_start().starts_with(start));
+        let defines = |line: &str| {
+            let rest = line.trim_start().strip_prefix("def ");
+            let rest = rest.and_then(|rest| rest.trim_start().strip_prefix(start));
+            rest.is_some_and(|rest| rest.starts_with([' ', '(', '{', '[', ':']))
+        };
+        let line = source.lines().position(defines);
         Some(Location {
             file,
             line: line.map(|line| line + 1),
@@ -745,6 +753,7 @@ impl<'a> Index<'a> {
                     actual: clip_value(value.clone(), VALUE_BYTES),
                     suite: None,
                     seed: None,
+                    steps: None,
                 });
                 found
             }
@@ -833,6 +842,7 @@ impl<'a> Index<'a> {
                     actual: parse_value(actual.lines().next().unwrap_or_default()),
                     suite: None,
                     seed: None,
+                    steps: None,
                 });
                 break;
             }
@@ -957,9 +967,11 @@ impl<'a> Index<'a> {
                 [&witness.input, &witness.expected, &witness.actual].map(shown);
             (format!("for {input}"), input, expected, actual)
         };
+        let mut sequence = None;
         let (at, place, expected, actual) =
             sequence_text::Difference::of(&witness).map_or_else(one_input, |steps| {
                 let (place, expected, actual) = steps.summary();
+                sequence = Some(steps.shown(&witness.input["setup"]));
                 (format!("at {place}"), place, expected, actual)
             });
         let mut found = Diagnostic::new(
@@ -998,6 +1010,7 @@ impl<'a> Index<'a> {
         ] {
             *value = clip_value(std::mem::take(value), VALUE_BYTES);
         }
+        witness.steps = sequence;
         found.counterexample = Some(witness);
         found
     }
@@ -1017,7 +1030,7 @@ fn mismatch_hint(
         .is_some_and(|error| error.contains("exceeds MAX_SAFE_INT"));
     if too_large {
         format!(
-            "The model's result for {input} is larger than 9007199254740991, the largest number an output can hold. Change the model so that it limits the result, and the implementation to match."
+            "The model's result for {place} is larger than 9007199254740991, the largest number an output can hold. Change the model so that it limits the result, and the implementation to match."
         )
     } else if text.contains(sequence_text::LEAKED) {
         sequence_text::LEAKED.to_owned()
@@ -1937,6 +1950,7 @@ end Specs.Shipping
             actual: json!(long),
             suite: Some(long.clone()),
             seed: Some(1),
+            steps: Some(long.clone()),
         });
         let suite = SuiteReportEntry {
             language: long.clone(),

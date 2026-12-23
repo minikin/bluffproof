@@ -6,6 +6,7 @@ use std::iter;
 
 use serde_json::{Map, Value, json};
 
+use super::super::harness::sampled_domain_size;
 use super::super::inputs::{Constants, check_object, check_value};
 use super::super::sampler::{Favourites, Sampler, halves, shorter, simpler_objects};
 use super::super::{FeatureSpec, Fields, KnownWireType};
@@ -489,23 +490,28 @@ pub(crate) fn gap<'v>(machine: &Machine, inputs: impl Iterator<Item = &'v str>) 
         .collect();
     let long = (inputs.iter()).filter(|input| commands(input).len() >= LONG);
     let long = long.count();
+    let fewest =
+        few_setups(machine).map_or(LONG_SEQUENCES, |setups| LONG_SEQUENCES.min(30 * setups));
     uncovered(machine, inputs.iter()).or_else(|| {
-        (long < LONG_SEQUENCES).then(|| {
+        (long < fewest).then(|| {
             format!(
-                "it needs at least {LONG_SEQUENCES} sequences with {LONG} commands or more, found {long}"
+                "it needs at least {fewest} sequences with {LONG} commands or more, found {long}"
             )
         })
     })
 }
 
+/// The number of setups when the feature has one command, and that takes no values. Its sequences
+/// differ only in their length and their setup, and a run reaches most of the 50 lengths.
+fn few_setups(machine: &Machine) -> Option<usize> {
+    let plain = |command: &super::Command| command.args.is_empty();
+    let is_one = machine.commands.len() == 1 && machine.commands.values().all(plain);
+    is_one.then(|| sampled_domain_size(&machine.setup))
+}
+
 /// The fewest distinct sequences that a suite has to compare.
 pub(in crate::gherkin) fn distinct_floor(machine: &Machine) -> usize {
-    let plain = |command: &super::Command| command.args.is_empty();
-    // Sequences of one command without values differ only in their length.
-    if machine.commands.len() == 1 && machine.commands.values().all(plain) {
-        return 40;
-    }
-    200
+    few_setups(machine).map_or(200, |setups| (40 * setups).min(200))
 }
 
 #[cfg(test)]
@@ -559,6 +565,27 @@ mod tests {
             clients.len() < list.len()
         });
         assert!(again.count() > 600);
+    }
+
+    #[test]
+    fn a_feature_with_one_command_without_values_reaches_its_floors() {
+        for given in [
+            "",
+            "Given fast is false",
+            "Given fast is false and safe is true",
+        ] {
+            let text = format!(
+                "@slug(01-counter)\n@stateful\nFeature: Counter\n\n  Rule: Each ticket is one more\n\n    Scenario: One\n      {given}\n      When next\n      Then ticket is 1\n"
+            );
+            let feature = parse_feature(Some("01-counter"), &text).unwrap();
+            let machine = feature.machine.as_ref().unwrap();
+            let all = sampled(&feature, 1_000);
+            let distinct: BTreeSet<_> = all.iter().map(Value::to_string).collect();
+            assert!(distinct.len() >= distinct_floor(machine), "{given}");
+            assert_eq!(gap(machine, distinct.iter().map(String::as_str)), None);
+            let short = distinct.iter().take(20).map(String::as_str);
+            assert!(gap(machine, short).is_some(), "{given}");
+        }
     }
 
     #[test]

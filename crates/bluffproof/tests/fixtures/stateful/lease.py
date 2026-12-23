@@ -1,4 +1,5 @@
 import os
+import random
 
 
 def bug(name):
@@ -14,6 +15,8 @@ class Lease:
         self.holder = shared if bug("shared") else None
 
     def acquire(self, client, now):
+        if bug("random") and random.random() < 0.0005:
+            return False
         if self.holder and self.holder[0] != client:
             if bug("panic"):
                 raise ValueError("lost " + self.holder[0])

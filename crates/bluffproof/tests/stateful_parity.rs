@@ -236,6 +236,14 @@ fn a_mistake_that_needs_two_commands_is_found_in_every_language() {
             "{found:#}"
         );
     }
+
+    // A sequence that fails by chance may have another cause, and the corpus does not keep it.
+    let (passed, report) = verify(root, "random", &[]).expect("Lean toolchain");
+    assert!(!passed, "{report:#}");
+    let found = found(&report, "Python");
+    let hint = found["hint"].as_str().expect("hint");
+    assert!(hint.contains("the clock or a random number"), "{found:#}");
+    assert!(!root.join("specs/corpus/02-lease.jsonl").exists());
 }
 
 /// Every kind of type, a command that returns nothing, and no setup and no state.

@@ -18,6 +18,8 @@ pub(crate) struct Difference<'a> {
     index: usize,
     commands: &'a [Value],
     expected: &'a [Value],
+    /// Why the model has no expected steps: a number that JSON cannot hold.
+    error: Option<&'a str>,
     actual: &'a Value,
 }
 
@@ -62,7 +64,12 @@ impl<'a> Difference<'a> {
     /// `None` when the counterexample is not of a stateful feature.
     pub(crate) fn of(found: &'a Counterexample) -> Option<Self> {
         let commands = found.input.get("commands")?.as_array()?;
-        let expected = found.expected.get("steps")?.as_array()?;
+        let error = found.expected["error"].as_str();
+        let expected = match found.expected["steps"].as_array() {
+            Some(steps) => steps,
+            None if error.is_some() => &[][..],
+            None => return None,
+        };
         found.input.get("setup")?;
         if commands.is_empty() || !commands.iter().all(|command| command["name"].is_string()) {
             return None;
@@ -80,9 +87,14 @@ impl<'a> Difference<'a> {
                 .count()
         };
         Some(Self {
-            index: panicked.unwrap_or_else(same),
+            // The sequence is as short as it can be, so its last command makes the number.
+            index: match error {
+                Some(_) => commands.len() - 1,
+                None => panicked.unwrap_or_else(same),
+            },
             commands,
             expected,
+            error,
             actual,
         })
     }
@@ -99,6 +111,11 @@ impl<'a> Difference<'a> {
     /// What the model and the code say about the step that differs.
     fn values(&self) -> (String, String) {
         let expected = self.expected.get(self.index);
+        if let Some(error) = self.error {
+            let actual = self.actual.pointer(&format!("/steps/{}", self.index));
+            let actual = actual.unwrap_or(self.actual).to_string();
+            return (short(&format!("error: {error}")), short(&actual));
+        }
         let Some(actual) = self.actual.pointer(&format!("/steps/{}", self.index)) else {
             let actual = match (self.actual.as_str(), self.actual["steps"].as_array()) {
                 (Some(text), _) => text.to_owned(),
@@ -144,7 +161,7 @@ impl<'a> Difference<'a> {
     }
 
     /// The sequence up to the step that differs, one line for each command.
-    pub(crate) fn steps(&self, setup: &Value) -> String {
+    fn steps(&self, setup: &Value) -> String {
         let mut out = String::new();
         if setup.as_object().is_some_and(|setup| !setup.is_empty()) {
             let _ = writeln!(out, "  Setup: {}", short(&setup.to_string()));
@@ -152,7 +169,7 @@ impl<'a> Difference<'a> {
         let end = self.index.min(self.commands.len());
         let first = end.saturating_sub(SHOWN);
         if first > 0 {
-            let _ = writeln!(out, "  ... {first} commands that agree");
+            let _ = writeln!(out, "  ... {first} earlier commands left out");
         }
         let last = (end + 1).min(self.commands.len());
         let names: Vec<_> = (first..last).map(|index| self.command(index)).collect();
@@ -173,7 +190,12 @@ impl<'a> Difference<'a> {
         out
     }
 
-    pub(crate) fn length(&self) -> String {
+    /// The length and the steps, as they follow the title of a counterexample.
+    pub(crate) fn shown(&self, setup: &Value) -> String {
+        format!(", {}\n{}", self.length(), self.steps(setup).trim_end())
+    }
+
+    fn length(&self) -> String {
         match self.commands.len() {
             1 => "1 command".into(),
             count => format!("{count} commands"),
@@ -197,6 +219,7 @@ mod tests {
             actual,
             suite: None,
             seed: None,
+            steps: None,
         }
     }
 
@@ -245,6 +268,41 @@ mod tests {
         let extra = three["steps"][0].clone();
         three["steps"].as_array_mut().unwrap().push(extra);
         assert!(text(steps(true, false), three).contains("3. "));
+    }
+
+    #[test]
+    fn a_long_sequence_shows_its_last_steps() {
+        let command = json!({"name": "acquire", "args": {"client": "a", "now": 0}});
+        let step = |granted: bool| json!({"result": {"granted": granted}});
+        let mut actual = vec![step(true); 30];
+        actual[29] = step(false);
+        let mut long = found(
+            json!({"steps": vec![step(true); 30]}),
+            json!({"steps": actual}),
+        );
+        long.input["commands"] = json!(vec![command; 30]);
+        let shown = Difference::of(&long).unwrap().shown(&long.input["setup"]);
+        assert!(shown.starts_with(", 30 commands\n"), "{shown}");
+        assert!(
+            shown.contains("\n  ... 17 earlier commands left out\n  18. acquire"),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with("expected {\"granted\":true}   actual {\"granted\":false}"),
+            "{shown}"
+        );
+        assert_eq!(shown.lines().count(), 16, "{shown}");
+    }
+
+    #[test]
+    fn a_number_that_the_model_cannot_write_has_steps_too() {
+        let error = "field 'state.count' exceeds MAX_SAFE_INT (9007199254740991)";
+        let shown = text(json!({"error": error}), steps(true, true));
+        assert!(shown.contains("2. reset "), "{shown}");
+        assert!(
+            shown.contains(&format!("expected error: {error}")),
+            "{shown}"
+        );
     }
 
     #[test]

@@ -18,7 +18,6 @@ use crate::diagnostics::{
 };
 
 use crate::proof_cache::Source;
-use crate::sequence_text;
 
 /// Safe ceiling below GitHub's 65,536-character PR comment limit.
 ///
@@ -765,6 +764,7 @@ pub(crate) fn counterexample(log: &str, shrunk: Option<&Value>) -> Option<Counte
                 actual: value(chunk, Mark::Actual)?,
                 suite: None,
                 seed: None,
+                steps: None,
             })
         })
         .min_by_key(|found| found.input.to_string().len())
@@ -967,9 +967,8 @@ fn render_human_verdict(out: &mut String, report: &VerifyReport) {
 
 /// The input and both outputs, or the steps of a sequence of commands.
 fn values(found: &Counterexample, shown: impl Fn(&Value) -> String) -> String {
-    if let Some(steps) = sequence_text::Difference::of(found) {
-        let lines = steps.steps(&found.input["setup"]);
-        return format!(", {}\n{}", steps.length(), lines.trim_end());
+    if let Some(steps) = &found.steps {
+        return steps.clone();
     }
     let mut out = String::new();
     for (label, value) in [

@@ -1,5 +1,6 @@
 //! What `compile` makes of a `@stateful` feature, and the features it refuses.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -325,4 +326,62 @@ fn a_sequence_in_openspec_is_checked_like_a_feature() {
     let (_project, passed, output) =
         capability(&moved.replace(tag, &format!("{tag}\n\n`@stateful`")));
     assert!(!passed, "{output}");
+}
+
+/// Every keyword of Rust, Python, TypeScript and Go that starts with a small letter and
+/// is none of Lean, and the other names in an adapter.
+const KEYWORDS: &str = "abstract and any assert async await become boolean box break case catch chan const constructor continue crate debugger declare default defer del delete dyn elif enum except extern fallthrough final finally fn func function gen get global go goto impl implements instanceof interface is lambda loop map mod module move mut never new nonlocal not null number object of or override package pass priv pub raise range readonly ref require select self set static string struct super switch symbol this throw trait try type typeof undefined unique unknown unsized use var virtual void yield observe start";
+
+/// Neither the names nor the missing results of commands may break the generated test.
+#[test]
+fn commands_named_like_a_keyword_give_a_test_that_compiles() {
+    let mut feature = String::from(
+        "@slug(02-lease)\n@stateful\nFeature: Words\n\n  Rule: Every word is a command\n\n    Scenario: All\n",
+    );
+    for (index, word) in KEYWORDS.split(' ').enumerate() {
+        let args = if index % 3 == 0 { "" } else { ": kind is 3" };
+        let _ = writeln!(feature, "      When {word}{args}");
+        if index % 3 == 2 {
+            feature.push_str("      Then count is 1\n");
+        }
+    }
+    let (project, passed, output) = compile(&feature, "Cargo.toml");
+    assert!(passed, "{output}");
+    let check = |program: &str, args: &[&str]| {
+        let output = Command::new(program)
+            .current_dir(project.path())
+            .args(args)
+            .output()
+            .expect(program);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{program}: {text}");
+    };
+    let rust = ["--test", "--edition", "2024", "--emit", "metadata"];
+    let rust = [&rust[..], &["-D", "warnings", "tests/02_lease_oracle.rs"]].concat();
+    check("rustc", &rust);
+
+    let (project, passed, output) = compile(&feature, "pyproject.toml");
+    assert!(passed, "{output}");
+    let test = project.path().join("tests/test_02_lease_oracle.py");
+    let read = "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())";
+    let output = Command::new("python3")
+        .args(["-c", read])
+        .arg(test)
+        .output();
+    let output = output.expect("python3");
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_function_without_a_space_before_its_parameters_is_found() {
+    let (project, passed, output) = compile(LEASE, "go.mod");
+    assert!(passed, "{output}");
+    let path = project.path().join("formal/Specs/Lease.lean");
+    let lean = fs::read_to_string(&path).expect("module");
+    let lean = lean
+        .replace("def onRelease (", "def onRelease(")
+        .replace("  sorry\n", "  default\n");
+    fs::write(&path, &lean).expect("module");
+    let (passed, output) = again(project.path(), &[]);
+    assert!(passed && !output.contains("onRelease"), "{output}");
 }
