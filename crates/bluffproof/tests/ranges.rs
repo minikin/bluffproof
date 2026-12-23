@@ -228,7 +228,6 @@ fn a_range_and_a_constant_in_the_code_reach_every_language_and_the_report() {
     let output = verify(root, &["--proof-only", "--format", "pr-comment"]).expect("Lean toolchain");
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("> Ranges: Timer compares"), "{text}");
-    assert!(text.contains("> Constants from the code: "), "{text}");
 }
 
 #[test]

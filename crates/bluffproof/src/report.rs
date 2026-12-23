@@ -3067,6 +3067,27 @@ mod tests {
     }
 
     #[test]
+    fn constants_that_were_not_tried_are_named_in_every_report() {
+        let mut report = passing_report();
+        report.code_constants = vec![CodeConstants {
+            numbers: 91,
+            left_out: 3,
+            partly_tried: 90,
+            inputs: 3_000,
+            ..CodeConstants::default()
+        }];
+        let line = "Constants from the code: 91 numbers and 0 texts gave 3,000 more inputs; 3 constants left out; 90 constants not tried in every field";
+        assert!(render_human(&report).contains(line));
+        let comment = render_pr_comment(&report, MARKER);
+        assert!(comment.contains(line), "{comment}");
+        let json = report.to_json();
+        assert!(
+            json.contains("\"leftOut\"") && json.contains("\"partlyTried\""),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn cached_proofs_are_named_in_every_text_report() {
         let mut cache = ProofCacheReport::new(Source::Trusted);
         cache.used = true;
