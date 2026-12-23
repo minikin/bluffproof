@@ -703,3 +703,31 @@ pub(super) fn has_backtick_info(text: &str) -> bool {
     let ticks = text.bytes().take_while(|&byte| byte == b'`').count();
     ticks >= 3 && text[ticks..].contains('`')
 }
+
+/// Whether `text` holds struck-through text outside code spans: two runs of one or two `~`,
+/// the first before a character other than a space and the second after one.
+pub(super) fn is_struck(text: &str) -> bool {
+    let mut open = [false; 2];
+    let mut in_code = false;
+    let mut previous = ' ';
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        in_code ^= ch == '`';
+        if ch != '~' || in_code {
+            previous = ch;
+            continue;
+        }
+        let mut length = 1;
+        while chars.next_if_eq(&'~').is_some() {
+            length += 1;
+        }
+        if let Some(open) = open.get_mut(length - 1) {
+            if *open && !previous.is_whitespace() {
+                return true;
+            }
+            *open |= chars.peek().is_some_and(|next| !next.is_whitespace());
+        }
+        previous = ch;
+    }
+    false
+}

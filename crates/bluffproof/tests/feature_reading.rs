@@ -255,3 +255,54 @@ fn features_in_the_docs_compile() {
     }
     assert!(compiled >= 5, "{compiled} features found");
 }
+
+#[test]
+fn a_decimal_in_a_json_block_gets_the_message_of_a_step_value() {
+    for (number, advice) in [
+        ("1.5", "use whole minor units, such as cents"),
+        ("1.0", "without a decimal point or an exponent"),
+        ("1e3", "without a decimal point or an exponent"),
+        ("-0", "write 0, because an integer has no negative zero"),
+    ] {
+        let feature = format!(
+            "Feature: Sum\n  Scenario: S\n    Given x\n      \"\"\"\n      {{\"a\": [{{\"b\": {number}}}]}}\n      \"\"\"\n    Then ok is true\n"
+        );
+        let root = project(&[("specs/05-sum.feature", &feature)]);
+        let error = fails(root.path(), &[], 2);
+        assert!(error.contains("line 2: \"b\": "), "{number}: {error}");
+        assert!(error.contains(advice), "{number}: {error}");
+        assert!(!error.contains("serde_json"), "{number}: {error}");
+    }
+}
+
+#[test]
+fn int_on_array_elements_says_how_to_write_it() {
+    let root = project(&[(
+        "specs/05-seal.feature",
+        &format!("@int(deltas[])\n{FEATURE}"),
+    )]);
+    let error = fails(root.path(), &[], 2);
+    assert!(
+        error.contains("line 1: write `@int(deltas)`, not `@int(deltas[])`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_struck_through_heading_is_refused() {
+    let steps = "- Given a is 2\n- Then ok is true\n";
+    let feature = format!("# Feature: Seal\n## Rule: Even\n### Scenario: Two\n{steps}");
+    for (from, to) in [
+        ("# Feature: Seal", "# Feature: ~~Seal~~"),
+        ("## Rule: Even", "## Rule: ~~Even~~"),
+        ("### Scenario: Two", "### Scenario: ~~Two~~"),
+        ("### Scenario: Two", "### Scenario: Two ~or three~"),
+    ] {
+        let root = project(&[("specs/05-seal.feature.md", &feature.replace(from, to))]);
+        let error = fails(root.path(), &[], 2);
+        assert!(error.contains("is struck through"), "{to}: {error}");
+    }
+    let plain = feature.replace("Scenario: Two", "Scenario: ~5 to ~10, or `~~x~~`");
+    let root = project(&[("specs/05-seal.feature.md", &plain)]);
+    passes(root.path(), &[]);
+}

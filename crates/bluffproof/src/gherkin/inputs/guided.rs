@@ -429,44 +429,16 @@ impl<'a> Guide<'a> {
         }
         let mut found = Vec::new();
         for (leaf, signed) in &numbers {
-            // The sum of one number over all items, on each constant and next to it.
-            let rest: i128 = items[1..]
-                .iter()
-                .map(|item| number_at(item, &leaf.path))
-                .sum();
-            for total in signed_values(*signed, &self.near_core) {
-                let mut whole = items.clone();
-                let mut wanted = total - rest;
-                if number(*signed, wanted).is_none() {
-                    whole.truncate(1);
-                    wanted = total;
-                }
-                let new = number(*signed, wanted).and_then(|new| leaf.put(&whole[0], new));
-                if let Some(new) = new {
-                    whole[0] = new;
-                    found.push(whole);
-                }
-            }
+            self.sums_of_items(&items, leaf, *signed, &mut found);
             // A number next to those of the item before it, and a constant at the end.
             for (other, _) in &numbers {
                 let before = number_at(&pair[0], &other.path);
                 for near in before - 1..=before + 1 {
-                    let new = number(*signed, near).and_then(|new| leaf.put(&pair[1], new));
-                    if let Some(new) = new {
-                        let mut copy = pair.clone();
-                        copy[1] = new;
-                        found.push(copy);
-                    }
+                    found.extend(with_number(&pair, 1, (leaf, *signed), near));
                 }
             }
             for near in signed_values(*signed, &self.near_core) {
-                let last = pair.len() - 1;
-                let new = number(*signed, near).and_then(|new| leaf.put(&pair[last], new));
-                if let Some(new) = new {
-                    let mut copy = pair.clone();
-                    copy[last] = new;
-                    found.push(copy);
-                }
+                found.extend(with_number(&pair, pair.len() - 1, (leaf, *signed), near));
             }
         }
         for leaf in &parts {
@@ -479,22 +451,49 @@ impl<'a> Guide<'a> {
                 found.push(copy);
             }
         }
-        // Items that add nothing to a sum, so a length limit is tried within the other limits.
-        for &length in self
-            .near_core
-            .iter()
-            .filter(|&&near| near <= SHORT_ARRAY_LENGTH)
-        {
-            let length = usize::try_from(length).unwrap_or(0);
-            let padded = items.iter().chain(std::iter::repeat(&blank));
-            found.push(padded.take(length).cloned().collect());
-        }
+        self.padded_lengths(&items, &blank, &mut found);
         let mut again = items.clone();
         again.push(items[0].clone());
         found.push(again);
         items.reverse();
         found.push(items);
         found
+    }
+
+    /// The sum of one number over all items, on each constant and next to it.
+    fn sums_of_items(
+        &self,
+        items: &[Value],
+        leaf: &Leaf<'_>,
+        signed: bool,
+        found: &mut Vec<Vec<Value>>,
+    ) {
+        let rest: i128 = items[1..]
+            .iter()
+            .map(|item| number_at(item, &leaf.path))
+            .sum();
+        for total in signed_values(signed, &self.near_core) {
+            let mut whole = items.to_vec();
+            let mut wanted = total - rest;
+            if number(signed, wanted).is_none() {
+                whole.truncate(1);
+                wanted = total;
+            }
+            found.extend(with_number(&whole, 0, (leaf, signed), wanted));
+        }
+    }
+
+    /// Items that add nothing to a sum, so a length limit is tried within the other limits.
+    fn padded_lengths(&self, items: &[Value], blank: &Value, found: &mut Vec<Vec<Value>>) {
+        for &length in self
+            .near_core
+            .iter()
+            .filter(|&&near| near <= SHORT_ARRAY_LENGTH)
+        {
+            let length = usize::try_from(length).unwrap_or(0);
+            let padded = items.iter().chain(std::iter::repeat(blank));
+            found.push(padded.take(length).cloned().collect());
+        }
     }
 
     /// Each value of a field with few of them, together with the values of every other field.
@@ -774,6 +773,19 @@ fn number(signed: bool, value: i128) -> Option<Value> {
     fits.then(|| i64::try_from(value).ok())
         .flatten()
         .map(Value::from)
+}
+
+/// `items` with the number at `leaf` of item `at` set to `value`, when the field can hold it.
+fn with_number(
+    items: &[Value],
+    at: usize,
+    (leaf, signed): (&Leaf<'_>, bool),
+    value: i128,
+) -> Option<Vec<Value>> {
+    let new = number(signed, value).and_then(|new| leaf.put(&items[at], new))?;
+    let mut copy = items.to_vec();
+    copy[at] = new;
+    Some(copy)
 }
 
 fn signed_values(signed: bool, nats: &[u64]) -> impl Iterator<Item = i128> {

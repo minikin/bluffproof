@@ -13,7 +13,7 @@ use std::thread;
 
 use serde::Serialize;
 
-use crate::approved::{Format, package_text, print_report};
+use crate::approved::{Format, package_text};
 use crate::build_config::{config_dir, is_build_config};
 use crate::config::PathPattern;
 use crate::diagnostics::{Outcome, SCHEMA_VERSION, Stage};
@@ -146,7 +146,8 @@ pub(crate) fn run_plan(cwd: &Path, options: &PlanOptions) -> i32 {
                 Format::Human => render(&report),
                 Format::Json => json_text(&report),
             };
-            print_report(&text, 0)
+            print!("{text}");
+            0
         }
         Err(message) => plan_error(&message, options.format),
     }
@@ -167,7 +168,8 @@ pub(crate) fn plan_error(message: &str, format: Format) -> i32 {
         "packages": [],
     });
     let failure = Outcome::error("plan", Stage::Plan, message, details);
-    print_report(&json_text(&failure), 2)
+    print!("{}", json_text(&failure));
+    2
 }
 
 fn plan(cwd: &Path, options: &PlanOptions) -> Result<PlanReport, String> {
@@ -284,44 +286,45 @@ impl Changes {
     ) -> Result<TreeFiles, String> {
         let tree = repository.tree_files(commit)?;
         let entries: Vec<(&RepoPath, &TreeEntry)> = tree.iter().collect();
-        let workers = thread::available_parallelism().map_or(1, |count| count.get().min(8));
-        let chunk = entries.len().div_ceil(workers).max(1);
-        let compared = thread::scope(|scope| {
-            let running: Vec<_> = entries
-                .chunks(chunk)
-                .map(|part| {
-                    scope.spawn(|| {
-                        part.iter()
-                            .map(|(path, entry)| compare_entry(repository, path, entry))
-                            .collect::<Result<Vec<_>, String>>()
-                    })
-                })
-                .collect();
-            running
-                .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .map_err(|_| "a comparison failed".to_owned())?
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?;
-        for ((path, entry), action) in entries.iter().zip(compared.into_iter().flatten()) {
+        let compared = compare_entries(repository, &entries)?;
+        for ((path, entry), action) in entries.iter().zip(compared) {
             let full = join(prefix, path);
             if entry.kind == TreeKind::Submodule {
                 self.submodule(repository, entry, path, &full, depth)?;
                 continue;
             }
-            if entry.kind == TreeKind::Link {
-                self.links.insert(full.clone());
-            }
-            if action != Some(Action::Deleted) {
-                self.present.insert(full.clone());
-            }
-            if let Some(action) = action {
-                self.changed.insert(full, action);
-            }
+            self.record(full, entry.kind, action);
         }
+        self.add_new_files(repository, &tree, prefix)?;
+        if prefix.is_empty() {
+            return Ok(tree);
+        }
+        Ok(tree
+            .into_iter()
+            .map(|(path, entry)| (join(prefix, &path), entry))
+            .collect())
+    }
+
+    /// Notes what became of the entry at `full`, which the base has.
+    fn record(&mut self, full: RepoPath, kind: TreeKind, action: Option<Action>) {
+        if kind == TreeKind::Link {
+            self.links.insert(full.clone());
+        }
+        if action != Some(Action::Deleted) {
+            self.present.insert(full.clone());
+        }
+        if let Some(action) = action {
+            self.changed.insert(full, action);
+        }
+    }
+
+    /// Adds the files of the disk and the index that the base `tree` does not have.
+    fn add_new_files(
+        &mut self,
+        repository: &Repository,
+        tree: &TreeFiles,
+        prefix: &[u8],
+    ) -> Result<(), String> {
         for path in listed(repository)? {
             // Git names a repository inside this one as a directory and does not look into it.
             let path = path
@@ -340,13 +343,7 @@ impl Changes {
                 self.changed.insert(full, Action::Added);
             }
         }
-        if prefix.is_empty() {
-            return Ok(tree);
-        }
-        Ok(tree
-            .into_iter()
-            .map(|(path, entry)| (join(prefix, &path), entry))
-            .collect())
+        Ok(())
     }
 
     /// Compares a submodule with the commit the base names. One that cannot be compared counts
@@ -387,6 +384,36 @@ impl Changes {
                 })
         });
     }
+}
+
+/// What happened to each of `entries`, compared on several threads.
+fn compare_entries(
+    repository: &Repository,
+    entries: &[(&RepoPath, &TreeEntry)],
+) -> Result<Vec<Option<Action>>, String> {
+    let workers = thread::available_parallelism().map_or(1, |count| count.get().min(8));
+    let chunk = entries.len().div_ceil(workers).max(1);
+    let compared = thread::scope(|scope| {
+        let running: Vec<_> = entries
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(|| {
+                    part.iter()
+                        .map(|(path, entry)| compare_entry(repository, path, entry))
+                        .collect::<Result<Vec<_>, String>>()
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|worker| {
+                worker
+                    .join()
+                    .map_err(|_| "a comparison failed".to_owned())?
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })?;
+    Ok(compared.into_iter().flatten().collect())
 }
 
 pub(crate) fn compare_entry(
@@ -440,6 +467,93 @@ fn listed(repository: &Repository) -> Result<Vec<RepoPath>, String> {
 // ---------------------------------------------------------------------------------------------
 // Packages
 
+/// The layout of `package` at the base. `unsure` gets the reason when it cannot be read.
+fn base_layout(
+    repository: &Repository,
+    tree: &TreeFiles,
+    package: &RepoPath,
+    unsure: &mut Option<String>,
+) -> Result<Option<Layout>, String> {
+    if !packages(tree.keys().filter(|path| within(path, package))).contains(package) {
+        return Ok(None);
+    }
+    let read = |path: &[u8]| match tree.get(path) {
+        Some(entry) if matches!(entry.kind, TreeKind::File { .. }) => {
+            repository.blob(&entry.oid).map(Some)
+        }
+        _ => Ok(None),
+    };
+    match Layout::load(package, &read) {
+        Ok(layout) => Ok(Some(layout)),
+        Err(err) => {
+            *unsure = Some(format!("the base version cannot be read: {err}"));
+            Ok(Some(Layout::basic(package, &|_| Ok(None))?))
+        }
+    }
+}
+
+/// The layout of `package` on disk. `unsure` gets the reason when only its basics can be read.
+fn disk_layout(
+    repository: &Repository,
+    changes: &Changes,
+    package: &RepoPath,
+    unsure: &mut Option<String>,
+) -> Result<Option<Layout>, String> {
+    let read = |path: &[u8]| repository.read_file(path);
+    let present = packages(changes.present.iter().filter(|path| within(path, package)));
+    if !present.contains(package) {
+        return Ok(None);
+    }
+    let basic = Layout::basic(package, &read)?;
+    Ok(Some(Layout::load(package, &read).unwrap_or_else(|err| {
+        *unsure = Some(err);
+        basic
+    })))
+}
+
+/// Whether the configuration asks `verify` for more than the agent hook.
+fn configures_verification(layout: &Layout) -> bool {
+    layout.config.openspec.is_some()
+        || layout.config.suites.is_some()
+        || layout.config.require_suites.is_some()
+        || layout.config.max_parallel_suites.is_some()
+}
+
+/// The `inputs` of all `layouts`, or `None` when one of them lists none.
+fn listed_inputs<'a>(
+    layouts: impl Iterator<Item = &'a Layout>,
+) -> Result<Option<Vec<PathPattern>>, String> {
+    let mut inputs = Some(Vec::new());
+    for layout in layouts {
+        let listed = layout.config.input_patterns()?;
+        if listed.is_empty() {
+            inputs = None;
+        } else if let Some(inputs) = &mut inputs {
+            inputs.extend(listed);
+        }
+    }
+    Ok(inputs)
+}
+
+/// A pattern that matches nothing is a mistake that would leave changes unnoticed.
+fn check_inputs_match(
+    now: &Layout,
+    tree: &TreeFiles,
+    changes: &Changes,
+    package: &RepoPath,
+) -> Result<(), String> {
+    for pattern in now.config.input_patterns()? {
+        let known = |path: &RepoPath| pattern.matches(path);
+        if !changes.present.iter().any(known) && !tree.keys().any(known) {
+            return Err(format!(
+                "`inputs` pattern \"{pattern}\" of package {} matches no file. Patterns start at the top of the repository",
+                package_text(package)
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct Subject {
     package: RepoPath,
     /// The layout at the base, unless the package is new.
@@ -461,67 +575,20 @@ impl Subject {
         package: &RepoPath,
     ) -> Result<Option<Self>, String> {
         let mut unsure = None;
-        let mut before = None;
-        if packages(tree.keys().filter(|path| within(path, package))).contains(package) {
-            let read = |path: &[u8]| match tree.get(path) {
-                Some(entry) if matches!(entry.kind, TreeKind::File { .. }) => {
-                    repository.blob(&entry.oid).map(Some)
-                }
-                _ => Ok(None),
-            };
-            before = match Layout::load(package, &read) {
-                Ok(layout) => Some(layout),
-                Err(err) => {
-                    unsure = Some(format!("the base version cannot be read: {err}"));
-                    Some(Layout::basic(package, &|_| Ok(None))?)
-                }
-            };
-        }
-        let read = |path: &[u8]| repository.read_file(path);
-        let present = packages(changes.present.iter().filter(|path| within(path, package)));
-        let now = if present.contains(package) {
-            let basic = Layout::basic(package, &read)?;
-            Some(Layout::load(package, &read).unwrap_or_else(|err| {
-                unsure = Some(err);
-                basic
-            }))
-        } else {
-            None
-        };
+        let before = base_layout(repository, tree, package, &mut unsure)?;
+        let now = disk_layout(repository, changes, package, &mut unsure)?;
 
         let has_formal = |path: &RepoPath| within(path, &join(package, b"formal"));
-        let configured = |layout: &Layout| {
-            layout.config.openspec.is_some()
-                || layout.config.suites.is_some()
-                || layout.config.require_suites.is_some()
-                || layout.config.max_parallel_suites.is_some()
-        };
-        if !before.iter().chain(&now).any(configured)
+        if !before.iter().chain(&now).any(configures_verification)
             && !changes.present.iter().any(has_formal)
             && !tree.keys().any(has_formal)
         {
             return Ok(None);
         }
 
-        let mut inputs = Some(Vec::new());
-        for layout in before.iter().chain(&now) {
-            let listed = layout.config.input_patterns()?;
-            if listed.is_empty() {
-                inputs = None;
-            } else if let Some(inputs) = &mut inputs {
-                inputs.extend(listed);
-            }
-        }
+        let inputs = listed_inputs(before.iter().chain(&now))?;
         if let Some(now) = &now {
-            for pattern in now.config.input_patterns()? {
-                let known = |path: &RepoPath| pattern.matches(path);
-                if !changes.present.iter().any(known) && !tree.keys().any(known) {
-                    return Err(format!(
-                        "`inputs` pattern \"{pattern}\" of package {} matches no file. Patterns start at the top of the repository",
-                        package_text(package)
-                    ));
-                }
-            }
+            check_inputs_match(now, tree, changes, package)?;
         }
         let mut subject = Self {
             package: package.clone(),
@@ -597,59 +664,94 @@ impl Subject {
 
     /// What a change to `path` makes necessary for this package, and why.
     fn needs(&self, path: &RepoPath, references: &BTreeSet<RepoPath>) -> (Decision, &'static str) {
-        use Decision::{NeedsComparison, NeedsProof, NotNeeded};
-        let name = file_name(path);
-        let inside = within(path, &self.package);
+        use Decision::NeedsProof;
         if self.proof_roots().iter().any(|root| within(path, root)) {
-            let corpus = self
-                .layouts()
-                .any(|layout| is_saved_inputs(&layout.specs, path));
-            return if corpus {
-                (NeedsComparison, "a saved input for the parity tests")
-            } else {
-                (NeedsProof, "a spec, Lean or Lake file")
-            };
+            return self.proof_root_need(path);
         }
         if *path == join(&self.package, b".bluffproof.toml") {
-            let openspec = |layout: &Layout| {
-                serde_json::to_string(&layout.config.openspec).unwrap_or_default()
-            };
-            let versions: BTreeSet<String> = self.layouts().map(openspec).collect();
-            return if versions.len() == 1 && self.before.is_some() {
-                (NeedsComparison, "the suites or other settings")
-            } else {
-                (NeedsProof, "the [openspec] settings")
-            };
+            return self.config_need();
         }
-        // elan reads the closest `lean-toolchain` at or above formal/.
-        if name == b"lean-toolchain" && within(&self.package, parent(path))
+        if self.is_toolchain(path) {
+            return (NeedsProof, "the Lean toolchain");
+        }
+        if let Some(need) = self.listed_input_need(path) {
+            return need;
+        }
+        self.other_need(path, references)
+    }
+
+    /// A change in the directories that `verify` reads its proofs from.
+    fn proof_root_need(&self, path: &RepoPath) -> (Decision, &'static str) {
+        let corpus = self
+            .layouts()
+            .any(|layout| is_saved_inputs(&layout.specs, path));
+        if corpus {
+            (
+                Decision::NeedsComparison,
+                "a saved input for the parity tests",
+            )
+        } else {
+            (Decision::NeedsProof, "a spec, Lean or Lake file")
+        }
+    }
+
+    /// A change to the package's `.bluffproof.toml`.
+    fn config_need(&self) -> (Decision, &'static str) {
+        let openspec =
+            |layout: &Layout| serde_json::to_string(&layout.config.openspec).unwrap_or_default();
+        let versions: BTreeSet<String> = self.layouts().map(openspec).collect();
+        if versions.len() == 1 && self.before.is_some() {
+            (Decision::NeedsComparison, "the suites or other settings")
+        } else {
+            (Decision::NeedsProof, "the [openspec] settings")
+        }
+    }
+
+    /// elan reads the closest `lean-toolchain` at or above formal/.
+    fn is_toolchain(&self, path: &RepoPath) -> bool {
+        file_name(path) == b"lean-toolchain" && within(&self.package, parent(path))
             || path
                 .split(|&byte| byte == b'/')
                 .any(|part| part == b".elan")
-        {
-            return (NeedsProof, "the Lean toolchain");
-        }
+    }
+
+    /// A change outside the package to a file that `inputs` names.
+    fn listed_input_need(&self, path: &RepoPath) -> Option<(Decision, &'static str)> {
         let listed = self
             .inputs
             .iter()
             .flatten()
             .any(|pattern| pattern.matches(path));
-        if !inside && listed {
-            let lean = path.ends_with(b".lean")
-                || path
-                    .split(|&byte| byte == b'/')
-                    .any(|part| matches!(part, b"formal" | b"specs"));
-            return if lean {
-                (NeedsProof, "a listed input that may hold specs or proofs")
-            } else {
-                (NeedsComparison, "a listed input")
-            };
+        if within(path, &self.package) || !listed {
+            return None;
         }
+        let lean = path.ends_with(b".lean")
+            || path
+                .split(|&byte| byte == b'/')
+                .any(|part| matches!(part, b"formal" | b"specs"));
+        Some(if lean {
+            (
+                Decision::NeedsProof,
+                "a listed input that may hold specs or proofs",
+            )
+        } else {
+            (Decision::NeedsComparison, "a listed input")
+        })
+    }
+
+    /// A change that cannot touch the proofs.
+    fn other_need(
+        &self,
+        path: &RepoPath,
+        references: &BTreeSet<RepoPath>,
+    ) -> (Decision, &'static str) {
+        use Decision::{NeedsComparison, NotNeeded};
+        let name = file_name(path);
         if name == b".gitignore" {
             return (NeedsComparison, "decides which files are compared");
         }
         let prose = PROSE.iter().any(|prose| name == prose.as_bytes());
-        if inside && !prose {
+        if within(path, &self.package) && !prose {
             return (NeedsComparison, "the implementation or its tests");
         }
         if references.iter().any(|reference| within(path, reference)) {
@@ -933,4 +1035,49 @@ fn render(report: &PlanReport) -> String {
         let _ = writeln!(out, "{note}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_human_report_names_each_package_and_what_it_needs() {
+        let package = |decision, specs: &[&str], proof_cached| PackagePlan {
+            path: "pkg".into(),
+            decision,
+            reason: "why".into(),
+            proof_needed: false,
+            comparison_needed: false,
+            specs: specs.iter().map(|name| (*name).to_owned()).collect(),
+            proof_key: None,
+            proof_cached,
+            change_count: 0,
+            changes: Vec::new(),
+            warnings: vec!["careful".into()],
+        };
+        let text = render(&PlanReport {
+            schema_version: 1,
+            command: "plan",
+            decision: Decision::NeedsProof,
+            outcome: Outcome::default(),
+            reason: "because".into(),
+            proof_needed: true,
+            comparison_needed: true,
+            base: "main".into(),
+            base_commit: "abc".into(),
+            affected_packages: Vec::new(),
+            packages: vec![
+                package(Decision::NotNeeded, &[], false),
+                package(Decision::NeedsComparison, &["A", "B"], true),
+            ],
+            irrelevant_changes: Vec::new(),
+            irrelevant_change_count: 0,
+            notes: vec!["a note"],
+        });
+        assert_eq!(
+            text,
+            "needs_proof: because\nCompared the working tree with main (abc).\n\nPackage pkg: not_needed\n  why\n  Warning: careful\n\nPackage pkg: needs_comparison\n  why\n  Specs: A, B\n  The proofs are in the proof cache, so verify need not check them again.\n  Warning: careful\n\na note\n"
+        );
+    }
 }

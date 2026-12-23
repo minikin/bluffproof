@@ -117,6 +117,45 @@ enum Node {
 pub(crate) type Files = BTreeMap<String, Option<Vec<u8>>>;
 
 /// Where specs are read from: the project directory, or one side of a comparison.
+fn list_disk(root: &Path, dir: &Path) -> Result<Option<BTreeMap<String, Node>>, String> {
+    let failed = |err: std::io::Error| format!("reading {}: {err}", dir.display());
+    let entries = match fs::read_dir(root.join(dir)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failed(err)),
+    };
+    let mut found = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|name| format!("{} is not a UTF-8 path", dir.join(name).display()))?;
+        let kind = entry.file_type().map_err(failed)?;
+        found.insert(name, node(kind, &entry.path()));
+    }
+    Ok(Some(found))
+}
+
+/// The entries below `dir` in a tree held in memory, which has no empty directory.
+fn list_memory(files: &Files, dir: &Path) -> Option<BTreeMap<String, Node>> {
+    let mut found = BTreeMap::new();
+    let prefix = format!("{}/", dir.display());
+    for (path, content) in files.range(prefix.clone()..) {
+        let Some(rest) = path.strip_prefix(&prefix) else {
+            break;
+        };
+        let (name, node) = match (rest.split_once('/'), content) {
+            (Some((name, _)), _) => (name, Node::Dir),
+            (None, Some(_)) => (rest, Node::File),
+            // Where the link leads is not recorded, so it is refused like a directory.
+            (None, None) => (rest, Node::Other { to_dir: true }),
+        };
+        found.insert(name.to_owned(), node);
+    }
+    (!found.is_empty()).then_some(found)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Tree<'a> {
     Disk(&'a Path),
@@ -126,44 +165,11 @@ pub(crate) enum Tree<'a> {
 impl Tree<'_> {
     /// The entries of `dir`, or `None` when it does not exist.
     fn list(self, dir: &Path) -> Result<Option<Vec<(String, Node)>>, String> {
-        let failed = |err: std::io::Error| format!("reading {}: {err}", dir.display());
-        let mut found = BTreeMap::new();
-        match self {
-            Self::Disk(root) => {
-                let entries = match fs::read_dir(root.join(dir)) {
-                    Ok(entries) => entries,
-                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-                    Err(err) => return Err(failed(err)),
-                };
-                for entry in entries {
-                    let entry = entry.map_err(failed)?;
-                    let name = entry.file_name().into_string().map_err(|name| {
-                        format!("{} is not a UTF-8 path", dir.join(name).display())
-                    })?;
-                    let kind = entry.file_type().map_err(failed)?;
-                    found.insert(name, node(kind, &entry.path()));
-                }
-            }
-            Self::Memory(files) => {
-                let prefix = format!("{}/", dir.display());
-                for (path, content) in files.range(prefix.clone()..) {
-                    let Some(rest) = path.strip_prefix(&prefix) else {
-                        break;
-                    };
-                    let (name, node) = match (rest.split_once('/'), content) {
-                        (Some((name, _)), _) => (name, Node::Dir),
-                        (None, Some(_)) => (rest, Node::File),
-                        // Where the link leads is not recorded, so it is refused like a directory.
-                        (None, None) => (rest, Node::Other { to_dir: true }),
-                    };
-                    found.insert(name.to_owned(), node);
-                }
-                if found.is_empty() {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some(found.into_iter().collect()))
+        let found = match self {
+            Self::Disk(root) => list_disk(root, dir)?,
+            Self::Memory(files) => list_memory(files, dir),
+        };
+        Ok(found.map(|found| found.into_iter().collect()))
     }
 
     fn node(self, path: &Path) -> Result<Option<Node>, String> {
@@ -342,20 +348,10 @@ fn select(tree: Tree<'_>, config: &OpenSpecConfig) -> Result<Selection, String> 
             check_unread(tree, &deltas, true)?;
             changes.push(active.remove(at));
             coverage.changes.push(name.clone());
-        } else if tree.node(&changes_dir.join(name))?.is_some() {
-            check_unread(tree, &changes_dir.join(name).join("specs"), true)?;
-            return Err(format!(
-                "[openspec] lists change {name:?}, but {} has no spec deltas. Write them, or remove the change from .bluffproof.toml.",
-                changes_dir.join(name).join("specs").display()
-            ));
-        } else if is_archived(tree, &changes_dir, name)? {
+        } else {
+            check_inactive(tree, &changes_dir, name)?;
             // The main specs hold it now, so what is verified is what they say.
             coverage.archived.push(name.clone());
-        } else {
-            return Err(format!(
-                "[openspec] lists change {name:?}, but {} does not exist. Remove it from .bluffproof.toml.",
-                changes_dir.join(name).display()
-            ));
         }
     }
     coverage.pending = active.iter().map(|change| change.name.clone()).collect();
@@ -368,27 +364,8 @@ fn select(tree: Tree<'_>, config: &OpenSpecConfig) -> Result<Selection, String> 
         Capabilities::All(_) => (known.iter().cloned().collect(), true),
         Capabilities::Listed(ids) => (ids.clone(), false),
     };
-    for id in &ids {
-        if known.contains(id) {
-            continue;
-        }
-        let path = specs.join(id).join(SPEC_FILE);
-        let hint = active
-            .iter()
-            .find(|change| change.deltas.contains_key(id))
-            .map_or_else(
-                || "Check the path, or remove it from .bluffproof.toml.".to_owned(),
-                |change| {
-                    format!(
-                        "Change {:?} adds it; list that change under [openspec] changes.",
-                        change.name
-                    )
-                },
-            );
-        return Err(format!(
-            "[openspec] lists capability {id:?}, but {} does not exist. {hint}",
-            path.display()
-        ));
+    if let Some(id) = ids.iter().find(|id| !known.contains(*id)) {
+        return Err(unknown_capability(&specs, &active, id));
     }
     coverage.unverified = known.into_iter().filter(|id| !ids.contains(id)).collect();
     Ok(Selection {
@@ -401,7 +378,45 @@ fn select(tree: Tree<'_>, config: &OpenSpecConfig) -> Result<Selection, String> 
     })
 }
 
-/// Rejects a symlink on the way to `relative`, which could move specs out of the fingerprint.
+/// A listed change without deltas is an error, unless it is archived already.
+fn check_inactive(tree: Tree<'_>, changes_dir: &Path, name: &str) -> Result<(), String> {
+    if tree.node(&changes_dir.join(name))?.is_some() {
+        check_unread(tree, &changes_dir.join(name).join("specs"), true)?;
+        return Err(format!(
+            "[openspec] lists change {name:?}, but {} has no spec deltas. Write them, or remove the change from .bluffproof.toml.",
+            changes_dir.join(name).join("specs").display()
+        ));
+    }
+    if is_archived(tree, changes_dir, name)? {
+        return Ok(());
+    }
+    Err(format!(
+        "[openspec] lists change {name:?}, but {} does not exist. Remove it from .bluffproof.toml.",
+        changes_dir.join(name).display()
+    ))
+}
+
+/// Why the listed capability `id` cannot be compiled.
+fn unknown_capability(specs: &Path, active: &[Change], id: &str) -> String {
+    let path = specs.join(id).join(SPEC_FILE);
+    let hint = active
+        .iter()
+        .find(|change| change.deltas.contains_key(id))
+        .map_or_else(
+            || "Check the path, or remove it from .bluffproof.toml.".to_owned(),
+            |change| {
+                format!(
+                    "Change {:?} adds it; list that change under [openspec] changes.",
+                    change.name
+                )
+            },
+        );
+    format!(
+        "[openspec] lists capability {id:?}, but {} does not exist. {hint}",
+        path.display()
+    )
+}
+
 fn check_plain_dir(tree: Tree<'_>, relative: &Path) -> Result<(), String> {
     let mut path = PathBuf::new();
     for part in relative.components() {

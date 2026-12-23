@@ -892,13 +892,7 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
     if framework && language == InitLanguage::Python {
         sampler = PYTHON_HYPOTHESIS_SAMPLER;
     }
-    let runner = match language {
-        _ if exhaustive => "",
-        InitLanguage::Rust if framework => RUST_PROPTEST_RUNNER,
-        InitLanguage::Rust => RUST_RUNNER,
-        InitLanguage::Python => PYTHON_RUNNER,
-        InitLanguage::TypeScript => TS_RUNNER,
-    };
+    let typescript = TypeScriptParts::new(framework, exhaustive);
     RenderParts {
         schema,
         scenarios,
@@ -911,35 +905,53 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
             guide_fixture(feature, language)
         },
         sampler,
-        runner,
+        runner: runner_fixture(language, framework, exhaustive),
         random_import,
-        fs_imports: if exhaustive {
-            "appendFileSync"
-        } else {
-            "appendFileSync, readFileSync"
-        },
-        crypto_import: if exhaustive {
-            ""
-        } else {
-            "import { randomInt } from 'node:crypto';\n"
-        },
-        guide_type: if exhaustive {
-            ""
-        } else {
-            "type InputGuide = { inputs: Json[]; nats: number[]; strings: string[] };\n"
-        },
-        generator: if exhaustive {
-            ""
-        } else if framework {
-            TS_ARBITRARY
-        } else {
-            TS_SAMPLE
-        },
-        max_safe: if exhaustive {
-            ""
-        } else {
-            "const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;\n"
-        },
+        fs_imports: typescript.fs_imports,
+        crypto_import: typescript.crypto_import,
+        guide_type: typescript.guide_type,
+        generator: typescript.generator,
+        max_safe: typescript.max_safe,
+    }
+}
+
+fn runner_fixture(language: InitLanguage, framework: bool, exhaustive: bool) -> &'static str {
+    match language {
+        _ if exhaustive => "",
+        InitLanguage::Rust if framework => RUST_PROPTEST_RUNNER,
+        InitLanguage::Rust => RUST_RUNNER,
+        InitLanguage::Python => PYTHON_RUNNER,
+        InitLanguage::TypeScript => TS_RUNNER,
+    }
+}
+
+/// The parts that only the TypeScript template takes, and only for inputs it has to sample.
+struct TypeScriptParts {
+    fs_imports: &'static str,
+    crypto_import: &'static str,
+    guide_type: &'static str,
+    generator: &'static str,
+    max_safe: &'static str,
+}
+
+impl TypeScriptParts {
+    fn new(framework: bool, exhaustive: bool) -> Self {
+        if exhaustive {
+            return Self {
+                fs_imports: "appendFileSync",
+                crypto_import: "",
+                guide_type: "",
+                generator: "",
+                max_safe: "",
+            };
+        }
+        Self {
+            fs_imports: "appendFileSync, readFileSync",
+            crypto_import: "import { randomInt } from 'node:crypto';\n",
+            guide_type: "type InputGuide = { inputs: Json[]; nats: number[]; strings: string[] };\n",
+            generator: if framework { TS_ARBITRARY } else { TS_SAMPLE },
+            max_safe: "const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;\n",
+        }
     }
 }
 
@@ -977,30 +989,21 @@ fn language_fixtures(
             } else {
                 ""
             },
-            if exhaustive {
-                RUST_EXHAUSTIVE
-            } else if framework {
-                RUST_PROPTEST
-            } else {
-                RUST_PRNG
-            },
+            random_fixture(
+                (RUST_EXHAUSTIVE, RUST_PROPTEST, RUST_PRNG),
+                framework,
+                exhaustive,
+            ),
         ),
         InitLanguage::TypeScript => (
             shape_object(&feature.input).to_string(),
             Value::Array(scenarios.to_vec()).to_string(),
-            match (npm_has_dependency(root, "vitest"), framework) {
-                (true, true) => "import { test } from 'vitest';\nimport fc from 'fast-check';",
-                (true, false) => "import { test } from 'vitest';",
-                (false, true) => "import { test } from 'node:test';\nimport fc from 'fast-check';",
-                (false, false) => "import { test } from 'node:test';",
-            },
-            if exhaustive {
-                TS_EXHAUSTIVE
-            } else if framework {
-                TS_FAST_CHECK
-            } else {
-                TS_PRNG
-            },
+            typescript_imports(root, framework),
+            random_fixture(
+                (TS_EXHAUSTIVE, TS_FAST_CHECK, TS_PRNG),
+                framework,
+                exhaustive,
+            ),
         ),
         InitLanguage::Python => (
             json!(shape_object(&feature.input).to_string()).to_string(),
@@ -1010,14 +1013,36 @@ fn language_fixtures(
             } else {
                 ""
             },
-            if exhaustive {
-                PY_EXHAUSTIVE
-            } else if framework {
-                PY_HYPOTHESIS
-            } else {
-                PY_PRNG
-            },
+            random_fixture(
+                (PY_EXHAUSTIVE, PY_HYPOTHESIS, PY_PRNG),
+                framework,
+                exhaustive,
+            ),
         ),
+    }
+}
+
+/// The test that goes through every input, or samples them with the framework or without one.
+fn random_fixture(
+    (every, framework_test, own): (&'static str, &'static str, &'static str),
+    framework: bool,
+    exhaustive: bool,
+) -> &'static str {
+    if exhaustive {
+        every
+    } else if framework {
+        framework_test
+    } else {
+        own
+    }
+}
+
+fn typescript_imports(root: &Path, framework: bool) -> &'static str {
+    match (npm_has_dependency(root, "vitest"), framework) {
+        (true, true) => "import { test } from 'vitest';\nimport fc from 'fast-check';",
+        (true, false) => "import { test } from 'vitest';",
+        (false, true) => "import { test } from 'node:test';\nimport fc from 'fast-check';",
+        (false, false) => "import { test } from 'node:test';",
     }
 }
 

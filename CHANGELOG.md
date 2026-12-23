@@ -220,6 +220,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bluffproof toolchain` and the GitHub Action no longer run `elan-init.sh` from elan's
   `master` branch. They download elan v4.5.0 and check its SHA-256 before running it.
 - The Action and the workflows pin third-party actions to commit SHAs.
+- No command passes escape sequences from the project to the terminal, for example from a suite
+  name, a command, a toolchain name or a configuration error. They are shown as `\u001b`, which
+  in a JSON report is the same character as before.
 
 ### Fixed
 
@@ -227,6 +230,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shortened. Before, only a command that named the file was noticed.
 - `compile --check` and `verify` read the features and shared Lean files once instead of once for
   each feature.
+- A decimal or an exponent in a JSON block gets the message that a step value gets, and no longer
+  one about a field name `$serde_json::private::Number`.
+- `@int(field[])` says to write `@int(field)`, which already covers the elements of an array.
+- **Breaking:** a struck-through `Feature:`, `Rule:`, `Scenario:` or `Requirement:` title in
+  Markdown is an error. Before, it was compiled as if it were not struck through.
+- A passing `compile`, `doctor` or `agents` report is no longer cut to 40 entries per list. A failed one
+  says in `omitted` how many entries of each list it left out.
 - An `Examples:` column that no step uses is an error. Before, rows that expected `false` could
   compile as `true`. A placeholder can have any column name, such as `<max.a>` or `<größe>`,
   instead of staying in the text, and an unknown one is an error.
@@ -287,6 +297,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in for a missing cell, and repeating one scenario cannot cover the others.
 - The GitHub Action keeps its caches when verification fails. The proof cache is saved
   before the parity suites run, and caches saved by earlier versions are not reused.
+- A closed stdout, as in `bluffproof verify | head -1`, ends every command with an error message
+  and exit code 2. `verify`, `doctor` and `help` panicked with exit code 101.
 
 ### Changed
 
@@ -318,7 +330,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `diff --fail-on-weakening` found something and 15 `check-approved` found a difference.
 - **Breaking:** a failed `verify` prints less than 16 KB in the default and JSON formats.
   `failureExcerpt` and the `detail` of a suite hold the start and end of the log, and `specs`
-  lists only some of the passing modules, with the rest counted in `specsOmitted`.
+  lists only some of the passing modules, with the rest counted in `omitted`.
 - **Breaking:** a suite must report at least 100 distinct inputs for each hand-written spec it
   covers, with the output of your implementation. Replies alone no longer count. For each
   input, append one line `{"spec":"<slug>","input":<input>,"actual":<output>}` to the file named

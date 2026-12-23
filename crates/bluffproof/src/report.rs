@@ -457,10 +457,10 @@ pub(crate) struct VerifyReport {
     pub(crate) proof_cache: Option<ProofCacheReport>,
     pub(crate) failure_excerpt: Option<String>,
     pub(crate) specs: Vec<SpecReportEntry>,
-    /// How many entries a failed run left out of `specs` to stay short.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) specs_omitted: Option<usize>,
     pub(crate) suites: Vec<SuiteReportEntry>,
+    /// How many entries of each list a failed run left out to stay short.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) omitted: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) total_duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -595,11 +595,19 @@ impl Shrink for VerifyReport {
         if let Some(text) = &mut self.failure_excerpt {
             *text = excerpt(text, bytes);
         }
+        for (list, length, kept) in [
+            ("diagnostics", self.diagnostics.len(), items),
+            ("specs", self.specs.len(), passed),
+            ("suites", self.suites.len(), items),
+        ] {
+            if length > kept {
+                self.omitted.insert(list.to_owned(), length - kept);
+            }
+        }
         self.diagnostics.truncate(items);
         for found in &mut self.diagnostics {
             found.shrink(bytes);
         }
-        let total = self.specs.len();
         self.specs.sort_by_key(|spec| spec.passed);
         self.specs.truncate(passed);
         for spec in &mut self.specs {
@@ -611,8 +619,6 @@ impl Shrink for VerifyReport {
                 *text = clip_line(text, bytes);
             }
         }
-        let omitted = total - self.specs.len();
-        self.specs_omitted = (omitted > 0).then_some(omitted);
         self.suites.sort_by_key(|suite| suite.passed);
         self.suites.truncate(items);
         let failed = self.suites.iter().filter(|suite| !suite.passed).count();
@@ -829,6 +835,27 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     );
 
     let stages = pipeline(report);
+    render_human_stages(&mut out, report, stages);
+    render_human_settings(&mut out, report);
+    for suite in &report.suites {
+        render_human_suite(&mut out, suite);
+    }
+    if let Some(ms) = report.total_duration_ms {
+        let _ = writeln!(out, "  Duration: {}", format_duration(ms));
+    }
+    render_human_verdict(&mut out, report);
+    if !report.passed {
+        render_human_failure(&mut out, report, stages);
+        if out.len() >= MAX_OUTPUT {
+            out = truncate_bytes_utf8(&out, MAX_OUTPUT - 2).to_owned();
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The failed stage, and how the proofs, the corpus and parity went.
+fn render_human_stages(out: &mut String, report: &VerifyReport, stages: [Stage; 5]) {
     if let Some(stage) = failed_stage(report, stages) {
         let _ = writeln!(out, "Failed stage: {stage}");
     }
@@ -850,6 +877,10 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
         stage_label(corpus),
         stage_label(stages[4])
     );
+}
+
+/// What the run was made with and what it left out.
+fn render_human_settings(out: &mut String, report: &VerifyReport) {
     if let Some(path) = &report.toolchain_path {
         let _ = writeln!(out, "  Lean toolchain: {}", clip_line(path, 300));
     }
@@ -872,29 +903,31 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     if let Some(left_out) = report.not_run.summary() {
         let _ = writeln!(out, "  Not run: {left_out}");
     }
-    for suite in &report.suites {
-        let icon = if suite.passed { "ok" } else { "FAIL" };
-        let mut duration = format_duration(suite.duration_ms);
-        if suite.passed {
-            if let Some(count) = suite.suite_reported_comparisons {
-                let _ = write!(
-                    duration,
-                    ", {count} suite-reported comparisons matched oracle"
-                );
-            } else if let Some(count) = suite.oracle_replies {
-                let _ = write!(duration, ", {count} oracle replies, suite-asserted");
-            }
+}
+
+fn render_human_suite(out: &mut String, suite: &SuiteReportEntry) {
+    let icon = if suite.passed { "ok" } else { "FAIL" };
+    let mut duration = format_duration(suite.duration_ms);
+    if suite.passed {
+        if let Some(count) = suite.suite_reported_comparisons {
+            let _ = write!(
+                duration,
+                ", {count} suite-reported comparisons matched oracle"
+            );
+        } else if let Some(count) = suite.oracle_replies {
+            let _ = write!(duration, ", {count} oracle replies, suite-asserted");
         }
-        let _ = writeln!(
-            out,
-            "  [{icon}] {} ({duration}): {}",
-            clip_line(&suite.language, 80),
-            clip_line(&suite.command, 200)
-        );
     }
-    if let Some(ms) = report.total_duration_ms {
-        let _ = writeln!(out, "  Duration: {}", format_duration(ms));
-    }
+    let _ = writeln!(
+        out,
+        "  [{icon}] {} ({duration}): {}",
+        clip_line(&suite.language, 80),
+        clip_line(&suite.command, 200)
+    );
+}
+
+/// Says when a passing or unchecked run shows less than it seems to.
+fn render_human_verdict(out: &mut String, report: &VerifyReport) {
     if report.passed && report.proof_only {
         let _ = writeln!(out, "{PROOF_ONLY_SUCCESS}");
     } else if report.decision == Decision::NotChecked
@@ -902,14 +935,6 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     {
         let _ = writeln!(out, "Not checked: {reason}.");
     }
-    if !report.passed {
-        render_human_failure(&mut out, report, stages);
-        if out.len() >= MAX_OUTPUT {
-            out = truncate_bytes_utf8(&out, MAX_OUTPUT - 2).to_owned();
-            out.push('\n');
-        }
-    }
-    out
 }
 
 fn render_human_failure(out: &mut String, report: &VerifyReport, stages: [Stage; 5]) {
@@ -3124,6 +3149,32 @@ mod tests {
     }
 
     #[test]
+    fn a_shortened_report_counts_what_each_list_lost() {
+        let mut report = huge_report("");
+        report.suites = vec![report.suites[0].clone(); 30];
+        report.diagnostics = (0..50)
+            .map(|index| {
+                Diagnostic::new(
+                    diagnostics::Stage::LakeBuild,
+                    diagnostics::Code::Mismatch,
+                    &format!("failure {index}"),
+                )
+            })
+            .collect();
+        let shown: Value = serde_json::from_str(&diagnostics::fit(&report)).expect("JSON");
+        for (list, total) in [("diagnostics", 50), ("specs", 600), ("suites", 30)] {
+            let kept = shown[list].as_array().expect("list").len();
+            assert!(kept > 0 && kept < total, "{list}: {kept}");
+            assert_eq!(shown["omitted"][list], total - kept, "{list}");
+        }
+        assert_eq!(shown["specs"][0]["passed"], false, "failures come first");
+        report.passed = true;
+        let whole: Value = serde_json::from_str(&report.to_json()).expect("JSON");
+        assert_eq!(whole["specs"].as_array().expect("specs").len(), 600);
+        assert!(whole.get("omitted").is_none());
+    }
+
+    #[test]
     fn huge_reports_stay_under_the_cap_on_every_character_alignment() {
         for filler in ["", "a", "ab", "abc", "é", "証", "🚀", "a🚀é証"] {
             let report = huge_report(filler);
@@ -3592,5 +3643,21 @@ mod tests {
         assert!(human.contains("Proofs: failed | Corpus: skipped | Parity: skipped\n"));
         let gh = render_github_output(&discovery, 1, None);
         assert!(gh.contains("failed-stage=Spec Discovery\n"));
+    }
+
+    #[test]
+    fn openspec_summary_names_what_was_left_out() {
+        let names = |count: usize| (0..count).map(|n| format!("c{n}")).collect::<Vec<_>>();
+        let summary = OpenSpecReport {
+            capabilities: names(2),
+            unverified_capabilities: names(12),
+            changes: names(1),
+            pending_changes: Vec::new(),
+        }
+        .summary("in this run");
+        assert_eq!(
+            summary,
+            "2 of 14 capabilities in this run; not verified: c0, c1, c2, c3, c4, c5, c6, c7, c8, c9 and 2 more; changes applied: c0"
+        );
     }
 }

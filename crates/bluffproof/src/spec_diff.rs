@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -182,8 +182,7 @@ struct DiffReport {
     disclaimer: &'static str,
 }
 
-/// Exits 0, 1 for a weakening under `--fail-on-weakening`, and 2 when the comparison or its
-/// output failed.
+/// Exits 0, 14 for a weakening under `--fail-on-weakening`, and 2 when the comparison failed.
 pub(crate) fn run_diff(cwd: &Path, root: &Path, options: &DiffOptions) -> i32 {
     let (text, code) = match compare(cwd, root, options) {
         Ok(report) => {
@@ -213,14 +212,7 @@ pub(crate) fn run_diff(cwd: &Path, root: &Path, options: &DiffOptions) -> i32 {
             (json_text(&failure), 2)
         }
     };
-    let mut stdout = io::stdout().lock();
-    if let Err(err) = stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
-        eprintln!("error: cannot write the diff: {err}");
-        return 2;
-    }
+    print!("{text}");
     code
 }
 
