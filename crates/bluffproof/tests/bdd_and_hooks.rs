@@ -1462,6 +1462,22 @@ fn hooks_classify_canonical_and_lexical_paths_and_use_process_approval() {
     }
 }
 
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("run git");
+    succeeded(&output);
+}
+
+fn commit_all(root: &Path) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "files"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs() {
@@ -1469,9 +1485,6 @@ fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs()
 
     let project = setup(SIMPLE);
     let root = project.path();
-    let tools = root.join("tools");
-    fs::create_dir_all(&tools).expect("create tool directory");
-    executable(&tools.join("git"), "#!/bin/sh\n[ \"$1\" = status ]\n");
     fs::create_dir(root.join("crates")).expect("create workspace directory");
     fs::create_dir(root.join("modules")).expect("create suite directory");
     let external = tempfile::tempdir().expect("create linked source");
@@ -1493,16 +1506,11 @@ fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs()
     for path in &input {
         fs::write(path, "before").expect("create verification input");
     }
+    git(root, &["init", "-q"]);
+    commit_all(root);
 
     let payload = json!({"cwd": root});
-    let stop = || {
-        response(&run_hook(
-            cli(root).env("PATH", &tools),
-            "claude",
-            "Stop",
-            &payload,
-        ))
-    };
+    let stop = || response(&hook(root, "claude", "Stop", &payload));
     assert_eq!(stop(), json!({}));
     let start = hook(root, "antigravity", "SessionStart", &payload);
     assert_eq!(response(&start), json!({}));
@@ -1520,12 +1528,16 @@ fn session_baseline_survives_clean_git_status_and_tracks_linked_project_inputs()
     assert_eq!(stop(), json!({}));
     for path in &input {
         fs::write(path, "after").expect("modify verification input");
+        // Committing the edit leaves nothing for Git to report.
+        commit_all(root);
         assert_eq!(stop()["decision"], "block", "{}", path.display());
         fs::write(path, "before").expect("restore verification input");
+        commit_all(root);
         assert_eq!(stop(), json!({}));
     }
     fs::remove_file(root.join("crates/dangling")).expect("remove original dangling link");
     symlink("another-missing-file", root.join("crates/dangling")).expect("change link target");
+    commit_all(root);
     assert_eq!(stop()["decision"], "block");
 }
 
@@ -1540,12 +1552,10 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
     )
     .expect("enable parity suite");
-    let tools = root.join("tools");
-    fs::create_dir(&tools).expect("create tools folder");
-    executable(
-        &tools.join("git"),
-        "#!/bin/sh\nprintf ' M src/model.rs\\n'\n",
-    );
+    git(root, &["init", "-q"]);
+    commit_all(root);
+    fs::create_dir(root.join("src")).expect("create source directory");
+    fs::write(root.join("src/model.rs"), "").expect("write an input that is not committed");
     let payload = json!({"cwd": root});
     assert_eq!(
         response(&hook(root, "claude", "SessionStart", &payload)),
@@ -1558,17 +1568,10 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
         "schema_version": 1,
         "fingerprint": baseline["sessions"]["default"],
         "complete": true,
-        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 8},
+        "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 9},
     });
     let file = root.join("formal/.lake/bluffproof-verified.json");
-    let stop = || {
-        response(&run_hook(
-            cli(root).env("PATH", &tools),
-            "claude",
-            "Stop",
-            &payload,
-        ))
-    };
+    let stop = || response(&hook(root, "claude", "Stop", &payload));
     stamp["mode"] = json!("proof_only");
     fs::write(&file, stamp.to_string()).expect("write proof-only stamp");
     assert_eq!(stop()["decision"], "block");
@@ -2276,17 +2279,9 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
     let project = setup(SIMPLE);
     let root = project.path();
     succeeded(&run(root, &["agents"]));
-    let tools = root.join("tools");
-    fs::create_dir(&tools).expect("create git fixture directory");
-    executable(&tools.join("git"), "#!/bin/sh\n[ \"$1\" = status ]\n");
-    let stop = |key| {
-        run_hook(
-            cli(root).env("PATH", &tools),
-            "codex",
-            "Stop",
-            &json!({"threadId": key}),
-        )
-    };
+    git(root, &["init", "-q"]);
+    commit_all(root);
+    let stop = |key| hook(root, "codex", "Stop", &json!({"threadId": key}));
     let start = |key, source| {
         succeeded(&hook(
             root,
@@ -2301,6 +2296,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
     assert_eq!(stop("unknown").status.code(), Some(2));
 
     fs::write(root.join("check.sh"), "changed").expect("add root source");
+    commit_all(root);
     std::thread::scope(|scope| {
         for key in ["B", "C", "D"] {
             let start = &start;
@@ -2322,7 +2318,7 @@ fn installed_hooks_require_per_session_baselines_and_preserve_them_across_start_
         root.join("formal/.lake/bluffproof-verified.json"),
         json!({
             "schema_version": 1, "fingerprint": sessions["sessions"]["B"], "mode": "proof_only",
-            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 8},
+            "verifier": {"version": env!("CARGO_PKG_VERSION"), "rules": 9},
         })
         .to_string(),
     )
@@ -2349,18 +2345,12 @@ fn fingerprint_includes_flat_sources_link_targets_and_external_suite_inputs() {
     use std::os::unix::fs::symlink;
 
     let container = tempfile::tempdir().expect("create outer workspace");
-    fs::create_dir(container.path().join(".git")).expect("mark Git worktree");
+    git(container.path(), &["init", "-q"]);
     let root = &container.path().join("project");
     fs::create_dir_all(root.join("specs")).expect("create nested project's specs");
     fs::write(root.join("specs/01-example.feature"), SIMPLE).expect("write fixture");
-    let tools = root.join("tools");
     let modules = root.join("mypkg");
-    fs::create_dir(&tools).expect("create git fixture directory");
     fs::create_dir(&modules).expect("create flat Python package");
-    executable(
-        &tools.join("git"),
-        "#!/bin/sh\nprintf ' M project/docs/example.md\\000?? project/.claude/settings.json\\000'\n",
-    );
     let outside = tempfile::tempdir_in(root.parent().expect("project parent"))
         .expect("create external source");
     let command = tempfile::tempdir_in(root.parent().expect("project parent"))
@@ -2387,8 +2377,15 @@ fn fingerprint_includes_flat_sources_link_targets_and_external_suite_inputs() {
     for path in &paths {
         fs::write(path, "before").expect("write baseline fixture");
     }
+    commit_all(container.path());
+    // Neither of these is a verification input.
+    for path in ["docs/example.md", ".claude/settings.json"] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        fs::write(path, "{}").expect("write a file that is no input");
+    }
     succeeded(&hook(root, "codex", "SessionStart", &json!({})));
-    let stop = || run_hook(cli(root).env("PATH", &tools), "codex", "Stop", &json!({}));
+    let stop = || hook(root, "codex", "Stop", &json!({}));
     succeeded(&stop());
     for path in &paths {
         fs::write(path, "after").expect("modify a verification input");
@@ -2396,23 +2393,15 @@ fn fingerprint_includes_flat_sources_link_targets_and_external_suite_inputs() {
         fs::write(path, "before").expect("restore verification input");
         succeeded(&stop());
     }
-    executable(
-        &tools.join("git"),
-        "#!/bin/sh\nprintf '?? project/mypkg/new.py\\000'\n",
-    );
-    // Refresh the baseline in a separate session, leaving only git's workspace signal.
+    fs::write(modules.join("new.py"), "").expect("write an input that is not committed");
+    // The new session's baseline holds the file, so only the comparison with the commit is left.
     succeeded(&hook(
         root,
         "codex",
         "SessionStart",
         &json!({"sessionId": "new"}),
     ));
-    let stop = run_hook(
-        cli(root).env("PATH", &tools),
-        "codex",
-        "Stop",
-        &json!({"sessionId": "new"}),
-    );
+    let stop = hook(root, "codex", "Stop", &json!({"sessionId": "new"}));
     assert_eq!(stop.status.code(), Some(2));
 }
 
@@ -5035,6 +5024,12 @@ fn wave8_symlink_and_same_path_migration_hold() {
         )
         .expect("02");
         fs::remove_file(sroot.join("specs/01-example.feature.md")).expect("rm 01");
+        let refused = run(sroot, &["compile", "--no-agents"]);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(error(&refused).contains("tests is a symbolic link"));
+        assert!(!sroot.join("real_tests/02_example_oracle.rs").exists());
+        fs::remove_file(sroot.join("tests")).expect("remove the link");
+        fs::rename(sroot.join("real_tests"), sroot.join("tests")).expect("use the directory");
         succeeded(&run(sroot, &["compile", "--no-agents"]));
         assert!(text(sroot, "tests/02_example_oracle.rs").contains("// sym-adapter"));
     }
