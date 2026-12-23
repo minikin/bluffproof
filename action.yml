@@ -149,31 +149,7 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
-      run: |
-        if [[ ! -s formal/lean-toolchain ]]; then
-          echo "::error::Bluffproof requires formal/lean-toolchain in the working directory to verify Lean proofs."
-          exit 1
-        fi
-        version=$(cat formal/lean-toolchain)
-        version=${version%$'\r'}
-        if [[ -z "$version" || "$version" == *[[:space:]]* || "$version" == -* ]]; then
-          echo "::error::Expected one Lean toolchain identifier in formal/lean-toolchain"
-          exit 1
-        fi
-        if [[ -n "${BLUFFPROOF_ELAN_HOME:-}" && "$BLUFFPROOF_ELAN_HOME" != /* ]]; then
-          echo "::error::BLUFFPROOF_ELAN_HOME must be an absolute path"
-          exit 2
-        fi
-        elan_home="${BLUFFPROOF_ELAN_HOME:-${ELAN_HOME:-$HOME/.elan}}"
-        if [[ "$elan_home" == *$'\n'* || "$elan_home" == *$'\r'* ]]; then
-          echo "::error::The elan cache path must fit on one line"
-          exit 2
-        fi
-        echo "version=$version" >> "$GITHUB_OUTPUT"
-        elan_version=$(sed -n 's/^ELAN_VERSION=//p' "$GITHUB_ACTION_PATH/crates/bluffproof/src/elan-install.sh")
-        echo "elan-version=$elan_version" >> "$GITHUB_OUTPUT"
-        # A cache key cannot contain a comma.
-        echo "directory-key=${WORKING_DIRECTORY//,/_}" >> "$GITHUB_OUTPUT"
+      run: bash "$GITHUB_ACTION_PATH/scripts/action/lean-toolchain.sh"
 
     # The elan cache is saved right after the install, so a failed verification keeps it and
     # nothing that verification runs can write into it.
@@ -220,6 +196,8 @@ runs:
       env:
         VERSION: ${{ inputs.version }}
         BINARY: ${{ inputs.binary }}
+        # `gh` checks the attestation of the archive with it.
+        GH_TOKEN: ${{ github.token }}
       run: |
         BLUFFPROOF_VERSION="${VERSION:-${BLUFFPROOF_VERSION:-}}" BLUFFPROOF_BINARY="${BINARY:-${BLUFFPROOF_BINARY:-}}" \
           bash "$GITHUB_ACTION_PATH/scripts/action/install.sh"

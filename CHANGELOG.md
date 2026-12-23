@@ -195,6 +195,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `.lake` on a file system that ignores case. It refuses such a spelling.
 - `bluffproof verify` fails when it cannot read a directory of Lean sources. It used to skip the
   directory.
+- The Action stops before it installs Lean when `formal/lean-toolchain` does not name an official
+  Lean release. elan would download and run a toolchain from any URL in that file.
+- The Action checks the build provenance attestation of the release it downloads when the GitHub
+  CLI can, and does not install an archive without a valid one.
+- Release archives are uploaded before anything runs them, so a test cannot change what is
+  attested and published.
 
 ### Fixed
 

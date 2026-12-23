@@ -90,16 +90,40 @@ jobs:
         run: cargo build --locked --release --package bluffproof --bin bluffproof --target "$TARGET"
       - name: Package Unix binary
         run: tar czf "bluffproof-$TAG-$TARGET.tar.gz" -C "target/$TARGET/release" bluffproof
-      - name: Verify the archived binary
-        shell: bash
+      # Uploaded before anything runs it, so what is tested below is what is attested.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: bluffproof-${{ env.TAG }}-${{ matrix.target }}.*
+          if-no-files-found: error
+      - name: Run the archived binary
         run: |
           unpacked=$(mktemp -d)
           tar xzf "bluffproof-$TAG-$TARGET.tar.gz" -C "$unpacked"
-          binary="$unpacked/bluffproof"
-          test "$("$binary" --version)" = "bluffproof ${TAG#v}"
-          echo "ARCHIVED_BINARY=$binary" >> "$GITHUB_ENV"
+          test "$("$unpacked/bluffproof" --version)" = "bluffproof ${TAG#v}"
+
+  # In a job of its own: the Action restores caches and runs the code of a project, and neither
+  # can reach the archives.
+  smoke:
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: binary-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/release
+      - name: Unpack the released archive
+        id: unpack
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          tar xzf "bluffproof-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+          echo "binary=$PWD/bluffproof" >> "$GITHUB_OUTPUT"
       - name: Verify the example with the archived CLI
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: ./
         id: smoke
         with:
@@ -107,9 +131,8 @@ jobs:
           proof-only: "true"
           comment: "false"
           lake-cache: "false"
-          binary: ${{ env.ARCHIVED_BINARY }}
+          binary: ${{ steps.unpack.outputs.binary }}
       - name: Check Action report and outputs
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
           STATUS: ${{ steps.smoke.outputs.status }}
           EXIT_CODE: ${{ steps.smoke.outputs.exit-code }}
@@ -120,14 +143,9 @@ jobs:
           test "$EXIT_CODE" = 0
           test "$THEOREMS" -gt 0
           test -s "$REPORT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: binary-${{ matrix.target }}
-          path: bluffproof-${{ env.TAG }}-${{ matrix.target }}.*
-          if-no-files-found: error
 
   attest:
-    needs: build
+    needs: [build, smoke]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -172,8 +190,8 @@ jobs:
     needs: [preflight, publish]
     if: "!contains(inputs.tag || github.ref_name, '-')"
     runs-on: ubuntu-latest
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    # Holds the token. Its protection rules are set in the repository settings.
+    environment: crates-io
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -182,13 +200,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+      # Builds the crate and its dependencies, whose build scripts must not see the token.
+      - name: Build the package
+        run: cargo package --locked -p bluffproof
       - name: Publish bluffproof to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
             echo "::notice::CARGO_REGISTRY_TOKEN is not set; skipping crates.io publish for $TAG"
             exit 0
           fi
-          cargo publish --locked -p bluffproof
+          cargo publish --locked --no-verify -p bluffproof
 
   move-v1:
     needs: [preflight, publish]
@@ -201,7 +224,10 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.sha }}
           fetch-depth: 0
+      # Also checks the attestation, before anyone gets the release through `v1`.
       - name: Install from the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           binary=$(bash scripts/action/install.sh --version "$TAG")
           test "$("$binary" --version)" = "bluffproof ${TAG#v}"
