@@ -285,6 +285,12 @@ Files and toolchain:
   `formal/lakefile.toml`. Lake uses a compiled file again when the record beside it fits, and a
   commit could bring both. Then a wrong proof passed, or the file ran code during the build. If you
   commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`.
+- The GitHub Action no longer builds files that nobody checked. With `lake-cache`, which is on by
+  default, it ran `lake build` before `verify`. A Lean file could run code there and replace itself
+  with an honest one, so that `verify` passed. If your own workflow runs `lake build` before
+  `bluffproof verify`, use the new `bluffproof verify --build-only` instead.
+- The Stop hook ignores a verification stamp that Git tracks. A commit could bring one for sources
+  that were never verified.
 - `verify` refuses a module of the project that shares its first name with one of Lean, such as
   `Lake.Version`, before the build instead of after it, also when only the letter case differs.
 - No command passes escape sequences from the project to the terminal.

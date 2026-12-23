@@ -124,6 +124,24 @@ fn miss(note: Option<&str>, (ok, json): (bool, Value)) {
 }
 
 #[test]
+fn saved_proofs_do_not_excuse_build_output_that_git_tracks() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let root = project.root();
+    git(&root, &["init", "-q"]);
+    miss(None, project.proofs(&[]));
+    hit("local", project.proofs(&[]));
+    git(&root, &["add", "-f", ORACLE]);
+    let (ok, json) = project.proofs(&[]);
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        !ok && excerpt.contains("Git tracks formal/.lake/build/bin/bluffproof-oracle"),
+        "{json:#}"
+    );
+}
+
+#[test]
 fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     let Some(project) = Project::new() else {
         return;

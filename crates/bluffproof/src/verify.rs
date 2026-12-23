@@ -125,6 +125,13 @@ pub(crate) enum InstallScope {
     Global,
 }
 
+/// The last stage to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Until {
+    Build,
+    End,
+}
+
 pub(crate) struct VerifyOptions {
     pub(crate) format: OutputFormat,
     pub(crate) output_path: Option<PathBuf>,
@@ -133,6 +140,7 @@ pub(crate) struct VerifyOptions {
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
     pub(crate) proof_only: bool,
+    pub(crate) until: Until,
     pub(crate) github_annotations: bool,
     /// Build from a copy of the sources instead of trusting `formal/.lake`.
     pub(crate) fresh: bool,
@@ -1218,6 +1226,7 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         return reject_report_outputs(&mut report, opts, err);
     }
     match plan {
+        Ok(plan) if opts.until == Until::Build => build_proofs(repo_root, opts, &plan, &mut report),
         Ok(plan) => {
             report.not_run.suites.clone_from(&plan.left_out);
             verify_and_stamp(repo_root, opts, &plan, &mut report, started)
@@ -1232,6 +1241,24 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
             finalize_verify(&mut report, opts, code, || Ok(()))
         }
     }
+}
+
+/// `verify --build-only`. It writes no stamp and never says that something is verified.
+fn build_proofs(
+    root: &Path,
+    opts: &VerifyOptions,
+    plan: &SuitePlan,
+    report: &mut VerifyReport,
+) -> i32 {
+    let code = verify_project(root, opts, plan, &lake_policy::load(root), report);
+    if report.lake_build == GateStatus::Passed {
+        println!(
+            "Checked the sources and built the proofs. Nothing is verified yet: run `bluffproof verify`."
+        );
+        return 0;
+    }
+    let code = diagnostics::conclude(root, plan.config_path.as_deref(), report, code);
+    finalize_verify(report, opts, code, || Ok(()))
 }
 
 /// The runner reads workflow commands from both streams, and the report goes to stdout.
@@ -1432,6 +1459,11 @@ fn lean_environment(
     report.toolchain_path = commands[0].as_ref().map(|path| path.display().to_string());
     report.toolchain_in_project = in_project.then_some(true);
     Ok((path_env, elan_home, lean_path))
+}
+
+/// Whether Git tracks `path`, or cannot say so. `verify` did not write such a file here.
+pub(crate) fn comes_with_a_commit(repo_root: &Path, path: &Path) -> bool {
+    !matches!(toolchain::tracked_at(repo_root, &[path]), Ok(None))
 }
 
 /// The top of the Git repository that holds the project, or the project directory outside of one,
@@ -2632,7 +2664,12 @@ fn reuse_or_check_proofs(
         report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
         return None;
     }
-    match cache.find(check, opts, (path_env, elan_home), oracle) {
+    let saved = if opts.until == Until::Build {
+        Ok(None)
+    } else {
+        cache.find(check, opts, (path_env, elan_home), oracle)
+    };
+    match saved {
         Ok(Some(hit)) => {
             report.lake_build = GateStatus::Passed;
             report.kernel_check = GateStatus::Passed;
@@ -2659,6 +2696,9 @@ fn reuse_or_check_proofs(
         return None;
     }
     report.lake_build = GateStatus::Passed;
+    if opts.until == Until::Build {
+        return None;
+    }
     cache.built(check.packages, oracle);
     run_proof_checks(check, &sources, path_env, elan_home, report)
 }

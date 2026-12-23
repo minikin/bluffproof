@@ -142,7 +142,7 @@ a failing run keeps it and the next push does not start cold.
 | Cache | Contents | Saved | Key |
 |---|---|---|---|
 | Toolchain | `~/.elan`, or `BLUFFPROOF_ELAN_HOME` | After elan and Lean are installed | Runner, elan release, `lean-toolchain` |
-| Proofs | `formal/.lake` in `working-directory` | After a `lake build` of its own, unless the run was cancelled | Runner, `working-directory`, `lean-toolchain`, hash of the Lean sources |
+| Proofs | `formal/.lake` in `working-directory` | After a `verify --build-only` of its own, unless the run was cancelled | Runner, `working-directory`, `lean-toolchain`, hash of the Lean sources |
 
 A proof cache from other sources can be restored as a starting point. That alone cannot
 hide an error: Lake hashes each module's inputs, rebuilds what changed and replays the
@@ -153,7 +153,9 @@ compiled oracle, was built from the inputs recorded beside it. `leanchecker` rej
 proof in any module of the project, but it cannot tell that a valid proof belongs to other
 sources, and it does not look at the oracle. So a cache is only as trustworthy as everything that can write
 it. The Action saves before the parity suites run, so code under test cannot reach the
-saved copy through them. Lean code run while the proofs build, earlier steps of the job and
+saved copy through them. It builds with `verify --build-only` and not with a plain `lake build`,
+because a Lean file can run code while it is built, and even replace itself before `verify` reads
+it. If you build in a step of your own before the Action, do the same. Earlier steps of the job and
 other workflows that write caches for the same branch still can, and a later commit on
 that branch restores what they wrote. GitHub does not let other branches read a pull
 request's caches.
