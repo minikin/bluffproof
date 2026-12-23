@@ -577,171 +577,204 @@ pub(crate) fn feature_index(root: &Path, config_path: Option<&Path>) -> Vec<Feat
         .collect()
 }
 
-fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
-    let mut notes = Vec::new();
-    let (features, siblings) = if opts.features.is_empty() {
+/// The features to compile, and those that only take up a name.
+struct Loaded {
+    features: Vec<FeatureSpec>,
+    siblings: Vec<SiblingIdentity>,
+    notes: Vec<String>,
+}
+
+impl Loaded {
+    fn all(root: &Path) -> Result<Self, Failure> {
         let (mut features, project) = load_features(root, None)
             .map_err(|err| load_failure(root, None, Stage::Compile)(err))?;
-        notes = project.coverage.notes();
-        features.extend(
-            project
-                .capabilities
-                .into_iter()
-                .map(|capability| capability.feature),
-        );
-        (features, Vec::new())
-    } else {
-        for path in &opts.features {
-            ensure_regular_feature(path)
-                .and_then(|()| reject_openspec_path(path))
-                .map_err(failed(Code::Feature))?;
+        let notes = project.coverage.notes();
+        let compiled = project.capabilities.into_iter();
+        features.extend(compiled.map(|capability| capability.feature));
+        Ok(Self {
+            features,
+            siblings: Vec::new(),
+            notes,
+        })
+    }
+
+    fn selected(root: &Path, paths: &[PathBuf]) -> Result<Self, String> {
+        for path in paths {
+            ensure_regular_feature(path)?;
+            reject_openspec_path(path)?;
         }
-        let features = opts
-            .features
+        Ok(Self {
+            features: paths
+                .iter()
+                .map(|path| read_feature(path))
+                .collect::<Result<_, _>>()?,
+            siblings: load_siblings(root, paths)?,
+            notes: Vec::new(),
+        })
+    }
+
+    fn identities(&self) -> impl Iterator<Item = FeatureIdentity<'_>> {
+        let siblings = self.siblings.iter().map(SiblingIdentity::identity);
+        self.features
             .iter()
-            .map(|path| read_feature(path))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(failed(Code::Feature))?;
-        let siblings = load_siblings(root, &opts.features).map_err(failed(Code::Feature))?;
-        (features, siblings)
+            .map(FeatureSpec::identity)
+            .chain(siblings)
+    }
+}
+
+fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
+    let loaded = if opts.features.is_empty() {
+        Loaded::all(root)?
+    } else {
+        Loaded::selected(root, &opts.features).map_err(failed(Code::Feature))?
     };
     let languages =
         super::harness::compile_languages(root, opts.language).map_err(failed(Code::Config))?;
-    validate_feature_set(
-        root,
-        features
-            .iter()
-            .map(FeatureSpec::identity)
-            .chain(siblings.iter().map(SiblingIdentity::identity)),
-        &languages,
-    )
-    .map_err(failed(Code::Feature))?;
+    validate_feature_set(root, loaded.identities(), &languages).map_err(failed(Code::Feature))?;
 
-    let all_modules: BTreeSet<String> = features
-        .iter()
-        .map(|feature| feature.module.to_ascii_lowercase())
-        .chain(
-            siblings
-                .iter()
-                .map(|sibling| sibling.module.to_ascii_lowercase()),
-        )
+    let modules: BTreeSet<String> = loaded
+        .identities()
+        .map(|identity| identity.module.to_ascii_lowercase())
         .collect();
-    let all_slugs: BTreeSet<&str> = features
-        .iter()
-        .map(|feature| feature.slug.as_str())
-        .chain(siblings.iter().map(|sibling| sibling.slug.as_str()))
-        .collect();
-    check_orphan_marker_files(root, &all_modules, &features)
+    let slugs: BTreeSet<&str> = loaded.identities().map(|identity| identity.slug).collect();
+    check_orphan_marker_files(root, &modules, &loaded.features)
         .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
-    for note in &notes {
+    for note in &loaded.notes {
         eprintln!("note: {note}");
     }
-
     if opts.check {
-        check_entrypoint_imports(root, &root.join("formal/Specs"), &all_modules)
-            .map_err(failed(Code::OutOfSync))?;
-        for feature in &features {
-            let source = check_generated(root, feature, None, opts.language)
-                .map_err(failed(Code::OutOfSync))?;
-            bdd_theorem_rules(&source, &feature.module, &feature.rules)
-                .and_then(|matched| require_bdd_rule_coverage(&feature.rules, &matched))
-                .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))
-                .map_err(failed(Code::RuleMissing))?;
-        }
-        super::harness::check_no_orphan_harnesses(root, &all_slugs)
-            .map_err(failed(Code::OutOfSync))?;
-        let stale = placeholder::stale_edits(root, &features).map_err(failed(Code::Internal))?;
-        return if stale.is_empty() {
-            Ok(Outcome::default())
-        } else {
-            Err(failed(Code::StaleEdit)(stale.join("\n")))
-        };
+        return check_compiled(root, &loaded.features, &modules, &slugs, opts.language);
     }
 
+    let Loaded {
+        features,
+        siblings,
+        notes,
+    } = &loaded;
     if features.is_empty() {
-        let planned =
-            plan_empty_compile(root, &all_slugs, opts).map_err(failed(Code::OutOfSync))?;
+        let planned = plan_empty_compile(root, &slugs, opts).map_err(failed(Code::OutOfSync))?;
         let outcome = Outcome::planned(&planned, std::iter::empty());
         apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
         return Ok(outcome);
     }
-    let planned = plan_compile_outputs(root, &features, &siblings, &languages, opts)
+    let planned = plan_compile_outputs(root, features, siblings, &languages, opts)
         .map_err(failed(Code::OutOfSync))?;
     let mut outcome = Outcome::planned(&planned, std::iter::empty());
-    outcome.notes = placeholder::kept_models(root, &features).map_err(failed(Code::Internal))?;
-    outcome.openspec_notes = notes;
+    outcome.notes = placeholder::kept_models(root, features).map_err(failed(Code::Internal))?;
+    outcome.openspec_notes.clone_from(notes);
     apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
     outcome
-        .finish(root, &features)
+        .finish(root, features)
         .map_err(failed(Code::Internal))?;
     Ok(outcome)
 }
 
+/// `compile --check`: whether the files on disk are what `compile` would write.
+fn check_compiled(
+    root: &Path,
+    features: &[FeatureSpec],
+    modules: &BTreeSet<String>,
+    slugs: &BTreeSet<&str>,
+    language: Option<InitLanguage>,
+) -> Result<Outcome, Failure> {
+    check_entrypoint_imports(root, &root.join("formal/Specs"), modules)
+        .map_err(failed(Code::OutOfSync))?;
+    let sources = features
+        .iter()
+        .map(|feature| check_generated(root, feature, None, language))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed(Code::OutOfSync))?;
+    check_entrypoints(root, features, modules).map_err(failed(Code::OutOfSync))?;
+    for (feature, source) in features.iter().zip(sources) {
+        bdd_theorem_rules(&source, &feature.module, &feature.rules)
+            .and_then(|matched| require_bdd_rule_coverage(&feature.rules, &matched))
+            .map_err(|error| format!("{}: {error}", spec_path(root, feature).display()))
+            .map_err(failed(Code::RuleMissing))?;
+    }
+    super::harness::check_no_orphan_harnesses(root, slugs).map_err(failed(Code::OutOfSync))?;
+    let stale = placeholder::stale_edits(root, features).map_err(failed(Code::Internal))?;
+    if stale.is_empty() {
+        Ok(Outcome::default())
+    } else {
+        Err(failed(Code::StaleEdit)(stale.join("\n")))
+    }
+}
+
+/// The feature `init` works on, and its text when the file still has to be written.
 fn resolve_init_target(
     root: &Path,
     slug: Option<&str>,
     from: Option<&Path>,
 ) -> Result<(PathBuf, FeatureSpec, Option<String>), String> {
-    let (path, created) = if let Some(path) = from {
-        reject_openspec_path(path)?;
-        let source = read_feature_source(path)?;
-        let (stem, dialect) = super::dialect_and_stem(path);
-        let feature = super::parse_feature_with_dialect(slug.or(stem), &source, dialect)
-            .map_err(|err| format!("{}: {err}", path.display()))?;
-        if slug.is_some_and(|slug| slug != feature.slug) {
-            return Err(format!(
-                "the requested slug differs from @slug({})",
-                feature.slug
-            ));
-        }
-        let (classic, markdown) = feature_paths(root, &feature.slug);
-        let (destination, opposite) = match dialect {
-            Dialect::Classic => (classic, markdown),
-            Dialect::Markdown => (markdown, classic),
-        };
-        if exists_or_symlink(&opposite) {
-            return Err(feature_path_conflict(&destination, &opposite));
-        }
-        (destination, Some((feature, source)))
+    let (path, feature, source) = if let Some(from) = from {
+        imported_feature(root, slug, from)?
     } else {
         let slug = slug.ok_or("--bdd requires a slug or --name <slug>")?;
-        let module = super::module_name(slug)?;
         let (classic, markdown) = feature_paths(root, slug);
-        if exists_or_symlink(&classic) && exists_or_symlink(&markdown) {
-            return Err(feature_path_conflict(&classic, &markdown));
-        }
-        if exists_or_symlink(&classic) {
-            (classic, None)
-        } else if exists_or_symlink(&markdown) {
-            (markdown, None)
-        } else {
-            let source = format!(
-                "`@slug({slug})`\n# Feature: {module}\n\n## Rule: The result equals the input value\n\n### Scenario: Identity round trip\n\n- Given value is 3\n- When the input is evaluated\n- Then result is 3\n"
-            );
-            let feature =
-                super::parse_feature_with_dialect(Some(slug), &source, Dialect::Markdown)?;
-            (markdown, Some((feature, source)))
-        }
-    };
-    let (feature, pending_write) = if let Some((feature, source)) = created {
-        let mut pending = Some(source);
-        if exists_or_symlink(&path) {
+        let existing = match [&classic, &markdown].map(|path| exists_or_symlink(path)) {
+            [true, true] => return Err(feature_path_conflict(&classic, &markdown)),
+            [true, false] => Some(classic),
+            [false, true] => Some(markdown.clone()),
+            [false, false] => None,
+        };
+        if let Some(path) = existing {
+            super::module_name(slug)?;
             ensure_regular_feature(&path)?;
-            let existing = read_feature_source(&path)?;
-            if from.is_some() && pending.as_ref() != Some(&existing) {
-                return Err(format!(
-                    "refusing to overwrite existing feature {}.",
-                    path.display()
-                ));
-            }
-            pending = None;
+            let feature = read_feature(&path)?;
+            return Ok((path, feature, None));
         }
-        (feature, pending)
-    } else {
-        ensure_regular_feature(&path)?;
-        (read_feature(&path)?, None)
+        let (feature, source) = example_feature(slug)?;
+        (markdown, feature, source)
     };
-    Ok((path, feature, pending_write))
+    if !exists_or_symlink(&path) {
+        return Ok((path, feature, Some(source)));
+    }
+    ensure_regular_feature(&path)?;
+    if read_feature_source(&path)? != source {
+        return Err(format!(
+            "refusing to overwrite existing feature {}.",
+            path.display()
+        ));
+    }
+    Ok((path, feature, None))
+}
+
+/// The feature in `from`, with its text and its place in `specs/`.
+fn imported_feature(
+    root: &Path,
+    slug: Option<&str>,
+    from: &Path,
+) -> Result<(PathBuf, FeatureSpec, String), String> {
+    reject_openspec_path(from)?;
+    let source = read_feature_source(from)?;
+    let (stem, dialect) = super::dialect_and_stem(from);
+    let feature = super::parse_feature_with_dialect(slug.or(stem), &source, dialect)
+        .map_err(|err| format!("{}: {err}", from.display()))?;
+    if slug.is_some_and(|slug| slug != feature.slug) {
+        return Err(format!(
+            "the requested slug differs from @slug({})",
+            feature.slug
+        ));
+    }
+    let (classic, markdown) = feature_paths(root, &feature.slug);
+    let (destination, opposite) = match dialect {
+        Dialect::Classic => (classic, markdown),
+        Dialect::Markdown => (markdown, classic),
+    };
+    if exists_or_symlink(&opposite) {
+        return Err(feature_path_conflict(&destination, &opposite));
+    }
+    Ok((destination, feature, source))
+}
+
+/// The feature `init` starts a new spec with.
+fn example_feature(slug: &str) -> Result<(FeatureSpec, String), String> {
+    let module = super::module_name(slug)?;
+    let source = format!(
+        "`@slug({slug})`\n# Feature: {module}\n\n## Rule: The result equals the input value\n\n### Scenario: Identity round trip\n\n- Given value is 3\n- When the input is evaluated\n- Then result is 3\n"
+    );
+    let feature = super::parse_feature_with_dialect(Some(slug), &source, Dialect::Markdown)?;
+    Ok((feature, source))
 }
 
 pub(crate) fn init_bdd(
@@ -1894,6 +1927,20 @@ pub(crate) struct CheckedFeatures {
     pub(crate) openspec: Option<crate::report::OpenSpecReport>,
 }
 
+/// The Lean module of each feature in lower case, which no two features may share.
+fn distinct_modules(features: &[FeatureSpec]) -> Result<BTreeSet<String>, String> {
+    let mut modules = BTreeSet::new();
+    for feature in features {
+        if !modules.insert(feature.module.to_ascii_lowercase()) {
+            return Err(format!(
+                "multiple feature files share Lean module {}",
+                feature.module
+            ));
+        }
+    }
+    Ok(modules)
+}
+
 /// Checks the compiled features. `specs_root` is the `Specs` directory Lake builds the spec
 /// library from, `formal/Specs` unless a library `srcDir` moves it.
 pub(crate) fn verify_features(
@@ -1903,8 +1950,6 @@ pub(crate) fn verify_features(
     config_path: Option<&Path>,
 ) -> Result<CheckedFeatures, Failure> {
     let failed = |code| Failure::at(Stage::SpecDiscovery, code);
-    let mut discovered = Vec::new();
-    let mut modules = BTreeSet::new();
     let filter = filter.map(str::to_ascii_lowercase);
     let matches_filter = |module: &str| {
         filter.as_ref().is_none_or(|needle| {
@@ -1913,7 +1958,7 @@ pub(crate) fn verify_features(
                 .contains(needle)
         })
     };
-    let (features, project) = load_features(root, config_path)
+    let (mut discovered, project) = load_features(root, config_path)
         .map_err(|err| load_failure(root, config_path, Stage::SpecDiscovery)(err))?;
     let openspec = project.coverage.report(|id| {
         project
@@ -1921,19 +1966,9 @@ pub(crate) fn verify_features(
             .iter()
             .any(|capability| capability.id == id && matches_filter(&capability.feature.module))
     });
-    let compiled = project
-        .capabilities
-        .into_iter()
-        .map(|capability| capability.feature);
-    for feature in features.into_iter().chain(compiled) {
-        if !modules.insert(feature.module.to_ascii_lowercase()) {
-            return Err(failed(Code::Feature)(format!(
-                "multiple feature files share Lean module {}",
-                feature.module
-            )));
-        }
-        discovered.push(feature);
-    }
+    let compiled = project.capabilities.into_iter();
+    discovered.extend(compiled.map(|capability| capability.feature));
+    let modules = distinct_modules(&discovered).map_err(failed(Code::Feature))?;
     let all_slugs: Vec<String> = discovered
         .iter()
         .map(|feature| feature.slug.clone())
@@ -1944,14 +1979,8 @@ pub(crate) fn verify_features(
         .map_err(|err| failed(Code::OutOfSync)(orphan_hint(root, err)))?;
     check_entrypoint_imports(root, specs_root, &modules).map_err(failed(Code::OutOfSync))?;
     if !discovered.is_empty() {
-        let wire = root.join("formal/Specs/OracleWire.lean");
-        let current = read_optional(&wire).map_err(failed(Code::Internal))?;
-        if current.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
-            return Err(failed(Code::OutOfSync)(out_of_sync(&wire)));
-        }
-        for feature in &discovered {
-            check_entrypoints(root, feature, &modules).map_err(failed(Code::OutOfSync))?;
-        }
+        check_wire(root).map_err(failed(Code::OutOfSync))?;
+        check_entrypoints(root, &discovered, &modules).map_err(failed(Code::OutOfSync))?;
     }
 
     let mut features = Vec::new();
@@ -2115,11 +2144,11 @@ fn check_orphan_marker_files(
 ) -> Result<(), String> {
     let specs_root = root.join("formal/Specs");
     for path in lean_files_in_dir(&specs_root)? {
-        let Ok(rel) = path.strip_prefix(&specs_root) else {
+        let Ok(relative) = path.strip_prefix(&specs_root) else {
             continue;
         };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let Some(stem) = rel_str.strip_suffix(".lean") else {
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let Some(stem) = relative.strip_suffix(".lean") else {
             continue;
         };
         if stem == "OracleWire" {
@@ -2127,32 +2156,46 @@ fn check_orphan_marker_files(
         }
         let source = read(&path)?;
         if has_generated_markers(&source) && !modules.contains(&stem.to_ascii_lowercase()) {
-            if let Some(advice) = super::rename::advice(root, features, stem, &source) {
-                return Err(advice);
-            }
-            return Err(format!(
-                "formal/Specs/{stem}.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/{stem}.lean, formal/Specs/{stem}Check.lean, and any generated parity test for {stem} under tests/, then run `bluffproof compile`."
-            ));
+            return Err(super::rename::advice(root, features, stem, &source).unwrap_or_else(|| {
+                format!(
+                    "formal/Specs/{stem}.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/{stem}.lean, formal/Specs/{stem}Check.lean, and any generated parity test for {stem} under tests/, then run `bluffproof compile`."
+                )
+            }));
         }
-        if let Some(base) = stem.strip_suffix("Check")
-            && !base.is_empty()
-            && !stem.contains('/')
-            && !modules.contains(&base.to_ascii_lowercase())
-            && !specs_root.join(format!("{base}.lean")).is_file()
-            && !specs_root.join(format!("{stem}Check.lean")).is_file()
-            && {
-                let stripped = strip_lean_comments_and_literals(&source)?;
-                collect_spec_imports(&source, &stripped)
-                    .iter()
-                    .any(|imp| imp.fs_stem == base)
-            }
-        {
+        if let Some(base) = orphaned_check(&specs_root, modules, stem, &source)? {
             return Err(format!(
                 "formal/Specs/{stem}.lean is an orphaned check module without formal/Specs/{base}.lean or a matching feature in specs/. Delete formal/Specs/{stem}.lean, then run `bluffproof compile`."
             ));
         }
     }
     Ok(())
+}
+
+/// The spec module that the check module `stem` belongs to, when neither it nor a feature for it
+/// exists any more.
+fn orphaned_check<'s>(
+    specs_root: &Path,
+    modules: &BTreeSet<String>,
+    stem: &'s str,
+    source: &str,
+) -> Result<Option<&'s str>, String> {
+    let Some(base) = stem
+        .strip_suffix("Check")
+        .filter(|base| !base.is_empty() && !stem.contains('/'))
+    else {
+        return Ok(None);
+    };
+    if modules.contains(&base.to_ascii_lowercase())
+        || specs_root.join(format!("{base}.lean")).is_file()
+        || specs_root.join(format!("{stem}Check.lean")).is_file()
+    {
+        return Ok(None);
+    }
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let imports_base = collect_spec_imports(source, &stripped)
+        .iter()
+        .any(|import| import.fs_stem == base);
+    Ok(imports_base.then_some(base))
 }
 
 struct SpecsEntry {
@@ -3043,6 +3086,17 @@ fn read(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|err| format!("reading {}: {err}", path.display()))
 }
 
+fn check_wire(root: &Path) -> Result<(), String> {
+    let wire = root.join("formal/Specs/OracleWire.lean");
+    if read_optional(&wire)?.as_deref() == Some(ORACLE_WIRE_TEMPLATE) {
+        Ok(())
+    } else {
+        Err(out_of_sync(&wire))
+    }
+}
+
+/// Checks the files that belong to one feature, and returns its Lean module.
+/// [`check_entrypoints`] checks the ones all features share.
 fn check_generated(
     root: &Path,
     feature: &FeatureSpec,
@@ -3074,23 +3128,7 @@ fn check_generated(
             path.display()
         ));
     }
-    let wire = root.join("formal/Specs/OracleWire.lean");
-    if read_optional(&wire)?.as_deref() != Some(ORACLE_WIRE_TEMPLATE) {
-        return Err(out_of_sync(&wire));
-    }
-    let mut active_modules = discover_features(root)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| read_feature(p).ok().map(|f| f.module.to_ascii_lowercase()))
-        .chain(
-            super::openspec::identities(root)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, module)| module.to_ascii_lowercase()),
-        )
-        .collect::<BTreeSet<_>>();
-    active_modules.insert(feature.module.to_ascii_lowercase());
-    check_entrypoints(root, feature, &active_modules)?;
+    check_wire(root)?;
     super::harness::check(root, feature, config_path, extra_language)?;
     Ok(source)
 }
@@ -3141,11 +3179,43 @@ fn shadows_evaluate(source: &str, stripped: &str) -> Result<bool, String> {
     }))
 }
 
+/// Checks the generated files that name every feature. They are read once, because reading them
+/// for each feature would take quadratic time.
 fn check_entrypoints(
     root: &Path,
-    feature: &FeatureSpec,
+    features: &[FeatureSpec],
     active_modules: &BTreeSet<String>,
 ) -> Result<(), String> {
+    if features.is_empty() {
+        return Ok(());
+    }
+    check_lakefile(root)?;
+    check_specs_entry(&root.join("formal/Specs.lean"), features)?;
+    let formal_dir = root.join("formal");
+    let spec_sources = load_spec_sources(&formal_dir.join("Specs"))?;
+    let specs_entry = load_specs_entry(&formal_dir)?;
+    let main = formal_dir.join("Main.lean");
+    let dispatch = main_dispatch(
+        &read(&main)?,
+        &spec_sources,
+        specs_entry.as_ref(),
+        active_modules,
+    )
+    .ok_or_else(|| out_of_sync(&main))?;
+    let imported = imported_stems(&dispatch.spec_imports);
+    let routed = features.iter().all(|feature| {
+        imported.contains(feature.module.as_str())
+            && dispatch.arms.iter().any(|arm| arm.matches_feature(feature))
+            && (dispatch.signed || !feature.uses_int())
+    });
+    if routed {
+        Ok(())
+    } else {
+        Err(out_of_sync(&main))
+    }
+}
+
+fn check_lakefile(root: &Path) -> Result<(), String> {
     let lakefile = root.join("formal/lakefile.toml");
     if read_optional(&lakefile)?
         .is_none_or(|source| source.trim_end() != LAKEFILE_TEMPLATE.trim_end())
@@ -3160,50 +3230,39 @@ fn check_entrypoints(
             lakefile.display()
         ));
     }
-
-    let specs = root.join("formal/Specs.lean");
-    let raw_specs = read(&specs)?;
-    let stripped_specs = strip_lean_comments_and_literals(&raw_specs)?;
-    let (specs_preamble, header_imports, after_imports) = parse_header(&raw_specs, &stripped_specs);
-    let check_module = format!("{}Check", feature.module);
-    let has_stem = |target: &str| {
-        header_imports
-            .iter()
-            .any(|imp| imp.spec.as_ref().is_some_and(|s| s.fs_stem == target))
-    };
-    if specs_preamble.has_module
-        || !stripped_specs[after_imports..].trim().is_empty()
-        || header_imports
-            .iter()
-            .any(|imp| imp.spec.is_none() || !imp.modifiers.is_empty() || imp.has_all)
-        || !has_stem("OracleWire")
-        || !has_stem(&feature.module)
-        || !has_stem(&check_module)
-    {
-        return Err(out_of_sync(&specs));
-    }
-
-    let formal_dir = root.join("formal");
-    let spec_sources = load_spec_sources(&formal_dir.join("Specs"))?;
-    let specs_entry = load_specs_entry(&formal_dir)?;
-    let main = formal_dir.join("Main.lean");
-    let dispatch = main_dispatch(
-        &read(&main)?,
-        &spec_sources,
-        specs_entry.as_ref(),
-        active_modules,
-    )
-    .ok_or_else(|| out_of_sync(&main))?;
-    if !dispatch.spec_imports.iter().any(|imp| {
-        imp.spec
-            .as_ref()
-            .is_some_and(|s| s.fs_stem == feature.module)
-    }) || !dispatch.arms.iter().any(|arm| arm.matches_feature(feature))
-        || (feature.uses_int() && !dispatch.signed)
-    {
-        return Err(out_of_sync(&main));
-    }
     Ok(())
+}
+
+/// The file names of the imported spec modules.
+fn imported_stems(imports: &[HeaderImport]) -> BTreeSet<&str> {
+    imports
+        .iter()
+        .filter_map(|import| import.spec.as_ref())
+        .map(|spec| spec.fs_stem.as_str())
+        .collect()
+}
+
+/// `Specs.lean` holds nothing but plain imports, of each feature and its check module.
+fn check_specs_entry(path: &Path, features: &[FeatureSpec]) -> Result<(), String> {
+    let source = read(path)?;
+    let stripped = strip_lean_comments_and_literals(&source)?;
+    let (preamble, imports, after_imports) = parse_header(&source, &stripped);
+    let only_plain_imports = !preamble.has_module
+        && stripped[after_imports..].trim().is_empty()
+        && imports
+            .iter()
+            .all(|import| import.spec.is_some() && import.modifiers.is_empty() && !import.has_all);
+    let imported = imported_stems(&imports);
+    let complete = imported.contains("OracleWire")
+        && features.iter().all(|feature| {
+            imported.contains(feature.module.as_str())
+                && imported.contains(format!("{}Check", feature.module).as_str())
+        });
+    if only_plain_imports && complete {
+        Ok(())
+    } else {
+        Err(out_of_sync(path))
+    }
 }
 
 fn significant_lines(source: &str) -> impl Iterator<Item = &str> {
@@ -5995,53 +6054,9 @@ fn legacy_regions(source: &str) -> Result<Option<(&str, &str, &str, &str)>, Stri
 
 fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2], String> {
     let path = spec_path(root, feature);
-    let source = match fs::read_to_string(&path) {
-        Ok(existing) => {
-            // The legacy layout has its own stub, which stays as it is.
-            let mut old_examples = "";
-            let (prefix, model, between, tail) =
-                if let Some([types, wire, examples]) = regions(&existing) {
-                    old_examples = &existing[examples.clone()];
-                    (
-                        &existing[..types.start],
-                        &existing[types.end..wire.start],
-                        &existing[wire.end..examples.start],
-                        &existing[examples.end..],
-                    )
-                } else {
-                    legacy_regions(&existing)?.ok_or_else(|| out_of_sync(&path))?
-                };
-            let stub = placeholder::is_untouched_model(old_examples, model)
-                .then(|| render_stub(feature))
-                .transpose()?;
-            let model = stub.as_deref().unwrap_or(model);
-            let live = strip_lean_comments_and_literals(&existing)?;
-            let tail_start = existing.len() - tail.len();
-            let tail = placeholder::drop_stale_stubs(feature, tail, &live[tail_start..]);
-            let covered_by = format!("{}{tail}", &existing[..tail_start]);
-            let tail = append_rules(feature, &tail, &covered_by)?;
-            format!(
-                "{prefix}{}{model}{}{between}{}{tail}",
-                render_types(feature),
-                render_wire(feature),
-                render_examples(feature)?,
-            )
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let module = &feature.module;
-            let prelude = format!(
-                "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{module}\n\nopen Lean (FromJson Json ToJson)\n\n"
-            );
-            let tail = append_rules(feature, &format!("\nend Specs.{module}\n"), "")?;
-            format!(
-                "{prelude}{}{}{}{}{tail}",
-                render_types(feature),
-                render_stub(feature)?,
-                render_wire(feature),
-                render_examples(feature)?
-            )
-        }
-        Err(err) => return Err(format!("reading {}: {err}", path.display())),
+    let source = match read_optional(&path)? {
+        Some(existing) => updated_spec(&path, feature, &existing)?,
+        None => new_spec(feature)?,
     };
 
     let stripped = strip_lean_comments_and_literals(&source)?;
@@ -6064,6 +6079,53 @@ fn plan_spec(root: &Path, feature: &FeatureSpec) -> Result<[(PathBuf, String); 2
     // Preflight readability of any existing check file before returning planned writes.
     read_optional(&check_path)?;
     Ok([(path, source), (check_path, check)])
+}
+
+/// `existing` with new generated regions, and with the model and proofs around them kept.
+fn updated_spec(path: &Path, feature: &FeatureSpec, existing: &str) -> Result<String, String> {
+    // The legacy layout has its own stub, which stays as it is.
+    let mut old_examples = "";
+    let (prefix, model, between, tail) = if let Some([types, wire, examples]) = regions(existing) {
+        old_examples = &existing[examples.clone()];
+        (
+            &existing[..types.start],
+            &existing[types.end..wire.start],
+            &existing[wire.end..examples.start],
+            &existing[examples.end..],
+        )
+    } else {
+        legacy_regions(existing)?.ok_or_else(|| out_of_sync(path))?
+    };
+    let stub = placeholder::is_untouched_model(old_examples, model)
+        .then(|| render_stub(feature))
+        .transpose()?;
+    let model = stub.as_deref().unwrap_or(model);
+    let live = strip_lean_comments_and_literals(existing)?;
+    let tail_start = existing.len() - tail.len();
+    let tail = placeholder::drop_stale_stubs(feature, tail, &live[tail_start..]);
+    let covered_by = format!("{}{tail}", &existing[..tail_start]);
+    let tail = append_rules(feature, &tail, &covered_by)?;
+    Ok(format!(
+        "{prefix}{}{model}{}{between}{}{tail}",
+        render_types(feature),
+        render_wire(feature),
+        render_examples(feature)?,
+    ))
+}
+
+fn new_spec(feature: &FeatureSpec) -> Result<String, String> {
+    let module = &feature.module;
+    let prelude = format!(
+        "import Lean.Data.Json\nimport Specs.OracleWire\n\nnamespace Specs.{module}\n\nopen Lean (FromJson Json ToJson)\n\n"
+    );
+    let tail = append_rules(feature, &format!("\nend Specs.{module}\n"), "")?;
+    Ok(format!(
+        "{prelude}{}{}{}{}{tail}",
+        render_types(feature),
+        render_stub(feature)?,
+        render_wire(feature),
+        render_examples(feature)?
+    ))
 }
 
 fn append_rules(feature: &FeatureSpec, tail: &str, existing: &str) -> Result<String, String> {
@@ -6292,6 +6354,19 @@ fn check_module_import_all_migration(
     Ok(())
 }
 
+/// The routes that stay: those of `features`, and what is left of each retired one.
+fn active_routes<'f>(root: &Path, features: &'f [FeatureSpec]) -> Result<ActiveRoutes<'f>, String> {
+    let slugs: BTreeSet<&str> = features
+        .iter()
+        .map(|feature| feature.slug.as_str())
+        .collect();
+    let retired = super::harness::scan_retired_harnesses(root, &slugs)?;
+    Ok(ActiveRoutes {
+        features,
+        retired_slugs: retired.into_iter().map(|retired| retired.slug).collect(),
+    })
+}
+
 fn plan_wire_project(
     root: &Path,
     features: &[FeatureSpec],
@@ -6316,27 +6391,16 @@ fn plan_wire_project(
         plan_specs_entry_file(&formal_dir, &specs_root, features, &active_specs)?;
     let planned_specs_entry = parse_specs_entry(&specs_entry_content)?;
     files.push((specs_entry_path, specs_entry_content));
-    let active_slugs: BTreeSet<&str> = features.iter().map(|f| f.slug.as_str()).collect();
-    let active_routes = ActiveRoutes {
-        features,
-        retired_slugs: super::harness::scan_retired_harnesses(root, &active_slugs)?
-            .into_iter()
-            .map(|retired| retired.slug)
-            .collect(),
-    };
     let main = formal_dir.join("Main.lean");
-    let mut source = read_optional(&main)?
-        .map(|existing| {
-            if !is_generated_bdd_main(&existing)? {
-                return Ok::<_, String>(existing);
-            }
+    let mut source = match read_optional(&main)? {
+        Some(existing) if is_generated_bdd_main(&existing)? => {
             let pruned = prune_main_lean(
                 &existing,
                 &active_stems,
                 &specs_root,
                 specs_entry.as_ref(),
                 &spec_sources,
-                Some(&active_routes),
+                Some(&active_routes(root, features)?),
             )?;
             check_module_import_all_migration(
                 &main,
@@ -6347,9 +6411,10 @@ fn plan_wire_project(
             )?;
             let downgraded = strip_module_mode_for_active_main(&pruned)?;
             let stripped = strip_lean_comments_and_literals(&downgraded)?;
-            Ok(rewrite_dispatch_input_binder(&downgraded, &stripped, true))
-        })
-        .transpose()?;
+            Some(rewrite_dispatch_input_binder(&downgraded, &stripped, true))
+        }
+        existing => existing,
+    };
     for feature in features {
         let arm = dispatch_arm(feature);
         source = Some(match source {
@@ -7405,34 +7470,35 @@ fn empty_generated_main_body() -> Result<String, String> {
     Ok(template[after_imports..].replace("(_inputJson : Json)", "(inputJson : Json)"))
 }
 
+/// Whether the imports are those of a generated `Main.lean`: Lean's JSON, and the wire module or
+/// the entry that imports it, with any specs and nothing else.
+fn has_generated_imports(imports: &[HeaderImport]) -> bool {
+    const JSON: &str = "Lean.Data.Json";
+    let is_wire = |import: &HeaderImport| match &import.spec {
+        Some(spec) => spec.fs_stem == "OracleWire",
+        None => import.is_root_specs,
+    };
+    imports
+        .iter()
+        .all(|import| import.spec.is_some() || import.module_path == JSON || import.is_root_specs)
+        && imports.iter().any(is_wire)
+        && imports
+            .iter()
+            .any(|import| import.spec.is_none() && import.module_path == JSON)
+}
+
 fn is_generated_bdd_main(existing: &str) -> Result<bool, String> {
     let stripped_all = strip_lean_comments_and_literals(existing)?;
     let comments_only = strip_comments_keep_idents(existing)?;
     let (preamble, imports, _) = parse_header(existing, &stripped_all);
-    let mut has_json = false;
-    let mut has_wire = false;
-    let mut has_root_specs = false;
+    if !has_generated_imports(&imports) {
+        return Ok(false);
+    }
     let mut drop_spans: Vec<Range<usize>> = Vec::new();
     if preamble.span_end > 0 {
         drop_spans.push(0..preamble.span_end);
     }
-    for imp in imports {
-        if imp.spec.is_some() {
-            if imp.spec.as_ref().is_some_and(|s| s.fs_stem == "OracleWire") {
-                has_wire = true;
-            }
-        } else if imp.module_path == "Lean.Data.Json" {
-            has_json = true;
-        } else if imp.is_root_specs {
-            has_root_specs = true;
-        } else {
-            return Ok(false);
-        }
-        drop_spans.push(imp.span);
-    }
-    if !has_json || !(has_wire || has_root_specs) {
-        return Ok(false);
-    }
+    drop_spans.extend(imports.into_iter().map(|import| import.span));
     if let Some((arms, _)) = parse_dispatch_arms(existing, &stripped_all, &comments_only) {
         drop_spans.extend(
             arms.into_iter()

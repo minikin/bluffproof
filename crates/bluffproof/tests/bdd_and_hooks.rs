@@ -1955,6 +1955,13 @@ with open("target/oracle-eof", "a", encoding="utf-8") as marker:
     marker.write("EOF\n")
 "#;
 
+fn has_python() -> bool {
+    Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 #[cfg(unix)]
 fn supports_typescript() -> bool {
     Command::new("node")
@@ -1971,8 +1978,9 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
     let Some(mut lean) = lean_environment(root) else {
         return;
     };
-    if !supports_typescript() || Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("skipping polyglot regression: Node with TypeScript and Python 3 are required");
+    if !lean_support::has_tool("Node with TypeScript", supports_typescript())
+        || !lean_support::has_tool("Python 3", has_python())
+    {
         return;
     }
     install_parity_fixtures(root);
@@ -2065,10 +2073,9 @@ fn typescript_fast_check_uses_nested_arbitraries_that_type_check() {
     use std::os::unix::fs::symlink;
 
     let dependencies = workspace_root().join("node_modules");
-    if !dependencies.join("fast-check/package.json").is_file()
-        || !dependencies.join(".bin/tsc").is_file()
-    {
-        eprintln!("skipping TypeScript type check: install the workspace Node dependencies first");
+    let installed = dependencies.join("fast-check/package.json").is_file()
+        && dependencies.join(".bin/tsc").is_file();
+    if !lean_support::has_tool("the workspace's Node dependencies (`npm ci`)", installed) {
         return;
     }
     let project = setup(NESTED);
@@ -2612,7 +2619,7 @@ fn elaborated_bdd_audit_splits_generalized_boolean_projections() {
 fn generated_rust_and_python_queries_bound_blocked_large_writes() {
     let project = setup(SIMPLE);
     let root = project.path();
-    if Command::new("python3").arg("--version").output().is_err() {
+    if !lean_support::has_tool("Python 3", has_python()) {
         return;
     }
     install_parity_fixtures(root);
@@ -6398,44 +6405,59 @@ fn hook_checks_recursive_copies_and_walks_only_what_can_reach_the_project() {
     fs::create_dir_all(source.join("Specs")).expect("create source tree");
     fs::write(source.join("Specs/OracleWire.lean"), "forged\n").expect("write forged wire");
     fs::create_dir_all(source.join("notes")).expect("create notes");
+    // The same tree twice, 100 times as large the second time.
+    let few = outside.path().join("few");
     let big = outside.path().join("big");
-    for dir in [big.clone(), root.join("node_modules")] {
-        fs::create_dir_all(&dir).expect("create large dir");
-        for file in 0..20_001 {
-            fs::write(dir.join(format!("f{file}")), "").expect("write large dir entry");
+    let modules = |name: &str| root.join(name).join("node_modules");
+    for (dir, count) in [
+        (few.clone(), 200),
+        (modules("few"), 200),
+        (big.clone(), 20_001),
+        (modules("big"), 20_001),
+    ] {
+        fs::create_dir_all(&dir).expect("create dir");
+        for file in 0..count {
+            fs::write(dir.join(format!("f{file}")), "").expect("write entry");
         }
     }
-    let (source, big) = (source.display(), big.display());
-    let cases = [
-        ("deny", format!("cp -r {source}/Specs formal/")),
-        ("deny", format!("cp -R {source}/Specs formal")),
-        ("deny", format!("cp -a {source}/Specs/. formal/Specs/")),
-        ("deny", format!("cp --recursive {source}/Specs/ formal/")),
-        ("ask", "cp -R \"$SRC\" formal/".to_owned()),
-        ("allow", format!("cp -r {source}/notes formal/")),
-        (
-            "allow",
-            format!("cp -r {source}/Specs /tmp/bluffproof-elsewhere"),
-        ),
-        ("allow", "rm -rf node_modules".to_owned()),
-        ("allow", "rm -rf node_modules/*".to_owned()),
-        ("allow", format!("rm -rf {big}")),
-        ("allow", format!("rm -rf {big}/*")),
-        ("deny", "rm -rf node_modules formal".to_owned()),
-    ];
-    for (want, cmd) in &cases {
-        // The best of three runs keeps a load spike from looking like a walk of the big tree.
-        let fastest = (0..3)
+    let source = source.display();
+    expect_decisions(
+        root,
+        &[
+            ("deny", &format!("cp -r {source}/Specs formal/")),
+            ("deny", &format!("cp -R {source}/Specs formal")),
+            ("deny", &format!("cp -a {source}/Specs/. formal/Specs/")),
+            ("deny", &format!("cp --recursive {source}/Specs/ formal/")),
+            ("ask", "cp -R \"$SRC\" formal/"),
+            ("allow", &format!("cp -r {source}/notes formal/")),
+            (
+                "allow",
+                &format!("cp -r {source}/Specs /tmp/bluffproof-elsewhere"),
+            ),
+        ],
+    );
+    let fastest = |want: &str, cmd: &str| {
+        (0..5)
             .map(|_| {
                 let started = std::time::Instant::now();
                 expect_decisions(root, &[(want, cmd)]);
-                started.elapsed()
+                started.elapsed().as_secs_f64()
             })
-            .min()
-            .expect("three runs");
+            .fold(f64::INFINITY, f64::min)
+    };
+    let outside_dir = outside.path().display();
+    for (want, cmd) in [
+        ("allow", "rm -rf {tree}/node_modules".to_owned()),
+        ("allow", "rm -rf {tree}/node_modules/*".to_owned()),
+        ("allow", format!("rm -rf {outside_dir}/{{tree}}")),
+        ("allow", format!("rm -rf {outside_dir}/{{tree}}/*")),
+        ("deny", "rm -rf {tree}/node_modules formal".to_owned()),
+    ] {
+        let [small, large] = ["few", "big"].map(|tree| fastest(want, &cmd.replace("{tree}", tree)));
+        // A hook that looks at each file takes up to 100 times as long.
         assert!(
-            fastest < std::time::Duration::from_secs(2),
-            "slow decision for {cmd}: {fastest:?}"
+            large / small.max(0.02) < 10.0,
+            "the time for {cmd} grew with the tree: {small:.3}s and {large:.3}s"
         );
     }
 }
@@ -8582,5 +8604,34 @@ fn exhaustive_128_cell_harnesses_compare_every_cell_plus_scenarios() {
             "tests/01_flags.oracle.test.ts",
         ]),
         "typescript",
+    );
+}
+
+#[test]
+fn checking_the_generated_files_takes_linear_time() {
+    let fastest = |count: usize| {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        fs::create_dir(root.join("specs")).expect("create specs");
+        for index in 0..count {
+            let slug = format!("f{index:03}-item{index}");
+            let feature = SIMPLE_MARKDOWN.replace("01-example", &slug);
+            assert_ne!(feature, SIMPLE_MARKDOWN);
+            fs::write(root.join(format!("specs/{slug}.feature.md")), feature).expect("feature");
+        }
+        succeeded(&run(root, &["compile", "--no-agents"]));
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                succeeded(&run(root, &["compile", "--check"]));
+                started.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let (small, large) = (fastest(40), fastest(160));
+    // Four times the features take about 4 times as long, and 16 times when each one reads all.
+    assert!(
+        large / small.max(0.02) < 9.0,
+        "the time grew faster than the features: {small:.3}s for 40, {large:.3}s for 160"
     );
 }
