@@ -222,7 +222,7 @@ pub(crate) fn model_constants(
 
 const CORPUS: &str = "specs/corpus";
 
-fn corpus_file(slug: &str) -> String {
+pub(crate) fn corpus_file(slug: &str) -> String {
     format!("{CORPUS}/{slug}.jsonl")
 }
 

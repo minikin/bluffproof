@@ -1,5 +1,23 @@
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
 use std::time::Duration;
+
+/// When to stop a program that computes with a model somebody else wrote.
+pub(super) struct Limits {
+    /// The longest time between two records.
+    pub(super) silence: Duration,
+    /// The longest time for one unit of work.
+    pub(super) unit: Duration,
+    /// Bytes.
+    pub(super) memory: u64,
+}
+
+#[derive(Debug)]
+pub(super) enum Ending {
+    Exited(ExitStatus),
+    Silent,
+    UnitTooLong,
+    TooMuchMemory,
+}
 
 #[cfg(unix)]
 mod unix {
@@ -10,6 +28,7 @@ mod unix {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use super::{Ending, Limits};
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use rustix::process::{Pid, Signal, kill_process, kill_process_group};
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -84,6 +103,10 @@ mod unix {
             let child = cmd.spawn()?;
             groups.push(Pid::from_child(&child));
             Ok(Self(Some(child)))
+        }
+
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("unreaped suite").id()
         }
 
         fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -189,6 +212,149 @@ mod unix {
         ))
     }
 
+    /// Runs a program that prints one record per line, and passes each to `record` as it arrives.
+    /// `record` says whether a new unit of work begins with it. The process is killed at the first
+    /// limit it reaches.
+    pub(super) fn watched(
+        cmd: Command,
+        limits: &Limits,
+        record: impl FnMut(&str) -> bool,
+    ) -> Result<(Ending, String), String> {
+        handle_termination()?;
+        watch_process(cmd, limits, record).map_err(|err| format!("cannot run the program: {err}"))
+    }
+
+    fn start(mut cmd: Command) -> io::Result<(RunningSuite, Stream, Stream)> {
+        let (stdout, stdout_writer) = Stream::pipe()?;
+        let (stderr, stderr_writer) = Stream::pipe()?;
+        cmd.process_group(0)
+            .stdin(Stdio::null())
+            .stdout(stdout_writer)
+            .stderr(stderr_writer);
+        Ok((RunningSuite::spawn(cmd)?, stdout, stderr))
+    }
+
+    fn watch_process(
+        cmd: Command,
+        limits: &Limits,
+        mut record: impl FnMut(&str) -> bool,
+    ) -> io::Result<(Ending, String)> {
+        let (mut child, mut stdout, mut stderr) = start(cmd)?;
+        let mut watch = Watch::new(child.id());
+        let mut buffer = [0; 8192];
+        let ending = loop {
+            let progress = read_both(&mut stdout, &mut stderr, &mut buffer)?;
+            keep_last(&mut stderr.bytes, MAX_STDERR);
+            for line in take_lines(&mut stdout.bytes) {
+                watch.line(record(line.trim_end()));
+            }
+            let closed = stdout.reader.is_none() && stderr.reader.is_none();
+            if closed && let Some(status) = child.try_reap()? {
+                break Ending::Exited(status);
+            }
+            let too_long = stdout.bytes.len() > MAX_LINE;
+            if let Some(ending) = watch.reached(limits, too_long) {
+                break ending;
+            }
+            if !progress {
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        Ok((ending, String::from_utf8_lossy(&stderr.bytes).into_owned()))
+    }
+
+    /// A model can print as much as it likes. Only the end of it can explain a failure.
+    const MAX_STDERR: usize = 8 * 1024;
+    const MAX_LINE: usize = 16 * 1024 * 1024;
+    const MEMORY_INTERVAL: Duration = Duration::from_millis(100);
+
+    fn read_both(stdout: &mut Stream, stderr: &mut Stream, buffer: &mut [u8]) -> io::Result<bool> {
+        let printed = stdout.read_chunk(buffer)?;
+        Ok(stderr.read_chunk(buffer)? || printed)
+    }
+
+    /// Removes the complete lines from `bytes`.
+    fn take_lines(bytes: &mut Vec<u8>) -> Vec<String> {
+        let Some(end) = bytes.iter().rposition(|&byte| byte == b'\n') else {
+            return Vec::new();
+        };
+        let rest = bytes.split_off(end + 1);
+        let lines = std::mem::replace(bytes, rest);
+        let lines = String::from_utf8_lossy(&lines);
+        lines.lines().map(str::to_owned).collect()
+    }
+
+    fn keep_last(bytes: &mut Vec<u8>, count: usize) {
+        if bytes.len() > 2 * count {
+            bytes.drain(..bytes.len() - count);
+        }
+    }
+
+    struct Watch {
+        pid: u32,
+        last_line: Instant,
+        unit: Instant,
+        memory: Instant,
+    }
+
+    impl Watch {
+        fn new(pid: u32) -> Self {
+            let now = Instant::now();
+            Self {
+                pid,
+                last_line: now,
+                unit: now,
+                memory: now,
+            }
+        }
+
+        fn line(&mut self, begins_unit: bool) {
+            self.last_line = Instant::now();
+            if begins_unit {
+                self.unit = self.last_line;
+            }
+        }
+
+        fn reached(&mut self, limits: &Limits, endless_line: bool) -> Option<Ending> {
+            if endless_line || self.last_line.elapsed() > limits.silence {
+                return Some(Ending::Silent);
+            }
+            if self.unit.elapsed() > limits.unit {
+                return Some(Ending::UnitTooLong);
+            }
+            if self.memory.elapsed() < MEMORY_INTERVAL {
+                return None;
+            }
+            self.memory = Instant::now();
+            (resident_memory(self.pid)? > limits.memory).then_some(Ending::TooMuchMemory)
+        }
+    }
+
+    /// The memory of a process without the files it maps, in bytes. Compiled modules are such
+    /// files.
+    fn resident_memory(pid: u32) -> Option<u64> {
+        let kilobytes = if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            let line = status
+                .lines()
+                .find_map(|line| line.strip_prefix("RssAnon:"));
+            line?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()?
+        } else {
+            let pid = pid.to_string();
+            let output = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output();
+            String::from_utf8(output.ok()?.stdout)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?
+        };
+        Some(kilobytes * 1024)
+    }
+
     pub(super) fn output(
         mut cmd: Command,
         timeout: Duration,
@@ -223,6 +389,67 @@ mod unix {
                 }
                 Err(detail)
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod watched_tests {
+        use super::*;
+
+        fn watch(script: &str, limits: &Limits) -> (Ending, String, Vec<String>) {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let mut lines = Vec::new();
+            let (ending, errors) = watched(command, limits, |line| {
+                lines.push(line.to_owned());
+                line == "unit"
+            })
+            .expect("watch");
+            (ending, errors, lines)
+        }
+
+        fn limits(silence: u64, unit: u64) -> Limits {
+            Limits {
+                silence: Duration::from_millis(silence),
+                unit: Duration::from_millis(unit),
+                memory: 200 << 20,
+            }
+        }
+
+        #[test]
+        fn every_line_arrives_and_only_the_end_of_the_errors_is_kept() {
+            let script = "echo one; seq 1 200000 >&2; echo two; exit 3";
+            let (ending, errors, lines) = watch(script, &limits(20_000, 20_000));
+            assert!(matches!(ending, Ending::Exited(status) if status.code() == Some(3)));
+            assert_eq!(lines, ["one", "two"]);
+            assert!(errors.len() <= 2 * MAX_STDERR && errors.ends_with("200000\n"));
+        }
+
+        #[test]
+        fn a_process_is_killed_at_the_first_limit_it_reaches() {
+            let start = Instant::now();
+            let (ending, _, lines) = watch("echo one; sleep 60", &limits(300, 20_000));
+            assert!(matches!(ending, Ending::Silent), "{ending:?}");
+            assert_eq!(lines, ["one"]);
+            let busy = "while :; do echo more; sleep 0.05; done";
+            let (ending, ..) = watch(busy, &limits(20_000, 500));
+            assert!(matches!(ending, Ending::UnitTooLong), "{ending:?}");
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+
+        #[test]
+        fn a_new_unit_of_work_gets_its_own_time() {
+            let script = "for i in 1 2 3 4 5 6; do echo unit; sleep 0.3; done";
+            let (ending, _, lines) = watch(script, &limits(10_000, 1_200));
+            assert!(matches!(ending, Ending::Exited(_)), "{ending:?}");
+            assert_eq!(lines.len(), 6);
+        }
+
+        #[test]
+        fn a_process_that_fills_the_memory_is_killed() {
+            // `head` and `tail` without a line break keep everything in memory.
+            let (ending, ..) = watch("exec tail -n 1 /dev/zero", &limits(60_000, 60_000));
+            assert!(matches!(ending, Ending::TooMuchMemory), "{ending:?}");
         }
     }
 
@@ -282,5 +509,21 @@ pub(super) fn tool_output(
         let _ = timeout;
         cmd.output()
             .map_err(|err| format!("failed spawning {what}: {err}"))
+    }
+}
+
+/// Passes each line that `cmd` prints to `record`, which says whether a new unit of work begins.
+/// Returns why the process ended and the end of its error output.
+pub(super) fn watched(
+    cmd: Command,
+    limits: &Limits,
+    record: impl FnMut(&str) -> bool,
+) -> Result<(Ending, String), String> {
+    #[cfg(unix)]
+    return unix::watched(cmd, limits, record);
+    #[cfg(not(unix))]
+    {
+        let _ = (cmd, limits, record);
+        Err("this requires a Unix host (use WSL on Windows)".into())
     }
 }

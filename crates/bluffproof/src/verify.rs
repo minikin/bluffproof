@@ -7,9 +7,11 @@ mod model_values;
 mod outputs;
 mod parity;
 mod source_check;
+mod strength;
 mod suite_process;
 mod toolchain;
 
+pub(crate) use strength::RouteInputs;
 pub(crate) use toolchain::run_toolchain;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +30,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, StrengthConfig};
 use crate::diagnostics::{self, Code, CommandReport, Failure, Stage, SuiteFacts};
 use crate::gherkin::FeatureSpec;
 use crate::gherkin::inputs::{self, ParityInputs};
@@ -154,6 +156,7 @@ struct SuitePlan {
     left_out: Vec<String>,
     max_parallel: usize,
     suites: Vec<Suite>,
+    strength: StrengthConfig,
 }
 
 struct Suite {
@@ -288,6 +291,7 @@ impl SuitePlan {
                     usize::try_from(limit.get()).unwrap_or(usize::MAX)
                 }),
             suites,
+            strength: config.strength.unwrap_or_default(),
         })
     }
 }
@@ -1202,6 +1206,7 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         left_out: Vec::new(),
         max_parallel: 1,
         suites: Vec::new(),
+        strength: StrengthConfig::default(),
     };
     if let Err(err) = validate_report_outputs(repo_root, opts, plan.as_ref().unwrap_or(&fallback)) {
         return reject_report_outputs(&mut report, opts, err);
@@ -1511,6 +1516,10 @@ fn verify_project(
         bluffproof_bin.as_deref(),
         legacy_bin.as_deref(),
     );
+    let oracle_path = oracle
+        .as_ref()
+        .map(|oracle| oracle.path.clone())
+        .map_err(Clone::clone);
     let override_used = oracle
         .as_ref()
         .ok()
@@ -1539,7 +1548,55 @@ fn verify_project(
             mark_oracle_override(report, oracle);
         }
     }
-    code
+    if code != 0 || plan.strength.enabled == Some(false) {
+        return code;
+    }
+    // Every check has passed. From here on only a threshold of the project can fail the run.
+    let context = strength::Context {
+        root: repo_root,
+        sources: spec_sources(repo_root, lakefile),
+        tools: &gates.tools,
+        oracle: strength_oracle(repo_root, oracle_path, report),
+        programs: proof_cache::Store::programs(&opts.cache, opts.fresh, repo_root),
+        max_parallel: plan.max_parallel,
+    };
+    let jobs = strength::jobs(parity_specs, report);
+    report.strength = strength::score(&context, &jobs);
+    check_strength(plan.strength.min_percent, report)
+}
+
+/// The directory of the module `Specs.X` without `Specs/X.lean`.
+fn spec_sources(repo_root: &Path, lakefile: &Result<toml::Table, String>) -> Option<PathBuf> {
+    let specs = specs_source_dir(&repo_root.join("formal"), lakefile.as_ref().ok()?).ok()?;
+    specs.parent().map(Path::to_path_buf)
+}
+
+/// The oracle that confirms the advice of the score, or why there cannot be a score.
+fn strength_oracle(
+    repo_root: &Path,
+    path: Result<PathBuf, String>,
+    report: &VerifyReport,
+) -> Result<TrustedOracle, String> {
+    if report.oracle_override_unmatched {
+        return Err("the suites asked an oracle that this run did not build".into());
+    }
+    TrustedOracle::new(repo_root, path?)
+}
+
+/// Fails the run when the project asks for more than the suites notice. A spec without a score
+/// never does, because that says nothing about the suites.
+fn check_strength(min_percent: Option<u8>, report: &mut VerifyReport) -> i32 {
+    let Some(min_percent) = min_percent else {
+        return 0;
+    };
+    let below = crate::strength::below(&report.strength, min_percent);
+    if below.is_empty() {
+        return 0;
+    }
+    report.passed = false;
+    report.preflight_failure = Some("Strength");
+    report.failure_excerpt = Some(below.join("\n"));
+    1
 }
 
 fn plan_parity_inputs(
@@ -1835,6 +1892,7 @@ fn record_suites(
             entry.detail.push_str(&note);
         }
         count_comparisons(report, specs, &observed.compared);
+        report.suite_inputs.push(observed.inputs);
         tested.extend(observed.tested);
         report.suites.push(entry);
     }
@@ -1874,6 +1932,16 @@ fn uncompared(specs: ParityFeatures<'_>, report: &VerifyReport) -> Vec<String> {
         .collect()
 }
 
+/// The spec module that a route of the oracle evaluates.
+fn route_module(specs: ParityFeatures<'_>, route: &str) -> Option<String> {
+    let feature = specs.selected.iter().find(|feature| feature.slug == route);
+    let owner = feature.map(|feature| feature.module.as_str()).or_else(|| {
+        let routes = &specs.classic_scope?.routes.routes;
+        routes.get(route)?.as_deref()
+    });
+    owner.map(format_spec_module_name)
+}
+
 /// Adds what a passing suite compared to the report and to the spec each route evaluates.
 fn count_comparisons(
     report: &mut VerifyReport,
@@ -1882,12 +1950,7 @@ fn count_comparisons(
 ) {
     for (route, count) in compared {
         report.comparisons += count;
-        let feature = specs.selected.iter().find(|feature| feature.slug == *route);
-        let owner = feature.map(|feature| feature.module.as_str()).or_else(|| {
-            let routes = &specs.classic_scope?.routes.routes;
-            routes.get(route)?.as_deref()
-        });
-        let module = owner.map(format_spec_module_name);
+        let module = route_module(specs, route);
         if let Some(spec) = report
             .specs
             .iter_mut()
@@ -3602,6 +3665,7 @@ command = ["broken"]
             filtered_by_name: false,
             left_out: Vec::new(),
             max_parallel: 1,
+            strength: StrengthConfig::default(),
         };
         let mut report = VerifyReport::default();
         let exit_code = run_parity(
