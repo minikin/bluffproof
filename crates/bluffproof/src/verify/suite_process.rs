@@ -477,8 +477,10 @@ mod unix {
 
         #[test]
         fn a_process_that_fills_the_memory_is_killed() {
-            // `head` and `tail` without a line break keep everything in memory.
-            let (ending, ..) = watch("exec tail -n 1 /dev/zero", &limits(60_000, 60_000));
+            // The shell itself, because coreutils differ in what they keep. It ends at 512 MB.
+            let script = "x=0123456789abcdef; i=0; \
+                while [ $i -lt 25 ]; do x=$x$x; i=$((i + 1)); done; sleep 60";
+            let (ending, ..) = watch(script, &limits(60_000, 60_000));
             assert!(matches!(ending, Ending::TooMuchMemory), "{ending:?}");
         }
     }
