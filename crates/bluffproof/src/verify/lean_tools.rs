@@ -23,6 +23,8 @@ use crate::lean_audit::{AuditedModule, DiscoveredSpec};
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// For the results of a model that an error message names.
+const MODEL_TIMEOUT: Duration = Duration::from_secs(60);
 const TIMEOUT_VAR: &str = "BLUFFPROOF_LEAN_TIMEOUT";
 
 const AUDIT_PROGRAM: &str = concat!(
@@ -89,6 +91,32 @@ fn failure_text(output: &Output) -> String {
     text
 }
 
+/// What Lake says when Lean read memory that is not its own.
+const CRASHED: &str = "Lean exited with code 139";
+
+/// Starts the line about compiled modules that make Lean crash.
+pub(crate) const UNREADABLE: &str = "Lean could not read the compiled modules";
+
+/// Lean trusts the content of a compiled module, so a damaged one makes it crash.
+fn damaged_modules(text: &str) -> String {
+    let crashed = [
+        "Stack overflow",
+        "INTERNAL PANIC",
+        "object file",
+        STOPPED,
+        CRASHED,
+    ]
+    .iter()
+    .any(|sign| text.contains(sign));
+    // Signal 9 comes from outside, mostly because memory ran out.
+    if !crashed || text.contains("signal: 9") {
+        return text.to_owned();
+    }
+    format!(
+        "{UNREADABLE}, so nothing is proved. A file in formal/.lake/build may be damaged or changed. Run `lake clean` in formal/, or `bluffproof verify --fresh`, which does not use that directory.\n{text}"
+    )
+}
+
 fn elan_command(
     program: &str,
     formal_dir: &Path,
@@ -119,7 +147,12 @@ pub(super) fn run_lake_build(
     if output.status.success() {
         Ok(())
     } else {
-        Err(failure_text(&output))
+        let text = failure_text(&output);
+        // A proof that recurses too deeply ends Lean in another way.
+        if text.contains(CRASHED) {
+            return Err(damaged_modules(&text));
+        }
+        Err(text)
     }
 }
 
@@ -326,6 +359,31 @@ impl LeanTools {
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         what: &str,
     ) -> Result<String, String> {
+        let output = self.run_script(program, args, CHECK_TIMEOUT, what)?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(damaged_modules(&failure_text(&output)))
+        }
+    }
+
+    /// Runs a program made from a model that did not build. Its output only explains the failure.
+    pub(super) fn run_model(&self, program: &str) -> Result<String, String> {
+        let output = self.run_script(program, [""; 0], MODEL_TIMEOUT, "the model")?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(failure_text(&output))
+        }
+    }
+
+    fn run_script(
+        &self,
+        program: &str,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        limit: Duration,
+        what: &str,
+    ) -> Result<Output, String> {
         let dir = TempDirGuard::new("bluffproof-lean")?;
         let script = dir.path().join("program.lean");
         fs::write(&script, program)
@@ -335,12 +393,7 @@ impl LeanTools {
             .arg(script)
             .args(args)
             .current_dir(dir.path());
-        let output = run(cmd, CHECK_TIMEOUT, what)?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(failure_text(&output))
-        }
+        run(cmd, limit, what)
     }
 
     pub(super) fn audit(
@@ -498,5 +551,22 @@ mod tests {
         assert!(!silent.contains("memory"), "{silent}");
 
         assert_eq!(failure_of("echo reason >&2; exit 1"), "reason\n");
+    }
+    #[test]
+    fn a_crash_on_a_compiled_module_says_what_to_do() {
+        for crash in ["Stack overflow detected. Aborting.", STOPPED] {
+            let text = damaged_modules(crash);
+            assert!(
+                text.starts_with(UNREADABLE) && text.contains("--fresh"),
+                "{text}"
+            );
+            assert!(text.ends_with(crash), "{text}");
+        }
+        for other in [
+            "unknown constant",
+            &format!("{STOPPED} signal: 9 (SIGKILL)."),
+        ] {
+            assert_eq!(damaged_modules(other), other);
+        }
     }
 }

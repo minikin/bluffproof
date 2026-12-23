@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::gherkin::{self, FeatureSpec, Scenario};
 use crate::lean_audit::bdd_rules;
 use crate::report::{self, SuiteReportEntry, VerifyReport, clip_line, is_shell_safe, strip_ansi};
-use crate::verify::{STOPPED, strip_numeric_prefix};
+use crate::verify::{STOPPED, UNREADABLE, strip_numeric_prefix};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
@@ -108,7 +108,7 @@ codes! {
         "A Lean file or a Lake setting could weaken the proofs",
         "Remove what the message names";
     Build "BP202" exit 11:
-        "Lean reports an error or a warning outside a scenario or rule",
+        "Lean reports an error or a warning, or cannot compute a scenario",
         "Fix the Lean code at the named line";
     RuleUnproved "BP203" exit 11:
         "The theorem of a rule is not proved",
@@ -341,7 +341,11 @@ impl Diagnostic {
             spec: None,
             lean: None,
             file: None,
-            hint: format!("{}.", code.hint()),
+            hint: match code {
+                Code::RuleMissing => empty_theorem_hint(message.as_ref()),
+                _ => None,
+            }
+            .unwrap_or_else(|| format!("{}.", code.hint())),
         }
     }
 
@@ -397,6 +401,40 @@ impl Diagnostic {
         }
         out
     }
+}
+
+/// What to do about a theorem that says nothing. `None` when the theorem is missing.
+fn empty_theorem_hint(message: &str) -> Option<String> {
+    const HINTS: [(&str, &str); 6] = [
+        (
+            "missing model reference",
+            "State the theorem about `evaluate input`",
+        ),
+        (
+            "missing universal input parameter",
+            "State the theorem for every input, as in `(input : SpecInput)`. A fixed input belongs in a scenario",
+        ),
+        (
+            "contradictory hypothesis",
+            "Correct the hypotheses: no input meets all of them, so the theorem says nothing",
+        ),
+        (
+            "tautological conclusion",
+            "State what the rule promises about `evaluate input`: this holds for any model",
+        ),
+        (
+            "proves nothing",
+            "Write a theorem that says what the model promises",
+        ),
+        (
+            "states nothing about the model",
+            "Write a theorem that says what the model promises",
+        ),
+    ];
+    let (_, fix) = HINTS.iter().find(|(reason, _)| message.contains(reason))?;
+    Some(format!(
+        "{fix}. For a helper lemma, write `private theorem`."
+    ))
 }
 
 fn clip_text(text: &str, max: usize) -> String {
@@ -532,6 +570,7 @@ fn lean_item(source: &str, line: usize) -> LeanItem {
 struct Index<'a> {
     root: &'a Path,
     features: Vec<FeatureSpec>,
+    model_values: &'a [ModelValue],
 }
 
 impl<'a> Index<'a> {
@@ -539,6 +578,7 @@ impl<'a> Index<'a> {
         Self {
             root,
             features: gherkin::compiler::feature_index(root, config_path),
+            model_values: &[],
         }
     }
 
@@ -595,19 +635,7 @@ impl<'a> Index<'a> {
         let joined = message.lines().map(str::trim).collect::<Vec<_>>().join(" ");
         let mut found = match (feature, lean_item(&source, line)) {
             (Some(feature), LeanItem::Example(at)) if at < feature.scenarios.len() => {
-                let scenario = &feature.scenarios[at];
-                let mut found = Diagnostic::new(
-                    stage,
-                    Code::Scenario,
-                    format!(
-                        "scenario {:?} fails in the Lean model: evaluate must return {} for {}. Lean: {joined}",
-                        scenario.title,
-                        clip_line(&json!(scenario.output).to_string(), 160),
-                        clip_line(&json!(scenario.input).to_string(), 160),
-                    ),
-                );
-                self.set_scenario(&mut found, feature, scenario);
-                found
+                self.example(stage, feature, at, &joined)
             }
             (Some(feature), LeanItem::Rule(number)) => {
                 let mut found = Diagnostic::new(stage, Code::RuleUnproved, message);
@@ -622,10 +650,71 @@ impl<'a> Index<'a> {
             }
             _ => Diagnostic::new(stage, stage.code(), message),
         };
+        if message.contains("set_option") {
+            found.hint.push_str(" Where Lean advises `set_option`, set the option under `[leanOptions]` in formal/lakefile.toml, as in `maxRecDepth = 2000`.");
+        }
         found.lean = Some(Location {
             file: file.to_owned(),
             line: Some(line),
         });
+        found
+    }
+
+    /// The error of a generated example. The model decides whether its result is wrong, or only
+    /// more than Lean can compute in a proof.
+    fn example(&self, stage: Stage, feature: &FeatureSpec, at: usize, lean: &str) -> Diagnostic {
+        let scenario = &feature.scenarios[at];
+        let expected = json!(scenario.output);
+        let input = json!(scenario.input);
+        let short = |value: &Value| clip_line(&value.to_string(), 160);
+        let title = &scenario.title;
+        let returned = (self.model_values.iter())
+            .find(|value| value.module == feature.module && value.scenario == at)
+            .map(|value| &value.value);
+        let mut found = match returned {
+            Some(value) if *value == expected => {
+                let mut found = Diagnostic::new(
+                    stage,
+                    Code::Build,
+                    format!(
+                        "Lean cannot compute scenario {title:?} in a proof, although the model returns the expected {}. Lean: {lean}",
+                        short(value)
+                    ),
+                );
+                found.hint = "Keep the result. Above the examples, write `attribute [simp] f` for each recursive function `f` that `evaluate` uses, or prove the step Lean stops at as a `@[simp] private theorem`.".into();
+                found
+            }
+            Some(value) => {
+                let mut found = Diagnostic::new(
+                    stage,
+                    Code::Scenario,
+                    format!(
+                        "scenario {title:?} fails in the Lean model: evaluate returns {} for {}, but the scenario expects {}.",
+                        short(value),
+                        short(&input),
+                        short(&expected)
+                    ),
+                );
+                found.counterexample = Some(Counterexample {
+                    input: clip_value(input, VALUE_BYTES),
+                    expected: clip_value(expected, VALUE_BYTES),
+                    actual: clip_value(value.clone(), VALUE_BYTES),
+                    suite: None,
+                    seed: None,
+                });
+                found
+            }
+            None => Diagnostic::new(
+                stage,
+                Code::Scenario,
+                format!(
+                    "scenario {title:?} fails in the Lean model: evaluate must return {} for {}. Lean: {lean}",
+                    short(&expected),
+                    short(&input),
+                ),
+            ),
+        };
+        self.set_scenario(&mut found, feature, scenario);
         found
     }
 
@@ -709,7 +798,9 @@ impl<'a> Index<'a> {
 
     /// An axiom or kernel error, with the rule whose theorem it names.
     fn proof(&self, stage: Stage, text: &str) -> Diagnostic {
-        let code = if text.contains("tautological")
+        let code = if ["tautological", "VACUOUS_THM:"]
+            .iter()
+            .any(|said| text.contains(said))
             || ["proves nothing", "states nothing about the model"]
                 .iter()
                 .any(|said| text.contains(said))
@@ -841,6 +932,20 @@ pub(crate) struct SuiteFacts {
     pub(crate) failing: Vec<(String, Value)>,
     /// The runner passed, and `verify` rejected its evidence.
     pub(crate) exited_zero: bool,
+}
+
+/// What a model returns for the scenario at `scenario`, counted from zero.
+#[derive(Clone, Debug)]
+pub(crate) struct ModelValue {
+    pub(crate) module: String,
+    pub(crate) scenario: usize,
+    pub(crate) value: Value,
+}
+
+/// The file, from `formal/`, and the line of each error in a Lake log.
+pub(crate) fn lean_errors(log: &str) -> Vec<(String, usize)> {
+    let errors = lean_messages(log).into_iter().filter(|found| found.error);
+    errors.map(|found| (found.file, found.line)).collect()
 }
 
 struct LeanMessage {
@@ -998,7 +1103,7 @@ fn stage_diagnostics(
     // Lean had no chance to judge the project.
     let stopped = body
         .lines()
-        .find(|line| line.starts_with(STOPPED))
+        .find(|line| line.starts_with(STOPPED) || line.starts_with(UNREADABLE))
         .filter(|_| {
             matches!(
                 stage,
@@ -1010,7 +1115,11 @@ fn stage_diagnostics(
     }
     match stage {
         Stage::ForbiddenScan => index().forbidden(body),
-        Stage::LakeBuild => index().build(body),
+        Stage::LakeBuild => {
+            let mut index = index();
+            index.model_values = &report.model_values;
+            index.build(body)
+        }
         Stage::BddScenarios => vec![index().replay(body)],
         Stage::KernelCheck | Stage::AxiomAudit => vec![index().proof(stage, body)],
         Stage::OracleParity => suite_diagnostics(&index(), report),
@@ -1083,6 +1192,7 @@ fn next_action(root: &Path, config_path: Option<&Path>, first: &Diagnostic) -> S
         | Code::RuleMissing
         | Code::Kernel
         | Code::Audit
+        | Code::Meaning
         | Code::Scenario
         | Code::Replay => module.map_or_else(
             || "bluffproof verify --proof-only".to_owned(),
@@ -1441,6 +1551,11 @@ end Specs.Shipping
                 Decision::Error,
             ),
             (
+                "Lean could not read the compiled modules, so nothing is proved.\nStack overflow",
+                Code::Internal,
+                Decision::Error,
+            ),
+            (
                 "Specs.Shipping proves nothing: it needs at least one theorem about its model",
                 Code::RuleMissing,
                 Decision::Failed,
@@ -1460,6 +1575,22 @@ end Specs.Shipping
             assert_eq!(report.diagnostics[0].code, code);
             assert_eq!(report.decision, decision);
         }
+    }
+
+    #[test]
+    fn the_hint_for_an_empty_theorem_fits_its_reason() {
+        for (reason, fix) in [
+            ("missing model reference", "about `evaluate input`"),
+            ("contradictory hypothesis", "Correct the hypotheses"),
+            ("tautological conclusion", "holds for any model"),
+        ] {
+            let failure = Failure::at(Stage::AxiomAudit, Code::RuleMissing)(format!(
+                "VACUOUS_THM:Specs.Shipping.t:{reason}"
+            ));
+            let found = failure.diagnostics(Path::new("."));
+            assert!(found[0].hint.contains(fix), "{found:?}");
+        }
+        assert_eq!(empty_theorem_hint("rule 1 has no theorem"), None);
     }
 
     #[test]
@@ -1483,6 +1614,7 @@ end Specs.Shipping
         let index = Index {
             root: Path::new("."),
             features: Vec::new(),
+            model_values: &[],
         };
         let found = index.suite(&entry, &facts);
         assert_eq!(found.code, Code::Evidence);

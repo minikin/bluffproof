@@ -53,23 +53,23 @@ def evalWireJson (j : Json) : Except String Json := do
 -- BEGIN GENERATED EXAMPLES (do not edit; regenerate with: bluffproof compile)
 -- Scenario: Heaviest accepted parcel
 example : evaluate ({ weightGrams := 30000, zone := SpecInput_Zone_Enum.«domestic» : SpecInput }) = { accepted := true, cents := 3400 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: One gram too heavy
 example : evaluate ({ weightGrams := 30001, zone := SpecInput_Zone_Enum.«domestic» : SpecInput }) = { accepted := false, cents := 0 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Domestic parcel of one gram over a kilogram
 example : evaluate ({ weightGrams := 1001, zone := SpecInput_Zone_Enum.«domestic» : SpecInput }) = { accepted := true, cents := 600 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: International parcel of exactly one kilogram
 example : evaluate ({ weightGrams := 1000, zone := SpecInput_Zone_Enum.«international» : SpecInput }) = { accepted := true, cents := 650 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Same price within a kilogram
 example : evaluate ({ weightGrams := 1, zone := SpecInput_Zone_Enum.«domestic» : SpecInput }) = { accepted := true, cents := 500 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- END GENERATED EXAMPLES
 

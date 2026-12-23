@@ -51,35 +51,35 @@ def evalWireJson (j : Json) : Except String Json := do
 -- BEGIN GENERATED EXAMPLES (do not edit; regenerate with: bluffproof compile)
 -- Scenario: A request consumes the final token
 example : evaluate ({ cost := 2, limit := 10, used := 8 : SpecInput }) = { allowed := true, rejected := false, remaining := 0 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Decide requests at the capacity boundary
 example : evaluate ({ cost := 0, limit := 0, used := 0 : SpecInput }) = { allowed := true, rejected := false, remaining := 0 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Decide requests at the capacity boundary
 example : evaluate ({ cost := 1, limit := 0, used := 0 : SpecInput }) = { allowed := false, rejected := true, remaining := 0 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Decide requests at the capacity boundary
 example : evaluate ({ cost := 1, limit := 9007199254740991, used := 9007199254740990 : SpecInput }) = { allowed := true, rejected := false, remaining := 0 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Decide requests at the capacity boundary
 example : evaluate ({ cost := 2, limit := 9007199254740991, used := 9007199254740990 : SpecInput }) = { allowed := false, rejected := true, remaining := 1 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: An accepted request leaves unused tokens
 example : evaluate ({ cost := 2, limit := 10, used := 3 : SpecInput }) = { allowed := true, rejected := false, remaining := 5 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: A rejected request leaves the previous capacity intact
 example : evaluate ({ cost := 3, limit := 10, used := 8 : SpecInput }) = { allowed := false, rejected := true, remaining := 2 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Usage above the limit has no available capacity
 example : evaluate ({ cost := 0, limit := 1, used := 2 : SpecInput }) = { allowed := false, rejected := true, remaining := 0 : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- END GENERATED EXAMPLES
 

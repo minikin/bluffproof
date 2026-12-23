@@ -45,19 +45,19 @@ def evalWireJson (j : Json) : Except String Json := do
 -- BEGIN GENERATED EXAMPLES (do not edit; regenerate with: bluffproof compile)
 -- Scenario: Read token without confirmation
 example : evaluate ({ confirmed := false, scope := SpecInput_Scope_Enum.«read» : SpecInput }) = { issued := true : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Admin token even when confirmed
 example : evaluate ({ confirmed := true, scope := SpecInput_Scope_Enum.«admin» : SpecInput }) = { issued := false : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Confirmed write token
 example : evaluate ({ confirmed := true, scope := SpecInput_Scope_Enum.«write» : SpecInput }) = { issued := true : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- Scenario: Unconfirmed write token
 example : evaluate ({ confirmed := false, scope := SpecInput_Scope_Enum.«write» : SpecInput }) = { issued := false : SpecOutput } := by
-  first | decide | (simp [evaluate]; done) | rfl
+  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)
 
 -- END GENERATED EXAMPLES
 

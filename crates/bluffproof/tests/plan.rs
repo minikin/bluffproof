@@ -782,6 +782,18 @@ fn proofs_without_a_key_need_a_proof() {
     assert_eq!(package(&report, "a")["decision"], PROVE);
 }
 
+/// `verify` refuses the file, and Git often ignores the directory it is in.
+#[test]
+fn replaced_lake_packages_need_a_proof() {
+    let project = Project::new();
+    let path = "a/formal/.lake/package-overrides.json";
+    write(project.root(), path, "{}\n");
+    let report = project.plan();
+    assert_eq!(package(&report, "a")["decision"], PROVE, "{report:#}");
+    let reason = package(&report, "a")["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("package-overrides.json"), "{reason}");
+}
+
 #[test]
 fn a_lake_package_next_to_the_saved_inputs_is_a_proof_input() {
     let project = Project::new();

@@ -195,7 +195,7 @@ struct TheoremRecord {
     /// The name without the private prefix.
     user: String,
     private: bool,
-    /// Lean derived the theorem from another declaration.
+    /// Lean derived the theorem from another declaration, so no `theorem` command states it.
     generated: bool,
     /// The statement holds by its form alone.
     trivial: bool,
@@ -1122,9 +1122,9 @@ fn unprinted_theorems(
         .iter()
         .filter(|theorem| !printed.contains(*theorem));
     let fix = if content.contains("-- BEGIN GENERATED TYPES") {
-        "Run `bluffproof compile`, or mark a helper lemma `private`."
+        "Run `bluffproof compile`, or write `private theorem` if it is only a helper lemma."
     } else {
-        "Add that line, or mark a helper lemma `private`."
+        "Add that line, or write `private theorem` if it is only a helper lemma."
     };
     Ok(missing
         .map(|theorem| {
@@ -1965,6 +1965,52 @@ fn forbidden_message(reason: &str, name: &str, module: &str) -> String {
     format!("{label} on '{name}' in {module}")
 }
 
+/// Whether `user` is a public theorem that discovery found in the source of `spec`.
+fn is_listed(spec: &DiscoveredSpec, user: &str) -> bool {
+    let name = canonical_lean_name(user);
+    spec.theorems
+        .iter()
+        .any(|theorem| theorem == name.as_deref().unwrap_or(user))
+}
+
+/// What the meaning check refuses, without what only follows from something else it refuses.
+fn rejections(records: &[MeaningRecord]) -> Option<String> {
+    let rejected = records.iter().filter_map(|record| match record {
+        MeaningRecord::Rejected { message } => Some(message.as_str()),
+        _ => None,
+    });
+    // An instance or a name that hides another also changes statements and examples.
+    let is_cause = |text: &&str| text.starts_with("INSTANCE:") || text.starts_with("NAME:");
+    let is_effect = |text: &&str| text.starts_with("STATEMENT:") || text.starts_with("EXAMPLE:");
+    let (mut shown, rest): (Vec<_>, Vec<_>) = rejected.partition(is_cause);
+    let hides = !shown.is_empty();
+    shown.extend(rest.into_iter().filter(|text| !(hides && is_effect(text))));
+    (!shown.is_empty()).then(|| shown.join("\n"))
+}
+
+/// Fails unless Lean checked one example for each scenario.
+fn check_example_counts(
+    bdd_modules: &BTreeMap<String, GeneratedBlocks>,
+    specs: &[DiscoveredSpec],
+    examples: &BTreeMap<&str, usize>,
+) -> Result<(), String> {
+    for spec in specs {
+        let Some(blocks) = bdd_modules.get(&spec.module_name) else {
+            continue;
+        };
+        let checked = examples.get(spec.module_name.as_str()).copied();
+        if checked != Some(blocks.scenarios) {
+            return Err(format!(
+                "EXAMPLE:{}:the generated block states {} scenarios, but Lean checks {} examples in it",
+                spec.module_name,
+                blocks.scenarios,
+                checked.unwrap_or(0)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Checks the output of the meaning check against the theorems the main audit found.
 pub(crate) fn verify_meaning(
     bdd_modules: &BTreeMap<String, GeneratedBlocks>,
@@ -1976,28 +2022,14 @@ pub(crate) fn verify_meaning(
     let mut expected: BTreeSet<(usize, &str)> = records
         .theorems
         .iter()
-        .filter(|theorem| is_bdd(theorem.spec) && !theorem.private && !theorem.generated)
+        .filter(|theorem| is_bdd(theorem.spec) && is_listed(&specs[theorem.spec], &theorem.user))
         .map(|theorem| (theorem.spec, theorem.name.as_str()))
         .collect();
     let expected_count = expected.len();
     let expected_specs = (0..specs.len()).filter(|&spec| is_bdd(spec)).count();
     let mut lines = parse_records::<MeaningRecord>(output)?;
-    let rejected: Vec<&str> = lines
-        .iter()
-        .filter_map(|record| match record {
-            MeaningRecord::Rejected { message } => Some(message.as_str()),
-            _ => None,
-        })
-        .collect();
-    if !rejected.is_empty() {
-        // An instance or a name that hides another also changes statements and examples.
-        let is_cause = |text: &&str| text.starts_with("INSTANCE:") || text.starts_with("NAME:");
-        let is_effect =
-            |text: &&str| text.starts_with("STATEMENT:") || text.starts_with("EXAMPLE:");
-        let (mut shown, rest): (Vec<_>, Vec<_>) = rejected.into_iter().partition(is_cause);
-        let hides = !shown.is_empty();
-        shown.extend(rest.into_iter().filter(|text| !(hides && is_effect(text))));
-        return Err(shown.join("\n"));
+    if let Some(message) = rejections(&lines) {
+        return Err(message);
     }
     let complete = lines.pop();
     let mut examples = BTreeMap::new();
@@ -2020,20 +2052,7 @@ pub(crate) fn verify_meaning(
     if let Some((_, name)) = expected.first() {
         return Err(format!("missing audit record for theorem '{name}'"));
     }
-    for spec in specs {
-        let Some(blocks) = bdd_modules.get(&spec.module_name) else {
-            continue;
-        };
-        let checked = examples.get(spec.module_name.as_str()).copied();
-        if checked != Some(blocks.scenarios) {
-            return Err(format!(
-                "EXAMPLE:{}:the generated block states {} scenarios, but Lean checks {} examples in it",
-                spec.module_name,
-                blocks.scenarios,
-                checked.unwrap_or(0)
-            ));
-        }
-    }
+    check_example_counts(bdd_modules, specs, &examples)?;
     if !matches!(complete, Some(MeaningRecord::Complete { specs, theorems })
         if (specs, theorems) == (expected_specs, expected_count))
     {

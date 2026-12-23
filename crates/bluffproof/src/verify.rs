@@ -1,7 +1,9 @@
+mod build_output;
 mod cached;
 mod fresh;
 mod lake_outputs;
 mod lean_tools;
+mod model_values;
 mod outputs;
 mod parity;
 mod source_check;
@@ -48,10 +50,10 @@ use lake_outputs::{
     LibraryModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
     snapshot_excluding_lake_outputs, source_dir,
 };
-pub(crate) use lean_tools::STOPPED;
 #[cfg(test)]
 pub(crate) use lean_tools::audit_fixture;
 use lean_tools::{LeanTools, run_lake_build};
+pub(crate) use lean_tools::{STOPPED, UNREADABLE};
 use outputs::{finalize_verify, reject_report_outputs, validate_report_outputs};
 pub(crate) use parity::canonical_json;
 #[cfg(test)]
@@ -2397,14 +2399,15 @@ fn run_lean_gates(
         packages: &packages,
         specs: &specs,
         blocks: &checked.blocks,
+        features: &checked.features,
+        feature_modules: &checked.all_modules,
         entry: entry.as_deref(),
         entry_path: &main_path,
         lakefile,
         filtered: spec_filter.is_some(),
     };
     let tool_env = (path_env, elan_home);
-    let proofs =
-        reuse_or_check_proofs(&check, lakefile, opts, tool_env, &mut oracle, cache, report)?;
+    let proofs = reuse_or_check_proofs(&check, opts, tool_env, &mut oracle, cache, report)?;
 
     replay_scenarios(&formal_dir, &oracle, &checked.features, report)?;
     if let Err(err) = cache.keep(&check, opts, &proofs.0, &proofs.1) {
@@ -2476,7 +2479,6 @@ fn check_features(
 /// these stages.
 fn reuse_or_check_proofs(
     check: &LeanCheck<'_>,
-    lakefile: &toml::Table,
     opts: &VerifyOptions,
     (path_env, elan_home): (&OsStr, Option<&Path>),
     oracle: &mut Result<OracleTarget, String>,
@@ -2493,7 +2495,6 @@ fn reuse_or_check_proofs(
         Ok(None) => {}
         Err(err) => return save_proofs_failed(report, &err),
     }
-    let formal_dir = check.repo_root.join("formal");
     let sources = match source_check::run(check, path_env, elan_home) {
         Ok(sources) => sources,
         Err(err) => {
@@ -2502,9 +2503,11 @@ fn reuse_or_check_proofs(
             return None;
         }
     };
-    let built = build_modules(&formal_dir, lakefile, check.specs, path_env, elan_home);
+    let binary = oracle.as_ref().ok().map(|target| target.binary.as_path());
+    let built = build_modules(check, binary, path_env, elan_home);
     if let Err(err) = built {
         report.lake_build = GateStatus::Failed;
+        report.model_values = model_values::read(check, &err, path_env, elan_home);
         report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
         return None;
     }
@@ -2514,20 +2517,27 @@ fn reuse_or_check_proofs(
 }
 
 fn build_modules(
-    formal_dir: &Path,
-    lakefile: &toml::Table,
-    specs: &[DiscoveredSpec],
+    check: &LeanCheck<'_>,
+    oracle: Option<&Path>,
     path_env: &OsStr,
     elan_home: Option<&Path>,
 ) -> Result<(), String> {
-    let mut targets = lake_build_targets(lakefile);
+    let formal_dir = check.repo_root.join("formal");
+    let mut targets = lake_build_targets(check.lakefile);
     // Every audited module is a target of its own, so none can be read from an older build.
-    for spec in specs {
+    for spec in check.specs {
         push_unique_target(&mut targets, &format!("+{}", spec.module_name));
         push_unique_target(&mut targets, &format!("+{}", spec.check_module()));
     }
-    one_source_per_module(formal_dir, lakefile)?;
-    run_lake_build(formal_dir, path_env, elan_home, &targets)
+    one_source_per_module(&formal_dir, check.lakefile)?;
+    let discarded = build_output::discard_unrecorded(&formal_dir, check.packages, oracle)?;
+    if discarded > 0 {
+        eprintln!(
+            "warning: {discarded} build outputs in formal/ differ from Lake's record of them. Something else changed them, so Lake builds them again."
+        );
+    }
+    run_lake_build(&formal_dir, path_env, elan_home, &targets)?;
+    oracle.map_or(Ok(()), build_output::check_linked)
 }
 
 /// The `Specs` directory the entrypoint preflight reads. A Lake configuration or `srcDir` error is
@@ -2579,6 +2589,10 @@ struct LeanCheck<'a> {
     packages: &'a [lake_policy::LakePackage],
     specs: &'a [DiscoveredSpec],
     blocks: &'a BTreeMap<String, gherkin::compiler::GeneratedBlocks>,
+    /// The selected features.
+    features: &'a [FeatureSpec],
+    /// The compiled features by the name of their file in `Specs`, in lowercase.
+    feature_modules: &'a BTreeSet<String>,
     entry: Option<&'a str>,
     /// The file of the oracle entry.
     entry_path: &'a Path,
@@ -2606,6 +2620,7 @@ fn run_proof_checks(
             let output = tools.audit(check.specs, check.entry)?;
             let records = parse_audit(&output, check.specs.len())?;
             sources.cover(&records.modules)?;
+            sources.list_theorems(check.specs)?;
             Ok((tools, records))
         });
     let (tools, records) = match audited {
