@@ -1,0 +1,9 @@
+package oracle
+
+// evaluate calls your code with one input and returns what your code computes. Import your package
+// above, and replace notConnected. Input and Output are in bluffproof_test.go.
+//
+// `bluffproof compile` writes this file once. After that it is yours.
+func evaluate(input Input) Output {
+	return notConnected(input)
+}

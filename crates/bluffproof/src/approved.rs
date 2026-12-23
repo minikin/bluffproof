@@ -343,13 +343,18 @@ struct Scan {
     exclusions: BTreeSet<Exclusion>,
 }
 
-/// The names `compile` and `init` give to parity tests. Letter case is ignored, because on some
+/// The names `compile` and `init` give to parity tests. A Go test is every Go file of its
+/// directory, because they form one package. Letter case is ignored, because on some
 /// file systems it makes no difference.
 fn is_oracle_test(path: &[u8]) -> bool {
     let name = file_name(path).to_ascii_lowercase();
     name.ends_with(b"_oracle.rs")
         || name.ends_with(b".oracle.test.ts")
         || (name.starts_with(b"test_") && name.ends_with(b"_oracle.py"))
+        || (name.ends_with(b".go")
+            && file_name(parent(path))
+                .to_ascii_lowercase()
+                .ends_with(b"_oracle"))
 }
 
 impl<'a> Scope<'a> {

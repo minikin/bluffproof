@@ -271,8 +271,9 @@ fn plan_retired_harnesses(
                     && canonical_or_self(&super::harness::path(root, feature, src.language))
                         == canonical_or_self(&src.path)
             });
-            (!unchanged_dest).then(|| src.path.clone())
+            (!unchanged_dest).then(|| super::harness::files_of(root, src))
         })
+        .flatten()
         .collect();
     Ok(RetiredPlan {
         retired,
@@ -325,6 +326,17 @@ fn plan_compile_outputs(
                 metadata_from.insert(planned.0.clone(), retired.path.clone());
             }
             files.push(planned);
+            if language == InitLanguage::Go {
+                let previous = migrated.map(|retired| retired.slug.as_str());
+                let adapter = super::go::plan_adapter(root, feature, previous, opts.force_tests)?;
+                if let (Some((path, _)), Some(slug)) = (&adapter, previous) {
+                    let old = super::go::adapter_path(root, slug);
+                    if old.is_file() {
+                        metadata_from.insert(path.clone(), old);
+                    }
+                }
+                files.extend(adapter);
+            }
         }
     }
     let installation = (!opts.no_agents)
@@ -798,9 +810,13 @@ pub(crate) fn init_bdd(
     from: Option<&Path>,
     opts: &CompileOptions,
 ) -> Result<Outcome, Failure> {
-    let manifest_missing = !["Cargo.toml", "package.json", "pyproject.toml"]
-        .iter()
-        .any(|name| root.join(name).is_file());
+    let has = |name: &&str| root.join(name).is_file();
+    // Another manifest does not make the project a Go module.
+    let manifest_missing = if opts.language == Some(InitLanguage::Go) {
+        !has(&"go.mod")
+    } else {
+        !super::harness::MANIFESTS.iter().any(has)
+    };
     let (path, feature, pending_write) =
         resolve_init_target(root, slug, from).map_err(failed(Code::Feature))?;
     let siblings =
@@ -1785,6 +1801,7 @@ fn plan_init_test_project(
             root.join("pyproject.toml"),
             format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
         )],
+        InitLanguage::Go => vec![(root.join("go.mod"), super::go::module_file(root))],
     };
     let check_existing: Vec<_> = match language {
         InitLanguage::Rust => planned.iter().take(2).map(|(p, _)| p).collect(),

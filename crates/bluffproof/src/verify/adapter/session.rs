@@ -292,7 +292,7 @@ impl<'a, 'c> Session<'a, 'c> {
     fn report(mut self, found: &Difference) -> Verdict {
         self.done(
             false,
-            "evaluate and the model differ. The report of bluffproof verify has the input.",
+            "the implementation and the model differ. The report of bluffproof verify has the input.",
         );
         let seed = self.plan.seed;
         let mut detail = format!(

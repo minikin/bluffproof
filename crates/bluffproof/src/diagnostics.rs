@@ -139,7 +139,7 @@ codes! {
         "Fix the test failure in the suite's output";
     Evidence "BP303" exit 13:
         "A suite passed without comparing enough inputs with the oracle",
-        "Make the suite compare the implementation with BLUFFPROOF_ORACLE_BIN";
+        "Make the suite run every parity test, so that it compares the implementation with the oracle";
     ParitySetup "BP304" exit 13:
         "The parity suites could not start, or do not cover every spec",
         "Fix the cause in the message";
@@ -941,11 +941,21 @@ impl<'a> Index<'a> {
                 shown(&witness.actual)
             ),
         );
-        found.hint = format!(
-            "Fix the implementation so that {} gives {}.",
-            shown(&witness.input),
-            shown(&witness.expected)
-        );
+        let too_large = witness.expected["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("exceeds MAX_SAFE_INT"));
+        found.hint = if too_large {
+            format!(
+                "The model's result for {} is larger than 9007199254740991, the largest number an output can hold. Change the model so that it limits the result, and the implementation to match.",
+                shown(&witness.input)
+            )
+        } else {
+            format!(
+                "Fix the implementation so that {} gives {}.",
+                shown(&witness.input),
+                shown(&witness.expected)
+            )
+        };
         let only = match self.features.as_slice() {
             [only] => Some(only),
             _ => None,
@@ -1089,6 +1099,9 @@ fn failure_line(text: &str) -> String {
     let found = ["panicked at", "Error: ", "error: ", "FAIL"]
         .iter()
         .find_map(|word| lines().find(|line| line.contains(word)))
+        // For Go code that does not compile, the line with `FAIL` names only the package.
+        .filter(|line| !line.ends_with("[build failed]"))
+        .or_else(|| lines().find(|line| is_go_error(line)))
         .or_else(|| lines().next_back());
     match found {
         Some(line) if line.ends_with([':', '-']) => {
@@ -1098,6 +1111,12 @@ fn failure_line(text: &str) -> String {
         Some(line) => line.to_owned(),
         None => "it printed nothing".into(),
     }
+}
+
+/// Whether `line` is an error of the Go compiler: `file.go:9:10: undefined: x`.
+fn is_go_error(line: &str) -> bool {
+    line.split_once(".go:")
+        .is_some_and(|(_, place)| place.starts_with(|ch: char| ch.is_ascii_digit()))
 }
 
 /// Fills in what a failed `verify` tells people, agents and scripts, and returns its exit code.

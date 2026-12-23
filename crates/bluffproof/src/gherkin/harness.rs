@@ -11,7 +11,7 @@ use super::compiler::{
     block_offsets, exists_or_symlink, generated_markers, out_of_sync, read_optional,
 };
 use super::inputs::Constants;
-use super::{FeatureSpec, Fields, KnownWireType, catch_all};
+use super::{FeatureSpec, Fields, KnownWireType, catch_all, go};
 use crate::digest::{Algorithm, Digest};
 use crate::verify::{InitLanguage, canonical_target};
 
@@ -40,11 +40,15 @@ const GENERATED_INPUTS: usize = 1_000;
 /// The distinct inputs a sampled domain must reach, when it has that many to offer.
 const DISTINCT_FLOOR: usize = 200;
 
-const LANGUAGES: [InitLanguage; 3] = [
+const LANGUAGES: [InitLanguage; 4] = [
     InitLanguage::Rust,
     InitLanguage::TypeScript,
     InitLanguage::Python,
+    InitLanguage::Go,
 ];
+
+/// The file at the root of a project in each of `LANGUAGES`.
+pub(crate) const MANIFESTS: [&str; 4] = ["Cargo.toml", "package.json", "pyproject.toml", "go.mod"];
 
 pub(super) fn path_for_slug(root: &Path, slug: &str, language: InitLanguage) -> PathBuf {
     let snake = slug.replace('-', "_");
@@ -52,6 +56,7 @@ pub(super) fn path_for_slug(root: &Path, slug: &str, language: InitLanguage) -> 
         InitLanguage::Rust => format!("tests/{snake}_oracle.rs"),
         InitLanguage::TypeScript => format!("tests/{snake}.oracle.test.ts"),
         InitLanguage::Python => format!("tests/test_{snake}_oracle.py"),
+        InitLanguage::Go => return go::generated_path(root, slug),
     })
 }
 
@@ -68,7 +73,7 @@ fn required_languages(
     {
         return Ok(Vec::new());
     }
-    Ok(["Cargo.toml", "package.json", "pyproject.toml"]
+    Ok(MANIFESTS
         .into_iter()
         .zip(LANGUAGES)
         .filter_map(|(manifest, language)| root.join(manifest).is_file().then_some(language))
@@ -107,9 +112,11 @@ fn generated_languages(root: &Path) -> Result<Vec<InitLanguage>, String> {
     };
     let mut found = Vec::new();
     for entry in entries {
-        let path = entry
-            .map_err(|err| format!("reading {}: {err}", tests.display()))?
-            .path();
+        let path = harness_file(
+            entry
+                .map_err(|err| format!("reading {}: {err}", tests.display()))?
+                .path(),
+        );
         if let Some(language) = harness_filename_language(&path)
             && !found.contains(&language)
             && fs::read(&path).is_ok_and(|bytes| has_live_harness_marker(&bytes, language))
@@ -138,9 +145,16 @@ pub(super) struct RetiredHarness {
     pub(super) source: String,
 }
 
+/// The generated file that an entry of `tests/` stands for. A Go test is in a directory.
+fn harness_file(entry: PathBuf) -> PathBuf {
+    go::generated_file_in(&entry).unwrap_or(entry)
+}
+
 fn harness_filename_language(path: &Path) -> Option<InitLanguage> {
     let name = path.file_name()?.to_str()?;
-    if name.ends_with("_oracle.rs") {
+    if go::is_generated_name(path) {
+        Some(InitLanguage::Go)
+    } else if name.ends_with("_oracle.rs") {
         Some(InitLanguage::Rust)
     } else if name.ends_with(".oracle.test.ts") {
         Some(InitLanguage::TypeScript)
@@ -168,6 +182,9 @@ pub(super) fn embedded_slug(source: &str, language: InitLanguage) -> Option<&str
             InitLanguage::Python => trimmed
                 .strip_prefix("SLUG = \"")
                 .and_then(|s| s.strip_suffix('"')),
+            InitLanguage::Go => trimmed
+                .strip_prefix("const paritySlug = \"")
+                .and_then(|s| s.strip_suffix('"')),
         };
         if slug.is_some() {
             return slug;
@@ -189,6 +206,7 @@ pub(crate) fn report_tag(language: InitLanguage) -> &'static str {
         InitLanguage::Rust => "rust",
         InitLanguage::TypeScript => "typescript",
         InitLanguage::Python => "python",
+        InitLanguage::Go => "go",
     }
 }
 
@@ -200,11 +218,18 @@ pub(crate) fn generated_tests(root: &Path, feature: &FeatureSpec) -> Vec<(&'stat
         .collect()
 }
 
+/// Whether `compile` has written a Go test here, or has to. A Go project that has only
+/// hand-written specs needs a suite of its own.
+pub(crate) fn has_go_tests(root: &Path) -> bool {
+    generated_languages(root).is_ok_and(|found| found.contains(&InitLanguage::Go))
+        || super::compiler::specs_dir_state(root)
+            == super::compiler::SpecsDirState::HasRegularFeatures
+}
+
 /// The directory with the Go test of `feature`, relative to `root`, when there is one.
 pub(crate) fn adapter_directory(root: &Path, feature: &FeatureSpec) -> Option<String> {
-    let directory = format!("tests/{}_oracle", feature.slug.replace('-', "_"));
-    let test = root.join(&directory).join("bluffproof_test.go");
-    test.is_file().then_some(directory)
+    let test = go::generated_path(root, &feature.slug);
+    test.is_file().then(|| go::directory(&feature.slug))
 }
 
 fn has_raw_harness_marker(bytes: &[u8], language: InitLanguage) -> bool {
@@ -313,7 +338,7 @@ pub(super) fn scan_retired_harnesses(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("reading {}: {err}", tests_dir.display()))?
         .into_iter()
-        .map(|entry| entry.path())
+        .map(|entry| harness_file(entry.path()))
         .collect();
     paths.sort();
     let canonical_or_self =
@@ -369,12 +394,22 @@ pub(super) fn scan_retired_harnesses(
     Ok(retired)
 }
 
+/// The files that compile removes when a feature gets a new slug.
+pub(super) fn files_of(root: &Path, retired: &RetiredHarness) -> Vec<PathBuf> {
+    let mut files = vec![retired.path.clone()];
+    if retired.language == InitLanguage::Go {
+        let adapter = go::adapter_path(root, &retired.slug);
+        files.extend(adapter.exists().then_some(adapter));
+    }
+    files
+}
+
 pub(super) fn orphan_harness_error(root: &Path, retired: &RetiredHarness) -> String {
-    let display = retired
-        .path
-        .strip_prefix(root)
-        .unwrap_or(&retired.path)
-        .display();
+    let path = match (retired.language, retired.path.parent()) {
+        (InitLanguage::Go, Some(directory)) => directory,
+        _ => &retired.path,
+    };
+    let display = path.strip_prefix(root).unwrap_or(path).display();
     format!(
         "{display} is an orphaned generated parity test for slug {:?} without a matching feature in specs/. Delete {display}, then run `bluffproof compile`.",
         retired.slug
@@ -402,6 +437,15 @@ pub(super) fn plan_with_fallback(
     let on_disk = read_optional(&path)?;
     let existing = on_disk.as_deref().or(fallback_source).filter(|_| !force);
     let generated = || render(root, feature, language);
+    if language == InitLanguage::Go {
+        // The whole file is generated. Only a file that somebody else wrote is kept.
+        let own = existing.is_none_or(|source| regions(source, language).is_some());
+        return if own {
+            Ok((path, generated()))
+        } else {
+            Err(missing_markers(&path))
+        };
+    }
     let updated = match existing {
         Some(source) => {
             let [header, footer] =
@@ -443,6 +487,15 @@ pub(super) fn check(
         };
         let current = regions(&source, language).ok_or_else(|| missing_markers(&path))?;
         let generated = render(root, feature, language);
+        if language == InitLanguage::Go {
+            let adapter = go::adapter_path(root, &feature.slug);
+            for (current, path) in [(source == generated, &path), (adapter.is_file(), &adapter)] {
+                if !current {
+                    return Err(out_of_sync(path));
+                }
+            }
+            continue;
+        }
         let matched = blocks_are_live(&source, &current, language)
             && regions(&generated, language).is_some_and(|expected| {
                 current
@@ -472,6 +525,10 @@ pub(crate) fn check_production_adapters(
         for language in LANGUAGES {
             let path = path(root, feature, language);
             if !(custom && path.exists() || required.contains(&language)) {
+                continue;
+            }
+            if language == InitLanguage::Go {
+                warnings.extend(go::check_adapter(root, feature)?);
                 continue;
             }
             let source = fs::read_to_string(&path)
@@ -679,28 +736,52 @@ fn erase_comments_and_literals(source: &str, language: InitLanguage) -> Vec<u8> 
     erase_code_spans_bytes(source.as_bytes(), language, true)
 }
 
+/// `source` with blanks for its comments, and for its literals too when `literals` is set. Every
+/// line stays where it is.
+pub(super) fn live_code(source: &str, literals: bool, language: InitLanguage) -> String {
+    let code = erase_spans(source.as_bytes(), language, |span| {
+        literals || span != Span::Literal
+    });
+    String::from_utf8_lossy(&code).into_owned()
+}
+
 fn erase_code_spans_bytes(
     bytes: &[u8],
     language: InitLanguage,
     mask_line_comments: bool,
 ) -> Vec<u8> {
+    erase_spans(bytes, language, |span| {
+        mask_line_comments || span != Span::LineComment
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Span {
+    LineComment,
+    BlockComment,
+    Literal,
+}
+
+/// `bytes` with blanks for the spans that `erased` names.
+fn erase_spans(bytes: &[u8], language: InitLanguage, erased: impl Fn(Span) -> bool) -> Vec<u8> {
     let mut masked = bytes.to_vec();
     let mut index = 0;
     while index < bytes.len() {
         let start = index;
         let rest = &bytes[index..];
         let python = language == InitLanguage::Python;
+        let span;
         if (python && rest.starts_with(b"#")) || (!python && rest.starts_with(b"//")) {
             index += rest
                 .iter()
                 .position(|byte| *byte == b'\n')
                 .unwrap_or(rest.len());
-            if !mask_line_comments {
-                continue;
-            }
+            span = Span::LineComment;
         } else if !python && rest.starts_with(b"/*") {
             index = block_comment_end(bytes, index, language == InitLanguage::Rust);
+            span = Span::BlockComment;
         } else if let Some((opening, end, escapes)) = literal_delimiter(bytes, index, language) {
+            span = Span::Literal;
             index += opening;
             while index < bytes.len() {
                 if bytes[index..].starts_with(&end) {
@@ -715,6 +796,9 @@ fn erase_code_spans_bytes(
             }
         } else {
             index += 1;
+            continue;
+        }
+        if !erased(span) {
             continue;
         }
         for byte in &mut masked[start..index] {
@@ -777,6 +861,9 @@ fn literal_delimiter(
         }
     }
     let quote = rest[0];
+    if language == InitLanguage::Go && quote == b'`' {
+        return Some((1, vec![quote], false));
+    }
     if language == InitLanguage::Python
         && matches!(quote, b'\'' | b'"')
         && rest.starts_with(&[quote; 3])
@@ -845,10 +932,28 @@ fn typed_lines(feature: &FeatureSpec, template: &str) -> String {
 }
 
 fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String {
+    let language = match language {
+        InitLanguage::Rust => Embedded::Rust,
+        InitLanguage::TypeScript => Embedded::TypeScript,
+        InitLanguage::Python => Embedded::Python,
+        InitLanguage::Go => return go::render(feature),
+    };
+    render_embedded(root, feature, language)
+}
+
+/// The languages whose generated test chooses its inputs and asks the oracle itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Embedded {
+    Rust,
+    TypeScript,
+    Python,
+}
+
+fn render_embedded(root: &Path, feature: &FeatureSpec, language: Embedded) -> String {
     let template = match language {
-        InitLanguage::Rust => RUST,
-        InitLanguage::TypeScript => TYPESCRIPT,
-        InitLanguage::Python => PYTHON,
+        Embedded::Rust => RUST,
+        Embedded::TypeScript => TYPESCRIPT,
+        Embedded::Python => PYTHON,
     };
     let parts = render_parts(root, feature, language);
     let invalid = rendered_invalid(feature, language);
@@ -909,7 +1014,7 @@ struct RenderParts {
     max_safe: &'static str,
 }
 
-fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> RenderParts {
+fn render_parts(root: &Path, feature: &FeatureSpec, language: Embedded) -> RenderParts {
     let scenarios: Vec<_> = feature
         .scenarios
         .iter()
@@ -926,7 +1031,7 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
     let (schema, scenarios, imports, random_test) =
         language_fixtures(root, feature, language, &scenarios, framework, exhaustive);
     let (cells, mut sampler, random_import) = cell_placeholders(language, exhaustive, &cell_json);
-    if framework && language == InitLanguage::Python {
+    if framework && language == Embedded::Python {
         sampler = PYTHON_HYPOTHESIS_SAMPLER;
     }
     let typescript = TypeScriptParts::new(framework, exhaustive);
@@ -952,13 +1057,13 @@ fn render_parts(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> R
     }
 }
 
-fn runner_fixture(language: InitLanguage, framework: bool, exhaustive: bool) -> &'static str {
+fn runner_fixture(language: Embedded, framework: bool, exhaustive: bool) -> &'static str {
     match language {
         _ if exhaustive => "",
-        InitLanguage::Rust if framework => RUST_PROPTEST_RUNNER,
-        InitLanguage::Rust => RUST_RUNNER,
-        InitLanguage::Python => PYTHON_RUNNER,
-        InitLanguage::TypeScript => TS_RUNNER,
+        Embedded::Rust if framework => RUST_PROPTEST_RUNNER,
+        Embedded::Rust => RUST_RUNNER,
+        Embedded::Python => PYTHON_RUNNER,
+        Embedded::TypeScript => TS_RUNNER,
     }
 }
 
@@ -992,33 +1097,33 @@ impl TypeScriptParts {
     }
 }
 
-fn guide_fixture(feature: &FeatureSpec, language: InitLanguage) -> String {
+fn guide_fixture(feature: &FeatureSpec, language: Embedded) -> String {
     let guide = Constants::of_feature(feature).guide(&[]).to_string();
     match language {
-        InitLanguage::Rust => format!("#[rustfmt::skip]\nconst GUIDE: &str = {guide:?};\n"),
-        InitLanguage::TypeScript => format!("const GUIDE: InputGuide = {guide};\n"),
-        InitLanguage::Python => format!("GUIDE = json.loads({})\n", json!(guide)),
+        Embedded::Rust => format!("#[rustfmt::skip]\nconst GUIDE: &str = {guide:?};\n"),
+        Embedded::TypeScript => format!("const GUIDE: InputGuide = {guide};\n"),
+        Embedded::Python => format!("GUIDE = json.loads({})\n", json!(guide)),
     }
 }
 
-fn uses_framework(root: &Path, language: InitLanguage) -> bool {
+fn uses_framework(root: &Path, language: Embedded) -> bool {
     match language {
-        InitLanguage::Rust => toml_has_dependency(root, "Cargo.toml", "proptest"),
-        InitLanguage::TypeScript => npm_has_dependency(root, "fast-check"),
-        InitLanguage::Python => python_has_hypothesis(root),
+        Embedded::Rust => toml_has_dependency(root, "Cargo.toml", "proptest"),
+        Embedded::TypeScript => npm_has_dependency(root, "fast-check"),
+        Embedded::Python => python_has_hypothesis(root),
     }
 }
 
 fn language_fixtures(
     root: &Path,
     feature: &FeatureSpec,
-    language: InitLanguage,
+    language: Embedded,
     scenarios: &[Value],
     framework: bool,
     exhaustive: bool,
 ) -> (String, String, &'static str, &'static str) {
     match language {
-        InitLanguage::Rust => (
+        Embedded::Rust => (
             rust_object(&feature.input),
             rust_scenarios(scenarios),
             if framework {
@@ -1032,7 +1137,7 @@ fn language_fixtures(
                 exhaustive,
             ),
         ),
-        InitLanguage::TypeScript => (
+        Embedded::TypeScript => (
             shape_object(&feature.input).to_string(),
             Value::Array(scenarios.to_vec()).to_string(),
             typescript_imports(root, framework),
@@ -1042,7 +1147,7 @@ fn language_fixtures(
                 exhaustive,
             ),
         ),
-        InitLanguage::Python => (
+        Embedded::Python => (
             json!(shape_object(&feature.input).to_string()).to_string(),
             json!(Value::Array(scenarios.to_vec()).to_string()).to_string(),
             if framework {
@@ -1084,7 +1189,7 @@ fn typescript_imports(root: &Path, framework: bool) -> &'static str {
 }
 
 fn cell_placeholders(
-    language: InitLanguage,
+    language: Embedded,
     exhaustive: bool,
     cell_json: &[String],
 ) -> (String, &'static str, &'static str) {
@@ -1092,48 +1197,44 @@ fn cell_placeholders(
         return (
             String::new(),
             match language {
-                InitLanguage::Rust => RUST_SAMPLER,
-                InitLanguage::Python => PYTHON_SAMPLER,
-                InitLanguage::TypeScript => "",
+                Embedded::Rust => RUST_SAMPLER,
+                Embedded::Python => PYTHON_SAMPLER,
+                Embedded::TypeScript => "",
             },
             "import random\n",
         );
     }
     let cells = match language {
-        InitLanguage::Rust => rust_cells(cell_json),
-        InitLanguage::TypeScript => format!(
+        Embedded::Rust => rust_cells(cell_json),
+        Embedded::TypeScript => format!(
             "const CELLS: string[] = {};\nvoid SCHEMA;\n",
             serde_json::to_string(cell_json).expect("finite parity cells")
         ),
-        InitLanguage::Python => format!(
+        Embedded::Python => format!(
             "CELLS = {}\n",
             serde_json::to_string(cell_json).expect("finite parity cells")
         ),
     };
-    let sampler = if language == InitLanguage::Rust {
-        "\n"
-    } else {
-        ""
-    };
+    let sampler = if language == Embedded::Rust { "\n" } else { "" };
     (cells, sampler, "")
 }
 
-fn rendered_invalid(feature: &FeatureSpec, language: InitLanguage) -> String {
+fn rendered_invalid(feature: &FeatureSpec, language: Embedded) -> String {
     let invalid = invalid_inputs(feature);
     match language {
-        InitLanguage::Rust => {
+        Embedded::Rust => {
             let mut lines = String::new();
             for raw in invalid {
                 let _ = writeln!(lines, "    {raw:?},");
             }
             lines
         }
-        InitLanguage::TypeScript => json!(invalid).to_string(),
-        InitLanguage::Python => json!(json!(invalid).to_string()).to_string(),
+        Embedded::TypeScript => json!(invalid).to_string(),
+        Embedded::Python => json!(json!(invalid).to_string()).to_string(),
     }
 }
 
-fn substitute(template: &str, replacements: &[(&str, &str)]) -> String {
+pub(super) fn substitute(template: &str, replacements: &[(&str, &str)]) -> String {
     let mut rest = template;
     let mut output = String::new();
     while let Some((offset, key, value)) = replacements
@@ -2014,6 +2115,7 @@ mod tests {
                     let rest = source.split_once("CELLS = ").expect("py cells").1;
                     rest.split_once('\n').expect("py cells end").0.to_owned()
                 }
+                InitLanguage::Go => unreachable!("a Go test holds no inputs"),
             };
             match &embedded {
                 None => embedded = Some(literal),

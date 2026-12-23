@@ -209,6 +209,9 @@ impl Suite {
                 }
                 "./node_modules/.bin/vitest" => "; run `npm ci`",
                 "pytest" => "; install pytest in PATH or .venv/bin",
+                "go" => {
+                    "; install Go 1.21 or later from https://go.dev/dl/ and put its bin directory in PATH"
+                }
                 _ => "",
             };
             return Err(format!("program {} is missing{hint}", program.display()));
@@ -312,6 +315,8 @@ pub(crate) fn bdd_language(root: &Path) -> InitLanguage {
         InitLanguage::TypeScript
     } else if root.join("pyproject.toml").is_file() {
         InitLanguage::Python
+    } else if root.join("go.mod").is_file() {
+        InitLanguage::Go
     } else {
         InitLanguage::Rust
     }
@@ -366,6 +371,11 @@ fn detect_suites(repo_root: &Path) -> Vec<Suite> {
             }
             suites.push(suite);
         }
+    }
+    if repo_root.join("go.mod").is_file() && gherkin::harness::has_go_tests(repo_root) {
+        // Go keeps the result of a test that passed. `-count=1` runs it again.
+        let command = ["go", "test", "-count=1", "./tests/..."];
+        suites.push(Suite::new("Go", repo_root, &command));
     }
     suites
 }
@@ -433,7 +443,7 @@ pub(crate) fn find_repo_root(start: &Path) -> PathBuf {
 
 #[must_use]
 pub(crate) fn find_init_root(start: &Path) -> PathBuf {
-    let manifests = ["Cargo.toml", "package.json", "pyproject.toml"];
+    let manifests = gherkin::harness::MANIFESTS;
     if has_formal_lakefile(start)
         || manifests.iter().any(|name| start.join(name).is_file())
         || start.join(".git").exists()
@@ -835,6 +845,8 @@ pub(crate) enum InitLanguage {
     Rust,
     TypeScript,
     Python,
+    /// Only for features. Its test is an adapter, which a hand-written spec cannot use.
+    Go,
 }
 
 impl std::str::FromStr for InitLanguage {
@@ -845,8 +857,9 @@ impl std::str::FromStr for InitLanguage {
             "rust" => Ok(Self::Rust),
             "ts" => Ok(Self::TypeScript),
             "python" => Ok(Self::Python),
+            "go" => Ok(Self::Go),
             _ => Err(format!(
-                "unknown --lang {lang:?}; expected rust, ts, or python"
+                "unknown --lang {lang:?}; expected rust, ts, python, or go"
             )),
         }
     }
@@ -1000,7 +1013,11 @@ def test_matches_lean_oracle():
         assert type(actual.get("result")) is int, _mismatch(value, expected, actual)
 "#;
 
-fn scaffold_parity(repo_root: &Path, slug: &str, language: InitLanguage) -> (PathBuf, String) {
+fn scaffold_parity(
+    repo_root: &Path,
+    slug: &str,
+    language: InitLanguage,
+) -> Result<(PathBuf, String), String> {
     let snake = slug.replace('-', "_");
     let (path, template) = match language {
         InitLanguage::Rust => (format!("tests/{snake}_oracle.rs"), RUST_PARITY_TEMPLATE),
@@ -1012,8 +1029,13 @@ fn scaffold_parity(repo_root: &Path, slug: &str, language: InitLanguage) -> (Pat
             format!("tests/test_{snake}_oracle.py"),
             PYTHON_PARITY_TEMPLATE,
         ),
+        InitLanguage::Go => {
+            return Err(format!(
+                "error: Go needs a Gherkin feature. Run `bluffproof init {slug} --bdd --lang go`."
+            ));
+        }
     };
-    (repo_root.join(path), template.replace("@slug@", slug))
+    Ok((repo_root.join(path), template.replace("@slug@", slug)))
 }
 
 /// The Lean module name `init` scaffolds for `slug`, or the usage error to print.
@@ -1036,8 +1058,10 @@ fn init_module_name(slug: &str) -> Result<String, String> {
 }
 
 pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> i32 {
-    let pascal = match init_module_name(slug) {
-        Ok(pascal) => pascal,
+    let planned = init_module_name(slug)
+        .and_then(|pascal| Ok((pascal, scaffold_parity(repo_root, slug, language)?)));
+    let (pascal, (parity_path, parity_content)) = match planned {
+        Ok(planned) => planned,
         Err(err) => {
             eprintln!("{err}");
             return 2;
@@ -1054,7 +1078,6 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> 
     let lean_spec_path = formal_dir.join(format!("Specs/{pascal}.lean"));
     let lean_check_path = formal_dir.join(format!("Specs/{pascal}Check.lean"));
 
-    let (parity_path, parity_content) = scaffold_parity(repo_root, slug, language);
     let dispatch_arm = render_dispatch_arm(slug, short_slug, &pascal);
     let specs_entry_content =
         format!("import Specs.OracleWire\nimport Specs.{pascal}\nimport Specs.{pascal}Check\n");
@@ -3276,7 +3299,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_suites_ignores_go_and_detects_supported_manifests() {
+    fn detect_suites_needs_a_feature_for_go_and_detects_the_other_manifests() {
         let root = tempfile::tempdir().expect("create test repo");
         fs::write(root.path().join("go.mod"), "module example.test/parity\n")
             .expect("write go.mod");
@@ -3288,12 +3311,21 @@ mod tests {
         let suites = detect_suites(root.path());
         let names: Vec<_> = suites.iter().map(|suite| suite.name.as_str()).collect();
         assert_eq!(names, ["Rust", "TypeScript", "Python"]);
+
+        fs::create_dir(root.path().join("specs")).expect("create specs");
+        fs::write(root.path().join("specs/limit.feature.md"), "").expect("write feature");
+        let suites = detect_suites(root.path());
+        assert_eq!(suites.last().expect("a suite").name, "Go");
     }
 
     #[test]
-    fn init_language_rejects_go() {
-        let error = "go".parse::<InitLanguage>().unwrap_err();
-        assert!(error.contains("expected rust, ts, or python"), "{error}");
+    fn init_language_accepts_go_and_names_the_choices() {
+        assert_eq!("go".parse(), Ok(InitLanguage::Go));
+        let error = "java".parse::<InitLanguage>().unwrap_err();
+        assert!(
+            error.contains("expected rust, ts, python, or go"),
+            "{error}"
+        );
     }
 
     #[test]

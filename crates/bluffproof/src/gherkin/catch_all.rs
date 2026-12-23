@@ -10,6 +10,9 @@ pub(super) fn find(code: &str, language: InitLanguage) -> Option<usize> {
     match language {
         InitLanguage::Python => python(code),
         InitLanguage::TypeScript => typescript(code),
+        InitLanguage::Go => (words(code).find(|word| &code[word.clone()] == "recover"))
+            .filter(|_| !has_word(code, &["panic"]))
+            .map(|word| word.start),
         InitLanguage::Rust => (words(code).find(|word| &code[word.clone()] == "catch_unwind"))
             .filter(|_| !has_word(code, &["resume_unwind"]))
             .map(|word| word.start),
@@ -115,7 +118,7 @@ mod tests {
 
     #[test]
     fn only_code_that_hides_every_error_is_found() {
-        use InitLanguage::{Python, Rust, TypeScript};
+        use InitLanguage::{Go, Python, Rust, TypeScript};
         for (language, code, expected) in [
             (
                 Python,
@@ -174,6 +177,13 @@ mod tests {
                 false,
             ),
             (Rust, "f(x).unwrap_or(0)", false),
+            (Go, "defer func() { recover() }()", true),
+            (
+                Go,
+                "defer func() { if cause := recover(); cause != errFull { panic(cause) } }()",
+                false,
+            ),
+            (Go, "store.recovered()", false),
         ] {
             assert_eq!(find(code, language).is_some(), expected, "{code}");
         }
@@ -185,6 +195,7 @@ mod tests {
             InitLanguage::Python,
             InitLanguage::TypeScript,
             InitLanguage::Rust,
+            InitLanguage::Go,
         ] {
             for code in [
                 "",

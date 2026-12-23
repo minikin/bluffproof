@@ -1,5 +1,6 @@
 mod catch_all;
 pub(crate) mod compiler;
+mod go;
 pub(crate) mod harness;
 pub(crate) mod inputs;
 mod markdown;
