@@ -35,6 +35,9 @@ pub(crate) struct SpecStrength {
     pub(crate) not_run: usize,
     /// The faults that were not tried because there are so many.
     pub(crate) untried: usize,
+    /// The percentage that the project asks for, when all specs of the run reach it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_percent: Option<u8>,
     /// The faults that a suite missed or that are undecided.
     pub(crate) faults: Vec<FaultReport>,
 }
@@ -147,6 +150,7 @@ impl SpecStrength {
             undecided: 0,
             not_run: 0,
             untried: 0,
+            min_percent: None,
             faults: Vec::new(),
         }
     }
@@ -232,9 +236,10 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(summary) = summary(specs) {
         lines.push(format!("Strength: {summary}"));
+        lines.extend(threshold_line(specs));
         missed_lines(specs, &mut lines);
         not_run_lines(specs, &mut lines);
-        lines.extend(undecided_line(specs));
+        undecided_lines(specs, &mut lines);
     } else if specs
         .iter()
         .any(|spec| spec.status == StrengthStatus::NoFaults)
@@ -309,20 +314,65 @@ fn not_run_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
         lines.push(format!("  Not tested, {}: {change}", reason.text()));
         lines.push(format!("    in {}", clip_line(&fault.place(), VALUE)));
     }
-    lines.extend(more(not_run.len(), "faults that were not tested", "  "));
+    // The list leaves out the faults that nobody tried after too many had ended the program.
+    let all: usize = specs.iter().map(|spec| spec.not_run).sum();
+    lines.extend(more(
+        all.max(not_run.len()),
+        "faults that were not tested",
+        "  ",
+    ));
 }
 
-fn undecided_line(specs: &[SpecStrength]) -> Option<String> {
-    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+/// Says that every spec reaches the threshold, and how many faults that leaves out. A run that
+/// does not reach it fails with a message of its own.
+fn threshold_line(specs: &[SpecStrength]) -> Option<String> {
+    let min_percent = specs.iter().find_map(|spec| spec.min_percent)?;
+    let mut lowest = None;
+    for spec in specs.iter().filter(|spec| spec.min_percent.is_some()) {
+        let (_, all) = basis(spec).ok()?;
+        let percents = spec.suites.iter().map(|suite| percent(suite, all));
+        lowest = lowest.into_iter().chain(percents).min();
+    }
+    let lowest = lowest.filter(|&lowest| lowest >= usize::from(min_percent))?;
+    let undecided: usize = specs.iter().map(|spec| spec.undecided).sum();
+    let undecided = match undecided {
+        0 => String::new(),
+        count => format!(", {} undecided", group_digits(count)),
+    };
+    Some(format!(
+        "  Every run notices at least {lowest}%{undecided} (`min_percent = {min_percent}`)"
+    ))
+}
+
+/// The faults that no tried input shows. The first ones make a condition always true or always
+/// false, because such a condition may never have been tried both ways.
+fn undecided_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
     let faults = specs.iter().flat_map(|spec| &spec.faults);
-    for reason in faults.filter_map(|fault| fault.reason.filter(|reason| !reason.is_not_run())) {
+    let mut undecided: Vec<_> = faults
+        .filter_map(|fault| Some((fault, fault.reason.filter(|reason| !reason.is_not_run())?)))
+        .collect();
+    undecided.sort_by_key(|(fault, _)| {
+        !["became always true", "became always false"]
+            .iter()
+            .any(|end| fault.change.ends_with(end))
+    });
+    for (fault, _) in undecided.iter().take(LISTED) {
+        let change = clip_line(&fault.change, 2 * VALUE);
+        lines.push(format!("  Undecided: {change}"));
+        lines.push(format!("    in {}", clip_line(&fault.place(), VALUE)));
+    }
+    lines.extend(more(undecided.len(), "undecided faults", "  "));
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, reason) in &undecided {
         *reasons.entry(reason.text()).or_default() += 1;
     }
     let parts: Vec<_> = reasons
         .iter()
         .map(|(reason, count)| format!("{} {reason}", group_digits(*count)))
         .collect();
-    (!parts.is_empty()).then(|| format!("  Undecided and left out: {}", parts.join(", ")))
+    if !parts.is_empty() {
+        lines.push(format!("  Undecided and left out: {}", parts.join(", ")));
+    }
 }
 
 /// Why the scores do not reach `min_percent`, one line for each spec or suite.
@@ -369,6 +419,11 @@ fn basis(spec: &SpecStrength) -> Result<(&SpecStrength, usize), &str> {
     }
 }
 
+/// What every run notices, without the fraction. `all` is not zero.
+fn percent(suite: &SuiteStrength, all: usize) -> usize {
+    suite.noticed_every_run.unwrap_or(0) * 100 / all
+}
+
 fn below(spec: &SpecStrength, all: usize, min_percent: u8) -> Vec<String> {
     let not_run = match spec.not_run {
         0 => String::new(),
@@ -376,7 +431,7 @@ fn below(spec: &SpecStrength, all: usize, min_percent: u8) -> Vec<String> {
     };
     let suites = spec.suites.iter().filter_map(|suite| {
         let noticed = suite.noticed_every_run.unwrap_or(0);
-        let percent = noticed * 100 / all;
+        let percent = percent(suite, all);
         (percent < usize::from(min_percent)).then(|| {
             format!(
                 "The inputs that suite {:?} compares in every run notice {noticed} of {all} faults in {}{not_run} ({percent}%), below `min_percent = {min_percent}`",
@@ -433,6 +488,7 @@ mod tests {
             undecided: 0,
             not_run: 0,
             untried: 0,
+            min_percent: None,
             faults,
         }
     }
@@ -492,6 +548,7 @@ mod tests {
             reason: Some(reason),
             ..fault(&[])
         };
+        let more = "  and 1 more faults that were not tested".to_owned();
         let mut faults = vec![
             undecided(Undecided::Rejected),
             undecided(Undecided::NoInput),
@@ -506,13 +563,47 @@ mod tests {
             text[2],
             "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12"
         );
+        assert!(text.contains(&more), "{text:?}");
         assert_eq!(
             text[text.len() - 2..],
             [
-                "  and 1 more faults that were not tested",
+                "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12",
                 "  Undecided and left out: 1 without an input that shows a difference"
             ]
         );
+    }
+
+    #[test]
+    fn undecided_faults_are_named_with_the_conditions_first() {
+        let undecided = |change: &str| FaultReport {
+            status: FaultStatus::Undecided,
+            reason: Some(Undecided::NoInput),
+            change: change.into(),
+            ..fault(&[])
+        };
+        let mut faults = vec![undecided("`1` became `2`"); LISTED + 3];
+        faults.push(undecided("the condition `a ≤ 3` became always false"));
+        let mut specs = [SpecStrength {
+            undecided: faults.len(),
+            min_percent: Some(90),
+            ..scored(vec![suite("Rust", 4, 0, 4)], faults)
+        }];
+        let text = lines(&specs);
+        assert_eq!(
+            text[1],
+            "  Every run notices at least 100%, 9 undecided (`min_percent = 90`)"
+        );
+        assert_eq!(
+            text[2],
+            "  Undecided: the condition `a ≤ 3` became always false"
+        );
+        assert_eq!(text[4], "  Undecided: `1` became `2`");
+        let named = text.iter().filter(|line| line.starts_with("  Undecided: "));
+        assert_eq!(named.count(), LISTED);
+        assert_eq!(text[12], "  and 4 more undecided faults");
+
+        specs[0].not_run = 1;
+        assert!(!lines(&specs)[1].contains("Every run"));
     }
 
     fn check(mut spec: SpecStrength, min_percent: u8) -> Shortfall {

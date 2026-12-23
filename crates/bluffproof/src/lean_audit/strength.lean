@@ -42,6 +42,8 @@ structure Spec where
   /-- Where to go on after a restart: the fault, and the entry of `numberLimits`. -/
   nextFault : Nat
   nextLimit : Nat
+  /-- The conditions whose search ended the process. -/
+  skip : Array Nat
   /-- The shortest inputs first, because they explain a fault best. -/
   compared : Array Compared
 
@@ -61,6 +63,7 @@ private def readSpec (json : Json) : Except String Spec := do
     known := ← (← json.getObjVal? "known").getBool?
     nextFault := ← nat "nextFault"
     nextLimit := ← nat "nextLimit"
+    skip := ← (← (← json.getObjVal? "skip").getArr?).mapM (·.getNat?)
     compared := ← (← (← json.getObjVal? "compared").getArr?).mapM readCompared }
 
 /-! ## Limits -/
@@ -128,8 +131,9 @@ private def isOfType (env : Environment) (name : Name) : Bool :=
         type := type.getPrefix
       return false
 
-/-- Whether a `deriving` clause wrote the instance `name`, or `name` is a part of such an instance. Its
-place is inside the declaration of the type, where nobody can write an instance by hand. -/
+/-- Whether a `deriving` clause wrote `name`: an instance, or a part of one. Its place is inside the
+declaration of the type, where nobody can write a definition by hand. In every other case somebody
+may have written it, whatever its name is. -/
 private partial def isDerived (env : Environment) (name : Name) : Bool :=
   let range? (name : Name) := (declRangeExt.find? (level := .server) env name).map (·.range)
   let isInside (own type : DeclarationRange) := !own.pos.lt type.pos && !type.endPos.lt own.endPos
@@ -137,7 +141,8 @@ private partial def isDerived (env : Environment) (name : Name) : Bool :=
     info.type.getUsedConstants.any fun type => (env.find? type matches some (.inductInfo _)) &&
       env.getModuleIdxFor? type == env.getModuleIdxFor? name &&
       (range? name).any fun own => (range? type).any (isInside own)
-  ofType || (name matches .str (.str ..) _ && isDerived env name.getPrefix)
+  let isPart := name matches .str (.str ..) _ && isDerived env name.getPrefix
+  ofType || (isPart && (range? name).all fun own => (range? name.getPrefix).any (isInside own))
 
 /-- What the decoder runs of the project. -/
 structure Model where
@@ -196,6 +201,7 @@ private def Model.pathTo (model : Model) (site : Name) : Array Name := Id.run do
 
 private def stepName : Name := `Strength.step
 private def waitName : Name := `Strength.wait
+private def failName : Name := `Strength.fail
 /-- The lengths keep `a.b` and `a_b` apart. -/
 private def copyName (tag : String) (name : Name) : Name :=
   .str (.str `Strength tag) <| "_".intercalate <| name.components.map fun part =>
@@ -206,14 +212,19 @@ private def copyName (tag : String) (name : Name) : Name :=
 returns 1, and the function returns at once with any value. So a loop neither runs on nor fills the
 stack, and the caller throws the answer away. Where no value is known, `wait` stops the thread instead.
 The flag is in the one mutable place of the toolchain that this program and the code it compiles both
-see. The model cannot reach it, because it is a pure function. -/
+see. The model cannot reach it, because it is a pure function.
+
+`fail` raises another flag: the changed model relied on something that no longer holds. -/
 private def stepSource := s!"
 @[noinline, never_extract] unsafe def {stepName} \{α : Type} (x : α) : Nat := unsafeBaseIO do
   IO.addHeartbeats 1000
   if (← IO.getNumHeartbeats) > {maxSteps * 1000} then
-    IO.stdGenRef.set ⟨424242, 1⟩
+    if (← IO.stdGenRef.get).s1 != 636363 then IO.stdGenRef.set ⟨424242, 1⟩
     return 1
   return 0
+@[noinline, never_extract] unsafe def {failName} \{α : Type} (x : α) : α := unsafeBaseIO do
+  if (← IO.stdGenRef.get).s1 == 1 then IO.stdGenRef.set ⟨636363, 1⟩
+  return x
 @[noinline, never_extract] unsafe def {waitName} \{α : Type} (x : α) : Nat := unsafeBaseIO do
   IO.addHeartbeats 1000
   if (← IO.getNumHeartbeats) > {maxSteps * 1000} then
@@ -230,7 +241,20 @@ private def withSteps (env : Environment) : IO Environment := do
   if state.commandState.messages.hasErrors then throw <| IO.userError "the step counter does not compile"
   return state.commandState.env
 
-/-- Some value of `type`, as simple as possible. -/
+/-- Whether the definition belongs to Lean. Its code relies on the proofs that it asks for. -/
+private def isOfToolchain (env : Environment) (name : Name) : Bool :=
+  (env.getModuleIdxFor? name).any fun index =>
+    [`Init, `Std, `Lean].contains env.header.moduleNames[index.toNat]!.getRoot
+
+/-- Whether `proposition` holds, or `none` when a computation does not tell. -/
+private def holdsByComputation? (proposition : Expr) : MetaM (Option Bool) := do
+  try
+    let value ← whnfD (← mkDecide proposition)
+    return if value.isConstOf ``true then some true else if value.isConstOf ``false then some false else none
+  catch _ => return none
+
+/-- Some value of `type`, as simple as possible, or one of `params`. The code of Lean can work with
+it: a value whose proofs would be wrong could make it read outside of an array. -/
 private partial def anyValue? (type : Expr) (params : Array Expr) (depth : Nat := 6) : MetaM (Option Expr) := do
   let type ← whnf type
   if depth == 0 || type.isSort then return none
@@ -239,8 +263,12 @@ private partial def anyValue? (type : Expr) (params : Array Expr) (depth : Nat :
     return ← forallBoundedTelescope type (some 1) fun inner result => do
       (← anyValue? result (params ++ inner) (depth - 1)).mapM (mkLambdaFVars inner ·)
   for param in params do
-    if type.isFVar && (← inferType param) == type then return some param
+    if ← isDefEq (← inferType param) type then return some param
   let .const name levels := type.getAppFn | return none
+  let ofLean := isOfToolchain (← getEnv) name
+  if ofLean then
+    if let some instance' ← synthInstance? (← mkAppM ``Inhabited #[type]) then
+      return some (← mkAppOptM ``default #[type, instance'])
   let some (.inductInfo info) := (← getEnv).find? name | return none
   for ctor in info.ctors do
     let mut value := mkAppN (mkConst ctor levels) (type.getAppArgs.extract 0 info.numParams)
@@ -248,7 +276,11 @@ private partial def anyValue? (type : Expr) (params : Array Expr) (depth : Nat :
     let mut complete := true
     while complete do
       let .forallE _ domain result _ := rest | break
-      match ← anyValue? domain params (depth - 1) with
+      let field? ← if ← isProp domain then do
+          let holds? ← holdsByComputation? domain
+          pure <| if holds? == some true || (holds?.isNone && !ofLean) then some (proofOf domain) else none
+        else anyValue? domain params (depth - 1)
+      match field? with
       | some field =>
         value := mkApp value field
         rest ← whnf (result.instantiate1 field)
@@ -276,24 +308,62 @@ private def countSteps (self body : Expr) (waits : Bool) : MetaM Expr :=
 /-! ## Proofs
 
 A change can leave a proof in the model without a reason. The kernel then rejects the model, but an
-implementation can have that mistake. So the program puts `lcProof` in the place of all proofs. This
-is only sound as long as no compiled code relies on a proof to stay inside an array. -/
+implementation can have that mistake. So the program puts `lcProof` in the place of all proofs.
 
-/-- Whether `name` is a function that reads or writes at a place which only a proof shows to exist. -/
-private def needsProof (name : Name) : MetaM Bool := do
-  unless [`Array, `ByteArray, `FloatArray, `Vector, `Subarray, `String, `Substring].contains name.getRoot do
-    return false
-  let some info := (← getEnv).find? name | return false
-  if info matches .thmInfo _ | .inductInfo _ | .ctorInfo _ | .recInfo _ then return false
-  forallTelescope info.type fun params result => do
-    if ← isProp result then return false
-    params.anyM fun param => do isProp (← inferType param)
+The code of Lean relies on proofs to stay inside an array, for example. So wherever the model gives
+it a proof, the copy first computes whether the proposition holds. `Fin 3` and `Vector Nat 3` hold
+a proof as well, and the copy checks it where it makes the value. If a proposition does not hold, the
+copy calls `fail`, and an implementation would have an index out of bounds there. -/
 
-/-- `body` without its proofs, and with a look at the size before it takes an element. -/
-private def withoutProofs (body : Expr) : MetaM Expr :=
-  Meta.transform body (pre := erase) (post := guardElement)
+private def guardError : String := "(guard)"
+
+/-- `term` behind a look at the propositions whose proofs it gives to the code of Lean. A model that
+holds for sure needs none, so without `strict` a proposition that nothing can decide is no error. -/
+private def guarded (isCopied : Name → Bool) (strict : Bool) (term : Expr) : MetaM Expr := do
+  let env ← getEnv
+  let some name := term.getAppFn.constName? | return term
+  if isCopied name || name == ``lcProof || name == failName then return term
+  if env.find? name matches some (.ctorInfo _) then
+    -- The code of Lean does not know what the proof of a `Subtype` says.
+    if !isOfToolchain env name || name == ``Subtype.mk then return term
+  let args := term.getAppArgs
+  let mut type ← inferType term.getAppFn
+  let mut conditions := #[]
+  for arg in args do
+    type ← whnf type
+    let .forallE _ domain result binder := type | break
+    type := result.instantiate1 arg
+    let domain := domain.headBeta
+    unless !binder.isInstImplicit && (← isProp domain) do continue
+    if let some (_, a, b) := domain.eq? then
+      if ← isDefEq a b then continue
+    if domain.isConstOf ``True then continue
+    conditions := conditions.push domain
+  type ← whnf type
+  let .forallE _ domain _ _ := type | wrap conditions
+  if strict && (← isProp domain) then throwError "{guardError} {name} gets its proof elsewhere"
+  wrap conditions
+where
+  wrap (conditions : Array Expr) : MetaM Expr := do
+    let some last := conditions.back? | return term
+    let type ← inferType term
+    if type.isProp || (← isProp type) then return term
+    let condition := conditions.pop.foldr mkAnd last
+    let some decision ← synthInstance? (mkApp (mkConst ``Decidable) condition)
+      | if !strict then return term
+        throwError "{guardError} cannot decide {condition}"
+    let some any ← anyValue? type (← term.getAppArgs.filterM fun arg => return !(← isProof arg))
+      | if !strict then return term
+        throwError "{guardError} no value of {type}"
+    let failed ← mkAppOptM failName #[type, any]
+    mkAppOptM ``ite #[type, condition, decision, term, failed]
+
+/-- `body` without its proofs, and with checks where the code of Lean relies on them. -/
+private def withoutProofs (isCopied : Name → Bool) (strict : Bool) (body : Expr) : MetaM Expr :=
+  Meta.transform body (pre := erase) (post := fun term => return .done (← guarded isCopied strict term))
 where
   erase (term : Expr) : MetaM TransformStep := do
+    if ← isProof term then return .done term
     match term with
     | .letE name type _ body nondep =>
       if ← isProp type then return .continue (some (.letE name type (proofOf type) body nondep))
@@ -310,13 +380,6 @@ where
         type := result.instantiate1 args[position]!
       return .continue (some (mkAppN function args))
     | _ => return .continue
-  guardElement (term : Expr) : MetaM TransformStep := do
-    let (``getElem, #[coll, index, element, valid, inst, xs, i, _]) := term.getAppFnArgs | return .done term
-    let inside := (mkApp2 valid xs i).headBeta
-    let take (proof : Expr) := mkAppN term.getAppFn #[coll, index, element, valid, inst, xs, i, proof]
-    let some any ← anyValue? element #[] | throwError "cannot guard {term}"
-    let yes ← withLocalDeclD `h inside fun h => mkLambdaFVars #[h] (take h)
-    return .done (← mkAppOptM ``dite #[some element, some inside, none, some yes, some (.lam `h (mkNot inside) any .default)])
 
 /-- Groups definitions that call each other. One declaration must hold the whole group, and no more
 than that, because all its parts share their universe parameters. -/
@@ -362,12 +425,13 @@ private def addCopies (source : Environment) (style : Style) (tag : String) (nam
       else if base.contains name then some (.const (copyName "base" name) levels)
       else none
     | _ => none
+  let isCopied (name : Name) := names.contains (sourceName name) || base.contains (sourceName name)
   let definitions ← names.mapM fun name => do
     let some (info, body) := bodyOf source name | throwError "{name} has no body"
     let body := match change? with
       | some (site, changed) => if site == name then changed else body
       | none => body
-    let body ← if style.keepsProofs then pure body else withoutProofs body
+    let body ← if style.keepsProofs then pure body else withoutProofs isCopied change?.isSome body
     let isRecursive := source.contains (Compiler.mkUnsafeRecName name)
     let self := .const name (info.levelParams.map .param)
     let body ← if isRecursive then countSteps self body style.waits else pure body
@@ -408,6 +472,15 @@ means nothing. -/
   let used := (← IO.getNumHeartbeats) - start
   if (← IO.stdGenRef.get).s1 == 424242 then return none
   return some (result, used / 1000 + 1)
+
+/-- Whether the changed model relied on something that no longer holds. Clears the flag. -/
+private def hasFailed : BaseIO Bool := do
+  if (← IO.stdGenRef.get).s1 != 636363 then return false
+  IO.stdGenRef.set ⟨1, 1⟩
+  return true
+
+/-- The answer of an implementation that has an index out of bounds, for example. -/
+private def failure : Answer := .error "a value is outside of its bounds"
 
 @[noinline] private def answer (run : Wire) (input : Json) : BaseIO Answer :=
   return (run input).map (·.compress)
@@ -455,8 +528,10 @@ function, so it gives the same answer when `evaluate` returns the same value. -/
 private unsafe def react (changed : Runnable) (probe : Probe) : BaseIO Reaction := do
   if let (some (argument, result), some (_, evaluate)) := (probe.call?, changed.parts?) then
     let some (same, _) ← counted probe.steps (returnsSame evaluate argument result) | return .stopped
+    if ← hasFailed then return .other failure
     if same then return .same
   let some (actual, _) ← counted probe.steps (answer changed.run probe.input) | return .stopped
+  if ← hasFailed then return .other failure
   return if isSameAnswer actual (.ok probe.expected) then .same else .other actual
 
 /-- Runs `action` in a thread of its own, which can be left behind. `none` when it waits after its
@@ -534,7 +609,9 @@ private unsafe def Prepared.compileAs (prepared : Prepared) (style : Style) (tag
       let evaluate ← env.evalConst (Value → Value) {} (copyName tag model.evaluate)
       return ({ run := decoder evaluate, parts? := some (decoder, evaluate) }, env)
 
-private def isOfKernel (error : String) : Bool := (error.splitOn "(kernel)").length > 1
+/-- Whether a proof is the reason why there is no copy. -/
+private def isAboutProof (error : String) : Bool :=
+  ["(kernel)", guardError].any fun part => (error.splitOn part).length > 1
 
 /-- Compiles the unchanged model, and finds the style that it needs. -/
 private unsafe def Prepared.compileBase (prepared : Prepared) : IO (Except String (Runnable × Prepared)) := do
@@ -559,11 +636,11 @@ private unsafe def Prepared.compile (prepared : Prepared) (tag : String) (site :
   if style.keepsProofs && !changed.getUsedConstants.contains ``lcProof then
     match ← compileAs style with
     | .ok (model, _) => return .done model
-    | .error error => unless isOfKernel error do return .failed
+    | .error error => unless isAboutProof error do return .failed
   unless allowsNoProofs do return .rejected
   match ← compileAs { style with keepsProofs := false } with
   | .ok (model, _) => return .done model
-  | .error error => return if isOfKernel error then .rejected else .failed
+  | .error error => return if isAboutProof error then .rejected else .failed
 
 private def prepare (env : Environment) (isProject : Name → Bool) (module : Name) :
     IO (Except String Prepared) := do
@@ -573,11 +650,13 @@ private def prepare (env : Environment) (isProject : Name → Bool) (module : Na
     | .ok (decoder, withDecoder) => return .ok { source := env, env := withDecoder, model, decoder? := some decoder }
     | .error _ => return .ok { source := env, env, model, decoder? := none }
 
+/-- Whether the copies can check everything that the code of Lean relies on. -/
 private def Prepared.mayDropProofs (prepared : Prepared) : IO Bool := do
-  let safe ← inEnvironment prepared.source <| (prepared.names none).allM fun name => do
-    let some (_, body) := bodyOf prepared.source name | return true
-    return !(← body.getUsedConstants.anyM needsProof)
-  return safe.toOption.any (·.1)
+  let names := prepared.names none
+  let checked ← inEnvironment prepared.source <| names.forM fun name => do
+    if let some (_, body) := bodyOf prepared.source name then
+      discard <| withoutProofs (fun name => names.contains (sourceName name)) true body
+  return checked.toOption.isSome
 
 /-! ## Inputs to try -/
 
@@ -686,16 +765,24 @@ private unsafe def holds? (alone always : Runnable) (input : Json) : BaseIO (Opt
   let some (result, _) ← counted maxSteps (compare alone always) | return none
   return result
 where
-  @[noinline] compare (alone always : Runnable) : BaseIO (Option Bool) := do
+  @[noinline] call (evaluate : Value → Value) (value : Value) : BaseIO Value := return evaluate value
+  compare (alone always : Runnable) : BaseIO (Option Bool) := do
     let (some (decoder, alone), some (_, always)) := (alone.parts?, always.parts?)
-      | match ← answer alone.run input, ← answer always.run input with
+      | let first ← answer alone.run input
+        let failed ← hasFailed
+        let second ← answer always.run input
+        if ← hasFailed then return some failed
+        match first, second with
         | .ok a, .ok b => return some (a == b)
         | _, _ => return none
     let result ← IO.mkRef none
     let noted (value : Value) : Value := unsafeBaseIO do
-      let value' := alone value
-      result.set (some (isSame value' (always value)))
-      return value'
+      let first ← call alone value
+      let failed ← hasFailed
+      let second ← call always value
+      -- With true in the place of a condition that does not hold, the model can fail.
+      result.set (some (if ← hasFailed then failed else isSame first second))
+      return first
     discard <| answer (decoder noted) input
     result.get
 
@@ -795,9 +882,14 @@ private def describe (space : Name) (fault : Fault) : MetaM (List (String × Jso
   withTheReader Core.Context ({ · with currNamespace := space }) <| withLCtx fault.lctx fault.insts do
     let mut before ← shown fault.before
     let mut after ← shown fault.after
+    if before == after then
+      -- The difference is in a part that Lean does not print.
+      let inFull (term : Expr) := withOptions (pp.all.set · true) (shown term)
+      (before, after) := (← inFull fault.before, ← inFull fault.after)
+    if before == after then (before, after) := (toString fault.before, toString fault.after)
     if let some (wholeBefore, wholeAfter) := fault.around? then
       let (wholeBefore, wholeAfter) := (← shown wholeBefore, ← shown wholeAfter)
-      if [wholeBefore, wholeAfter].all fun text => text.length ≤ 80 && !text.contains '\n' then
+      if wholeBefore != wholeAfter && [wholeBefore, wholeAfter].all fun text => text.length ≤ 80 && !text.contains '\n' then
         (before, after) := (wholeBefore, wholeAfter)
     let change := match fault.kind with
       | .replaced => "replaced"
@@ -839,6 +931,10 @@ private unsafe def Scoring.sharedEdges (scoring : Scoring) (site : Name) (alone 
     IO (Array Probe) := do
   let edges ← scoring.edges.get
   if let some found := edges[(site, alone, always)]? then return found
+  -- Every condition is in the list, because each fault with one put it there.
+  let index := (scoring.conditions.findIdx? (· == (site, alone, always))).getD scoring.conditions.size
+  if scoring.spec.skip.contains index then return #[]
+  print "search" [("spec", scoring.spec.id), ("condition", index)]
   let compile (tag : String) (term : Expr) := do
     -- A condition without parts is the model itself.
     if let some (_, body) := bodyOf scoring.prepared.source site then
@@ -847,6 +943,7 @@ private unsafe def Scoring.sharedEdges (scoring : Scoring) (site : Name) (alone 
   let found ← match ← compile "alone" alone, ← compile "always" always with
     | .done alone, .done always => findEdges scoring.model alone always scoring.pool scoring.inputs
     | _, _ => pure #[]
+  print "searched" [("spec", scoring.spec.id)]
   scoring.edges.modify (·.insert (site, alone, always) found)
   return found
 
@@ -901,11 +998,13 @@ private unsafe def Scoring.judgeFixed (scoring : Scoring) (site : Name) (fault :
   let compared ← scan all 0 changed scoring.fixed
   if compared.isCut then return .undecided "didNotFinish"
   if let some witness := compared.witness? then return .found compared.noticed compared.noticed true witness
+  let isSkipped := fault.alone?.any fun (alone, always) =>
+    scoring.spec.skip.any (scoring.conditions[·]?.any (· == (site, alone, always)))
   let nothing (wasted : Nat) (status : Status) := if wasted > 0 then .undecided "didNotFinish" else status
   if scoring.spec.complete then return nothing compared.wasted .harmless
   let other ← scoring.search site fault changed
   if let some witness := other.witness? then return .found 0 0 true witness
-  return nothing (compared.wasted + other.wasted) (.undecided "noInput")
+  return nothing (compared.wasted + other.wasted) (.undecided (if isSkipped then "crashed" else "noInput"))
 
 /-- Runs the model with a fault on the compared inputs, and looks for another input. What every run
 does comes first, so that the inputs of this run alone cannot change its result. `partly` gets that
@@ -940,8 +1039,9 @@ private def printFault (spec : Spec) (env : Environment) (index : Nat) (site : N
   let texts := match ← inEnvironment env (describe spec.module fault) with
     | .ok (texts, _) => texts
     | .error _ => []
-  let range? := (declRangeExt.find? (level := .server) env site).map (·.range)
-  let lines := range?.map fun range => #[range.pos.line, range.endPos.line]
+  let ranges? := declRangeExt.find? (level := .server) env site
+  let lines := ranges?.map fun ranges =>
+    #[ranges.range.pos.line, ranges.range.endPos.line, ranges.selectionRange.pos.line]
   let module := (env.getModuleIdxFor? site).map fun index => env.header.moduleNames[index.toNat]!
   print "fault" <| [("spec", toJson spec.id), ("index", toJson index), ("module", jsonName (module.getD spec.module)),
     ("definition", jsonName (privateToUserName site)), ("lines", toJson lines)] ++ texts

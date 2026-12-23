@@ -200,9 +200,10 @@ compared. It is left out when the score is off or the run failed before it.
 | `decidedEveryRun` | How many faults every run decides, whichever inputs it draws. Left out for a hand-written spec. `min_percent` is compared with `noticedEveryRun * 100 / (decidedEveryRun + notRun)` of each suite, without the fraction. |
 | `undecided` | How many faults no tried input tells from the model, or that `verify` could not test. `noticed` and `missed` leave them out. |
 | `notRun` | How many of the undecided faults `verify` could not test: `rejected`, `notBuilt` and `crashed`. They count as not noticed for `min_percent`. The other undecided faults are not in the percentage. |
+| `minPercent` | The threshold of the project. Only in a run where every spec reaches it. |
 | `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |
 | `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |
-| `file`, `line` | Where the changed text stands. `line` is left out when the text is there more than once. |
+| `file`, `line` | Where the changed text stands. Lean keeps no line for a part of a definition, so `verify` looks for the text. `line` is that of the name of the definition when the text is there more than once or is written in another way. |
 | `catching.savedInputs` | The file of [saved failing inputs](evidence.md#saved-failing-inputs) to add the input to. Left out for a hand-written spec. |
 
 ## Size

@@ -1634,7 +1634,12 @@ fn check_strength(
     };
     let found = crate::strength::shortfall(&report.strength, &compared_modules(specs), min_percent);
     let code = match (found.unscored.is_empty(), found.below.is_empty()) {
-        (true, true) => return 0,
+        (true, true) => {
+            for spec in &mut report.strength {
+                spec.min_percent = Some(min_percent);
+            }
+            return 0;
+        }
         (true, false) => Code::Strength,
         (false, _) => Code::Unscored,
     };

@@ -142,7 +142,8 @@ Files and toolchain:
   min_percent = 90` makes it a requirement for features, with exit code 13: `BP305` for a lower score
   and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
   from run to run. A fault that could not be tested is listed and counts as not noticed for the
-  threshold. `[strength] enabled = false` turns the score off.
+  threshold. The report also names up to five undecided faults, and says how many there are when a
+  run reaches the threshold. `[strength] enabled = false` turns the score off.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a

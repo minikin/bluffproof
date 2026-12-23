@@ -382,6 +382,8 @@ impl Feature {
         let mut command = bluffproof(self.dir.path()).expect("toolchain");
         command
             .args(["verify", "--format", "json"])
+            // Another seed could draw a number that a test expects to be missed.
+            .env("BLUFFPROOF_PARITY_SEED", "2")
             .env("TMPDIR", self.temporary.path());
         command
     }
@@ -588,6 +590,168 @@ fn a_limit_is_found_wherever_the_model_keeps_it() {
             assert!(text.contains("if h : "), "{text}");
         }
     }
+}
+
+/// Builds a feature with the outputs of `answers` at the totals of its two scenarios.
+fn feature(answers: &[(u32, &[(&str, u32)])]) -> String {
+    let mut text = String::from("# Feature: Bonus\n\n## Rule: The bonus is below ten\n");
+    for (total, outputs) in answers {
+        writeln!(
+            text,
+            "\n### Scenario: Order {total}\n\n* Given total is {total}"
+        )
+        .expect("line");
+        for (index, (field, answer)) in outputs.iter().enumerate() {
+            let word = if index == 0 { "Then" } else { "And" };
+            writeln!(text, "* {word} {field} is {answer}").expect("line");
+        }
+    }
+    text
+}
+
+/// The name of the first function is that of a part of the derived instance.
+const NAMED_LIKE_DERIVED: &str = "inductive Kind where
+  | small
+  | large
+deriving BEq
+
+/-- Free when n * n + 3 * n ≥ 90900. -/
+def instBEqKind.isFree (n : Nat) : Bool :=
+  decide (n * n + 3 * n >= 90900)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := if instBEqKind.isFree n then 0 else 7
+    exact := if n * n + 3 * n = 187054 then 0 else 7
+    kind := if (if n < 50 then Kind.small else Kind.large) == Kind.small then 1 else 2 }";
+
+#[test]
+fn a_function_named_like_a_derived_one_is_changed() {
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[
+            (40, &[("bonus", 7), ("exact", 7), ("kind", 1)]),
+            (2500, &[("bonus", 0), ("exact", 7), ("kind", 2)]),
+        ]),
+        model: NAMED_LIKE_DERIVED,
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  simp only [evaluate]
+  split <;> simp",
+        adapter: "n = value[\"total\"]
+    return {\"bonus\": 0 if n >= 300 else 7, \"exact\": 0 if n == 431 else 7,
+            \"kind\": 1 if n < 50 else 2}",
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    let missed = faults(&report, "missed");
+    let find = |change: &str| {
+        let fault = missed.iter().find(|fault| fault["change"] == change);
+        fault.unwrap_or_else(|| panic!("{change}: {report:#}"))
+    };
+    let limit = find("`n * n + 3 * n ≥ 90900` became `n * n + 3 * n > 90900`");
+    assert_eq!(limit["definition"], "Specs.Bonus.instBEqKind.isFree");
+    let model = project.dir.path().join("formal/Specs/Bonus.lean");
+    let source = fs::read_to_string(model).expect("model");
+    let typed = source.lines().position(|line| line.contains(">= 90900"));
+    assert_eq!(limit["line"], typed.expect("the condition") + 1);
+
+    // A single number makes this condition true.
+    let never = find("the condition `n * n + 3 * n = 187054` became always false");
+    assert_eq!(never["catching"]["input"], json!({"total": 431}));
+
+    // What the `deriving` clause wrote is no part of the score.
+    for fault in report["strength"][0]["faults"].as_array().expect("faults") {
+        let definition = fault["definition"].as_str().expect("definition");
+        assert!(
+            !definition.contains("instBEqKind") || definition.ends_with("isFree"),
+            "{fault:#}"
+        );
+    }
+}
+
+const BOUNDED: &str = "def rates : Vector Nat 3 := #v[5, 7, 9]
+
+def place (n : Nat) : Fin 3 :=
+  if h : n < 3 then ⟨n, h⟩ else 0
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := rates.get (place input.total) }";
+
+#[test]
+fn a_number_in_a_type_is_no_fault() {
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[(1, &[("bonus", 7)]), (2500, &[("bonus", 5)])]),
+        model: BOUNDED,
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  simp only [evaluate]
+  generalize place input.total = i
+  revert i
+  decide",
+        adapter: "n = value[\"total\"]
+    return {\"bonus\": [5, 7, 9][n if n < 3 else 0]}",
+    }) else {
+        return;
+    };
+    project.config("[strength]\nmin_percent = 100\n");
+    let report = project.verify(0);
+    let spec = &report["strength"][0];
+    assert_eq!(spec["notRun"], 0, "{spec:#}");
+    assert_eq!(spec["minPercent"], 100);
+    let output = bluffproof(project.dir.path())
+        .expect("toolchain")
+        .arg("verify")
+        .env("TMPDIR", project.temporary.path())
+        .output()
+        .expect("run verify");
+    let text = String::from_utf8(output.stdout).expect("text");
+    assert!(text.contains("Every run notices at least 100%"), "{text}");
+}
+
+/// A wrong condition gives the index 3 of 3, first at 300.
+const OUTSIDE: &str = "def rates : Vector Nat 3 := #v[5, 5, 5]
+
+def place (n : Nat) : Fin 3 :=
+  if h : n * n + 3 * n < 90900 then ⟨n / 100, by
+    have c : n < 300 := by
+      apply Classical.byContradiction
+      intro c
+      have := Nat.mul_le_mul (Nat.le_of_not_lt c) (Nat.le_of_not_lt c)
+      omega
+    omega⟩ else 0
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := rates.get (place input.total) % 1000000000 }";
+
+#[test]
+fn an_index_out_of_bounds_is_a_difference_and_no_crash() {
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[(1, &[("bonus", 5)]), (2500, &[("bonus", 5)])]),
+        model: OUTSIDE,
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  simp only [evaluate]
+  generalize place input.total = i
+  revert i
+  decide",
+        adapter: "return {\"bonus\": 5}",
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    let spec = &report["strength"][0];
+    assert_eq!(spec["status"], "scored", "{spec:#}");
+    assert_eq!(spec["notRun"], 0, "{spec:#}");
+    let change = "`n * n + 3 * n < 90900` became `n * n + 3 * n ≤ 90900`";
+    let missed = faults(&report, "missed");
+    let limit = missed.iter().find(|fault| fault["change"] == change);
+    let limit = limit.unwrap_or_else(|| panic!("{spec:#}"));
+    assert_eq!(limit["catching"]["input"], json!({"total": 300}));
+    assert_eq!(
+        limit["catching"]["fault"],
+        json!({"error": "a value is outside of its bounds"})
+    );
 }
 
 /// Runs more steps than the score allows for some of the numbers that a run draws, and for none that

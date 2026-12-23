@@ -230,11 +230,15 @@ These are the faults:
 | A case of a `match` | The result of another case |
 
 Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
-not what a `deriving` clause writes. Up to 100 faults are tried for each spec, spread evenly over
+not what a `deriving` clause writes. A number that is part of a type, such as the 3 in `Vector Nat 3`,
+is not changed, because no program can get it wrong. Up to 100 faults are tried for each spec, spread evenly over
 the model.
 
 A change can break a proof next to it, as in `if h : n < 5 then ...`. `verify` runs such a copy
-without its proofs, so the fault is tried like any other.
+without its proofs, so the fault is tried like any other. Where the code of Lean relies on such a proof,
+as an index into a list does, the copy first checks that it still holds. If it does not, the
+changed model has no answer, and the fault shows as
+`{"error":"a value is outside of its bounds"}`.
 
 A fault counts as **noticed** when the changed model gives another answer than the model on an
 input that the suite compared, and as **missed** when only another input shows the difference. All
@@ -248,12 +252,17 @@ others are **undecided**, and `11 of 12 faults noticed` leaves them out:
 | `crashed` | The changed model crashed or needed too much memory |
 | `notBuilt` | Lean could not compile the changed model |
 
-`verify` could not test the last three. The report names them, because an input may well show them:
+`verify` could not test the last three. After 11 crashes in one spec it does not try the rest, which
+counts in `notRun` without an entry in the list. The report names five of each kind. Conditions that
+became always true or always false come first among the undecided ones: maybe no input ever tried
+that condition both ways.
 
 ```text
   Not tested, rejected by Lean: `i < rates.size` became `i ≤ rates.size`
     in Specs.Freight.evaluate, formal/Specs/Freight.lean:22
-  Undecided and left out: 2 without an input that shows a difference
+  Undecided: the condition `input.grams = 700` became always false
+    in Specs.Freight.evaluate, formal/Specs/Freight.lean:24
+  Undecided and left out: 1 without an input that shows a difference
 ```
 
 To find an input that shows a fault, `verify` changes the compared inputs, and looks for the limit of
@@ -289,7 +298,11 @@ A fault that `verify` could not test counts as not noticed: nothing says that th
 other undecided faults are not in the percentage. Many of them change nothing that an input could
 show, so with them even a perfect suite could miss the threshold. Faults that were not tried because
 the model has more than 100 are not in it either. So 100 percent does not mean that every
-fault is noticed. The report shows how many were left out.
+fault is noticed. A run that reaches the threshold says how many are undecided:
+
+```text
+  Every run notices at least 100%, 9 undecided (`min_percent = 90`)
+```
 
 With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
 cause: there is no score, no suite compared the spec, or no fault was decided. The message names the

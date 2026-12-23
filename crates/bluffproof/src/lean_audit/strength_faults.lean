@@ -92,6 +92,20 @@ private partial def conditionFaults (condition : Expr) : MetaM (Array (Expr × E
   | (``Not, #[a]) => return (← conditionFaults a).map fun (old, new, a) => (old, new, mkNot a)
   | _ => return #[]
 
+/-- The condition whose limit the search looks for. Two numbers are equal at a single place, which
+is easy to miss. It is where `≤` between them ends. -/
+private def searched (condition : Expr) : MetaM Expr := do
+  let compared (α a b : Expr) := do
+    if ← isNumber α then mkAppOptM ``LE.le #[α, none, a, b] else return condition
+  match condition.consumeMData.getAppFnArgs with
+  | (``Ne, #[α, a, b]) => compared α a b
+  | (``Eq, #[α, a, b]) =>
+    if !b.isConstOf ``Bool.true then return ← compared α a b
+    match a.getAppFnArgs with
+    | (``BEq.beq, #[α, _, a, b]) | (``bne, #[α, _, a, b]) => compared α a b
+    | _ => return condition
+  | _ => return condition
+
 /-- The type as an enum: at least two constructors, none with an argument. -/
 private def enum? (env : Environment) (type : Name) : Option InductiveVal := do
   let .inductInfo info ← env.find? type | none
@@ -218,6 +232,18 @@ private def caseFaults (term : Expr) : MetaM Faults := do
       found := found.push (fault, mkAppN term.getAppFn (args.set! (first + index) changed))
   return found
 
+/-- Whether the type of the result, or of another argument than a proof, says the value of the
+argument of `type`, a function type. `Vector.get {n : Nat} (xs : Vector α n)` does so with `n`. -/
+private def isInTypes (type : Expr) : MetaM Bool := do
+  let .forallE name domain body binder := type | return false
+  unless body.hasLooseBVar 0 do return false
+  withLocalDecl name binder domain fun param =>
+    forallTelescopeReducing (body.instantiate1 param) fun later result => do
+      if (← Core.betaReduce result).containsFVar param.fvarId! then return true
+      later.anyM fun other => do
+        let type ← Core.betaReduce (← inferType other)
+        return type.containsFVar param.fvarId! && !(← isProp type)
+
 mutual
 
 /-- Every fault in `term`, which the compiled model computes. -/
@@ -264,6 +290,7 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
       type ← whnf (type.instantiateRevRange start position args)
       start := position
     let .forallE _ domain body binder := type | break
+    let arrow := type.instantiateRevRange start position args
     type := body
     if binder.isInstImplicit && !(← isWritten args[position]!) then continue
     let domain := domain.instantiateRevRange start position args
@@ -272,7 +299,11 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
     let others := match neutral? with
       | some value => args.set! (1 - position) (mkConst value)
       | none => args
-    let inside ← rebuild (← faultsOf domain args[position]!) (put args) (wrapAlone := put others)
+    let mut inside ← rebuild (← faultsOf domain args[position]!) (put args) (wrapAlone := put others)
+    if !inside.isEmpty && (← isInTypes arrow) then
+      -- The `3` of `Vector Nat 3` is a part of a type, where no program can have a mistake.
+      let whole ← inferType term
+      inside ← inside.filterM fun (_, changed) => isTypeCorrect changed <&&> do isDefEq (← inferType changed) whole
     found := found ++ widen inside term
   return found
 
@@ -315,7 +346,7 @@ private partial def decided (condition : Expr) (build : Expr → Expr → Expr) 
     found := found.push ({ fault .replaced before after with part? := some before }, ← withDecision changed build)
   found := found ++ (← insideCondition condition build)
   found.mapM fun (fault, term) => do
-    let part := fault.part?.getD condition
+    let part ← searched (fault.part?.getD condition)
     return ({ fault with part? := none, alone? := some (← withDecision part build, yes) }, term)
 
 /-- The faults of the terms that a condition compares. Lean finds the decision for each again. -/

@@ -513,6 +513,9 @@
               "decidedEveryRun": {
                 "type": "integer"
               },
+              "minPercent": {
+                "type": "integer"
+              },
               "notRun": {
                 "type": "integer"
               },

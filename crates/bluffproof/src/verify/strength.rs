@@ -47,7 +47,8 @@ const LIMITS: Limits = Limits {
 };
 /// Each process holds a copy of the environment in memory.
 const MAX_WORKERS: usize = 4;
-/// Faults of one spec that may end the process.
+/// How often faults of one spec, or the search for their limits, may end the process. The faults
+/// after that count as not tested.
 const MAX_CRASHES: usize = 10;
 /// Ends of the process because of inputs that only this run compared, before it goes on without them.
 const MAX_DRAWN_ENDINGS: usize = 3;
@@ -284,6 +285,10 @@ struct Run {
     uses_drawn: bool,
     /// How often one of those inputs ended the process.
     drawn_endings: usize,
+    /// The condition whose limit the program looks for.
+    searching: Option<usize>,
+    /// The conditions whose search ended the process.
+    skip: Vec<usize>,
     found: usize,
     kept: usize,
     faults: Vec<(FaultRecord, Verdict)>,
@@ -305,7 +310,8 @@ struct FaultRecord {
     index: usize,
     module: String,
     definition: String,
-    lines: Option<(usize, usize)>,
+    /// The first and the last line of the definition, with its comment, and the line of its name.
+    lines: Option<(usize, usize, usize)>,
     #[serde(default)]
     change: String,
     #[serde(default)]
@@ -347,6 +353,8 @@ impl Run {
             partly: None,
             uses_drawn: job.inputs.values().any(|compared| !compared.every_run),
             drawn_endings: 0,
+            searching: None,
+            skip: Vec::new(),
             found: 0,
             kept: 0,
             faults: Vec::new(),
@@ -356,7 +364,12 @@ impl Run {
 
     /// Notes one record of the program. A record that does not fit is an error in the program.
     fn note(&mut self, kind: &str, record: Value) -> Result<(), String> {
+        self.searching = match kind {
+            "search" => Some(number(&record, "condition")?),
+            _ => None,
+        };
         match kind {
+            "search" | "searched" => {}
             "start" | "drawn" | "limit" | "spec" => self.prepare(kind, &record)?,
             "fault" => {
                 self.partly = None;
@@ -410,10 +423,34 @@ impl Run {
             return;
         }
         self.crashes += 1;
-        if self.crashes > MAX_CRASHES {
-            self.outcome = Some(Err("too many faults ended the program".into()));
-            return;
+        self.go_on_after(step, ending, errors, started_at);
+        if self.crashes > MAX_CRASHES && self.outcome.is_none() {
+            self.outcome = Some(if self.faults.is_empty() {
+                Err("too many faults ended the program".into())
+            } else {
+                Ok(())
+            });
         }
+    }
+
+    fn go_on_after(
+        &mut self,
+        step: Step,
+        ending: &Ending,
+        errors: &str,
+        started_at: Option<usize>,
+    ) {
+        match (step, self.searching.take()) {
+            // The search runs the model with other changes than this fault, for all faults.
+            (Step::Fault(fault), Some(condition)) => {
+                self.next_fault = fault.index;
+                self.skip.push(condition);
+            }
+            (step, _) => self.after_step(step, ending, errors, started_at),
+        }
+    }
+
+    fn after_step(&mut self, step: Step, ending: &Ending, errors: &str, started_at: Option<usize>) {
         match step {
             Step::Waiting | Step::Preparing | Step::Drawn => {
                 self.outcome = Some(Err(describe_ending(ending, errors)));
@@ -598,7 +635,7 @@ fn write_input(
 fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()> {
     write!(
         file,
-        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"compared\":[",
+        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"skip\":{},\"compared\":[",
         run.id,
         json!(job.module),
         job.suites.len(),
@@ -606,6 +643,7 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()
         job.knows_fixed(),
         run.next_fault,
         run.next_limit,
+        json!(run.skip),
     )?;
     let mut inputs: Vec<_> = job
         .inputs
@@ -650,6 +688,11 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
     let mut undecided = 0;
     let mut not_run = 0;
     let mut repeatable = 0;
+    let given_up = if run.crashes > MAX_CRASHES {
+        run.kept.saturating_sub(run.next_fault)
+    } else {
+        0
+    };
     let decided = run
         .faults
         .iter()
@@ -691,9 +734,10 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
             .then(|| "no tried input tells a fault from the model".to_owned()),
         suites,
         decided_every_run: known.then_some(repeatable),
-        undecided,
-        not_run,
+        undecided: undecided + given_up,
+        not_run: not_run + given_up,
         untried: run.found - run.kept.min(run.found),
+        min_percent: None,
         faults,
     })
 }
@@ -756,13 +800,28 @@ fn describe(context: &Context<'_>, fault: &FaultRecord) -> FaultReport {
     }
 }
 
+/// Both texts on one line. Long ones start shortly before the place where they differ, so that a cut
+/// does not make them equal.
+fn differing(before: &str, after: &str) -> (String, String) {
+    let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (before, after) = (line(before), line(after));
+    let pairs = before.chars().zip(after.chars());
+    let same = pairs.take_while(|(a, b)| a == b).count();
+    if same < MAX_CHANGE / 2 {
+        return (before, after);
+    }
+    let from = |text: &str| -> String {
+        let rest = text.chars().skip(same - MAX_CHANGE / 4);
+        std::iter::once('…').chain(rest).collect()
+    };
+    (from(&before), from(&after))
+}
+
 /// The change in one sentence.
 fn change(fault: &FaultRecord) -> String {
-    let short = |text: &str| {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        format!("`{}`", crate::report::clip_line(&text, MAX_CHANGE))
-    };
-    let (before, after) = (short(&fault.before), short(&fault.after));
+    let short = |text: &str| format!("`{}`", crate::report::clip_line(text, MAX_CHANGE));
+    let (before, after) = differing(&fault.before, &fault.after);
+    let (before, after) = (short(&before), short(&after));
     match fault.change.as_str() {
         "alwaysTrue" => format!("the condition {before} became always true"),
         "alwaysFalse" => format!("the condition {before} became always false"),
@@ -774,7 +833,13 @@ fn change(fault: &FaultRecord) -> String {
             let (case, cases) = (fault.case.unwrap_or(0), fault.cases.unwrap_or(0));
             format!(
                 "case {case} of {cases} of the `match` on {} became {after} instead of {before}",
-                short(&fault.subject)
+                short(
+                    &fault
+                        .subject
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
             )
         }
         "" => "a change that Lean cannot print".into(),
@@ -782,8 +847,9 @@ fn change(fault: &FaultRecord) -> String {
     }
 }
 
-/// The file of the changed definition and the line of the change, or of the definition when the
-/// changed text is not there exactly once.
+/// The file of the changed definition and the line of the change. Lean keeps the place of a
+/// definition, but not of the terms in it. So the line is that of the name when the changed text is
+/// not in the code exactly once.
 fn place(context: &Context<'_>, fault: &FaultRecord) -> Option<(String, Option<usize>)> {
     let parts = lake_name(&fault.module)?;
     let relative: PathBuf = parts.iter().collect();
@@ -796,11 +862,25 @@ fn place(context: &Context<'_>, fault: &FaultRecord) -> Option<(String, Option<u
     let name = path.strip_prefix(context.root).unwrap_or(&path);
     let line = fault
         .lines
-        .map(|(first, last)| changed_line(&text, first, last, &fault.before).unwrap_or(first));
+        .map(|(first, last, name)| changed_line(&text, first, last, &fault.before).unwrap_or(name));
     Some((name.display().to_string(), line))
 }
 
-/// Lean prints the changed term with other spaces and line breaks than the source.
+/// `text` without spaces, and with the signs that Lean prints for what one can type in two ways.
+fn printed(text: &str) -> String {
+    let packed: String = text.split_whitespace().collect();
+    [
+        (">=", "≥"),
+        ("<=", "≤"),
+        ("/\\", "∧"),
+        ("\\/", "∨"),
+        ("->", "→"),
+    ]
+    .iter()
+    .fold(packed, |text, (typed, sign)| text.replace(typed, sign))
+}
+
+/// Lean prints the changed term with other spaces, line breaks and signs than the source.
 fn changed_line(text: &str, first: usize, last: usize, before: &str) -> Option<usize> {
     let code = strip_lean_comments(text);
     let text = code.as_deref().unwrap_or(text);
@@ -809,9 +889,9 @@ fn changed_line(text: &str, first: usize, last: usize, before: &str) -> Option<u
     let lines = text.lines().enumerate().take(last);
     for (index, line) in lines.skip(first.checked_sub(1)?) {
         starts.push((packed.len(), index + 1));
-        packed.extend(line.split_whitespace());
+        packed.push_str(&printed(line));
     }
-    let before: String = before.split_whitespace().collect();
+    let before = printed(before);
     let mut found = packed.match_indices(&before);
     let (at, _) = found.next().filter(|_| !before.is_empty())?;
     if found.next().is_some() {
@@ -838,7 +918,7 @@ mod tests {
     }
 
     fn record(fault: usize) -> Value {
-        json!({"index": fault, "module": "Specs.Fee", "definition": "f", "lines": [1, 2]})
+        json!({"index": fault, "module": "Specs.Fee", "definition": "f", "lines": [1, 2, 1]})
     }
 
     fn run_at(fault: usize) -> Run {
@@ -1025,6 +1105,49 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_does_not_make_two_texts_equal() {
+        let long = "x + ".repeat(200);
+        let (before, after) = differing(&format!("{long}1"), &format!("{long}2"));
+        assert!(
+            before.starts_with('…') && before.ends_with("+ 1"),
+            "{before}"
+        );
+        assert!(after.ends_with("+ 2") && after.chars().count() < MAX_CHANGE);
+        assert_eq!(differing("a\n b", "a c"), ("a b".into(), "a c".into()));
+    }
+
+    #[test]
+    fn a_crash_in_the_search_costs_one_condition_and_no_fault() {
+        let mut run = run_at(0);
+        run.note("search", json!({"condition": 3})).expect("search");
+        run.interrupted(&Ending::TooMuchMemory, "", Some(0));
+        assert_eq!((run.next_fault, run.faults.len()), (0, 0));
+        assert_eq!(run.skip, [3]);
+        run.note("fault", record(0)).expect("fault");
+        run.note("search", json!({"condition": 4})).expect("search");
+        run.note("searched", json!({})).expect("searched");
+        run.interrupted(&Ending::TooMuchMemory, "", Some(0));
+        assert_eq!((run.next_fault, run.faults.len()), (1, 1));
+        assert_eq!(run.skip, [3]);
+    }
+
+    #[test]
+    fn many_crashes_keep_the_score_of_the_other_faults() {
+        let mut run = run_at(0);
+        run.kept = MAX_CRASHES + 5;
+        let undecided = json!({"status": "undecided", "reason": "noInput"});
+        run.note("result", undecided).expect("result");
+        for fault in 1..=MAX_CRASHES + 1 {
+            assert!(run.outcome.is_none());
+            run.note("fault", record(fault)).expect("fault");
+            run.interrupted(&Ending::TooMuchMemory, "", Some(fault));
+        }
+        assert!(matches!(run.outcome, Some(Ok(()))));
+        assert_eq!(run.faults.len(), MAX_CRASHES + 2);
+        assert_eq!(run.kept - run.next_fault, 3);
+    }
+
+    #[test]
     fn a_change_is_placed_only_where_its_text_stands_once() {
         let text = "def f :=\n  if a ≤\n     3 then 1 else 1\ndef g := a ≤ 3\n";
         assert_eq!(changed_line(text, 1, 3, "a ≤ 3"), Some(2));
@@ -1034,6 +1157,8 @@ mod tests {
         assert_eq!(changed_line(text, 1, 3, ""), None);
         let quoted = "/-- Free when a ≤ 3,\n/- or -/ so. -/\ndef f := -- a ≤ 3\n  a≤3\n";
         assert_eq!(changed_line(quoted, 1, 4, "a ≤ 3"), Some(4));
+        let typed = quoted.replace("a≤3", "a <= 3 /\\ b >= 4");
+        assert_eq!(changed_line(&typed, 1, 4, "a ≤ 3 ∧ b ≥ 4"), Some(4));
         assert_eq!(changed_line(text, 0, 3, "3"), None);
     }
 }
