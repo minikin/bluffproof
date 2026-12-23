@@ -228,30 +228,47 @@ fn a_range_and_a_constant_in_the_code_reach_every_language_and_the_report() {
     let output = verify(root, &["--proof-only", "--format", "pr-comment"]).expect("Lean toolchain");
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("> Ranges: Timer compares"), "{text}");
+    assert!(text.contains("> Constants from the code: "), "{text}");
 }
 
 #[test]
 fn the_oracle_refuses_numbers_outside_a_range() {
-    let project = timer();
+    let project = small(DIAL, DIAL_MODEL, DIAL_RULE, DIAL_PY);
     let root = project.path();
     let Some(mut run) = bluffproof(root) else {
         return;
     };
+    let cases = [
+        ("9", "{\"y\":9}"),
+        ("10", "field 'payload.x' is 10, outside its range 0..9"),
+        ("1.0", "containing '.'"),
+        ("1e0", "containing 'e'"),
+        ("1e3", "containing 'e'"),
+        ("-1", "error"),
+        ("-0", "'-0'"),
+        ("\"5\"", "error"),
+        ("null", "error"),
+        ("true", "error"),
+        ("9007199254740992", "error"),
+        ("99999999999999999999999999", "error"),
+    ];
+    let requests: Vec<_> = (cases.iter())
+        .map(|(x, _)| format!("{{\"spec\":\"timer\",\"input\":{{\"x\":{x},\"on\":true}}}}\n"))
+        .collect();
+    write(&root.join("requests"), &requests.concat());
     write(
         &root.join(".bluffproof.toml"),
-        "[suites.probe]\ncommand = [\"sh\", \"-c\", \"for n in 525600 525601; do printf '{\\\"spec\\\":\\\"timer\\\",\\\"input\\\":{\\\"minutes\\\":%s,\\\"unit\\\":\\\"a\\\"}}\\n' $n | $BLUFFPROOF_ORACLE_BIN > out-$n.txt 2>&1; done; exit 1\"]\n",
+        "[suites.probe]\ncommand = [\"sh\", \"-c\", \"$BLUFFPROOF_ORACLE_BIN < requests > replies; exit 1\"]\n",
     );
     let output = run.args(["verify"]).output().expect("run verify");
-    let read = |name: &str| {
-        fs::read_to_string(root.join(name)).unwrap_or_else(|err| panic!("{err}: {output:?}"))
-    };
-    let inside: Value = serde_json::from_str(read("out-525600.txt").trim()).expect("JSON");
-    assert!(inside.to_string().contains("31536000"), "{inside}");
-    let outside = read("out-525601.txt");
-    assert!(
-        outside.contains("field 'payload.minutes' is 525601, outside its range 0..525600"),
-        "{outside}"
-    );
+    let replies =
+        fs::read_to_string(root.join("replies")).unwrap_or_else(|err| panic!("{err}: {output:?}"));
+    let replies: Vec<_> = replies.lines().collect();
+    assert_eq!(replies.len(), cases.len(), "{replies:?}");
+    for ((x, wanted), reply) in cases.iter().zip(replies) {
+        assert!(reply.contains(wanted), "{x}: {reply}");
+        assert_eq!(*x == "9", !reply.contains("error"), "{x}: {reply}");
+    }
 }
 
 #[test]
@@ -271,5 +288,127 @@ fn a_scenario_or_a_range_that_cannot_hold_stops_compile() {
         let text = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && text.contains(message), "{text}");
         assert!(!root.join("formal").exists());
+    }
+}
+
+/// A project in Python with one module `Timer`.
+fn small(feature: &str, model: &str, rule: &str, code: &str) -> tempfile::TempDir {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/01-timer.feature"), feature);
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    write(&root.join("src/timer.py"), code);
+    let output = compile(root, &["--lang", "python"]);
+    assert!(output.status.success(), "{output:?}");
+    write(
+        &root.join(".bluffproof.toml"),
+        "[suites.Python]\ncommand = [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"]\n",
+    );
+    let spec = root.join("formal/Specs/Timer.lean");
+    let source = fs::read_to_string(&spec).expect("compiled module");
+    let start = source.find("def evaluate").expect("evaluator stub");
+    let end = source.find("-- BEGIN GENERATED WIRE").expect("wire block");
+    let source = format!("{}{model}\n\n{}", &source[..start], &source[end..]);
+    let start = source.find("theorem rule_1").expect("rule stub");
+    let end = source.rfind("end Specs.Timer").expect("namespace end");
+    let source = format!("{}{rule}\n\n{}", &source[..start], &source[end..]);
+    fs::write(&spec, source).expect("model and proof");
+    connect(
+        &root.join("tests/test_01_timer_oracle.py"),
+        "#",
+        "from src.timer import evaluate",
+    );
+    project
+}
+
+fn verify_json(root: &Path) -> Option<Value> {
+    Some(report(&verify(
+        root,
+        &["--require-suites", "--format", "json"],
+    )?))
+}
+
+const DIAL: &str = "@slug(01-timer) @range(x, 0..9)
+Feature: Timer
+  Rule: Y is x
+    Scenario: One
+      Given x is 5 and on is true
+      Then y is 5
+";
+const DIAL_MODEL: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { y := input.x }";
+const DIAL_RULE: &str = "theorem rule_1_y_is_x (input : SpecInput) :
+    (evaluate input).y = input.x := by
+  simp [evaluate]";
+const DIAL_PY: &str = "def evaluate(value):
+    return {'y': value['x']}
+";
+
+#[test]
+fn a_model_that_leaves_the_range_of_its_output_is_named_as_the_cause() {
+    let feature = DIAL.replace("@range(x, 0..9)", "@range(y, 0..10)");
+    let project = small(&feature, DIAL_MODEL, DIAL_RULE, DIAL_PY);
+    let Some(failed) = verify_json(project.path()) else {
+        return;
+    };
+    assert_eq!(failed["decision"], "failed", "{failed:#}");
+    let found = &failed["diagnostics"][0];
+    let message = found["message"].as_str().expect("message");
+    assert!(
+        message.contains("the model's own result `y` is 11, outside its range 0..10")
+            && message.contains("nothing about your code"),
+        "{message}"
+    );
+    let hint = found["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("`evaluate` in the Lean model") && !hint.contains("Fix the implementation"),
+        "{hint}"
+    );
+}
+
+#[test]
+fn a_full_comparison_of_a_range_leaves_nothing_out() {
+    let project = small(DIAL, DIAL_MODEL, DIAL_RULE, DIAL_PY);
+    let root = project.path();
+    let Some(passed) = verify_json(root) else {
+        return;
+    };
+    assert_eq!(passed["decision"], "passed", "{passed:#}");
+    // Ten numbers and a switch.
+    assert!(
+        passed["comparisons"].as_u64().expect("count") >= 20,
+        "{passed:#}"
+    );
+    assert_eq!(passed["codeConstants"], Value::Null);
+
+    // An adapter that keeps the test from most combinations.
+    let test = root.join("tests/test_01_timer_oracle.py");
+    let source = fs::read_to_string(&test).expect("test");
+    let adapter = "from src.timer import evaluate";
+    let skips = "from src.timer import evaluate as real
+import unittest
+
+
+def evaluate(value):
+    if value['x'] == 7:
+        raise unittest.SkipTest('seven')
+    return real(value)";
+    fs::write(&test, source.replace(adapter, skips)).expect("adapter");
+    let failed = verify_json(root).expect("Lean toolchain");
+    assert_eq!(failed["decision"], "failed", "{failed:#}");
+
+    // Changes to what `compile` wrote, in the test and in the oracle.
+    for (path, from, to) in [
+        ("tests/test_01_timer_oracle.py", "7", "6"),
+        ("formal/Specs/Timer.lean", "number ≤ 9", "number ≤ 8"),
+    ] {
+        let path = root.join(path);
+        fs::write(&test, &source).expect("test");
+        let whole = fs::read_to_string(&path).expect("generated file");
+        assert!(whole.contains(from), "{whole}");
+        fs::write(&path, whole.replacen(from, to, 1)).expect("edit");
+        let failed = verify_json(root).expect("Lean toolchain");
+        assert_eq!(failed["failedStage"], "specDiscovery", "{failed:#}");
+        fs::write(&path, whole).expect("restore");
     }
 }

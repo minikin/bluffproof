@@ -348,6 +348,54 @@ fn a_type_tag_that_appears_or_goes_away_is_a_weakening() {
     );
 }
 
+/// The range stays, and only the sides of the feature that have the field change.
+#[test]
+fn a_range_of_a_field_that_moves_says_what_changed() {
+    let repo = Repo::empty();
+    let path = "specs/01-timer.feature";
+    let sides = |given: &str, then: &str| {
+        format!(
+            "@range(left, 0..60)\nFeature: Timer\n  Scenario: One\n    Given {given}\n    Then {then}\n"
+        )
+    };
+    let input = sides("left is 5", "ok is true");
+    let output = sides("on is true", "left is 5");
+    let both = sides("left is 5", "left is 5");
+    for (old, new, class, detail) in [
+        (
+            &output,
+            &both,
+            "weakening",
+            "numbers outside the range are not compared",
+        ),
+        (
+            &input,
+            &both,
+            "weakening",
+            "the model must stay inside the range",
+        ),
+        (
+            &both,
+            &input,
+            "weakening",
+            "the output no longer has the field, so its range is not checked",
+        ),
+        (&both, &output, "other", "the input no longer has the field"),
+    ] {
+        write(repo.root(), path, old);
+        repo.mark_base();
+        write(repo.root(), path, new);
+        let report = repo.json();
+        let changes = report["changes"].as_array().expect("changes");
+        let change = changes.iter().find(|change| change["kind"] == "range");
+        let change = change.expect("range");
+        assert_eq!(
+            (&change["class"], &change["detail"]),
+            (&class.into(), &detail.into())
+        );
+    }
+}
+
 #[test]
 fn a_new_or_narrower_range_is_a_weakening() {
     let repo = Repo::empty();

@@ -20,7 +20,7 @@ use crate::config::{Capabilities, Config, OpenSpecConfig};
 use crate::diagnostics::Code;
 use crate::digest::{Algorithm, object_id};
 use crate::gherkin::openspec::{self, Capability, Tree};
-use crate::gherkin::ranges::DeclaredRange;
+use crate::gherkin::ranges::{DeclaredRange, NumberRange};
 use crate::gherkin::{self, FeatureSpec};
 use crate::lean_audit::{self, LeanText};
 use crate::repository::{
@@ -1436,22 +1436,36 @@ fn range_class(
     old: Option<&DeclaredRange>,
     new: Option<&DeclaredRange>,
 ) -> (Class, Option<&'static str>) {
-    let wider = match (old, new) {
-        (Some(old), Some(new)) => new.range.covers(old.range),
-        (_, None) => true,
-        (None, Some(_)) => false,
+    let input =
+        |side: Option<&DeclaredRange>| side.filter(|side| side.input).map(|side| side.range);
+    let output =
+        |side: Option<&DeclaredRange>| side.filter(|side| side.output).map(|side| side.range);
+    // Whether `range` leaves out a number that `other` holds. Without a range all numbers are held.
+    let leaves_out = |range: Option<NumberRange>, other: Option<NumberRange>| {
+        range.is_some_and(|range| !other.is_some_and(|other| range.covers(other)))
     };
-    if !wider {
+    if leaves_out(input(new), input(old)) {
         let detail = "numbers outside the range are not compared";
         return (Class::Weakening, Some(detail));
     }
-    let same_input_only = old.is_none_or(|old| !old.output) && new.is_none_or(|new| !new.output);
-    if same_input_only {
-        (Class::Other, Some("more numbers are compared"))
-    } else {
-        let detail = "the model can return numbers that were refused";
-        (Class::Weakening, Some(detail))
+    if leaves_out(output(old), output(new)) {
+        let detail = if new.is_some_and(|new| !new.output) {
+            "the output no longer has the field, so its range is not checked"
+        } else {
+            "the model can return numbers that were refused"
+        };
+        return (Class::Weakening, Some(detail));
     }
+    if leaves_out(output(new), output(old)) {
+        let detail = "the model must stay inside the range";
+        return (Class::Weakening, Some(detail));
+    }
+    let detail = if new.is_some_and(|new| !new.input) {
+        "the input no longer has the field"
+    } else {
+        "more numbers are compared"
+    };
+    (Class::Other, Some(detail))
 }
 
 fn diff_items(path: &str, mut before: Items, mut after: Items, out: &mut Vec<Change>) -> bool {
