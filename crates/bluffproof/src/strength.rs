@@ -1,6 +1,8 @@
 //! The strength score in the reports: how many small faults in the model the inputs that the
 //! suites compared would notice. `verify::strength` computes it.
 
+pub(crate) mod rules;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -40,6 +42,9 @@ pub(crate) struct SpecStrength {
     pub(crate) min_percent: Option<u8>,
     /// The faults that a suite missed or that are undecided.
     pub(crate) faults: Vec<FaultReport>,
+    /// Whether the rules and scenarios notice the faults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rules: Option<rules::RuleCheck>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +157,7 @@ impl SpecStrength {
             untried: 0,
             min_percent: None,
             faults: Vec::new(),
+            rules: None,
         }
     }
 
@@ -164,6 +170,9 @@ impl SpecStrength {
         self.faults.truncate(items);
         for fault in &mut self.faults {
             fault.shrink(bytes, items);
+        }
+        if let Some(rules) = &mut self.rules {
+            rules.shrink(bytes, items);
         }
     }
 }
@@ -181,11 +190,15 @@ impl FaultReport {
     }
 
     fn place(&self) -> String {
-        match (&self.file, self.line) {
-            (Some(file), Some(line)) => format!("{}, {file}:{line}", self.definition),
-            (Some(file), None) => format!("{}, {file}", self.definition),
-            _ => self.definition.clone(),
-        }
+        fault_place(&self.definition, self.file.as_deref(), self.line)
+    }
+}
+
+fn fault_place(definition: &str, file: Option<&str>, line: Option<usize>) -> String {
+    match (file, line) {
+        (Some(file), Some(line)) => format!("{definition}, {file}:{line}"),
+        (Some(file), None) => format!("{definition}, {file}"),
+        _ => definition.to_owned(),
     }
 }
 
@@ -240,6 +253,7 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
         missed_lines(specs, &mut lines);
         not_run_lines(specs, &mut lines);
         undecided_lines(specs, &mut lines);
+        lines.extend(rules::lines(specs));
     } else if specs
         .iter()
         .any(|spec| spec.status == StrengthStatus::NoFaults)
@@ -490,6 +504,7 @@ mod tests {
             untried: 0,
             min_percent: None,
             faults,
+            rules: None,
         }
     }
 

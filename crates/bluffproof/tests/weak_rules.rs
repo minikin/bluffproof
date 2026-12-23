@@ -1,0 +1,473 @@
+//! What `bluffproof verify` says about rules whose theorems leave an answer open, and that nothing
+//! about it changes the score or what the checks decide. Skipped when `lake` is unavailable, unless
+//! `CI` is set.
+#![cfg(unix)]
+
+mod lean_support;
+mod report_schema;
+
+use std::fs;
+use std::path::Path;
+
+use lean_support::{bluffproof, report, write};
+use report_schema::assert_matches_schema;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const FEATURE: &str = "# Feature: Parking
+
+## Rule: Up to 30 minutes are free
+
+### Scenario: Short stay
+
+* Given minutes is 30 and resident is false
+* Then fee is 0
+
+## Rule: A longer stay costs 2 per started hour, at most 20
+
+### Scenario: Just over the free time
+
+* Given minutes is 31 and resident is false
+* Then fee is 2
+
+### Scenario: A long stay
+
+* Given minutes is 700 and resident is false
+* Then fee is 20
+
+## Rule: Residents pay half
+
+### Scenario: Resident
+
+* Given minutes is 125 and resident is true
+* Then fee is 3
+";
+
+const MODEL: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  if input.minutes ≤ 30 then { fee := 0 }
+  else
+    let fee := Nat.min (2 * ((input.minutes + 59) / 60)) 20
+    { fee := if input.resident then fee / 2 else fee }";
+const FREE: &str = "if minutes <= 30";
+
+const RULE_1: &str = "theorem rule_1_up_to_30_minutes_are_free (input : SpecInput)
+    (h : input.minutes ≤ 30) : (evaluate input).fee = 0 := by
+  grind [evaluate]";
+const RULE_2: &str = "rule_2_a_longer_stay_costs_2_per_started_hour_at_most_20";
+/// All that the rule says.
+const EXACT: &str = "(input : SpecInput) (h : input.minutes > 30) (hr : input.resident = false) :
+    (evaluate input).fee = Nat.min (2 * ((input.minutes + 59) / 60)) 20 := by
+  grind [evaluate]";
+/// Only the end of the rule.
+const AT_MOST: &str = "(input : SpecInput) : (evaluate input).fee ≤ 20 := by
+  grind [evaluate]";
+const RULE_3: &str = "theorem rule_3_residents_pay_half (input : SpecInput)
+    (h : input.resident = true) :
+    (evaluate input).fee = (evaluate { input with resident := false }).fee / 2 := by
+  grind [evaluate]";
+
+struct Project {
+    dir: TempDir,
+}
+
+impl Project {
+    fn new() -> Option<Self> {
+        Self::with(FEATURE)
+    }
+
+    fn with(feature: &str) -> Option<Self> {
+        let project = Self {
+            dir: tempfile::tempdir().expect("project"),
+        };
+        let root = project.dir.path();
+        write(&root.join("specs/01-parking.feature.md"), feature);
+        write(
+            &root.join("formal/lean-toolchain"),
+            &lean_support::toolchain(),
+        );
+        project.config("");
+        let output = bluffproof(root)?
+            .args(["compile", "--no-agents", "--lang", "python"])
+            .output()
+            .expect("run compile");
+        assert!(output.status.success(), "{output:?}");
+        Some(project)
+    }
+
+    fn config(&self, more: &str) {
+        let suite = "[suites.Python]\ncommand = [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"]\n";
+        write(&self.path(".bluffproof.toml"), &format!("{suite}{more}"));
+    }
+
+    fn path(&self, path: &str) -> std::path::PathBuf {
+        self.dir.path().join(path)
+    }
+
+    /// Writes the model, the second rule and code that is free under the condition `free`.
+    fn write(&self, model: &str, rule: &str, free: &str) {
+        let module = self.path("formal/Specs/Parking.lean");
+        splice(&module, "def evaluate", "-- BEGIN GENERATED WIRE", model);
+        let rules = format!(
+            "{RULE_1}\n\n-- Rule 2: A longer stay costs 2 per started hour, at most 20\ntheorem {RULE_2} {rule}\n\n-- Rule 3: Residents pay half\n{RULE_3}"
+        );
+        splice(&module, "theorem rule_1", "end Specs.Parking", &rules);
+        self.adapter(&format!(
+            "minutes = value[\"minutes\"]\n    {free}:\n        return {{\"fee\": 0}}\n    fee = min(2 * ((minutes + 59) // 60), 20)\n    return {{\"fee\": fee // 2 if value[\"resident\"] else fee}}"
+        ));
+    }
+
+    /// Writes the body of the Python function `evaluate(value)`.
+    fn adapter(&self, body: &str) {
+        splice(
+            &self.path("tests/test_01_parking_oracle.py"),
+            "def evaluate(value)",
+            "# BEGIN GENERATED PARITY TESTS",
+            &format!("def evaluate(value):\n    {body}\n\n"),
+        );
+    }
+
+    fn run(&self, format: &str) -> std::process::Output {
+        bluffproof(self.dir.path())
+            .expect("toolchain")
+            .args(["verify", "--require-suites", "--format", format])
+            .output()
+            .expect("run verify")
+    }
+
+    /// The strength of a run that must pass and leave a stamp.
+    fn strength(&self) -> Value {
+        let stamp = self.path("formal/.lake/bluffproof-verified.json");
+        let _ = fs::remove_file(&stamp);
+        let output = self.run("json");
+        let report = report(&output);
+        assert!(output.status.success(), "{report:#}");
+        assert_eq!(report["decision"], "passed", "{report:#}");
+        assert_matches_schema(&report);
+        assert!(stamp.is_file(), "a passing run left no stamp");
+        report["strength"][0].clone()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.run("human").stdout).expect("text")
+    }
+}
+
+fn splice(path: &Path, begin: &str, end: &str, text: &str) {
+    let mut source = fs::read_to_string(path).expect("generated file");
+    let start = source.find(begin).expect(begin);
+    let end = start + source[start..].find(end).expect(end);
+    source.replace_range(start..end, &format!("{text}\n\n"));
+    write(path, &source);
+}
+
+fn count(value: &Value, field: &str) -> u64 {
+    value[field]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{field} in {value:#}"))
+}
+
+const NEXT_STEP: &str = "Do not change the feature yourself.";
+
+#[test]
+fn a_rule_that_says_too_little_is_named_and_a_complete_one_is_not() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    // The model and the code let a car stay for free from a day on.
+    let model = MODEL.replacen(
+        "  else\n",
+        "  else if input.minutes ≥ 1440 then { fee := 0 }\n  else\n",
+        1,
+    );
+    assert_ne!(model, MODEL);
+    project.write(&model, AT_MOST, &format!("{FREE} or minutes >= 1440"));
+    // The warning is no part of the threshold.
+    project.config("[strength]\nmin_percent = 90\n");
+    let spec = project.strength();
+    let rules = &spec["rules"];
+    assert!(count(rules, "accepted") > 0, "{spec:#}");
+    let gaps = rules["gaps"].as_array().expect("gaps");
+    let [gap] = gaps.as_slice() else {
+        panic!("one gap for the one field: {rules:#}");
+    };
+    assert_eq!(gap["fields"], json!(["fee"]));
+    assert_ne!(gap["model"], gap["fault"]);
+    let named = gap["theorems"].as_array().expect("theorems");
+    let rule = named
+        .iter()
+        .find(|found| found["theorem"] == format!("Specs.Parking.{RULE_2}"));
+    assert_eq!(
+        rule.unwrap_or_else(|| panic!("{gap:#}"))["rule"],
+        "A longer stay costs 2 per started hour, at most 20"
+    );
+    assert_eq!(project.strength()["rules"], *rules, "a second run differs");
+    let text = project.text();
+    for part in [
+        "No rule or scenario excludes these faults",
+        "Both answers satisfy rule \"A longer stay costs 2 per started hour, at most 20\"",
+        NEXT_STEP,
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+
+    project.write(MODEL, EXACT, FREE);
+    let spec = project.strength();
+    let rules = &spec["rules"];
+    assert!(count(rules, "contradicted") > 10, "{spec:#}");
+    for field in ["accepted", "unclear"] {
+        assert_eq!(count(rules, field), 0, "{field}: {rules:#}");
+    }
+    assert_eq!(rules["gaps"], json!([]));
+    assert_eq!(rules["unread"], json!([]));
+    // Every fault that the score lists is contradicted or counted as not checked.
+    let decided = count(&spec, "decidedEveryRun");
+    assert_eq!(count(rules, "contradicted"), decided, "{spec:#}");
+    let text = project.text();
+    assert!(text.contains("Strength: "), "{text}");
+    assert!(!text.contains(NEXT_STEP), "{text}");
+
+    project.config("[strength]\nenabled = false\n");
+    let output = project.run("json");
+    assert_eq!(report(&output).get("strength"), None);
+}
+
+#[test]
+fn a_statement_that_cannot_be_evaluated_leaves_its_faults_open() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    // Lean cannot search all numbers for `rest`.
+    let rule = "(input : SpecInput) : ∃ rest : Nat, (evaluate input).fee + rest = 20 := by
+  exact ⟨20 - (evaluate input).fee, by grind [evaluate]⟩";
+    project.write(MODEL, rule, FREE);
+    let spec = project.strength();
+    let rules = &spec["rules"];
+    assert_eq!(count(rules, "accepted"), 0, "{rules:#}");
+    assert!(count(rules, "unclear") > 0, "{rules:#}");
+    assert!(count(rules, "contradicted") > 0, "{rules:#}");
+    let unread = rules["unread"].as_array().expect("unread");
+    assert_eq!(unread.len(), 1, "{rules:#}");
+    assert_eq!(unread[0]["theorem"], format!("Specs.Parking.{RULE_2}"));
+    let reason = unread[0]["reason"].as_str().expect("reason");
+    assert!(reason.starts_with("Lean has no way to decide"), "{reason}");
+}
+
+#[test]
+fn a_statement_that_ends_the_program_costs_only_this_check() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    project.write(MODEL, EXACT, FREE);
+    let before = project.strength();
+
+    // Only the statement asks for this much memory, which ends the program at once.
+    let rule = EXACT.replace(
+        "(evaluate input).fee = Nat.min (2 * ((input.minutes + 59) / 60)) 20 := by\n",
+        "(evaluate input).fee = Nat.min (2 * (((Array.replicate (input.minutes * 10000000000000) 0).size / 10000000000000 + 59) / 60)) 20 := by\n  rw [Array.size_replicate, Nat.mul_div_cancel _ (by decide)]\n",
+    );
+    assert_ne!(rule, EXACT);
+    project.write(MODEL, &rule, FREE);
+    let after = project.strength();
+    assert_eq!(after["status"], "scored", "{after:#}");
+    for field in ["suites", "decidedEveryRun", "undecided", "untried"] {
+        assert_eq!(after[field], before[field], "{field}: {after:#}");
+    }
+    let reason = after["rules"]["reason"].as_str();
+    let reason = reason.unwrap_or_else(|| panic!("{after:#}"));
+    assert!(reason.starts_with("the program ended with"), "{reason}");
+    assert_eq!(after["rules"]["gaps"], json!([]));
+    let text = project.text();
+    assert!(
+        text.contains("Not checked whether the rules of Specs.Parking exclude the faults"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_fault_that_ends_the_program_costs_only_itself() {
+    // Without the scenario that contradicts a fee above 20 at once.
+    let long = "### Scenario: A long stay\n\n* Given minutes is 700 and resident is false\n* Then fee is 20\n\n";
+    let feature = FEATURE.replace(long, "");
+    assert_ne!(feature, FEATURE);
+    let Some(project) = Project::with(&feature) else {
+        return;
+    };
+    // Such a fee asks for memory that no computer has.
+    let huge = "(input : SpecInput) :
+    (Array.replicate (((evaluate input).fee - 20) * 10000000000000) 0).size = 0 := by
+  rw [Array.size_replicate]
+  grind [evaluate]";
+    project.write(MODEL, huge, FREE);
+    let spec = project.strength();
+    let rules = &spec["rules"];
+    assert_eq!(rules.get("reason"), None, "{rules:#}");
+    assert!(count(rules, "unclear") > 0, "{rules:#}");
+    assert!(count(rules, "contradicted") > 0, "{rules:#}");
+    assert!(count(rules, "accepted") > 0, "{rules:#}");
+    assert_eq!(count(rules, "outOfTime"), 0, "{rules:#}");
+    assert_eq!(count(rules, "untried"), 0, "{rules:#}");
+}
+
+/// The place that `slot` gives is inside of three elements only as long as its proof is right.
+const SLOT: &str = "def slot (n : Nat) : { place : Nat // place < 3 } :=
+  if h : n < 3 then ⟨n, h⟩ else ⟨2, by decide⟩
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.resident then (slot (input.minutes / 60)).val else 5 }";
+
+#[test]
+fn a_statement_does_not_read_with_a_proof_that_a_fault_breaks() {
+    let feature = "# Feature: Parking\n\n## Rule: Residents pay by the hour\n\n### Scenario: Resident\n\n* Given minutes is 60 and resident is true\n* Then fee is 1\n";
+    let Some(project) = Project::with(feature) else {
+        return;
+    };
+    let module = project.path("formal/Specs/Parking.lean");
+    splice(&module, "def evaluate", "-- BEGIN GENERATED WIRE", SLOT);
+    let rule = "theorem rule_1_residents_pay_by_the_hour (input : SpecInput) (h : input.resident = true) :
+    (evaluate input).fee = #[0, 1, 2][(slot (input.minutes / 60)).val]'(slot (input.minutes / 60)).property := by
+  simp only [evaluate, h, ↓reduceIte]
+  generalize slot (input.minutes / 60) = found
+  obtain ⟨place, inside⟩ := found
+  match place, inside with
+  | 0, _ | 1, _ | 2, _ => rfl";
+    splice(&module, "theorem rule_1", "end Specs.Parking", rule);
+    project.adapter(
+        "return {\"fee\": min(value[\"minutes\"] // 60, 2) if value[\"resident\"] else 5}",
+    );
+    let spec = project.strength();
+    let rules = &spec["rules"];
+    assert_eq!(rules.get("reason"), None, "{rules:#}");
+    assert_eq!(rules["unread"], json!([]), "{rules:#}");
+    // `n < 3` as `n ≤ 3` and as always true. Nobody can say what the statement then means.
+    assert!(count(rules, "unclear") >= 2, "{rules:#}");
+}
+
+/// With the fault `0` in the place of `1`, `walk` never ends, while a short stay still has an answer.
+const WALK: &str = "def step : Nat := 1
+
+def walk (n acc : Nat) : Nat :=
+  if n < 1 then acc else walk (n - step) (acc + 1)
+termination_by n
+decreasing_by simp [step]; omega
+
+private theorem walk_eq (n acc : Nat) : walk n acc = n + acc := by
+  fun_induction walk n acc <;> simp_all [step] <;> omega
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.resident then walk (input.minutes % 200) 0 else step }";
+
+/// With `n ≤ 3` in the place of `n < 3`, `BOUND` takes an element that is not there.
+const BOUND: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.minutes
+  { fee := if h : n < 3 then #[0, 1, 2][n] else 2 }";
+
+/// How the check counts the faults of a model, for a rule with its proof and a resident who stays for
+/// that many minutes and pays as much.
+fn resident_pays(model: &str, adapter: &str, rule: &str, minutes: u32) -> Option<Value> {
+    let feature = format!(
+        "# Feature: Parking\n\n## Rule: Residents pay by the minute\n\n### Scenario: Resident\n\n* Given minutes is {minutes} and resident is true\n* Then fee is {minutes}\n"
+    );
+    let project = Project::with(&feature)?;
+    let module = project.path("formal/Specs/Parking.lean");
+    splice(&module, "def evaluate", "-- BEGIN GENERATED WIRE", model);
+    let rule = format!("theorem rule_1_residents_pay_by_the_minute (input : SpecInput) {rule}");
+    splice(&module, "theorem rule_1", "end Specs.Parking", &rule);
+    project.adapter(&format!("return {{\"fee\": {adapter}}}"));
+    let rules = project.strength()["rules"].clone();
+    // The statements themselves are fine.
+    assert_eq!(rules["unread"], json!([]), "{rules:#}");
+    assert_eq!(rules.get("reason"), None, "{rules:#}");
+    assert_eq!(count(&rules, "outOfTime"), 0, "{rules:#}");
+    Some(rules)
+}
+
+fn gap_changes(rules: &Value) -> Vec<&str> {
+    let gaps = rules["gaps"].as_array().expect("gaps").iter();
+    gaps.map(|gap| gap["change"].as_str().expect("change"))
+        .collect()
+}
+
+#[test]
+fn a_value_made_up_after_the_last_step_decides_nothing() {
+    let adapter = "value[\"minutes\"] % 200 if value[\"resident\"] else 1";
+    let proof = ":= by\n  grind [evaluate, step, walk_eq]";
+    // The value that takes the place of the missing answer is 0. It breaks this rule and scenario.
+    let exact = format!(
+        "(h : input.resident = true) :\n    (evaluate input).fee = input.minutes % 200 {proof}"
+    );
+    let Some(contradicting) = resident_pays(WALK, adapter, &exact, 40) else {
+        return;
+    };
+    // And it fits these.
+    let loose = format!(":\n    (evaluate input).fee ≤ input.minutes % 200 + 1 {proof}");
+    let accepting = resident_pays(WALK, adapter, &loose, 0).expect("toolchain");
+    for rules in [contradicting, accepting] {
+        assert_eq!(count(&rules, "unclear"), 1, "{rules:#}");
+        assert!(
+            !gap_changes(&rules).contains(&"`1` became `0`"),
+            "{rules:#}"
+        );
+    }
+}
+
+#[test]
+fn a_value_made_up_for_an_element_that_is_missing_decides_nothing() {
+    let adapter = "min(value[\"minutes\"], 2)";
+    // The value that takes the place of the element is the index. It breaks this rule.
+    let exact = ":\n    (evaluate input).fee = min input.minutes 2 := by
+  simp only [evaluate]
+  split
+  · rename_i h
+    have : input.minutes = 0 ∨ input.minutes = 1 ∨ input.minutes = 2 := by omega
+    rcases this with e | e | e <;> simp [e]
+  · omega";
+    let Some(contradicting) = resident_pays(BOUND, adapter, exact, 1) else {
+        return;
+    };
+    // And it fits this one.
+    let loose = "(h : input.minutes ≥ 3) :\n    (evaluate input).fee ≥ 2 := by
+  simp [evaluate, Nat.not_lt.mpr h]";
+    let accepting = resident_pays(BOUND, adapter, loose, 1).expect("toolchain");
+    for rules in [contradicting, accepting] {
+        // `n < 3` as `n ≤ 3`, as `n < 4` and as always true.
+        assert_eq!(count(&rules, "unclear"), 3, "{rules:#}");
+        for change in gap_changes(&rules) {
+            assert!(!change.contains("n < 3"), "{rules:#}");
+        }
+    }
+}
+
+#[test]
+fn a_fault_that_a_limit_of_time_leaves_out_is_not_examined() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    // Only the statement uses `spin`, which needs no stack and practically never ends.
+    let model = format!(
+        "{MODEL}\n\ndef spin : Nat → Nat → Nat\n  | 0, n => n\n  | k + 1, n => spin k n\n\nprivate theorem spin_eq (k n : Nat) : spin k n = n := by\n  induction k with\n  | zero => rfl\n  | succ k ih => simp [spin, ih]"
+    );
+    let rule = EXACT.replace(
+        "(evaluate input).fee = Nat.min (2 * ((input.minutes + 59) / 60)) 20 := by\n",
+        "(evaluate input).fee = Nat.min (2 * ((spin (input.minutes * 1000000000000) input.minutes + 59) / 60)) 20 := by\n  rw [spin_eq]\n",
+    );
+    assert_ne!(rule, EXACT);
+    project.write(&model, &rule, FREE);
+    let spec = project.strength();
+    assert_eq!(spec["status"], "scored", "{spec:#}");
+    let rules = &spec["rules"];
+    let late = count(rules, "outOfTime");
+    assert!(late > 0, "{rules:#}");
+    assert!(count(rules, "untried") >= late, "{rules:#}");
+    // The other statements still decide what they can.
+    assert!(count(rules, "contradicted") > 0, "{rules:#}");
+    for field in ["accepted", "unclear"] {
+        assert_eq!(count(rules, field), 0, "{field}: {rules:#}");
+    }
+    let unread = &rules["unread"][0];
+    assert_eq!(unread["reason"], "its evaluation takes too long");
+    let text = project.text();
+    let line = format!(
+        "Not checked whether the rules of Specs.Parking exclude {late} faults: the time ran out."
+    );
+    assert!(text.contains(&line), "{text}");
+}

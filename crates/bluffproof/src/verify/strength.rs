@@ -6,6 +6,8 @@
 //! `lean_audit/strength.lean`, prints one record per step, so that a fault which ends or stalls
 //! the process costs only itself.
 
+mod rules;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -33,7 +35,8 @@ use crate::strength::{
 pub(super) const PROGRAM: &str = concat!(
     include_str!("../lean_audit/common.lean"),
     include_str!("../lean_audit/strength_faults.lean"),
-    include_str!("../lean_audit/strength.lean")
+    include_str!("../lean_audit/strength.lean"),
+    include_str!("../lean_audit/strength_rules.lean")
 );
 const MODULE: &str = "BluffproofStrength";
 const STUB: &str = "import BluffproofStrength\n\nunsafe def main := Strength.run\n";
@@ -47,9 +50,10 @@ const LIMITS: Limits = Limits {
 };
 /// Each process holds a copy of the environment in memory.
 const MAX_WORKERS: usize = 4;
-/// How often faults of one spec, or the search for their limits, may end the process. The faults
-/// after that count as not tested.
+/// How often faults of one spec, or the search for their limits, may end the process, during the
+/// score and the check of the rules together. The faults after that count as not tested.
 const MAX_CRASHES: usize = 10;
+const TOO_MANY_CRASHES: &str = "too many faults ended the program";
 /// Ends of the process because of inputs that only this run compared, before it goes on without them.
 const MAX_DRAWN_ENDINGS: usize = 3;
 /// One bit per suite.
@@ -73,6 +77,8 @@ pub(super) struct Job {
     fixed: Option<BTreeSet<String>>,
     /// Where a line with an input makes every later run compare it.
     pub(super) saved_inputs: Option<String>,
+    /// The titles of the rules of a feature.
+    rules: Option<Vec<String>>,
 }
 
 pub(super) struct Compared {
@@ -195,6 +201,7 @@ impl Job {
                 scenarios.chain(required).collect()
             }),
             saved_inputs: sampled.map(|feature| corpus_file(&feature.slug)),
+            rules: feature.map(|feature| feature.rules.clone()),
         }
     }
 
@@ -293,6 +300,8 @@ struct Run {
     kept: usize,
     faults: Vec<(FaultRecord, Verdict)>,
     outcome: Option<Result<(), String>>,
+    /// What the check of the rules said, which starts after the score has its outcome.
+    rules: rules::Run,
 }
 
 /// What the program was doing at its last record.
@@ -359,12 +368,22 @@ impl Run {
             kept: 0,
             faults: Vec::new(),
             outcome: too_many.then(|| Err(format!("more than {MAX_SUITES} suites compare it"))),
+            rules: rules::Run::default(),
         }
+    }
+
+    /// Whether the program has more to do for this job.
+    fn is_pending(&self) -> bool {
+        self.outcome.is_none() || self.rules.resumes()
     }
 
     /// Notes one record of the program. A record that does not fit is an error in the program.
     fn note(&mut self, kind: &str, record: Value) -> Result<(), String> {
         self.searching = None;
+        if self.outcome.is_some() {
+            self.rules.note(kind, record);
+            return Ok(());
+        }
         match kind {
             "searched" => {}
             "search" | "start" | "drawn" | "limit" | "spec" => self.prepare(kind, &record)?,
@@ -423,12 +442,23 @@ impl Run {
         self.crashes += 1;
         self.go_on_after(step, ending, errors, started_at);
         if self.crashes > MAX_CRASHES && self.outcome.is_none() {
+            self.rules.fail(TOO_MANY_CRASHES);
             self.outcome = Some(if self.faults.is_empty() {
-                Err("too many faults ended the program".into())
+                Err(TOO_MANY_CRASHES.into())
             } else {
                 Ok(())
             });
         }
+    }
+
+    /// The same for the check of the rules. Returns whether the process ended in the middle of it.
+    fn check_interrupted(&mut self, ending: &Ending, errors: &str) -> bool {
+        let running = self.rules.interrupted(ending, errors);
+        self.crashes += usize::from(running);
+        if self.crashes > MAX_CRASHES && self.rules.resumes() {
+            self.rules.fail(TOO_MANY_CRASHES);
+        }
+        running
     }
 
     fn go_on_after(
@@ -537,11 +567,14 @@ fn describe_ending(ending: &Ending, errors: &str) -> String {
 /// Runs the program until every job has an outcome.
 fn run_batch(context: &Context<'_>, program: &Program, jobs: &[Job], runs: &mut [Run]) {
     let fail = |runs: &mut [Run], reason: &str| {
-        for run in runs.iter_mut().filter(|run| run.outcome.is_none()) {
-            run.outcome = Some(Err(reason.to_owned()));
+        for run in runs.iter_mut().filter(|run| run.is_pending()) {
+            if run.outcome.is_some() {
+                run.rules.fail(reason);
+            }
+            run.outcome.get_or_insert_with(|| Err(reason.to_owned()));
         }
     };
-    while let Some(first) = runs.iter().position(|run| run.outcome.is_none()) {
+    while let Some(first) = runs.iter().position(Run::is_pending) {
         if let Err(reason) = run_once(context, program, jobs, runs, first) {
             fail(runs, &reason);
         }
@@ -558,8 +591,8 @@ fn run_once(
 ) -> Result<(), String> {
     let dir = TempDirGuard::new("bluffproof-strength-input")?;
     let path = dir.path().join("input.json");
-    let pending: Vec<_> = runs.iter().filter(|run| run.outcome.is_none()).collect();
-    write_input(&path, context.tools, jobs, &pending)
+    let pending: Vec<_> = runs.iter().filter(|run| run.is_pending()).collect();
+    write_input(&path, context, jobs, &pending)
         .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     let command = context.tools.program_command(
         program.dir.path(),
@@ -584,7 +617,7 @@ fn run_once(
         let Some(at) = id.and_then(|id| runs.iter().position(|run| run.id == id)) else {
             return false;
         };
-        let begins = current != Some(at);
+        let begins = current != Some(at) || kind == "rules";
         current = Some(at);
         if let Err(reason) = runs[at].note(&kind, record) {
             broken = Some(reason);
@@ -602,8 +635,10 @@ fn run_once(
             runs[at].interrupted(&ending, &errors, started_at);
             Ok(())
         }
+        // The score is complete, so this ends only the check of the rules.
+        (None, Some(at)) if runs[at].check_interrupted(&ending, &errors) => Ok(()),
         // It ended between two jobs, or finished.
-        (None, Some(_)) if runs.iter().all(|run| run.outcome.is_some()) => Ok(()),
+        (None, Some(_)) if !runs.iter().any(Run::is_pending) => Ok(()),
         (None, _) => Err(describe_ending(&ending, &errors)),
     }
 }
@@ -612,28 +647,30 @@ fn run_once(
 /// parsed values, so their text is copied as it is.
 fn write_input(
     path: &Path,
-    tools: &LeanTools,
+    context: &Context<'_>,
     jobs: &[Job],
     pending: &[&Run],
 ) -> std::io::Result<()> {
     let mut file = BufWriter::new(fs::File::create(path)?);
     let modules: Vec<_> = pending.iter().map(|run| &jobs[run.id].module).collect();
     let header = json!({
-        "toolchainLib": tools.toolchain_lib(),
-        "projectLibs": tools.project_libs(),
+        "toolchainLib": context.tools.toolchain_lib(),
+        "projectLibs": context.tools.project_libs(),
         "modules": modules,
     });
     writeln!(file, "{header}")?;
     for run in pending {
-        write_spec(&mut file, run, &jobs[run.id])?;
+        let job = &jobs[run.id];
+        let source = source(context, &job.module).map_or_else(String::new, |(_, text)| text);
+        write_spec(&mut file, run, job, &source)?;
     }
     file.flush()
 }
 
-fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()> {
+fn write_spec(file: &mut impl Write, run: &Run, job: &Job, source: &str) -> std::io::Result<()> {
     write!(
         file,
-        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"skip\":{},\"compared\":[",
+        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"skip\":{},\"source\":{},\"shown\":{},\"compared\":[",
         run.id,
         json!(job.module),
         job.suites.len(),
@@ -642,6 +679,8 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()
         run.next_fault,
         run.next_limit,
         json!(run.skip),
+        json!(source),
+        run.rules.pending(&run.faults),
     )?;
     let mut inputs: Vec<_> = job
         .inputs
@@ -662,7 +701,8 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()
 
 /// Turns the records of a job into its score.
 fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, String> {
-    run.outcome.unwrap_or(Ok(()))?;
+    run.outcome.clone().unwrap_or(Ok(()))?;
+    let rules = rules::report(context, job, &run);
     let all = (1_u64 << job.suites.len()) - 1;
     let missed = |found: &FoundRecord| found.noticed & all != all;
     let inputs = run.faults.iter().filter_map(|(_, verdict)| match verdict {
@@ -737,6 +777,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         untried: run.found - run.kept.min(run.found),
         min_percent: None,
         faults,
+        rules,
     })
 }
 
@@ -849,8 +890,16 @@ fn change(fault: &FaultRecord) -> String {
 /// definition, but not of the terms in it. So the line is that of the name when the changed text is
 /// not in the code exactly once.
 fn place(context: &Context<'_>, fault: &FaultRecord) -> Option<(String, Option<usize>)> {
-    let parts = lake_name(&fault.module)?;
-    let relative: PathBuf = parts.iter().collect();
+    let (file, text) = source(context, &fault.module)?;
+    let line = fault
+        .lines
+        .map(|(first, last, name)| changed_line(&text, first, last, &fault.before).unwrap_or(name));
+    Some((file, line))
+}
+
+/// The file of a module from the project root, and its text.
+fn source(context: &Context<'_>, module: &str) -> Option<(String, String)> {
+    let relative: PathBuf = lake_name(module)?.iter().collect();
     let path = context
         .sources
         .as_ref()?
@@ -858,10 +907,7 @@ fn place(context: &Context<'_>, fault: &FaultRecord) -> Option<(String, Option<u
         .with_extension("lean");
     let text = fs::read_to_string(&path).ok()?;
     let name = path.strip_prefix(context.root).unwrap_or(&path);
-    let line = fault
-        .lines
-        .map(|(first, last, name)| changed_line(&text, first, last, &fault.before).unwrap_or(name));
-    Some((name.display().to_string(), line))
+    Some((name.display().to_string(), text))
 }
 
 /// `text` without spaces, and with the signs that Lean prints for what one can type in two ways.
@@ -912,6 +958,7 @@ mod tests {
             inputs: BTreeMap::new(),
             fixed: None,
             saved_inputs: None,
+            rules: None,
         }
     }
 
@@ -1143,6 +1190,24 @@ mod tests {
         assert!(matches!(run.outcome, Some(Ok(()))));
         assert_eq!(run.faults.len(), MAX_CRASHES + 2);
         assert_eq!(run.kept - run.next_fault, 3);
+    }
+
+    #[test]
+    fn the_score_and_the_check_of_the_rules_share_one_limit_of_crashes() {
+        let crash = Ending::TooMuchMemory;
+        let mut run = run_at(0);
+        run.crashes = MAX_CRASHES - 1;
+        run.note("done", json!({})).expect("done");
+        for index in [0, 1] {
+            assert_eq!(run.rules.resumes(), index == 1);
+            run.note("rules", json!({})).expect("rules");
+            run.note("checking", json!({"index": index}))
+                .expect("checking");
+            assert!(run.check_interrupted(&crash, ""));
+        }
+        assert!(!run.is_pending());
+        assert_eq!(run.crashes, MAX_CRASHES + 1);
+        assert!(matches!(run.outcome, Some(Ok(()))), "the score stays");
     }
 
     #[test]
