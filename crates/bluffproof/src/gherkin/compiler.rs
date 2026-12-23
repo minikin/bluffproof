@@ -6723,6 +6723,11 @@ fn strip_module_mode_for_active_main(source: &str) -> Result<String, String> {
             edits.push((imp.stmt_start..imp.mod_end, imp.render_plain()));
         }
     }
+    Ok(apply_edits(source, edits))
+}
+
+/// Replaces each range of `source` with its text.
+fn apply_edits(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(r, _)| r.start);
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0;
@@ -6736,7 +6741,7 @@ fn strip_module_mode_for_active_main(source: &str) -> Result<String, String> {
     if cursor < source.len() {
         out.push_str(&source[cursor..]);
     }
-    Ok(out)
+    out
 }
 
 fn strip_byte_spans(source: &str, spans: &[Range<usize>]) -> String {
