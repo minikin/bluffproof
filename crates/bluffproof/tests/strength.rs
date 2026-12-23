@@ -212,49 +212,285 @@ fn a_missed_fault_comes_with_an_input_that_catches_it() {
 }
 
 #[test]
-fn only_a_threshold_of_the_project_fails_a_run() {
+fn each_suite_has_its_own_score_and_a_low_one_fails_nothing() {
     let Some(project) = Project::new(FEE, FEE_ANSWER) else {
         return;
     };
-    let strong = [29_999, 30_000, 60_000];
-    project.values("strong", &strong);
+    project.values("strong", &[29_999, 30_000, 60_000]);
     project.values("weak", &[60_000]);
     project.suites(&["strong", "weak"], "");
-    let report_without = project.passing();
-    for fault in faults(&report_without, "missed") {
+    let report = project.passing();
+    let missed = faults(&report, "missed");
+    assert!(!missed.is_empty(), "{report:#}");
+    for fault in missed {
         assert_eq!(fault["missedBy"], json!(["weak"]));
     }
-    let stamp = project.root().join("formal/.lake/bluffproof-verified.json");
-    let stamp = || fs::read(&stamp).expect("the stamp of the passing run");
 
-    // The strong suite does not make up for the weak one.
-    project.suites(&["strong", "weak"], "[strength]\nmin_percent = 100\n");
-    let before = stamp();
+    // The next run of such a test may draw other inputs, so it cannot have a threshold.
+    project.suites(&["strong", "weak"], "[strength]\nmin_percent = 1\n");
     let output = project.verify("json");
-    let failed = report(&output);
-    assert_eq!(output.status.code(), Some(13), "{failed:#}");
-    assert_matches_schema(&failed);
-    assert_eq!(failed["decision"], "failed");
+    let refused = lean_support::report(&output);
+    assert_matches_schema(&refused);
+    assert_eq!(output.status.code(), Some(2), "{refused:#}");
+    assert_eq!(refused["diagnostics"][0]["code"], "BP011");
+    assert_eq!(refused["suites"], json!([]), "a suite ran");
+    let message = refused["diagnostics"][0]["message"]
+        .as_str()
+        .expect("message");
+    assert!(
+        message.contains("hand-written spec such as Specs.Fee"),
+        "{message}"
+    );
+
+    project.suites(&["weak"], "[strength]\nenabled = false\n");
+    assert_eq!(project.passing().get("strength"), None);
+}
+
+const FEATURE: &str = "# Feature: Bonus
+
+## Rule: The bonus is zero or seven
+
+### Scenario: Small order
+
+* Given total is 40
+* Then bonus is 7
+
+### Scenario: Large order
+
+* Given total is 2500
+* Then bonus is 0
+";
+
+/// True from 300 on, which no constant of the model tells.
+const BONUS: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }";
+const BONUS_RULE: &str = "theorem rule_1_the_bonus_is_zero_or_seven (input : SpecInput) :
+    (evaluate input).bonus = 0 ∨ (evaluate input).bonus = 7 := by
+  simp only [evaluate]
+  split <;> simp";
+
+/// Kills or stops the program that computes the score as soon as it appears, like a computer that
+/// is out of memory or overloaded.
+const SABOTAGE: &str = r#"
+import os, subprocess, sys, time
+
+subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], check=True)
+if os.path.exists("signal"):
+    signal = open("signal").read()
+    code = """
+import os, subprocess, sys, time
+end = time.time() + 100
+while os.path.exists("suite.py") and time.time() < end:
+    subprocess.run(["pkill", sys.argv[1], "-f", sys.argv[2]])
+    time.sleep(0.02)
+"""
+    # The brackets keep the pattern from matching the process that looks for it.
+    target = os.path.join(os.path.basename(os.environ["TMPDIR"]), "[b]luffproof-strength.*run.lean")
+    quiet = subprocess.DEVNULL
+    subprocess.Popen([sys.executable, "-c", code, signal, target], start_new_session=True,
+                     stdin=quiet, stdout=quiet, stderr=quiet)
+"#;
+
+/// A project with a compiled feature and its generated Python test.
+struct Feature {
+    dir: TempDir,
+    /// The temporary directory of `verify`, so that one test does not reach the processes of another.
+    temporary: TempDir,
+}
+
+impl Feature {
+    fn new() -> Option<Self> {
+        let project = Self {
+            dir: tempfile::tempdir().expect("project"),
+            temporary: tempfile::Builder::new()
+                .prefix("strength-test-")
+                .tempdir()
+                .expect("temporary directory"),
+        };
+        let root = project.dir.path();
+        write(&root.join("specs/01-bonus.feature.md"), FEATURE);
+        write(
+            &root.join("formal/lean-toolchain"),
+            &lean_support::toolchain(),
+        );
+        project.config("");
+        let output = bluffproof(root)?
+            .args(["compile", "--no-agents", "--lang", "python"])
+            .output()
+            .expect("run compile");
+        assert!(output.status.success(), "{output:?}");
+        let splice = |path: &str, begin: &str, end: &str, text: &str| {
+            let path = root.join(path);
+            let mut source = fs::read_to_string(&path).expect("generated file");
+            let (start, end) = (
+                source.find(begin).expect(begin),
+                source.find(end).expect(end),
+            );
+            source.replace_range(start..end, &format!("{text}\n\n"));
+            write(&path, &source);
+        };
+        let module = "formal/Specs/Bonus.lean";
+        splice(module, "def evaluate", "-- BEGIN GENERATED WIRE", BONUS);
+        splice(module, "theorem rule_1", "end Specs.Bonus", BONUS_RULE);
+        let test = "tests/test_01_bonus_oracle.py";
+        let harness = "# END GENERATED PARITY HARNESS\n";
+        let adapter = "def evaluate(value):\n    total = value[\"total\"]\n    return {\"bonus\": 0 if total >= 300 else 7}\n";
+        splice(
+            test,
+            harness,
+            "# BEGIN GENERATED PARITY TESTS\n",
+            &format!("{harness}\n\n{adapter}\n"),
+        );
+        write(&root.join("suite.py"), SABOTAGE);
+        Some(project)
+    }
+
+    fn config(&self, more: &str) {
+        let suite = "[suites.Python]\ncommand = [\"python3\", \"suite.py\"]\n";
+        write(
+            &self.dir.path().join(".bluffproof.toml"),
+            &format!("{suite}{more}"),
+        );
+    }
+
+    /// The report of a run, which must exit with `code`.
+    fn verify(&self, code: i32) -> Value {
+        let output = bluffproof(self.dir.path())
+            .expect("toolchain")
+            .args(["verify", "--format", "json"])
+            .env("TMPDIR", self.temporary.path())
+            .output()
+            .expect("run verify");
+        let report = report(&output);
+        assert_eq!(output.status.code(), Some(code), "{report:#}");
+        assert_matches_schema(&report);
+        report
+    }
+
+    fn stamp(&self) -> Option<Vec<u8>> {
+        fs::read(
+            self.dir
+                .path()
+                .join("formal/.lake/bluffproof-verified.json"),
+        )
+        .ok()
+    }
+}
+
+/// The message of a run that failed because of the threshold.
+fn below_threshold<'a>(failed: &'a Value, code: &str) -> &'a str {
+    assert_eq!(failed["decision"], "failed", "{failed:#}");
     assert_eq!(failed["passed"], false);
     assert_eq!(failed["failedStage"], "strength");
+    assert_eq!(failed["diagnostics"][0]["code"], code);
+    let next = failed["nextAction"].as_str().expect("next action");
+    assert!(
+        next.contains("Then run `bluffproof verify --require-suites`"),
+        "{next}"
+    );
+    failed["diagnostics"][0]["message"]
+        .as_str()
+        .expect("message")
+}
+
+#[test]
+fn a_threshold_fails_until_the_advised_input_is_saved() {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    let first = project.verify(0);
+    let spec = &first["strength"][0];
+    let missed = faults(&first, "missed");
+    assert!(!missed.is_empty(), "{first:#}");
+    let decided = spec["decidedEveryRun"].as_u64().expect("count");
+    let noticed = &spec["suites"][0]["noticedEveryRun"];
+    assert!(noticed.as_u64().expect("count") < decided, "{spec:#}");
+
+    let stamp = project.stamp().expect("the stamp of a passing run");
+    project.config("[strength]\nmin_percent = 100\n");
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP305");
+    assert!(
+        message.contains(&format!("notice {noticed} of {decided} faults")),
+        "{message}"
+    );
     assert_eq!(
         failed["oracleParity"], "passed",
         "the checks keep their result"
     );
-    assert_eq!(failed["diagnostics"][0]["code"], "BP305");
-    let message = failed["diagnostics"][0]["message"]
-        .as_str()
-        .expect("message");
+    assert_eq!(project.stamp(), Some(stamp), "a failed run recorded a pass");
+
+    let mut saved = String::new();
+    for fault in missed {
+        let catching = &fault["catching"];
+        assert_eq!(catching["savedInputs"], "specs/corpus/01-bonus.jsonl");
+        writeln!(saved, "{}", catching["input"]).expect("line");
+    }
+    write(
+        &project.dir.path().join("specs/corpus/01-bonus.jsonl"),
+        &saved,
+    );
+    let second = project.verify(0);
+    let spec = &second["strength"][0];
+    assert_eq!(
+        spec["suites"][0]["noticedEveryRun"],
+        spec["decidedEveryRun"]
+    );
+    assert_eq!(second["decision"], "passed");
+}
+
+/// Runs `verify` with a program that `signal` reaches, without and with a threshold.
+fn without_a_score(signal: &str, reason: &str) {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    write(&project.dir.path().join("signal"), signal);
+    let passed = project.verify(0);
+    assert_eq!(passed["decision"], "passed", "{passed:#}");
+    let spec = &passed["strength"][0];
+    assert_eq!(spec["status"], "unavailable", "{spec:#}");
+    let found = spec["reason"].as_str().expect("reason");
+    assert!(found.contains(reason), "{found}");
+
+    let stamp = project.stamp().expect("the stamp of a passing run");
+    // Even a threshold of nothing needs a score.
+    project.config("[strength]\nmin_percent = 0\n");
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
     assert!(
-        message.contains("\"weak\"") && !message.contains("\"strong\""),
+        message.starts_with("Specs.Bonus has no strength score"),
         "{message}"
     );
-    assert_eq!(before, stamp(), "a failed run recorded a pass");
+    assert!(message.contains(reason), "{message}");
+    assert_eq!(project.stamp(), Some(stamp), "a failed run recorded a pass");
+}
 
-    project.suites(&["strong"], "[strength]\nmin_percent = 100\n");
-    project.passing();
-    project.suites(&["weak"], "[strength]\nenabled = false\n");
-    assert_eq!(project.passing().get("strength"), None);
+#[test]
+fn a_crash_of_the_program_gives_no_score() {
+    without_a_score("-KILL", "ended with signal: 9");
+}
+
+#[test]
+fn a_program_that_hangs_reaches_the_time_limit() {
+    without_a_score("-STOP", "printed nothing for 30 seconds");
+}
+
+#[test]
+fn a_threshold_without_a_suite_fails() {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    let root = project.dir.path();
+    fs::remove_dir_all(root.join("tests")).expect("remove the suite");
+    write(&root.join(".bluffproof.toml"), "[suites]\n");
+    assert_eq!(project.verify(0)["decision"], "not_checked");
+    write(
+        &root.join(".bluffproof.toml"),
+        "[suites]\n[strength]\nmin_percent = 50\n",
+    );
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
+    assert!(message.ends_with("no suite compared it"), "{message}");
 }
 
 #[test]
