@@ -152,6 +152,9 @@ bluffproof verify PASSED: 1/1 specs, 2 theorems, 2 examples (leanprover/lean4:v4
 Lean proofs passed. Oracle parity skipped.
 ```
 
+Next time you can leave the `sorry` below a statement and run `bluffproof prove`. It writes simple
+proofs like these for you, or shows an input for which the rule is false.
+
 Lean has now checked both rules for every possible total, not only for 250 and 40.
 
 The outputs on this page are shortened. The real output also names the Lean installation. After

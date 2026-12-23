@@ -43,6 +43,12 @@ const MEANING_PROGRAM: &str = concat!(
     include_str!("../lean_audit/meaning.lean")
 );
 
+const PROVE_PROGRAM: &str = concat!(
+    include_str!("../lean_audit/common.lean"),
+    include_str!("../lean_audit/statement.lean"),
+    include_str!("../lean_audit/prove.lean")
+);
+
 /// The limit for one Lean process: the default, or `BLUFFPROOF_LEAN_TIMEOUT` in seconds.
 fn timeout(default: Duration) -> Result<Duration, String> {
     let Some(raw) = env::var_os(TIMEOUT_VAR).filter(|raw| !raw.is_empty()) else {
@@ -69,7 +75,7 @@ fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, St
 pub(crate) const STOPPED: &str = "The process ended with signal";
 
 /// What a failed command printed, and why it ended when it was killed or printed nothing.
-fn failure_text(output: &Output) -> String {
+pub(super) fn failure_text(output: &Output) -> String {
     use std::fmt::Write as _;
 
     let mut text = format!(
@@ -376,6 +382,35 @@ impl LeanTools {
         } else {
             Err(failure_text(&output))
         }
+    }
+
+    /// The input of the program of `prove`. `specs` holds what it reads about each spec.
+    pub(super) fn prover_input(
+        &self,
+        specs: &[serde_json::Value],
+        options: &serde_json::Map<String, serde_json::Value>,
+    ) -> serde_json::Value {
+        json!({
+            "toolchainLib": self.toolchain_lib(),
+            "projectLibs": self.project_libs,
+            "options": options,
+            "specs": specs,
+        })
+    }
+
+    /// Runs the program of `prove`, which writes its records to `records` while it works.
+    pub(super) fn run_prover(&self, input: &Path, records: &Path) -> Result<Output, String> {
+        self.run_script(PROVE_PROGRAM, [input, records], BUILD_TIMEOUT, "the prover")
+    }
+
+    /// What `lean` says about a file, one JSON message per line. It writes no build output.
+    pub(super) fn read_file(&self, file: &Path, options: &[String]) -> Result<Output, String> {
+        let mut cmd = self.command("lean")?;
+        cmd.arg("--json").args(options).arg(file);
+        if let Some(dir) = file.parent() {
+            cmd.current_dir(dir);
+        }
+        run(cmd, CHECK_TIMEOUT, "`lean`")
     }
 
     fn run_script(

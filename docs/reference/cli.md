@@ -3,6 +3,7 @@
 | Command | Purpose |
 |---|---|
 | `bluffproof guide` | Print the guide for coding agents, for this version |
+| `bluffproof prove` | Find proofs for the rules, or an input on which a rule is false |
 | `bluffproof verify` | Run the Lean stages and the oracle parity suites |
 | `bluffproof init` | Create a spec with its Lean modules and a parity test: a Gherkin feature with `--bdd` or `--from`, otherwise a hand-written spec |
 | `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md`, `specs/*.feature` and the listed [OpenSpec capabilities](../guides/openspec.md) |
@@ -46,7 +47,7 @@ It prints [agent_guide.md](../../crates/bluffproof/src/agent_guide.md) as Markdo
 
 ## Project root
 
-`verify`, `toolchain`, `doctor` and `diff` work on the nearest directory, starting from the current
+`verify`, `prove`, `toolchain`, `doctor` and `diff` work on the nearest directory, starting from the current
 one and walking up, that contains `formal/lakefile.toml`, a regular `specs/` directory
 with at least one regular `.feature` or `.feature.md` file, a `.bluffproof.toml` with an
 `[openspec]` table, or `.git`.
@@ -343,6 +344,86 @@ Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPR
 
 A generated parity test also reads `BLUFFPROOF_PARITY_SEED`, a whole number below 2^32 that
 `verify` passes on when it is set. A failing test prints the seed that repeats its run.
+
+## prove
+
+<!-- output: bluffproof prove --help -->
+```text
+Help with the proofs: say which rules hold, look for an input on which a rule is false, and
+write simple proofs in place of `sorry`.
+
+USAGE
+  bluffproof prove [options]
+
+OPTIONS
+  --spec <filter>    Match Lean module names by substring (default: every spec)
+  --check            Write nothing, and only report
+  --config <path>    Load a config file (default: .bluffproof.toml at repo root)
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+Only a `sorry` that is the whole proof of a theorem is replaced, and only by a proof that Lean
+accepts. Statements, models, features and other proofs stay as they are. This is not a
+verification: finish with `bluffproof verify --require-suites`.
+
+EXIT CODES
+  0   Every theorem is proved and the model matches every scenario
+  1   Unexpected error, such as a file that changed meanwhile or cannot be written
+  2   Invalid arguments, config or feature, or missing Lean tools
+  10  Generated files are out of date
+  11  A theorem is false or not proved, or a Lean file does not build
+  12  The model disagrees with a scenario
+```
+
+`prove` is the step between a `sorry` and a proof. It looks at every theorem of the selected specs,
+also while others still hold a `sorry`, in compiled features and in hand-written specs:
+
+| It prints | Meaning |
+|---|---|
+| `scenarios` | Whether the model gives the expected output of each scenario, and what it gives instead |
+| `proved` | The file holds a proof, or `prove` wrote one, which it shows |
+| `provable` | `prove` found a proof and did not write it, because of `--check` |
+| `FALSE` | An input on which the rule is false, what the model gives for it, and which part of the statement fails. Fix the model, or ask the person who owns the rule. |
+| `unproved` | Neither a proof nor an input was found, and why |
+| `unstated` | The theorem is still the stub from `compile`, or says nothing |
+
+```text
+Specs.Parking (formal/Specs/Parking.lean)
+  scenarios  the model matches all 3
+  proved     rule_1_the_first_ten_minutes_are_free (line 53) by `grind [evaluate]`
+  FALSE      rule_2_a_fee_is_never_above_20 (line 58)
+    Input:  {"minutes":501}
+    Model:  {"fee":21}
+    Rule:   (evaluate input).fee ≤ 20
+            left side: 21, right side: 20
+```
+
+**What it writes.** Only a `sorry` that is the whole proof of a theorem is replaced, and only when
+Lean accepts the proof without a warning in the complete file. The proof is one line of standard
+tactics: `simp`, `grind`, `simp_all`, a case split, or an induction. `prove` never changes a
+statement, a model, a feature, a generated block or a proof that is there. For a proof that fails it
+only shows a line that would work. It replaces a file as `compile` does: complete or not at all, not
+through a link, and not when the file changed meanwhile.
+
+**How it searches.** It evaluates the statement for the scenarios, the
+[saved failing inputs](../guides/failing-inputs.md), inputs at the constants of the model, and
+inputs mixed from those at random, the same ones in each run. It makes the input it finds smaller,
+and then has the Lean kernel confirm that the statement is false for it. JSON has `evaluation` in
+place of `kernel` in `confirmedBy` when the kernel could not. When no input is found, that is not
+evidence that the rule holds. In a hand-written spec, the search needs variables that Lean can read
+from JSON and values to try, which it has for numbers, booleans and strings. Otherwise the report
+says why it did not search.
+
+**Limits.** A tactic gets 10 seconds, a theorem 30, a search 3, and one evaluation of the model 5.
+On Linux, Lean also stops at 3 GB of memory. When a rule does not finish, `prove` starts
+again and gives that rule smaller inputs. `BLUFFPROOF_LEAN_TIMEOUT` limits each Lean process as in
+`verify`.
+
+**It is not a verification.** It writes no stamp and no cache entry, and `verify` checks a proof that
+`prove` wrote like any other. Because `prove` runs the project's Lean code, it first checks the
+toolchain and scans the sources as `verify` does. A proof shows only what the theorem says, so read
+each statement against its rule. The JSON report is described in
+[JSON reports](json-report.md#prove).
 
 ## init
 
@@ -1002,10 +1083,10 @@ file is `Not ready:` as well.
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | Unexpected error: a file could not be read or written, or the project changed while `verify` ran |
+| `1` | Unexpected error: a file could not be read or written, or the project changed while `verify` or `prove` ran |
 | `2` | Invalid arguments, config or feature, a `diff`, `check-approved` or `plan` that could not be made, a report path that is a verification input, `doctor` found a problem, or `lake` not found |
 | `10` | Generated files or agent files are out of date, or code you wrote no longer fits the feature |
-| `11` | A Lean file does not build or uses a forbidden construct, or a rule is not proved |
+| `11` | A Lean file does not build or uses a forbidden construct, or a rule is false or not proved |
 | `12` | The Lean model or the compiled oracle disagrees with a scenario |
 | `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, or `--require-suites` found no suite |
 | `14` | `diff --fail-on-weakening` found a possible weakening |

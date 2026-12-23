@@ -6,10 +6,12 @@ mod lean_tools;
 mod model_values;
 mod outputs;
 mod parity;
+mod prove;
 mod source_check;
 mod suite_process;
 mod toolchain;
 
+pub(crate) use prove::{ProveOptions, run_prove};
 pub(crate) use toolchain::run_toolchain;
 
 use std::collections::{BTreeMap, BTreeSet};

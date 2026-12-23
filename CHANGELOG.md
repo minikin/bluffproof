@@ -135,6 +135,10 @@ Files and toolchain:
 
 ### Added
 
+- `bluffproof prove` helps with the proofs. For each rule it says whether it is proved, and
+  otherwise writes a simple proof in place of the `sorry` or shows an input on which the rule is
+  false. It also says which scenarios the model gets wrong. `--check` writes nothing. It is not a
+  verification. See [prove](docs/reference/cli.md#prove).
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
   prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written specs,

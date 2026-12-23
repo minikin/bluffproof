@@ -47,6 +47,8 @@ partial def reader (values result skip : Expr) (type : Expr) (leaf : Array Expr 
           synthInstance? (mkApp (mkConst ``FromJson [.zero]) domain)
         else pure none
       catch _ => pure none
+    if !(← getEnv).contains ``FromJson then
+      refuse "the file imports nothing that reads JSON, such as `Specs.OracleWire`"
     let some decoder := decoder?
       | refuse s!"it cannot make values of the type `{← ppExpr domain}` of `{name}`"
     withLocalDeclD name domain fun var => do

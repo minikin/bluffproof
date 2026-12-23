@@ -2,6 +2,7 @@
 //! inputs at the constants of the Lean model, the theorem statements and the feature.
 
 mod guided;
+mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use super::harness::exhaustive_inputs;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
+pub(crate) use search::{Samples, samples};
 
 pub(crate) const EXTRACTOR: &str = include_str!("model_constants.lean");
 
