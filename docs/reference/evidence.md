@@ -199,6 +199,84 @@ These kinds can still pass, so look for them in review:
   oracle itself and copy the answers. The record that a test finished stops accidents and
   simple tricks, not that.
 
+## Strength score
+
+A suite can pass because its inputs miss the interesting cases. So after a pass, `verify` makes
+small faults in copies of the model, one at a time, and asks for each: would an input that the
+suite compared have shown the difference?
+
+```text
+Strength: 11 of 12 faults noticed
+  Not noticed: `input.grams ≥ 30000` became `input.grams > 30000`
+    in Specs.Freight.evaluate, formal/Specs/Freight.lean:22
+    Caught by {"grams":30000}: the model gives {"fee":0}, the fault {"fee":7}
+    Add this input to the suite.
+```
+
+If your code had this fault, the suite would still have passed. The input that catches it is not
+a guess: `verify` ran the model and the changed model on it and asked the built oracle again.
+
+These are the faults:
+
+| Part of the model | Fault |
+|---|---|
+| `≤`, `<`, `≥`, `>`, `=`, `≠`, `==`, `!=` | The neighbouring or opposite comparison |
+| `∧`, `∨`, `&&`, `\|\|`, `List.any`, `List.all` | The other one |
+| A condition | Always true, always false |
+| `+`, `-`, `*`, `/`, `%`, `min`, `max` | Another operation |
+| A number | One more, one less |
+| A text, a character, an enum value, `some` | Another text, character or value, `none` |
+| `{ s with field := value }` | The field keeps its old value |
+| A case of a `match` | The result of another case |
+
+Every definition of the project that `evaluate` uses is changed, not those of Lean. Up to 100
+faults are tried for each spec, spread evenly over the model.
+
+A fault counts as **noticed** when the changed model gives another answer than the model on an
+input that the suite compared, and as **missed** when only another input shows the difference. All
+others are **undecided**, and the score leaves them out:
+
+| `reason` | Meaning |
+|---|---|
+| `noInput` | No tried input shows a difference. Often there is none, because the change means the same. |
+| `didNotFinish` | The changed model did not end within the limit of steps, for example in a loop |
+| `crashed` | The changed model crashed or needed too much memory |
+| `notBuilt` | Lean could not compile the changed model |
+
+With several suites, each has its own score, and a fault is listed when any of them misses it. The
+report lists five missed faults, and the [JSON report](json-report.md#strength-score) all of them.
+
+A lower score is information. To make it a requirement, set a threshold:
+
+```toml
+[strength]
+min_percent = 90
+```
+
+Each suite then has to reach it for each spec. Half of the generated inputs change from run to run,
+so for the threshold a fault counts as noticed only when an input shows it that every run compares:
+a scenario, a saved input or an input built from the constants of the model. For a hand-written
+spec, `verify` cannot know which inputs come again, so all of them count. When its test draws random
+inputs, the score can change from run to run, so set the threshold below the scores you see. A spec
+without a score does not fail the threshold, and the report names it.
+
+There is no score:
+
+- with `--proof-only`, after a failure, and with `enabled = false`
+- for a spec that no suite compared
+- when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a program other than the oracle of this run
+- when the program that computes it crashes or reaches a limit: 30 seconds without a sign of
+  progress, 2 minutes for one spec, 3 GiB of memory. The report says which.
+
+What a full score does not show: that the code is right, that the rules are right, or that other
+faults would be noticed. A fault in your code that resembles no small change in the model, such as
+a special case for one value, is not among them.
+
+On the examples of this repository the score adds 1.5 to 2.5 seconds to a run, and up to 4.5
+seconds when nothing is cached. It takes about 2 seconds for each spec, so a large project notices it:
+the 36 specs in `specs/`, each compared by three suites, take one to one and a half minutes more, about
+twice as long as without it. Turn it off with `[strength] enabled = false` where that is too long.
+
 ## Saved failing inputs
 
 When an input fails, the test shrinks the input itself, field by field, until no simpler one

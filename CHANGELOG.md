@@ -135,6 +135,14 @@ Files and toolchain:
 
 ### Added
 
+- After a pass, `verify` makes small faults in copies of the model and reports how many of them the
+  compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
+  names the change and an input that catches it. The JSON report has them in `strength`. The score is
+  on by default, adds about 2 seconds on the examples, and fails no run. `[strength]
+  min_percent = 90` makes it a requirement, with the code `BP305` and exit code 13, and `[strength]
+  enabled = false` turns it off.
+- `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
+  refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
   prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written specs,

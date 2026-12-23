@@ -64,7 +64,7 @@ The `message` also carries what Lean said, left out here.
 | `schemaVersion` | number | `1`. It changes when a field is removed or changes meaning. New fields and new codes do not change it. |
 | `command` | string | The name of the command. `verify` leaves it out. |
 | `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` leaves it out. |
-| `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved`, `plan` or `proofCache` |
+| `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved`, `plan`, `proofCache` or `strength` |
 | `diagnostics` | array | What failed, the likely cause first. Empty when the run passed. |
 | `nextAction` | string or null | The fix for the first diagnostic and the command that checks it |
 | `logPath` | string or null | The complete log of a failed `verify`, from the project root |
@@ -157,8 +157,49 @@ one counts.
 | `BP302` | 13 | A parity suite failed without naming an input |
 | `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
+| `BP305` | 13 | The inputs that a suite compares notice fewer faults than `min_percent` asks for |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
 | `BP402` | 15 | `check-approved` found a protected file that differs |
+
+## Strength score
+
+`strength` lists the [strength score](evidence.md#strength-score) of each spec that a suite
+compared. It is left out when the score is off or the run failed before it.
+
+```json
+{
+  "moduleName": "Specs.Freight",
+  "status": "scored",
+  "suites": [{ "suite": "Python", "noticed": 11, "missed": 1 }],
+  "undecided": 0,
+  "untried": 0,
+  "faults": [
+    {
+      "status": "missed",
+      "missedBy": ["Python"],
+      "change": "`input.grams ≥ 30000` became `input.grams > 30000`",
+      "definition": "Specs.Freight.evaluate",
+      "file": "formal/Specs/Freight.lean",
+      "line": 22,
+      "catching": {
+        "input": { "grams": 30000 },
+        "model": { "fee": 0 },
+        "fault": { "fee": 7 }
+      }
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `scored`, `noFaults` when no small fault changes the model, or `unavailable` with the cause in `reason` |
+| `suites` | The faults each suite noticed and missed. `noticedEveryRun` counts those that an input of every run notices. It is left out for a hand-written spec, where `verify` does not know which inputs come again. `min_percent` compares it, or else `noticed`, with the sum of `noticed` and `missed`. |
+| `undecided` | How many faults no tried input tells from the model |
+| `untried` | How many faults were left out because the model has more than 100 |
+| `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |
+| `file`, `line` | Where the changed text stands. `line` is left out when the text is there more than once. |
+| `catching.savedInputs` | The file of [saved failing inputs](evidence.md#saved-failing-inputs) to add the input to. Left out for a hand-written spec. |
 
 ## Size
 
