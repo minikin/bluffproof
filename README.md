@@ -45,7 +45,7 @@ export function shippingFee(total: number): number {
 }
 ```
 
-Bluffproof reports the one order that is charged by mistake:
+Bluffproof reports the one order that is charged by mistake (output shortened):
 
 ```text
 $ bluffproof verify --require-suites
@@ -143,6 +143,8 @@ bluffproof toolchain --local
 bluffproof verify --require-suites
 ```
 
+The output, shortened:
+
 ```text
 bluffproof verify PASSED: 1/1 specs, 2 theorems, 4 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed
@@ -150,9 +152,13 @@ bluffproof verify PASSED: 1/1 specs, 2 theorems, 4 examples (leanprover/lean4:v4
   Duration: 25.3s
 ```
 
+`verify` also warns that the Lean toolchain is inside the project. That is expected after
+`toolchain --local`.
+
 The example decides who may create an API token. In `src/lib.rs`, change `"write" => confirmed`
 to `"write" => true` and run `verify` again. It fails with the request that should have been
-refused:
+refused. The report also says that the proofs passed before and were not checked again
+([proof cache](docs/explanation/how-it-works.md#proof-cache)).
 
 ```text
 Counterexample (Rust suite)
@@ -184,6 +190,8 @@ agent that opens the project later knows the workflow. `--no-agents` skips them.
 | Full check, required before you finish | `bluffproof verify --require-suites` |
 | The same result as JSON | `bluffproof verify --require-suites --format json` |
 | Spec changes since a branch point | `bluffproof diff --base origin/main` |
+| Fail when a spec, proof or oracle test differs from an approved commit | `bluffproof check-approved --commit <full-hash>` |
+| Which packages of a repository need a check | `bluffproof plan --base <verified-commit>` |
 
 A script should read `decision` in the JSON report: only `passed` means that your code was compared.
 Exit code `0` can also mean that nothing was. [JSON reports](docs/reference/json-report.md) and
@@ -199,9 +207,11 @@ The hooks prevent accidents. They are not a sandbox: see
       - uses: minikin/bluffproof@v1
 ```
 
-`@v1` follows compatible releases. `@v0.1.0` or a release commit SHA stays on one build. The
-Action installs the CLI and Lean, not your test runner. On a pull request it also lists removed
-and changed rules. [GitHub Action](docs/guides/github-action.md) has the whole workflow file.
+`@v1` is the newest release, 0.1.0 today, and moves with each new 0.x or 1.x release.
+`@v0.1.0` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
+your test runner. On `main`, it also lists removed and changed rules on a pull request. Release
+0.1.0 does not. [GitHub Action](docs/guides/github-action.md) has the whole workflow file and
+shows how to run `main`.
 
 ## Examples and spec library
 
@@ -222,9 +232,11 @@ and 139 examples, each spec with Rust, TypeScript and Python implementations.
 - **Do:** [write a spec](docs/guides/writing-a-spec.md),
   [use OpenSpec](docs/guides/openspec.md),
   [review spec changes](docs/guides/review-spec-changes.md),
-  [work with coding agents](docs/guides/agents.md), [troubleshoot](docs/troubleshooting.md)
+  [work with failing inputs](docs/guides/failing-inputs.md),
+  [work with coding agents](docs/guides/agents.md),
+  [check an agent in a pipeline](docs/guides/agent-pipelines.md), [troubleshoot](docs/troubleshooting.md)
 - **Look up:** [command line](docs/reference/cli.md), [configuration](docs/reference/config.md),
-  [Gherkin](docs/reference/gherkin.md), [glossary](docs/reference/glossary.md)
+  [JSON reports](docs/reference/json-report.md), [Gherkin](docs/reference/gherkin.md), [glossary](docs/reference/glossary.md)
 - **Understand:** [how it works](docs/explanation/how-it-works.md),
   [trust boundary](docs/explanation/trust-boundary.md)
 - **Everything else:** [table of contents](docs/SUMMARY.md),

@@ -187,7 +187,7 @@ on the compiled theorems of a Gherkin feature or an OpenSpec capability.
    |---|---|
    | `missing model reference` | Applies `evaluate` in no hypothesis and not in the conclusion. A copy of `evaluate` under another name does not count. |
    | `missing universal input parameter` | Applies `evaluate` only to fixed values, as in `(evaluate { cost := 2, limit := 10, used := 8 }).allowed = true`. Scenarios belong in the feature. |
-   | `contradictory hypothesis` | Has hypotheses that `contradiction`, `trivial`, `omega` or `simp_all` turn into `False`, such as `input.cost < 0` for a `Nat` |
+   | `contradictory hypothesis` | Has hypotheses that `contradiction`, `trivial`, `omega` or `simp_all` turn into `False`, such as `input.cost < 0` for a `Nat`, after case splits on up to three `Option` values |
    | `tautological conclusion` | Still holds when every model call is replaced by an arbitrary value, by `rfl`, `trivial`, `decide`, `omega` or `simp_all`, after case splits on up to three `Bool` values. `(evaluate input).remaining ≤ (evaluate input).remaining + input.cost` fails this way. Non-recursive helper definitions are unfolded first, so a helper cannot hide it. |
 
 A theorem marked `private` is a helper lemma. It is exempt from both rules and does not count
@@ -274,11 +274,11 @@ repository. `verify --fresh` uses only a toolchain outside the repository.
 
 ## Scenario replay
 
-For each feature, `verify` runs the built `bluffproof-oracle` once per scenario
-and route, with the input in a file and a 5 second limit. It sends every scenario under the
+For each feature, `verify` sends every scenario to the built `bluffproof-oracle` under the
 full slug, such as `01-clamp`, and under the alias without its numeric prefix, `clamp`, and
-expects exactly the feature's output as one JSON line. It then sends
-`{"__bluffproof_probe__": null}` on each route and expects `{"error":"<message>"}`. The Lake
+expects exactly the feature's output as one JSON line. Each request list ends with
+`{"__bluffproof_probe__": null}`, which must get `{"error":"<message>"}`. One oracle process
+answers each route. It has 30 seconds, plus a little for each request. The Lake
 Build `example` checks prove that `evaluate` returns each output. The replay checks that the
 compiled oracle, its generated dispatch in `formal/Main.lean` included, returns the same
 JSON values on the wire, within the time limit. A failure stops the run under `Corpus`, before any suite starts.

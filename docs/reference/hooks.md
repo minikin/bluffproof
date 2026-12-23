@@ -19,16 +19,18 @@ control.
 
 | File | For | Contents |
 |---|---|---|
-| `AGENTS.md` | Codex, and other agents that read `AGENTS.md` | The five project rules |
-| `CLAUDE.md` | Claude Code | The five rules and a pointer to `.claude/rules/bluffproof.md` |
-| `.claude/rules/bluffproof.md` | Claude Code | The five rules |
-| `GEMINI.md` | Antigravity | The five rules |
+| `AGENTS.md` | Codex, and other agents that read `AGENTS.md` | The six project rules |
+| `CLAUDE.md` | Claude Code | The six rules and a pointer to `.claude/rules/bluffproof.md` |
+| `.claude/rules/bluffproof.md` | Claude Code | The six rules |
+| `GEMINI.md` | Antigravity | The six rules |
 | `.agents/skills/bluffproof/SKILL.md` | Codex, Antigravity | The `bluffproof` skill, with frontmatter |
 | `.claude/skills/bluffproof/SKILL.md` | Claude Code | The same skill |
 | `.agents/hooks/bluffproof-hook.sh` | All three | The hook wrapper, installed with mode `0755` |
 | `.claude/settings.json` | Claude Code | `SessionStart`, `PreToolUse`, `PostToolUse` and `Stop` entries under `hooks` |
 | `.codex/hooks.json` | Codex | The same four events under `hooks` |
 | `.agents/hooks.json` | Antigravity | The same four events under `bluffproof` |
+
+A project that lists `[openspec]` capabilities gets two more rules, about its specs and changes.
 
 ### What a rerun changes
 
@@ -472,7 +474,7 @@ files are verified, and the reason says so. Put generated data in a directory th
 A passing `bluffproof verify` writes `formal/.lake/bluffproof-verified.json`:
 
 ```json
-{"complete":true,"fingerprint":"fnv128:2d804cc90fe768db02bd52a5f7c1f33a","mode":"require_suites","schema_version":1,"timestamp":1796392060,"verifier":{"rules":9,"version":"0.1.0"}}
+{"complete":true,"fingerprint":"fnv128:2d804cc90fe768db02bd52a5f7c1f33a","mode":"require_suites","schema_version":1,"timestamp":1796392060,"verifier":{"rules":10,"version":"0.1.0"}}
 ```
 
 `mode` is `require_suites` when suites ran and `proof_only` when the project has none.

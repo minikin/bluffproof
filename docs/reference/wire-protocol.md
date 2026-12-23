@@ -50,7 +50,7 @@ contract section. [specs/README.md](../../specs/README.md) lists every slug in t
 
 The `formal/Main.lean` in this repository also routes a bare object with `config` and
 `requests` keys, with no envelope, to `Specs.TokenBucket`. This keeps the first token-bucket harness
-working. The `Main.lean` that `bluffproof init` writes and the three projects under
+working. The `Main.lean` that `bluffproof init` writes and the projects under
 `examples/` require the envelope.
 
 ## Replies

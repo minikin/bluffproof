@@ -1,7 +1,8 @@
 # GitHub Action inputs and outputs
 
 Settings and results of `minikin/bluffproof@v1`. The guide is
-[GitHub Action](../guides/github-action.md).
+[GitHub Action](../guides/github-action.md). This page describes `main`, which is ahead of
+release 0.1.0, the one `@v1` points at today. The guide lists what 0.1.0 lacks.
 
 ## Inputs
 
