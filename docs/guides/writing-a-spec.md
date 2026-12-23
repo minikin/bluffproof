@@ -161,10 +161,15 @@ and comparisons of integers. Those two, with `decide` and `rfl`, are enough for 
 rename a theorem if you keep the `-- Rule 2: ...` comment right above it. A helper lemma must be
 `private`.
 
+**The examples.** Lean must compute each scenario inside a proof. When it reports that it cannot,
+although the model returns the expected result, write `attribute [simp] f` above the examples for
+each recursive function `f` of the model.
+
 A spec must mean what its text says. So `notation`, `variable`, `include`, `local`, `export` and
 most other commands are not allowed: write the binders in each theorem and call functions by name.
-An instance must be for a type you declare, and a declaration cannot take a name such as `min` or
-`true` that Lean already uses for the same arguments. [Meaning check](../reference/stages.md#meaning-check)
+An instance must be for a type you declare. A declaration cannot take a name that Lean already
+uses, such as `min`, `insert` or `Task`, except as a member of your own type: `def Cart.insert` is
+fine. [Meaning check](../reference/stages.md#meaning-check)
 has the rules.
 
 Check your work as you go:

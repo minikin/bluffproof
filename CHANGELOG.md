@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Generated examples can be proved for models with recursion that ends by a measure, and for
+  functions such as `String.toLower`. Run `bluffproof compile` to update them.
+- When an example fails, `verify` shows what the model returned, or says that the result is right
+  and Lean could not compute it.
+- Instances that only hold a proof, such as `Std.Commutative join`, `deriving Nonempty` and classes that
+  extend one of Lean are accepted.
+- The messages about theorems that say nothing name the fix for each reason. A crash on a damaged
+  compiled module says to run `lake clean`.
 - Generated parity tests wait up to 30 seconds for one oracle answer instead of 5, which a busy
   build machine could exceed. Run `bluffproof compile` to update them. `verify` waits as long when
   it checks the scenarios against the compiled oracle, and so does the template it suggests for
@@ -175,6 +183,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record. The guided inputs no longer count toward the 1,000 generated ones.
 - A scenario lookup below the generated blocks of a parity test, which replaces the adapter in
   TypeScript and Python, stops `verify`. So does code outside those blocks that uses the oracle.
+- **Breaking:** a declaration in a spec cannot have a name that Lean already uses, whatever its
+  arguments are, so `insert`, `get`, `Task` or `Id` must be renamed or become a member of a type of
+  yours, as in `def Cart.insert`. Before, a function with other or optional arguments could
+  redefine `true` or `not`. The same holds for local functions and for variables that are
+  functions. An instance argument such as `[Add Nat]` and `letI` in a statement are refused.
+- **Breaking:** every theorem written in a spec is checked for saying something, whatever its name
+  is. A theorem named like one that Lean generates, such as `SpecInput.valid` or `eq_1`, was
+  not checked before and could stand for a rule that it did not prove.
+- **Breaking:** a quoted Lean name with a letter outside ASCII, an invisible character, a space at
+  an end, or the words of another name with other spaces must be a name of a feature.
+- `verify` links the oracle again in every run that builds, so a replaced one is never run. It compares every other
+  file in the build directory with Lake's record of it, builds those that differ again and prints a warning.
+  `plan` asks for a proof when `formal/.lake/package-overrides.json` exists, which `verify` refuses.
 - **Breaking:** a project's Lean files may hold only a short list of commands: imports,
   `namespace`, `section`, `open`, definitions, types, instances, theorems, examples and
   `#print axioms`. `notation`, `variable`, `include`, `local`, `scoped`, `export`, `#guard_msgs`,

@@ -123,7 +123,7 @@ theorem, or only trivial private ones. State a property of the model and prove i
 
 **`theorem 'Specs.Foo.bar' in Specs.Foo states nothing about the model: ...`.** The conclusion
 holds by its form alone, such as `True`, `x = x`, or a repeated hypothesis. State a property
-of the model, or mark a helper lemma `private`.
+of the model, or write `private theorem` if it is only a helper lemma.
 
 **`formal/Specs/Foo.lean:12: <construct> is not allowed in a project's Lean file. ...`.** The
 construct can change what later text means, hide an error, or read a file that Lake does not
@@ -137,6 +137,7 @@ watch. The message says what to write instead. The most common ones:
 | `open ... renaming`, `export` | `open` and the declared name |
 | `#guard_msgs`, `#eval` | An `example` that states the result |
 | `include_str` | The text itself |
+| `«…»` with a letter outside ASCII, a space at an end, or the words of another name with other spaces | A name of the feature, or an ASCII name |
 
 [Forbidden Scan](reference/stages.md#forbidden-scan) lists what is allowed.
 
@@ -147,11 +148,17 @@ An instance decides what a number, `=`, `≤` or `+` means. Declare one only for
 it, as in `structure Cents where value : Nat`. To keep a handwritten `BEq`, remove `BEq` and
 `DecidableEq` from the `deriving` clause.
 
-**`` NAME:Specs.Foo.min:in the namespace `Specs.Foo` the text `min` means this declaration and hides `Min.min` of Lean. ... ``**
-A reader takes `min` for Lean's function, but the text means yours. Rename your declaration. When
-the message names an `@enum` variant such as `none`, declare your function as
-`def isRed (color : SpecInput_Color_Enum)` instead of `def SpecInput_Color_Enum.isRed`, because
-the second form opens the namespace of the type.
+**`` NAME:Specs.Foo.min:the text `min` means this declaration and hides `Min.min` of Lean. ... ``**
+A reader takes `min` for Lean's function, but the text means yours. Rename your declaration, or
+make it a member of a type of yours, as in `def Money.min`. Names that models often use and Lean has
+too: `insert`, `get`, `set`, `max`, `min`, `not`, `id`, `Id`, `Task`, `Stream`, `compare`, `modify` and `default`.
+
+**`` NAME:Specs.Foo.Color.none:line 12 of Specs.Foo writes `none`, which means this declaration and not `Option.none` of Lean. ... ``**
+An enum value or a member was written without its type. Write `Color.none`, or `.none` where the
+type is known.
+
+**`` NAME:Specs.Foo.rule_1_...:its variable `not` hides `Bool.not` of Lean. ... ``** Rename the
+variable in the theorem or definition.
 
 **`STATEMENT:Specs.Foo.rule_1_...`**, **`INVALID_MODEL:Specs.Foo.evaluate:...`** or
 **`EXAMPLE:Specs.Foo:...`.** The compiled theorem, model or example differs from what its text says
@@ -198,6 +205,22 @@ If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of sec
 **`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
 The operating system stopped Lean, so `verify` exits 1 and says nothing about the proofs. Close other programs, avoid running several `verify` commands at
 the same time, or use a machine with more memory. Then run the command again.
+
+**`Lean could not read the compiled modules, so nothing is proved. ...`** A file in
+`formal/.lake/build` is damaged. Run `lake clean` in `formal/`, or `bluffproof verify --fresh`.
+
+**`warning: 1 build outputs in formal/ differ from Lake's record of them. ...`** Something other than Lake
+changed files in `formal/.lake/build`, such as a restored cache or a copied directory. `verify`
+built them again. When you did not expect it, find out what writes there.
+
+**`Lean cannot compute scenario "..." in a proof, although the model returns the expected ...`.** The
+model is right. Lean stops at a function whose recursion ends by a measure, or at text functions of its library.
+Above the examples, write `attribute [simp] f` for each recursive function `f` that `evaluate`
+uses, or prove the step it stops at as a `@[simp] private theorem`. Functions that recurse on a
+smaller part of their argument need neither.
+
+**A Lean message that advises `set_option`.** That command is not allowed in a spec. Set the option
+under `[leanOptions]` in `formal/lakefile.toml`, as in `maxRecDepth = 2000`.
 
 **`elaborated private theorem 'Shared.sound' in Specs.Basic is missing from the axiom audit`**
 or **`elaborated public theorem 'Specs.Foo.bar' in Specs.Foo is missing from audited Check coverage`.**

@@ -68,7 +68,8 @@ So `notation`, `infix`, `macro`, `variable`, `include`, `omit`, `export`, `#guar
 theorem mean something else than a reader sees, hide an error, or read a file that Lake does
 not watch. None of the allowed commands can add syntax, so the build reads each file the same way
 as this check did. Characters that a reader cannot see and letters of another alphabet that look
-like ASCII letters are refused too. The Axiom Audit fails when a module was built from a file
+like ASCII letters are refused too. A quoted name such as `«größe»` with a letter outside
+ASCII, with a space at an end, or with other spaces between the words of another name must be a field or an enum value of a feature. The Axiom Audit fails when a module was built from a file
 that this check did not read.
 
 ## Spec Discovery
@@ -96,6 +97,15 @@ which are the two default targets in `formal/lakefile.toml`. Every `example` is 
 here, so a worked case such as
 `example : evaluate { value := 3 } = { result := 3 } := by decide` that does not hold
 fails the build. `--wfail` turns every warning into a failure.
+
+When a generated example fails, `verify` runs the model on that scenario. `BP211` shows the result
+beside the expected one. `BP202` says that the result is right and that Lean could not compute it in
+a proof.
+
+Before the build, `verify` compares each file that Lake built before with the hash in Lake's record of it. Lake
+itself compares only the inputs. A file that differs is removed with a warning, and built again. The
+oracle is always linked again, and must then be the file that Lake recorded.
+[Build caches](../explanation/trust-boundary.md#build-caches) says what this does not find.
 
 ## Kernel Check
 
@@ -132,7 +142,7 @@ appear in the module's `axioms` in the JSON report. The stage fails when:
 - a module declares two theorems that share one source name, reported as
   `ambiguous axiom audit: theorem <name> resolves to 2 declarations in <module>`.
 - a line of the program's output does not parse, reported as `malformed audit line: <line>`.
-- the compiled module holds a public theorem that discovery did not find in the source, or a
+- Lean's parser or the compiled module has a public theorem that discovery did not find, or a
   private theorem it did not find, such as `open Nat in private theorem ...` on one line.
 - a declaration carries `@[implemented_by]`, `@[extern]`, `@[export]` or `@[csimp]`, is a
   regular or builtin initializer, or is an `axiom`, an `opaque` constant or `unsafe`. This
@@ -144,7 +154,8 @@ appear in the module's `axioms` in the JSON report. The stage fails when:
   `Specs.OracleWire` and the `evalWireJson` of each spec.
 - a definition has a name the compiler reserves, such as `evaluate._unsafe_rec`, which the
   compiled oracle would run in place of `evaluate`.
-- a public theorem of a feature's module is [vacuous](#rules-for-theorems).
+- a public theorem of a feature's module is [vacuous](#rules-for-theorems). Its name plays no part:
+  every theorem written in the source is checked, also `eq_1` or `SpecInput.valid`.
 - a feature's decoder is not the generated one. The generated
   `Specs.<Module>.evalWireJson` calls `_root_.Specs.<Module>.evaluate` by its full name. The
   audit walks the constants it uses and reports `INVALID_WIRE:<module>:<reason>` when it
@@ -205,9 +216,22 @@ code `BP207`, except for those about the decoder. It fails when:
 - a handwritten instance for a type of the project differs from one that Lean already finds, such
   as a second `BEq` beside `deriving DecidableEq` (`INSTANCE:`). A second `Decidable` is fine,
   because it carries a proof.
-- a declaration hides a name of Lean or of an outer namespace where that name could stand, such as
-  `Specs.Clamp.min` for `min` or `Specs.Clamp.true` for `true` (`NAME:`). A name with other
-  arguments is fine, as in `def insert (state : State) (key : String)`.
+- a declaration has a name that a reader could take for another one (`NAME:`). The whole name
+  counts, whatever the arguments are, so `Specs.Clamp.true`, `Specs.Clamp.not`, `Specs.Clamp.insert` and
+  `Specs.Clamp.Nat.add` are all refused. So is one that hides a declaration of an outer namespace.
+  Local functions in `where` and `let rec` follow the same rule.
+- the text writes a member of a type of the project without its type, and Lean has something of the
+  same name (`NAME:`). `Money.min`, `price.min other` and `.none` show which one is meant, so such
+  members are fine. After `open Money`, a plain `min` is not. A member that hides one of the type behind an
+  abbreviation or of a parent structure is refused as well.
+- a variable has the name of a type, a constructor or, when it is a function, of any function
+  (`NAME:`). A variable such as `(min : Nat)` is fine.
+- a statement or a definition takes an instance such as `[Add Nat]`, or a statement uses `letI` or
+  `haveI` (`INSTANCE:`).
+
+These need a reader, because nothing in Lean says that they are wrong: what a definition such as
+`IsSorted` says, and what `==`, `≤`, `+`, a number or a coercion means for a type that the project
+declares. A `Decidable` instance needs none, because it carries a proof.
 
 A spec without a feature file has no fixed form, so less can be compared. The checks of
 statements, instances and names apply to it. When it declares `evaluate`, that function may have
