@@ -47,11 +47,15 @@ like tools.
 Two things to know:
 
 - The agent files that `agents` installs start `bluffproof hook` through a script in the
-  repository. Your agent asks whether you trust a repository before it runs such a script. The
-  table is about the `bluffproof` program, not about a script someone changed.
+  repository. Say no when your agent asks whether you trust a repository you have not
+  reviewed. The table is about the `bluffproof` program, not about a script someone changed.
 - `verify` refuses a Lean toolchain in the project that Git tracks, because its author could make
   it accept any proof. One that `toolchain --local` installed and Git ignores is used, with a
   warning. `verify --fresh` uses none from the project.
+
+The table is about what Git checks out. An archive that brings its own `.git` directory can
+pretend that files in it are yours, so clone the project instead, or remove that directory and
+`.elan/`.
 
 A link above the project root, such as `/tmp` on macOS, is fine: only the way from the root to a
 file counts.
