@@ -154,7 +154,12 @@ Lean proofs passed. Oracle parity skipped.
 
 Lean has now checked both rules for every possible total, not only for 250 and 40.
 
-If you leave a `sorry` in the file, the same command fails and names the line:
+The outputs on this page are shortened. The real output also names the Lean installation. After
+`toolchain --local` it warns that the toolchain is inside the project, which is expected here.
+A run that follows a passing one also says that the proofs were not checked again.
+
+If you leave a `sorry` in the file, the same command fails and names the line. It also lists each
+unproved rule with a code, `BP203`, and says what to do next:
 
 ```text
 Failed stage: Forbidden Scan
@@ -261,6 +266,9 @@ Counterexample (TypeScript suite)
   Expected: {"fee":0}
   Actual: {"fee":7}
 ```
+
+The report also gives a code, `BP301`, the file and line of the spec and the model, the next
+step, and the log of the test.
 
 `Proofs: passed` says the model is fine. `Parity: failed` says your code gives a different
 answer. `Expected` is the answer of the **oracle**, the program that Lean built from your model.

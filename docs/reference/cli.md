@@ -253,7 +253,7 @@ narrowed by `--spec`, `--suite` or `--config` keeps an existing complete stamp t
 matches the files, and otherwise writes one with `"complete": false`. [The verification stamp](hooks.md#the-verification-stamp) lists what it covers and when it goes
 stale.
 
-`human` output on this repository with `--proof-only`:
+`human` output on this repository with `--proof-only`, shortened:
 
 ```text
 bluffproof verify PASSED: 36/36 specs, 316 theorems, 139 examples (leanprover/lean4:v4.36.0)

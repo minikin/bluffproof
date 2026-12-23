@@ -13,6 +13,7 @@ To set up or use Bluffproof in a project, read the agent guide. It is complete: 
 
 - [Command line](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/cli.md): commands, options, exit codes and the JSON report
 - [Gherkin](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/gherkin.md): the syntax of a feature, value types, and where Lean arithmetic differs
+- [JSON reports](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/json-report.md): the report for programs, its `decision` field and codes
 - [Troubleshooting](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/troubleshooting.md): error messages and their fixes
 - [Configuration](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/reference/config.md): `.bluffproof.toml`, test suites and automatic detection
 - [Trust boundary](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/explanation/trust-boundary.md): what is proven, tested and trusted

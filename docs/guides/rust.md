@@ -210,6 +210,8 @@ for version pairs near each other.
 bluffproof verify --require-suites
 ```
 
+The output, shortened:
+
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: passed

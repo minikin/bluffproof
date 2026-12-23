@@ -144,7 +144,7 @@ Without `BLUFFPROOF_ORACLE_BIN`, `oracleBin` falls back to the Lake build output
 Replace `tests/01_clamp.oracle.test.ts`:
 
 ```ts
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { afterAll, expect, test } from "vitest";
 import { clamp } from "../src/clamp";
 import { OracleClient, record } from "./oracle";
@@ -216,6 +216,8 @@ for cache operations.
 ```bash
 bluffproof verify --require-suites
 ```
+
+The output, shortened:
 
 ```text
 bluffproof verify PASSED: 1/1 specs, 1 theorems, 1 examples (leanprover/lean4:v4.36.0)
@@ -294,7 +296,7 @@ For a `web/` package, run `npm ci` there with `working-directory: web` and keep
   `bluffproof verify` once to build the oracle.
 - `needs at least 100 distinct inputs compared with the oracle, found 0`. The test does not
   call `record`, or it ran without the `BLUFFPROOF_PARITY_REPORT` that `verify` sets.
-- `no oracle reply within 5000 ms for {...}`. The model does not finish on that input, or takes
+- `no oracle reply within 30000 ms for {...}`. The model does not finish on that input, or takes
   too long. Run that request against the oracle by hand.
 - `oracle rejected {...}`. The generator produced a value the wire contract forbids, such
   as a float or a number above `Number.MAX_SAFE_INTEGER`.

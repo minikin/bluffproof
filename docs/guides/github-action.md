@@ -23,8 +23,13 @@ jobs:
       - uses: minikin/bluffproof@v1
 ```
 
-`@v1` downloads the release build of the newest compatible `v0.x` or `v1.x` release.
-`@v0.1.0` or a commit SHA of a release keeps one build.
+`@v1` points at the newest `v0.x` or `v1.x` release and downloads its build. It moves with each
+release, also one that the changelog marks as breaking. `@v0.1.0` or a commit SHA of a release
+keeps one build.
+
+This page describes `main`. The newest release is 0.1.0. It has no spec diff, no annotations,
+no `fail-on-weakening` or `lake-cache` input, and no `decision`, `comparisons` or `spec-diff`
+output.
 
 To run an unreleased commit of `main`, pin the Action to that commit SHA and set its
 `binary` input to a CLI built from the same commit in an earlier step:
@@ -157,6 +162,9 @@ Where that matters, for example on the branch you release from or on pull reques
 people you do not trust, set `lake-cache: "false"`. This repository's release workflow
 does. The toolchain cache has no switch, and the same applies to it.
 
+The [proof cache](../reference/cli.md#proof-cache) of `verify` is off in the Action, because
+GitHub sets `CI`.
+
 ## Recipes
 
 **Proofs only, while the harness is not written yet:**
@@ -183,8 +191,6 @@ hands it to the Action from the same checkout, so every pull request tests both 
 ```yaml
       - run: cargo build --locked -p bluffproof --bin bluffproof
       - uses: ./
-The [proof cache](../reference/cli.md#proof-cache) of `verify` is off here, because GitHub sets `CI`.
-
         with:
           binary: target/debug/bluffproof
           require-suites: "true"
