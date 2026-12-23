@@ -80,7 +80,9 @@ and the implementation reject them.
 
 Every numeric field is an unsigned integer in `0 .. 9007199254740991` (2^53 - 1), the range
 JavaScript represents exactly. An [`@int`](gherkin.md#signed-integers) field
-of a compiled feature is an integer in `-9007199254740991 .. 9007199254740991`. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
+of a compiled feature is an integer in `-9007199254740991 .. 9007199254740991`. A field with a
+[`@range`](gherkin.md#number-ranges) holds only the numbers of its range, and another one gets an
+error such as `field 'payload.minutes' is 525601, outside its range 0..525600`. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
 scans the raw request text before parsing, so these forms never reach the model:
 
 | Request fragment | Reply |

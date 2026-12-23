@@ -279,7 +279,7 @@ messages.
 
 | Message | Fix |
 |---|---|
-| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
+| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int`, `@optional` or `@range` tags may come before `Feature:` or `# Feature:` |
 | `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](reference/gherkin.md#text-without-quotes) has the rules. |
 | `no step uses the Examples column "ok"` or `appears only in text that is not checked` | Use `<ok>` in a `Given` or `Then` value, put it in the scenario title if it is a note, or delete the column |
 | `reads as a value, but When text is not checked` | Move the value to a `Given` step. If it is not a value, reword it: `When the checkout is submitted` is fine. In OpenSpec the message says `WHEN`. |
@@ -288,7 +288,7 @@ messages.
 | `reads as the value of the field "limit"` | Write the value itself. A scenario cannot refer to another field. |
 | `a Given or When after a Then starts a second action` | Split the scenario in two, or move the step above the first `Then` |
 | `which a reader cannot see or takes for a space` | Delete the invisible character. If it belongs in the text, write its `\u` escape in quotes. |
-| `tags on a rule, scenario or table have no effect` | Delete the tag. Only `@slug`, `@enum`, `@int` and `@optional` above the feature heading are read. |
+| `tags on a rule, scenario or table have no effect` | Delete the tag. Only `@slug`, `@enum`, `@int`, `@optional` and `@range` above the feature heading are read. |
 | `Examples require a Scenario Outline` | Change the `Scenario:` above the table to `Scenario Outline:` |
 | `When steps do not take DataTable or JSON attachments` | Move the table or JSON block onto a `Given` or `Then` step |
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |

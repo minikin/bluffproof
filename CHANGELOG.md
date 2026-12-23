@@ -141,6 +141,16 @@ Files and toolchain:
   because they say nothing about the model, and what else `verify` needs. When no proof is
   missing, it runs the proof stages of `verify` and exits 0 only when they pass. `--check` writes
   no proof. It is not a verification. See [prove](docs/reference/cli.md#prove).
+- `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
+  can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
+  refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
+  `verify` lists each range in its reports (`ranges` in JSON), and `diff` lists a new or narrower
+  one as a possible weakening. See [Number ranges](docs/reference/gherkin.md#number-ranges).
+- `verify` reads the numbers and short strings in the Rust, TypeScript, JavaScript and Python code
+  behind each parity adapter and compares the implementation at each of them, so a branch such as
+  `if minutes == 777` is found. The report says how many there were, and how many could not be tried
+  or not in every field (`codeConstants` in JSON). See
+  [Constants from the code](docs/reference/evidence.md#constants-from-the-code).
 - After a pass, `verify` makes small faults in copies of the model and reports how many of them the
   compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
   names the change and an input that catches it. The JSON report has them in `strength`. The score is

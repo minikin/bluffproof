@@ -8,8 +8,13 @@ import { inspect } from 'node:util';
 
 @no-option@type Json = boolean | number | string | Json[] | { [key: string]: Json };
 @option@type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-@no-int@type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
-@int@type Shape = 'Nat' | 'Int' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+@no-range@@no-int@type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+@range@@no-int@type Shape = 'Nat' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] } | RangeShape;
+@no-range@@int@type Shape = 'Nat' | 'Int' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] };
+@range@@int@type Shape = 'Nat' | 'Int' | 'Bool' | 'String' | [Shape] | { [key: string]: Shape } | { $enum: string[] } | RangeShape;
+@range@/** A number of the shape `$of` from the first end to the second, both included. */
+@range@@no-int@type RangeShape = { $range: [number, number]; $of: 'Nat' };
+@range@@int@type RangeShape = { $range: [number, number]; $of: 'Nat' | 'Int' };
 @guide_type@
 const SLUG = '@slug@';
 const SCHEMA: Shape = @schema@;

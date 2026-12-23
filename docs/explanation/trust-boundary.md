@@ -99,12 +99,16 @@ by their form, such as `x = x`. Everything in this section is up to the reviewer
   equals the proven function on other inputs rests on Lean's compiler.
 - **Your code**, for a Gherkin feature or an OpenSpec capability, gives the oracle's answer on the
   scenarios, the saved failing inputs, inputs
-  built around the constants of the model, and at least 1,000 generated inputs. `verify` makes the
+  built around the constants of the model and of the code, and at least 1,000 generated inputs. `verify` makes the
   comparison itself: it asks the oracle again for every input that the test reported.
-- **All combinations** are compared when the inputs are only booleans and enums with at most
-  1,000 combinations. Only then does no untried input remain.
+- **All combinations** are compared when the inputs are only booleans, enums and numbers with
+  a small range, with at most 1,000 combinations. Only then does no untried input remain.
 
-A bug that appears only at a value unrelated to any constant in the model can pass.
+- **Nothing outside a [`@range`](../reference/gherkin.md#number-ranges)** is compared, also when all
+  combinations are. The report lists every range. The theorems still hold for every number.
+
+A bug that appears only at a value unrelated to any constant in the model or the code can pass, and
+so can one that needs two constants of the code at once.
 [Mistakes parity can miss](../reference/evidence.md#mistakes-parity-can-miss) lists what we measured
 and what to look for in review.
 

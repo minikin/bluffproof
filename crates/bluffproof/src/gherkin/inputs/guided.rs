@@ -8,7 +8,9 @@ use std::ops::ControlFlow;
 use serde_json::{Map, Value, json};
 
 use super::super::harness::sample_value;
+use super::super::ranges::{NumberRange, end_inputs};
 use super::super::{FeatureSpec, Fields, KnownWireType};
+use super::code::CodeConstants;
 use super::{Constants, MAX_SAFE_NAT};
 use crate::verify::canonical_json;
 
@@ -30,6 +32,7 @@ const CORE_CONSTANTS: usize = 16;
 const RELATED_FIELDS: usize = 8;
 
 /// The most inputs of each stage.
+const RANGE_ENDS: usize = 1_000;
 const FIRST_SCENARIO: usize = 5_000;
 const OTHER_SCENARIOS: usize = 2_000;
 const TEXTS: usize = 2_000;
@@ -40,6 +43,7 @@ const PERCENTAGES: usize = 1_500;
 const SUMS: usize = 800;
 const PAIRS: usize = 1_500;
 const COMBINATIONS: usize = 1_000;
+const CODE: usize = 3_000;
 
 /// Text that code often changes by accident: white space, line ends, NUL, a byte order mark, and
 /// characters that normalization or a change of case replaces.
@@ -126,6 +130,9 @@ pub(super) fn guided_inputs(feature: &FeatureSpec, model: &Constants) -> Vec<Val
     let Some((first, others)) = bases.split_first() else {
         return Vec::new();
     };
+    inputs.stage(RANGE_ENDS, |emit| {
+        end_inputs(feature).into_iter().try_for_each(emit)
+    });
     inputs.stage(FIRST_SCENARIO, |emit| {
         guide.one_field(fields, first, emit)?;
         guide.whole_percentages(first, emit)
@@ -160,6 +167,174 @@ pub(super) fn guided_inputs(feature: &FeatureSpec, model: &Constants) -> Vec<Val
     inputs.found
 }
 
+/// A constant of the production code.
+#[derive(Clone, Copy)]
+enum Planted<'a> {
+    Number(u64),
+    Text(&'a str),
+}
+
+/// Each scenario with one field at a constant of the production code, and then next to it. `known`
+/// holds the inputs there are already, and none of them gives way to these. Every constant gets a
+/// turn before one gets a second field, and `report` counts those that a limit cut short.
+pub(super) fn code_inputs(
+    feature: &FeatureSpec,
+    code: &Constants,
+    known: &[Value],
+    report: &mut CodeConstants,
+) -> Vec<Value> {
+    let bases = feature.scenarios.iter();
+    let bases: Vec<Value> = bases.map(|case| case.input.clone().into()).collect();
+    let mut inputs = Inputs {
+        seen: bases.iter().chain(known).map(canonical_json).collect(),
+        found: Vec::new(),
+        large: 0,
+    };
+    let numbers = code.nats.iter().copied().map(Planted::Number);
+    let texts = code.strings.iter().map(|text| Planted::Text(text));
+    let exact: Vec<_> = numbers.chain(texts).collect();
+    for (at, base) in bases.iter().enumerate() {
+        let turns = inputs.in_turn(&feature.input, base, &exact);
+        // The first scenario has every field, so it says what was tried.
+        if at == 0 {
+            for (constant, (tried, all)) in exact.iter().zip(turns) {
+                match constant {
+                    _ if tried == 0 => report.left_out += 1,
+                    Planted::Number(_) => report.numbers += 1,
+                    Planted::Text(_) => report.texts += 1,
+                }
+                report.partly_tried += usize::from(0 < tried && tried < all);
+            }
+        }
+    }
+    let near: Vec<_> = code.boundaries().into_iter().map(Planted::Number).collect();
+    for base in &bases {
+        inputs.in_turn(&feature.input, base, &near);
+    }
+    report.inputs = inputs.found.len();
+    inputs.found
+}
+
+impl Inputs {
+    /// Adds `base` with one field at one of `constants`, and returns for each constant how many of
+    /// its inputs are compared, and how many it has.
+    fn in_turn(
+        &mut self,
+        fields: &Fields,
+        base: &Value,
+        constants: &[Planted<'_>],
+    ) -> Vec<(usize, usize)> {
+        if self.found.len() >= CODE {
+            return constants.iter().map(|_| (0, 0)).collect();
+        }
+        let places: Vec<Vec<(&String, Value)>> = (constants.iter().enumerate())
+            .map(|(at, constant)| {
+                let mut places = planted_fields(fields, base, *constant);
+                // Another field first for each constant, so that the limit treats fields alike.
+                let shift = at % places.len().max(1);
+                places.rotate_left(shift);
+                places
+            })
+            .collect();
+        let mut turns: Vec<_> = places.iter().map(|places| (0, places.len())).collect();
+        let most = places.iter().map(Vec::len).max().unwrap_or(0);
+        for turn in 0..most {
+            for (places, (tried, _)) in places.iter().zip(&mut turns) {
+                if let Some((key, new)) = places.get(turn) {
+                    let mut input = base.clone();
+                    input[*key] = new.clone();
+                    *tried += usize::from(self.compares(input));
+                }
+            }
+        }
+        turns
+    }
+
+    /// Adds an input from the code unless a limit is reached, and returns whether it is one of the
+    /// inputs now.
+    fn compares(&mut self, input: Value) -> bool {
+        let text = canonical_json(&input);
+        if self.seen.contains(&text) {
+            return true;
+        }
+        let large = if text.len() > LARGE { text.len() } else { 0 };
+        if self.found.len() >= CODE || self.large + large > LARGE_BYTES {
+            return false;
+        }
+        self.large += large;
+        self.seen.insert(text);
+        self.found.push(input);
+        true
+    }
+}
+
+/// Each field with each of its values that holds `constant`.
+fn planted_fields<'f>(
+    fields: &'f Fields,
+    base: &Value,
+    constant: Planted<'_>,
+) -> Vec<(&'f String, Value)> {
+    let mut found = Vec::new();
+    for (key, ty) in fields {
+        let old = base.get(key).cloned().unwrap_or_else(|| sample_value(ty));
+        found.extend(
+            planted(ty, &old, constant)
+                .into_iter()
+                .map(|new| (key, new)),
+        );
+    }
+    found
+}
+
+/// The values of type `ty` that hold `constant` in one place and are `base` elsewhere. A number is
+/// also the length of a text or an array.
+fn planted(ty: &KnownWireType, base: &Value, constant: Planted<'_>) -> Vec<Value> {
+    match (ty, constant) {
+        (KnownWireType::Option(inner), _) if base.is_null() => {
+            planted(inner, &sample_value(inner), constant)
+        }
+        (KnownWireType::Option(inner), _) => planted(inner, base, constant),
+        (KnownWireType::Object { fields, .. }, _) => planted_fields(fields, base, constant)
+            .into_iter()
+            .map(|(key, new)| {
+                let mut copy = base.clone();
+                copy[key] = new;
+                copy
+            })
+            .collect(),
+        (KnownWireType::Array(element), _) => planted_items(element, base, constant),
+        (KnownWireType::String, Planted::Text(text)) => vec![json!(text)],
+        (KnownWireType::String, Planted::Number(length)) if length <= 64 => {
+            text(UNITS[0], length).into_iter().collect()
+        }
+        (_, Planted::Number(nat)) => NumberRange::of(ty).map_or_else(Vec::new, |range| {
+            signed_values(range, &[nat])
+                .filter_map(|value| number(range, value))
+                .collect()
+        }),
+        _ => Vec::new(),
+    }
+}
+
+fn planted_items(element: &KnownWireType, base: &Value, constant: Planted<'_>) -> Vec<Value> {
+    let items = base.as_array().map_or(&[][..], Vec::as_slice);
+    let first = items.first().cloned();
+    let first = first.unwrap_or_else(|| sample_value(element));
+    let rest = items.get(1..).unwrap_or_default();
+    let mut found: Vec<Value> = planted(element, &first, constant)
+        .into_iter()
+        .map(|new| [&[new], rest].concat().into())
+        .collect();
+    if let Planted::Number(length) = constant
+        && length <= SHORT_ARRAY_LENGTH
+        && let Ok(length) = usize::try_from(length)
+    {
+        let repeated = items.iter().chain(std::iter::repeat(&first));
+        found.push(repeated.take(length).cloned().collect());
+    }
+    found
+}
+
 /// A field outside arrays, found by its JSON pointer.
 struct Leaf<'a> {
     path: String,
@@ -168,13 +343,9 @@ struct Leaf<'a> {
 }
 
 impl Leaf<'_> {
-    /// Whether the leaf is a number, and whether that number is signed.
-    fn signed(&self) -> Option<bool> {
-        match self.ty {
-            KnownWireType::Nat => Some(false),
-            KnownWireType::Int => Some(true),
-            _ => None,
-        }
+    /// The numbers the leaf can hold, when it is a number.
+    fn range(&self) -> Option<NumberRange> {
+        NumberRange::of(self.ty)
     }
 
     fn put(&self, base: &Value, new: Value) -> Option<Value> {
@@ -236,10 +407,10 @@ impl<'a> Guide<'a> {
         }
     }
 
-    fn numbers(&self) -> impl Iterator<Item = (&Leaf<'a>, bool)> {
+    fn numbers(&self) -> impl Iterator<Item = (&Leaf<'a>, NumberRange)> {
         self.fields
             .iter()
-            .filter_map(|leaf| Some((leaf, leaf.signed()?)))
+            .filter_map(|leaf| Some((leaf, leaf.range()?)))
             .take(RELATED_FIELDS)
     }
 
@@ -262,9 +433,10 @@ impl<'a> Guide<'a> {
     /// point goes wrong at only a few of them.
     fn whole_percentages(&self, base: &Value, emit: &mut Emit<'_>) -> Flow {
         if self.core.contains(&100) {
-            for (leaf, _) in self.numbers() {
+            for (leaf, range) in self.numbers() {
                 for percent in 0..=100 {
-                    leaf.put(base, json!(percent))
+                    number(range, percent)
+                        .and_then(|percent| leaf.put(base, percent))
                         .map_or(ControlFlow::Continue(()), &mut *emit)?;
                 }
             }
@@ -329,9 +501,8 @@ impl<'a> Guide<'a> {
                 known.chain([json!("")]).chain(lengths).collect()
             }
             _ if large => Vec::new(),
-            KnownWireType::Nat | KnownWireType::Int => {
-                let with_zero = std::iter::once(&0).chain(&self.nats);
-                numbers(matches!(ty, KnownWireType::Int), with_zero)
+            KnownWireType::Nat | KnownWireType::Int | KnownWireType::Ranged { .. } => {
+                numbers(ty, std::iter::once(&0).chain(&self.nats))
             }
             KnownWireType::Bool => vec![json!(false), json!(true)],
             KnownWireType::Enum { variants, .. } => {
@@ -373,7 +544,7 @@ impl<'a> Guide<'a> {
     /// sum of all others, and one to either side of that.
     fn related(&self, base: &Value, emit: &mut Emit<'_>) -> Flow {
         let numbers: Vec<_> = self.numbers().collect();
-        for (target, signed) in &numbers {
+        for (target, range) in &numbers {
             let others: Vec<i128> = numbers
                 .iter()
                 .filter(|(leaf, _)| leaf.path != target.path)
@@ -388,7 +559,7 @@ impl<'a> Guide<'a> {
             }
             for center in centers {
                 for center in [center, -center] {
-                    put_near(target, *signed, base, center, emit)?;
+                    put_near(target, *range, base, center, emit)?;
                 }
             }
         }
@@ -417,28 +588,28 @@ impl<'a> Guide<'a> {
         let mut parts = Vec::new();
         element_leaves(element, "", &mut parts);
         let numbers: Vec<_> = (parts.iter())
-            .filter_map(|leaf| Some((leaf, leaf.signed()?)))
+            .filter_map(|leaf| Some((leaf, leaf.range()?)))
             .collect();
         let mut blank = items[0].clone();
         for (leaf, _) in &numbers {
-            blank = leaf.put(&blank, json!(0)).unwrap_or(blank);
+            blank = leaf.put(&blank, sample_value(leaf.ty)).unwrap_or(blank);
         }
         let mut pair = items.clone();
         if pair.len() < 2 {
             pair.push(items[0].clone());
         }
         let mut found = Vec::new();
-        for (leaf, signed) in &numbers {
-            self.sums_of_items(&items, leaf, *signed, &mut found);
+        for (leaf, range) in &numbers {
+            self.sums_of_items(&items, leaf, *range, &mut found);
             // A number next to those of the item before it, and a constant at the end.
             for (other, _) in &numbers {
                 let before = number_at(&pair[0], &other.path);
                 for near in before - 1..=before + 1 {
-                    found.extend(with_number(&pair, 1, (leaf, *signed), near));
+                    found.extend(with_number(&pair, 1, (leaf, *range), near));
                 }
             }
-            for near in signed_values(*signed, &self.near_core) {
-                found.extend(with_number(&pair, pair.len() - 1, (leaf, *signed), near));
+            for near in signed_values(*range, &self.near_core) {
+                found.extend(with_number(&pair, pair.len() - 1, (leaf, *range), near));
             }
         }
         for leaf in &parts {
@@ -465,21 +636,21 @@ impl<'a> Guide<'a> {
         &self,
         items: &[Value],
         leaf: &Leaf<'_>,
-        signed: bool,
+        range: NumberRange,
         found: &mut Vec<Vec<Value>>,
     ) {
         let rest: i128 = items[1..]
             .iter()
             .map(|item| number_at(item, &leaf.path))
             .sum();
-        for total in signed_values(signed, &self.near_core) {
+        for total in signed_values(range, &self.near_core) {
             let mut whole = items.to_vec();
             let mut wanted = total - rest;
-            if number(signed, wanted).is_none() {
+            if number(range, wanted).is_none() {
                 whole.truncate(1);
                 wanted = total;
             }
-            found.extend(with_number(&whole, 0, (leaf, signed), wanted));
+            found.extend(with_number(&whole, 0, (leaf, range), wanted));
         }
     }
 
@@ -539,8 +710,8 @@ impl<'a> Guide<'a> {
 
     /// Two numbers whose product is a constant, or one step to either side of it.
     fn products(&self, base: &Value, emit: &mut Emit<'_>) -> Flow {
-        for (left, left_signed) in self.numbers() {
-            for (right, right_signed) in self.numbers() {
+        for (left, left_range) in self.numbers() {
+            for (right, right_range) in self.numbers() {
                 if left.path == right.path {
                     continue;
                 }
@@ -552,9 +723,9 @@ impl<'a> Guide<'a> {
                     let given = Some(number_at(base, &left.path)).filter(|given| *given > 0);
                     for factor in given.into_iter().chain(exact) {
                         let with_left =
-                            number(left_signed, factor).and_then(|factor| left.put(base, factor));
+                            number(left_range, factor).and_then(|factor| left.put(base, factor));
                         if let Some(base) = with_left {
-                            put_near(right, right_signed, &base, constant / factor, emit)?;
+                            put_near(right, right_range, &base, constant / factor, emit)?;
                         }
                     }
                 }
@@ -572,11 +743,17 @@ impl<'a> Guide<'a> {
         let small = [max / 100, 33, 7, 1].map(Some);
         let wholes = std::iter::once(None).chain(largest).chain(small);
         for whole in wholes {
-            for (of, of_signed) in self.numbers() {
+            for (of, of_range) in self.numbers() {
                 let whole = whole.unwrap_or_else(|| number_at(base, &of.path));
-                let with_whole = number(of_signed, whole).and_then(|whole| of.put(base, whole));
+                // The largest numbers of a field with a range are those next to its end.
+                let whole = if of_range.contains(whole) {
+                    whole
+                } else {
+                    whole - max + i128::from(of_range.max)
+                };
+                let with_whole = number(of_range, whole).and_then(|whole| of.put(base, whole));
                 let Some(base) = with_whole else { continue };
-                for (part, part_signed) in self.numbers() {
+                for (part, part_range) in self.numbers() {
                     if part.path == of.path {
                         continue;
                     }
@@ -586,7 +763,7 @@ impl<'a> Guide<'a> {
                             .filter(|&&share| 0 < share && share <= 2 * scale && share != scale)
                         {
                             let exact = whole * i128::from(share) / i128::from(scale);
-                            put_near(part, part_signed, &base, exact, emit)?;
+                            put_near(part, part_range, &base, exact, emit)?;
                         }
                     }
                 }
@@ -598,18 +775,18 @@ impl<'a> Guide<'a> {
     /// Two numbers whose sum or difference is a constant.
     fn sums(&self, base: &Value, emit: &mut Emit<'_>) -> Flow {
         for constant in self.core.iter().filter(|&&constant| constant > 0) {
-            for (left, left_signed) in self.numbers() {
-                for (right, right_signed) in self.numbers() {
+            for (left, left_range) in self.numbers() {
+                for (right, right_range) in self.numbers() {
                     if left.path == right.path {
                         continue;
                     }
-                    for value in signed_values(left_signed, &self.core) {
+                    for value in signed_values(left_range, &self.core) {
                         let with_left =
-                            number(left_signed, value).and_then(|value| left.put(base, value));
+                            number(left_range, value).and_then(|value| left.put(base, value));
                         let Some(base) = with_left else { continue };
                         let constant = i128::from(*constant);
                         for sum in [value + constant, value - constant, constant - value] {
-                            let new = number(right_signed, sum);
+                            let new = number(right_range, sum);
                             if let Some(copy) = new.and_then(|new| right.put(&base, new)) {
                                 emit(copy)?;
                             }
@@ -682,8 +859,8 @@ impl<'a> Guide<'a> {
     /// The values of a field for combining it with others. Arrays have none.
     fn few_values(&self, leaf: &Leaf<'_>, near: &[u64]) -> Vec<Value> {
         let mut found = match leaf.ty {
-            KnownWireType::Nat | KnownWireType::Int => {
-                numbers(matches!(leaf.ty, KnownWireType::Int), near)
+            KnownWireType::Nat | KnownWireType::Int | KnownWireType::Ranged { .. } => {
+                numbers(leaf.ty, near)
             }
             KnownWireType::Bool | KnownWireType::Enum { .. } => {
                 self.values(leaf.ty, &Value::Null, false)
@@ -773,10 +950,11 @@ fn number_at(base: &Value, path: &str) -> i128 {
     i128::from(value.unwrap_or(0))
 }
 
-/// `value` as a number of the wire, when it has one.
-fn number(signed: bool, value: i128) -> Option<Value> {
-    let fits = value.unsigned_abs() <= u128::from(MAX_SAFE_NAT) && (signed || value >= 0);
-    fits.then(|| i64::try_from(value).ok())
+/// `value` as a number of the wire, when `range` holds it.
+fn number(range: NumberRange, value: i128) -> Option<Value> {
+    range
+        .contains(value)
+        .then(|| i64::try_from(value).ok())
         .flatten()
         .map(Value::from)
 }
@@ -785,38 +963,47 @@ fn number(signed: bool, value: i128) -> Option<Value> {
 fn with_number(
     items: &[Value],
     at: usize,
-    (leaf, signed): (&Leaf<'_>, bool),
+    (leaf, range): (&Leaf<'_>, NumberRange),
     value: i128,
 ) -> Option<Vec<Value>> {
-    let new = number(signed, value).and_then(|new| leaf.put(&items[at], new))?;
+    let new = number(range, value).and_then(|new| leaf.put(&items[at], new))?;
     let mut copy = items.to_vec();
     copy[at] = new;
     Some(copy)
 }
 
-fn signed_values(signed: bool, nats: &[u64]) -> impl Iterator<Item = i128> {
+fn signed_values(range: NumberRange, nats: &[u64]) -> impl Iterator<Item = i128> {
     nats.iter().flat_map(move |&nat| {
         let nat = i128::from(nat);
-        std::iter::once(nat).chain((signed && nat > 0).then_some(-nat))
+        std::iter::once(nat).chain((range.min < 0 && nat > 0).then_some(-nat))
     })
 }
 
-fn numbers<'n>(signed: bool, nats: impl IntoIterator<Item = &'n u64>) -> Vec<Value> {
+/// The numbers of `nats` that a field of type `ty` can hold, with the ends of its range.
+fn numbers<'n>(ty: &KnownWireType, nats: impl IntoIterator<Item = &'n u64>) -> Vec<Value> {
+    let Some(range) = NumberRange::of(ty) else {
+        return Vec::new();
+    };
     let nats: Vec<u64> = nats.into_iter().copied().collect();
-    signed_values(signed, &nats)
-        .filter_map(|value| number(signed, value))
-        .collect()
+    let mut found: Vec<Value> = signed_values(range, &nats)
+        .filter_map(|value| number(range, value))
+        .collect();
+    if matches!(ty, KnownWireType::Ranged { .. }) {
+        let ends = [range.min, range.min + 1, range.max - 1, range.max];
+        found.extend(ends.into_iter().filter_map(|end| number(range, end.into())));
+    }
+    found
 }
 
 fn put_near(
     leaf: &Leaf<'_>,
-    signed: bool,
+    range: NumberRange,
     base: &Value,
     center: i128,
     emit: &mut Emit<'_>,
 ) -> Flow {
     for near in [center, center - 1, center + 1] {
-        if let Some(copy) = number(signed, near).and_then(|near| leaf.put(base, near)) {
+        if let Some(copy) = number(range, near).and_then(|near| leaf.put(base, near)) {
             emit(copy)?;
         }
     }
