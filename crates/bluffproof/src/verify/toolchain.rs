@@ -400,3 +400,89 @@ pub(super) fn toolchain_commands_run(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    const PINNED: &str = "leanprover/lean4:v4.36.0";
+
+    /// An elan home whose `elan` notes its calls and knows a toolchain once it is installed.
+    /// `install` and `run` are what it does for these two commands.
+    fn elan_home(install: &str, run: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("elan home");
+        let bin = elan_in(home.path());
+        fs::create_dir_all(bin.parent().expect("bin")).expect("create bin");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"$ELAN_HOME/calls\"\ncase \"$1 $2\" in\n\
+             'toolchain list') cat \"$ELAN_HOME/list\" ;;\n\
+             'toolchain install') {install} ;;\n\
+             *) {run} ;;\nesac\n"
+        );
+        fs::write(&bin, script).expect("write elan");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("make executable");
+        fs::write(home.path().join("list"), "").expect("no toolchain");
+        home
+    }
+
+    fn finish(home: &tempfile::TempDir) -> Result<(), String> {
+        finish_toolchain(&elan_in(home.path()), Some(home.path()), PINNED)
+    }
+
+    fn installs(home: &tempfile::TempDir) -> usize {
+        let calls = fs::read_to_string(home.path().join("calls")).expect("calls");
+        calls.matches("toolchain install").count()
+    }
+
+    #[test]
+    fn a_toolchain_is_installed_once() {
+        let install = "echo \"$3 (default)\" > \"$ELAN_HOME/list\"";
+        let home = elan_home(install, "true");
+        finish(&home).expect("installed");
+        finish(&home).expect("already there");
+        assert_eq!(installs(&home), 1);
+    }
+
+    #[test]
+    fn a_toolchain_that_elan_only_lists_is_downloaded() {
+        let home = elan_home("touch \"$ELAN_HOME/ready\"", "test -e \"$ELAN_HOME/ready\"");
+        fs::write(home.path().join("list"), PINNED).expect("list it");
+        finish(&home).expect("installed");
+        assert_eq!(installs(&home), 1);
+    }
+
+    #[test]
+    fn a_failed_installation_says_what_failed() {
+        for (install, run, expected) in [
+            ("exit 3", "true", "installation failed (exit status: 3)"),
+            (
+                "true",
+                "echo broken >&2; exit 1",
+                "lean --version failed: broken",
+            ),
+            ("true", "exit 4", "lean --version failed (exit status: 4)"),
+        ] {
+            let err = finish(&elan_home(install, run)).expect_err(expected);
+            assert!(err.contains(expected), "{err}");
+        }
+        let home = elan_home("true", "true");
+        fs::remove_file(home.path().join("list")).expect("break the list");
+        let err = finish(&home).expect_err("no list");
+        assert!(err.contains("elan toolchain list failed"), "{err}");
+        let err = finish_toolchain(&home.path().join("none"), None, PINNED).expect_err("no elan");
+        assert!(err.contains("cannot list installed"), "{err}");
+    }
+
+    #[test]
+    fn an_elan_home_outside_the_project_is_the_users_own() {
+        let project = tempfile::tempdir().expect("project");
+        let home = elan_home("true", "true");
+        assert_eq!(refuse_planted(project.path(), home.path()), Ok(()));
+        let inside = project.path().join(".elan");
+        assert_eq!(refuse_planted(project.path(), &inside), Ok(()), "missing");
+        fs::create_dir(&inside).expect("create");
+        assert_eq!(refuse_planted(project.path(), &inside), Ok(()), "empty");
+    }
+}

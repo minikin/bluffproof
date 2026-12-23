@@ -328,6 +328,85 @@ fn in_place_fallback_refuses_a_hard_linked_file() {
     assert_eq!(fs::read_to_string(snapshot).expect("snapshot"), "old");
 }
 
+/// The way a file is written when its directory allows no new names. It is called directly, since
+/// such a directory does not stop root.
+#[test]
+fn a_file_written_in_place_gets_its_bytes_and_mode_back() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("project");
+    let file = dir.path().join("harness");
+    let mode = || fs::metadata(&file).expect("metadata").permissions().mode() & 0o777;
+    for (source, readonly) in [("a longer text", false), ("s", false), ("other", true)] {
+        fs::write(&file, "before").expect("harness");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).expect("mode");
+        let held = fs::File::open(&file).expect("original");
+        let mut tx = WriteTransaction::new(ProjectRoot::new(dir.path()));
+        tx.write_in_place_fallback(&file, source, &held)
+            .expect("written");
+        assert_eq!(fs::read_to_string(&file).expect("new text"), source);
+        // A second write keeps the first copy, which is the one to go back to.
+        tx.write_in_place_fallback(&file, "again", &held)
+            .expect("written twice");
+        let [RollbackOp::InPlaceBackup(backup)] = tx.ops.as_mut_slice() else {
+            panic!("one backup");
+        };
+        if readonly {
+            backup.permissions.set_mode(0o440);
+        }
+        let recovery = backup.recovery.clone();
+        assert_eq!(fs::read(&recovery).expect("copy"), b"before");
+        assert_eq!(tx.rollback(), Vec::<String>::new());
+        assert_eq!(fs::read_to_string(&file).expect("old text"), "before");
+        assert_eq!(mode(), if readonly { 0o440 } else { 0o640 });
+        assert!(!recovery.exists(), "the copy is no longer needed");
+        fs::remove_file(&file).expect("next case");
+    }
+}
+
+#[test]
+fn a_rollback_names_what_it_could_not_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("project");
+    let project = ProjectRoot::new(dir.path());
+    let path = |name: &str| dir.path().join(name);
+    fs::write(path("script"), "").expect("script");
+    fs::write(path("copy"), "before").expect("copy");
+    fs::create_dir(path("dir")).expect("directory");
+    let chmod = |name: &str| RollbackOp::Chmod {
+        path: path(name),
+        permissions: fs::Permissions::from_mode(0o700),
+    };
+    rollback_single_op(&project, RollbackOp::Created(path("gone"))).expect("already gone");
+    rollback_single_op(&project, chmod("script")).expect("mode restored");
+    let mode = fs::metadata(path("script"))
+        .expect("metadata")
+        .permissions();
+    assert_eq!(mode.mode() & 0o777, 0o700);
+
+    let backup = FileBackup {
+        path: path("gone"),
+        bytes: b"before".to_vec(),
+        recovery: path("copy"),
+        permissions: fs::Permissions::from_mode(0o600),
+    };
+    let staged = RollbackOp::StagedRemoval {
+        original: path("target"),
+        staged: path("gone"),
+    };
+    for (op, expected) in [
+        (RollbackOp::Created(path("dir")), "removing"),
+        (staged, "from retained backup"),
+        (RollbackOp::InPlaceBackup(backup), "backup preserved at"),
+        (chmod("gone"), "restoring permissions on"),
+    ] {
+        let err = rollback_single_op(&project, op).expect_err(expected);
+        assert!(err.contains(expected), "{err}");
+    }
+    assert!(path("copy").exists(), "the copy stays for the user");
+}
+
 #[test]
 fn a_write_probe_that_cannot_be_removed_is_reported_with_its_path() {
     let dir = tempfile::tempdir().expect("probe dir");

@@ -1063,10 +1063,8 @@ fn has_acl(_path: &Path, file: &fs::File) -> Result<bool, String> {
 fn has_acl(path: &Path, _file: &fs::File) -> Result<bool, String> {
     // `ls -ld` marks a file with an ACL by a `+` after the mode bits.
     let out = ls_output("ls", "-ld", path)?;
-    match out.get(10) {
-        Some(&mark) => Ok(mark == b'+'),
-        None => Err("ls -ld printed no mode string".to_owned()),
-    }
+    let mark = out.get(10).ok_or("ls -ld printed no mode string")?;
+    Ok(*mark == b'+')
 }
 
 /// Creates a fresh `.bluffproof-tx-*` file beside `target`. `create_new` fails on any existing

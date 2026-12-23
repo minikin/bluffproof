@@ -407,6 +407,7 @@ fn a_planted_elan_home_is_refused_before_anything_runs() {
         "tracked link",
         "link",
         "no repository",
+        "a file",
     ] {
         let project = project();
         let root = project.path();
@@ -417,8 +418,12 @@ fn a_planted_elan_home_is_refused_before_anything_runs() {
         } else {
             root.join(".elan")
         };
-        for tool in ["elan", "lean", "lake"] {
-            plant(&home.join("bin").join(tool), &mark);
+        if how == "a file" {
+            write(&home, "");
+        } else {
+            for tool in ["elan", "lean", "lake"] {
+                plant(&home.join("bin").join(tool), &mark);
+            }
         }
         if how != "no repository" {
             git(root, &["init", "-q"]);
