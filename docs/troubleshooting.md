@@ -93,6 +93,12 @@ nonzero for another reason.
 Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
 
+**`... does not belong to the compiled module Specs.Foo, ...`** A file such as
+`Foo.olean.private` is beside a compiled module that is no `module`, or the parts of a `module`
+do not fit together. `leanchecker` would read another proof there than Lean does. Lean and Lake do
+not write such files, so find out what did. Then run `lake clean` in `formal/`, or
+`bluffproof verify --fresh`.
+
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,
 `Classical.choice` and `Quot.sound` are allowed. `Lean.ofReduceBool` is the axiom behind
 `native_decide`. The scan forbids `native_decide`, so this appears only when something else

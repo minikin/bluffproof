@@ -18,6 +18,8 @@ use crate::diagnostics::{
 };
 
 use crate::proof_cache::Source;
+use crate::strength::{self, SpecStrength};
+use crate::verify::RouteInputs;
 
 /// Safe ceiling below GitHub's 65,536-character PR comment limit.
 ///
@@ -458,6 +460,10 @@ pub(crate) struct VerifyReport {
     /// Set when the run looked for its proofs in a cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) proof_cache: Option<ProofCacheReport>,
+    /// The strength score of each spec that a suite compared. Information, unless the project sets
+    /// a threshold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) strength: Vec<SpecStrength>,
     pub(crate) failure_excerpt: Option<String>,
     pub(crate) specs: Vec<SpecReportEntry>,
     pub(crate) suites: Vec<SuiteReportEntry>,
@@ -486,6 +492,9 @@ pub(crate) struct VerifyReport {
     /// By suite name.
     #[serde(skip)]
     pub(crate) suite_facts: BTreeMap<String, SuiteFacts>,
+    /// What each suite compared, in the order of `suites`.
+    #[serde(skip)]
+    pub(crate) suite_inputs: Vec<RouteInputs>,
     /// What the models return for scenarios whose examples do not build.
     #[serde(skip)]
     pub(crate) model_values: Vec<ModelValue>,
@@ -606,6 +615,7 @@ impl Shrink for VerifyReport {
             ("specs", self.specs.len(), passed),
             ("suites", self.suites.len(), items),
             ("warnings", self.warnings.len(), items),
+            ("strength", self.strength.len(), items),
         ] {
             if length > kept {
                 self.omitted.insert(list.to_owned(), length - kept);
@@ -638,6 +648,10 @@ impl Shrink for VerifyReport {
             }
         }
         self.shrink_openspec(bytes, items);
+        self.strength.truncate(items);
+        for spec in &mut self.strength {
+            spec.shrink(bytes, items);
+        }
     }
 }
 
@@ -861,6 +875,9 @@ pub(crate) fn render_human(report: &VerifyReport) -> String {
     render_human_settings(&mut out, report);
     for suite in &report.suites {
         render_human_suite(&mut out, suite);
+    }
+    for line in strength::lines(&report.strength) {
+        let _ = writeln!(out, "  {line}");
     }
     if let Some(ms) = report.total_duration_ms {
         let _ = writeln!(out, "  Duration: {}", format_duration(ms));
@@ -1338,6 +1355,7 @@ fn render_pass_body(report: &VerifyReport, stages: [Stage; 5], budget: usize) ->
         ));
     }
     body.push(&render_scorecard(report));
+    body.push(&render_strength(report));
     let matrix = render_matrix(report, body.remaining.saturating_sub(1));
     body.push(&matrix);
     body.text
@@ -2053,6 +2071,9 @@ fn render_scorecard(report: &VerifyReport) -> String {
         group_digits(suites_passed),
         group_digits(report.suites.len()),
     );
+    if let Some(summary) = strength::summary(&report.strength) {
+        let _ = writeln!(out, "| **Strength** | | {} |", escape_text(&summary));
+    }
     if report.toolchain_in_project == Some(true) {
         let path = report.toolchain_path.as_deref().unwrap_or_default();
         let _ = writeln!(
@@ -2062,6 +2083,19 @@ fn render_scorecard(report: &VerifyReport) -> String {
         );
     }
     out
+}
+
+/// The faults that the suites missed, as plain text, because they quote the model.
+fn render_strength(report: &VerifyReport) -> String {
+    let lines = strength::lines(&report.strength);
+    if lines.len() < 2 {
+        return String::new();
+    }
+    let text = clip_line(&lines.join("\n"), 8_000);
+    format!(
+        "<details><summary>Strength of the compared inputs</summary>\n\n{}\n</details>\n",
+        fenced("text", &text)
+    )
 }
 
 fn specs_evidence(report: &VerifyReport) -> String {
@@ -2475,7 +2509,7 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
-fn group_digits(value: usize) -> String {
+pub(crate) fn group_digits(value: usize) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {

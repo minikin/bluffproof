@@ -1,0 +1,814 @@
+//! The strength score of `bluffproof verify`: which small faults in the model the compared inputs
+//! would notice, and that nothing about it changes what the checks decide. Skipped when `lake` is
+//! unavailable, unless `CI` is set.
+#![cfg(unix)]
+
+mod lean_support;
+mod report_schema;
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lean_support::{bluffproof, report, write};
+use report_schema::assert_matches_schema;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// Compares `answer` with the model on the values in the file it is given. `after.sh` stands for
+/// what untrusted code under test does once the comparisons are done.
+const SUITE: &str = r#"
+import json, os, pathlib, subprocess, sys
+
+exec(pathlib.Path("answer.py").read_text())
+values = json.loads(pathlib.Path(sys.argv[1]).read_text())
+lines = "".join(json.dumps({"spec": "fee", "input": {"value": v}}) + "\n" for v in values)
+oracle = os.environ["BLUFFPROOF_ORACLE_BIN"]
+subprocess.run([oracle], input=lines, text=True, capture_output=True, check=True)
+with open(os.environ["BLUFFPROOF_PARITY_REPORT"], "a") as report:
+    for v in values:
+        row = {"spec": "fee", "input": {"value": v}, "actual": {"result": answer(v)}}
+        report.write(json.dumps(row) + "\n")
+if pathlib.Path("after.sh").exists():
+    subprocess.run(["sh", "after.sh"], check=True)
+"#;
+
+/// Free from 30,000 on. The limit is written in another unit, so it does not stand in the model.
+const FEE: &str = "\
+def evaluate (input : SpecInput) : SpecOutput :=
+  if input.value * 3 ≥ 90000 then { result := 0 } else { result := 7 }
+";
+const FEE_ANSWER: &str = "def answer(v): return 0 if v >= 30000 else 7";
+
+struct Project {
+    dir: TempDir,
+}
+
+impl Project {
+    /// A project with the hand-written spec `fee`, whose rule only says that the model is itself.
+    fn new(model: &str, answer: &str) -> Option<Self> {
+        let project = Self {
+            dir: tempfile::tempdir().expect("project"),
+        };
+        let root = project.root();
+        let output = bluffproof(root)?
+            .args(["init", "fee", "--lang", "python", "--no-agents"])
+            .output()
+            .expect("run init");
+        assert!(output.status.success(), "{output:?}");
+        fs::remove_file(root.join("tests/test_fee_oracle.py")).expect("remove the starter test");
+
+        let module = root.join("formal/Specs/Fee.lean");
+        let source = fs::read_to_string(&module).expect("scaffold");
+        let source = source
+            .replace(
+                "def evaluate (input : SpecInput) : SpecOutput :=\n  { result := input.value }\n",
+                model,
+            )
+            .replace("{ value := 3 } = { result := 3 }", "{ value := 0 } = { result := 7 }")
+            .replace(
+                "theorem evaluate_identity (x : SpecInput) : (evaluate x).result = x.value := by\n  rfl",
+                "theorem evaluate_identity : (evaluate { value := 0 }).result = 7 := by\n  decide",
+            );
+        assert!(
+            source.contains(model) && source.contains("decide\n\nend"),
+            "{source}"
+        );
+        write(&module, &source);
+        write(&root.join("suite.py"), SUITE);
+        write(&root.join("answer.py"), answer);
+        project.suites(&["weak"], "");
+        Some(project)
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn suites(&self, names: &[&str], more: &str) {
+        let mut config = String::from("version = 1\n");
+        for name in names {
+            writeln!(
+                config,
+                "[suites.{name}]\ncommand = [\"python3\", \"suite.py\", \"{name}.json\"]"
+            )
+            .expect("config");
+        }
+        write(&self.root().join(".bluffproof.toml"), &(config + more));
+    }
+
+    /// 0 to 119, and then `more`.
+    fn values(&self, suite: &str, more: &[u64]) {
+        let values: Vec<u64> = (0..120).chain(more.iter().copied()).collect();
+        write(
+            &self.root().join(format!("{suite}.json")),
+            &json!(values).to_string(),
+        );
+    }
+
+    fn verify(&self, format: &str) -> Output {
+        bluffproof(self.root())
+            .expect("toolchain")
+            .args(["verify", "--require-suites", "--format", format])
+            .output()
+            .expect("run verify")
+    }
+
+    /// The report of a run that must pass.
+    fn passing(&self) -> Value {
+        let output = self.verify("json");
+        let report = report(&output);
+        assert!(output.status.success(), "{report:#}");
+        assert_eq!(report["decision"], "passed", "{report:#}");
+        assert_matches_schema(&report);
+        report
+    }
+}
+
+fn faults<'a>(report: &'a Value, status: &str) -> Vec<&'a Value> {
+    let faults = report["strength"][0]["faults"].as_array();
+    let faults = faults.unwrap_or_else(|| panic!("{report:#}"));
+    faults
+        .iter()
+        .filter(|fault| fault["status"] == status)
+        .collect()
+}
+
+const LIMIT_FAULT: &str = "`input.value * 3 ≥ 90000` became `input.value * 3 > 90000`";
+
+#[test]
+fn a_missed_fault_comes_with_an_input_that_catches_it() {
+    let Some(project) = Project::new(FEE, FEE_ANSWER) else {
+        return;
+    };
+    project.values("weak", &[60_000]);
+    let first = project.passing();
+    let spec = &first["strength"][0];
+    assert_eq!(spec["moduleName"], "Specs.Fee");
+    assert_eq!(spec["status"], "scored", "{spec:#}");
+    let missed = faults(&first, "missed");
+    let limit = missed.iter().find(|fault| fault["change"] == LIMIT_FAULT);
+    let limit = limit.unwrap_or_else(|| panic!("{spec:#}"));
+    assert_eq!(limit["definition"], "Specs.Fee.evaluate");
+    assert_eq!(limit["file"], "formal/Specs/Fee.lean");
+    let source = fs::read_to_string(project.root().join("formal/Specs/Fee.lean")).expect("model");
+    let line = source
+        .lines()
+        .position(|line| line.contains("90000"))
+        .expect("line")
+        + 1;
+    assert_eq!(limit["line"], line);
+    assert_eq!(limit["missedBy"], json!(["weak"]));
+    assert_eq!(
+        limit["catching"],
+        json!({"input": {"value": 30000}, "model": {"result": 0}, "fault": {"result": 7}})
+    );
+
+    assert_eq!(
+        project.passing()["strength"],
+        first["strength"],
+        "a second run differs"
+    );
+    let text = String::from_utf8(project.verify("human").stdout).expect("text");
+    for part in [
+        "Strength: ",
+        LIMIT_FAULT,
+        &format!("in Specs.Fee.evaluate, formal/Specs/Fee.lean:{line}"),
+        "Caught by {\"value\":30000}: the model gives {\"result\":0}, the fault {\"result\":7}",
+        "Add this input to the suite.",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+
+    // The suite now compares what the report advised.
+    let mut advised: Vec<u64> = missed
+        .iter()
+        .filter_map(|fault| fault["catching"]["input"]["value"].as_u64())
+        .collect();
+    assert_eq!(advised.len(), missed.len(), "{spec:#}");
+    advised.push(60_000);
+    project.values("weak", &advised);
+    let second = project.passing();
+    assert!(faults(&second, "missed").is_empty(), "{second:#}");
+    let score = |report: &Value| report["strength"][0]["suites"][0].clone();
+    let (before, after) = (score(&first), score(&second));
+    let count = |score: &Value, field: &str| score[field].as_u64().expect("count");
+    assert_eq!(count(&after, "missed"), 0);
+    assert_eq!(
+        count(&after, "noticed"),
+        count(&before, "noticed") + count(&before, "missed")
+    );
+    // 3 * value ≥ 89999 says the same as 3 * value ≥ 90000, so no input can tell them apart.
+    let undecided = faults(&second, "undecided");
+    assert_eq!(undecided.len(), 1, "{second:#}");
+    assert_eq!(undecided[0]["reason"], "noInput");
+    assert!(
+        undecided[0]["change"]
+            .as_str()
+            .expect("change")
+            .contains("89999")
+    );
+}
+
+#[test]
+fn each_suite_has_its_own_score_and_a_low_one_fails_nothing() {
+    let Some(project) = Project::new(FEE, FEE_ANSWER) else {
+        return;
+    };
+    project.values("strong", &[29_999, 30_000, 60_000]);
+    project.values("weak", &[60_000]);
+    project.suites(&["strong", "weak"], "");
+    let report = project.passing();
+    let missed = faults(&report, "missed");
+    assert!(!missed.is_empty(), "{report:#}");
+    for fault in missed {
+        assert_eq!(fault["missedBy"], json!(["weak"]));
+    }
+
+    // The next run of such a test may draw other inputs, so it cannot have a threshold.
+    project.suites(&["strong", "weak"], "[strength]\nmin_percent = 1\n");
+    let output = project.verify("json");
+    let refused = lean_support::report(&output);
+    assert_matches_schema(&refused);
+    assert_eq!(output.status.code(), Some(2), "{refused:#}");
+    assert_eq!(refused["diagnostics"][0]["code"], "BP011");
+    assert_eq!(refused["suites"], json!([]), "a suite ran");
+    let message = refused["diagnostics"][0]["message"]
+        .as_str()
+        .expect("message");
+    assert!(
+        message.contains("hand-written spec such as Specs.Fee"),
+        "{message}"
+    );
+
+    project.suites(&["weak"], "[strength]\nenabled = false\n");
+    assert_eq!(project.passing().get("strength"), None);
+}
+
+const FEATURE: &str = "# Feature: Bonus
+
+## Rule: The bonus is zero or seven
+
+### Scenario: Small order
+
+* Given total is 40
+* Then bonus is 7
+
+### Scenario: Large order
+
+* Given total is 2500
+* Then bonus is 0
+";
+
+/// True from 300 on, which no constant of the model tells.
+const BONUS: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }";
+const BONUS_RULE: &str = "theorem rule_1_the_bonus_is_zero_or_seven (input : SpecInput) :
+    (evaluate input).bonus = 0 ∨ (evaluate input).bonus = 7 := by
+  simp only [evaluate]
+  split <;> simp";
+
+/// Kills or stops the program that computes the score as soon as it appears, like a computer that
+/// is out of memory or overloaded.
+const SABOTAGE: &str = r#"
+import os, subprocess, sys, time
+
+subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], check=True)
+if os.path.exists("signal"):
+    signal = open("signal").read()
+    code = """
+import os, subprocess, sys, time
+end = time.time() + 100
+while os.path.exists("suite.py") and time.time() < end:
+    subprocess.run(["pkill", sys.argv[1], "-f", sys.argv[2]])
+    time.sleep(0.02)
+"""
+    # The brackets keep the pattern from matching the process that looks for it.
+    target = os.path.join(os.path.basename(os.environ["TMPDIR"]), "[b]luffproof-strength.*run.lean")
+    quiet = subprocess.DEVNULL
+    subprocess.Popen([sys.executable, "-c", code, signal, target], start_new_session=True,
+                     stdin=quiet, stdout=quiet, stderr=quiet)
+"#;
+
+/// A project with a compiled feature and its generated Python test.
+struct Feature {
+    dir: TempDir,
+    /// The temporary directory of `verify`, so that one test does not reach the processes of another.
+    temporary: TempDir,
+}
+
+/// What a project says about its feature.
+struct Parts<'a> {
+    feature: &'a str,
+    model: &'a str,
+    rule: &'a str,
+    /// The body of the Python function `evaluate(value)`.
+    adapter: &'a str,
+}
+
+impl Feature {
+    fn new() -> Option<Self> {
+        Self::with(&Parts {
+            feature: FEATURE,
+            model: BONUS,
+            rule: BONUS_RULE,
+            adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+        })
+    }
+
+    fn with(parts: &Parts<'_>) -> Option<Self> {
+        let project = Self {
+            dir: tempfile::tempdir().expect("project"),
+            temporary: tempfile::Builder::new()
+                .prefix("strength-test-")
+                .tempdir()
+                .expect("temporary directory"),
+        };
+        let root = project.dir.path();
+        write(&root.join("specs/01-bonus.feature.md"), parts.feature);
+        write(
+            &root.join("formal/lean-toolchain"),
+            &lean_support::toolchain(),
+        );
+        project.config("");
+        let output = bluffproof(root)?
+            .args(["compile", "--no-agents", "--lang", "python"])
+            .output()
+            .expect("run compile");
+        assert!(output.status.success(), "{output:?}");
+        let splice = |path: &str, begin: &str, end: &str, text: &str| {
+            let path = root.join(path);
+            let mut source = fs::read_to_string(&path).expect("generated file");
+            let (start, end) = (
+                source.find(begin).expect(begin),
+                source.find(end).expect(end),
+            );
+            source.replace_range(start..end, &format!("{text}\n\n"));
+            write(&path, &source);
+        };
+        let module = "formal/Specs/Bonus.lean";
+        splice(
+            module,
+            "def evaluate",
+            "-- BEGIN GENERATED WIRE",
+            parts.model,
+        );
+        splice(module, "theorem rule_1", "end Specs.Bonus", parts.rule);
+        let test = "tests/test_01_bonus_oracle.py";
+        let harness = "# END GENERATED PARITY HARNESS\n";
+        let adapter = format!("def evaluate(value):\n    {}\n", parts.adapter);
+        splice(
+            test,
+            harness,
+            "# BEGIN GENERATED PARITY TESTS\n",
+            &format!("{harness}\n\n{adapter}\n"),
+        );
+        write(&root.join("suite.py"), SABOTAGE);
+        Some(project)
+    }
+
+    fn config(&self, more: &str) {
+        let suite = "[suites.Python]\ncommand = [\"python3\", \"suite.py\"]\n";
+        write(
+            &self.dir.path().join(".bluffproof.toml"),
+            &format!("{suite}{more}"),
+        );
+    }
+
+    fn command(&self) -> Command {
+        let mut command = bluffproof(self.dir.path()).expect("toolchain");
+        command
+            .args(["verify", "--format", "json"])
+            .env("TMPDIR", self.temporary.path());
+        command
+    }
+
+    /// The report of a run, which must exit with `code`.
+    fn verify(&self, code: i32) -> Value {
+        let output = self.command().output().expect("run verify");
+        let report = report(&output);
+        assert_eq!(output.status.code(), Some(code), "{report:#}");
+        assert_matches_schema(&report);
+        report
+    }
+
+    fn stamp(&self) -> Option<Vec<u8>> {
+        fs::read(
+            self.dir
+                .path()
+                .join("formal/.lake/bluffproof-verified.json"),
+        )
+        .ok()
+    }
+}
+
+/// The message of a run that failed because of the threshold.
+fn below_threshold<'a>(failed: &'a Value, code: &str) -> &'a str {
+    assert_eq!(failed["decision"], "failed", "{failed:#}");
+    assert_eq!(failed["passed"], false);
+    assert_eq!(failed["failedStage"], "strength");
+    assert_eq!(failed["diagnostics"][0]["code"], code);
+    let next = failed["nextAction"].as_str().expect("next action");
+    assert!(
+        next.contains("Then run `bluffproof verify --require-suites`"),
+        "{next}"
+    );
+    failed["diagnostics"][0]["message"]
+        .as_str()
+        .expect("message")
+}
+
+#[test]
+fn a_threshold_fails_until_the_advised_input_is_saved() {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    let first = project.verify(0);
+    let spec = &first["strength"][0];
+    let missed = faults(&first, "missed");
+    assert!(!missed.is_empty(), "{first:#}");
+    let decided = spec["decidedEveryRun"].as_u64().expect("count");
+    let noticed = &spec["suites"][0]["noticedEveryRun"];
+    assert!(noticed.as_u64().expect("count") < decided, "{spec:#}");
+
+    let stamp = project.stamp().expect("the stamp of a passing run");
+    project.config("[strength]\nmin_percent = 100\n");
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP305");
+    assert!(
+        message.contains(&format!("notice {noticed} of {decided} faults")),
+        "{message}"
+    );
+    assert_eq!(
+        failed["oracleParity"], "passed",
+        "the checks keep their result"
+    );
+    assert_eq!(project.stamp(), Some(stamp), "a failed run recorded a pass");
+
+    let mut saved = String::new();
+    for fault in missed {
+        let catching = &fault["catching"];
+        assert_eq!(catching["savedInputs"], "specs/corpus/01-bonus.jsonl");
+        writeln!(saved, "{}", catching["input"]).expect("line");
+    }
+    write(
+        &project.dir.path().join("specs/corpus/01-bonus.jsonl"),
+        &saved,
+    );
+    let second = project.verify(0);
+    let spec = &second["strength"][0];
+    assert_eq!(
+        spec["suites"][0]["noticedEveryRun"],
+        spec["decidedEveryRun"]
+    );
+    assert_eq!(second["decision"], "passed");
+}
+
+/// Runs `verify` with a program that `signal` reaches, without and with a threshold.
+fn without_a_score(signal: &str, reason: &str) {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    write(&project.dir.path().join("signal"), signal);
+    let passed = project.verify(0);
+    assert_eq!(passed["decision"], "passed", "{passed:#}");
+    let spec = &passed["strength"][0];
+    assert_eq!(spec["status"], "unavailable", "{spec:#}");
+    let found = spec["reason"].as_str().expect("reason");
+    assert!(found.contains(reason), "{found}");
+
+    let stamp = project.stamp().expect("the stamp of a passing run");
+    // Even a threshold of nothing needs a score.
+    project.config("[strength]\nmin_percent = 0\n");
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
+    assert!(
+        message.starts_with("Specs.Bonus has no strength score"),
+        "{message}"
+    );
+    assert!(message.contains(reason), "{message}");
+    assert_eq!(project.stamp(), Some(stamp), "a failed run recorded a pass");
+}
+
+#[test]
+fn a_crash_of_the_program_gives_no_score() {
+    without_a_score("-KILL", "ended with signal: 9");
+}
+
+#[test]
+fn a_program_that_hangs_reaches_the_time_limit() {
+    without_a_score("-STOP", "printed nothing for 30 seconds");
+}
+
+/// Each output has a limit that no constant tells, and the model keeps it in another way: next to a
+/// proof, next to a proof in the result, in an instance, in one half of a condition, and in two
+/// functions with almost the same name. The comment before the first repeats its condition.
+const PLACES: &str = "/-- Free when n * n + 3 * n ≥ 101440. -/
+def free (n : Nat) (_ : n * n + 3 * n ≥ 101440) : Nat := 0
+
+def isFree (n : Nat) : { b : Bool // b = true ↔ n * n + 3 * n ≥ 187054 } :=
+  ⟨decide (n * n + 3 * n ≥ 187054), by simp⟩
+
+structure Total where
+  value : Nat
+
+class Free (α : Type) where
+  free : α → Bool
+
+instance : Free Total where
+  free t := decide (t.value * t.value + 3 * t.value ≥ 275098)
+
+def rate.table (n : Nat) : Nat := n * n
+def rate_table (n : Nat) : Nat := 3 * n
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { error := if h : n * n + 3 * n ≥ 101440 then free n h else 7
+    inResult := if (isFree n).val then 0 else 7
+    inInstance := if Free.free (Total.mk n) then 0 else 7
+    inHalf := if n * n + 5 * n ≥ 378834 ∧ n < 2000 then 0 else 7
+    inTwo := if rate.table n + rate_table n ≥ 530710 then 0 else 7 }";
+
+#[test]
+fn a_limit_is_found_wherever_the_model_keeps_it() {
+    let scenario = |name: &str, total: u32, answers: [u32; 5]| {
+        let names = ["error", "inResult", "inInstance", "inHalf", "inTwo"];
+        let mut text = format!("### Scenario: {name}\n\n* Given total is {total}\n");
+        for (index, (field, answer)) in names.iter().zip(answers).enumerate() {
+            let word = if index == 0 { "Then" } else { "And" };
+            writeln!(text, "* {word} {field} is {answer}").expect("line");
+        }
+        text
+    };
+    let feature = format!(
+        "# Feature: Bonus\n\n## Rule: The error is zero or seven\n\n{}\n{}",
+        scenario("Small order", 40, [7; 5]),
+        scenario("Large order", 2500, [0, 0, 0, 7, 0]),
+    );
+    let adapter = "n = value[\"total\"]
+    low = lambda condition: 0 if condition else 7
+    return {\"error\": low(n >= 317), \"inResult\": low(n >= 431), \"inInstance\": low(n >= 523),
+            \"inHalf\": low(613 <= n < 2000), \"inTwo\": low(n >= 727)}";
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature,
+        model: PLACES,
+        rule: "theorem rule_1_the_error_is_zero_or_seven (input : SpecInput) :
+    (evaluate input).error = 0 ∨ (evaluate input).error = 7 := by
+  simp only [evaluate, free]
+  split <;> simp",
+        adapter,
+    }) else {
+        return;
+    };
+    project.config("[strength]\nmin_percent = 100\n");
+    below_threshold(&project.verify(13), "BP305");
+    // A failed run shortens its list.
+    project.config("");
+    let report = project.verify(0);
+    let missed = faults(&report, "missed");
+    for (total, limit) in [
+        (317, "n * n + 3 * n ≥ 101440"),
+        (431, "n * n + 3 * n ≥ 187054"),
+        (523, "t.value * t.value + 3 * t.value ≥ 275098"),
+        (613, "n * n + 5 * n ≥ 378834"),
+        (727, "rate.table n + rate_table n ≥ 530710"),
+    ] {
+        let change = format!("`{limit}` became `{}`", limit.replace('≥', ">"));
+        let fault = missed.iter().find(|fault| fault["change"] == *change);
+        let fault = fault.unwrap_or_else(|| panic!("{change}: {report:#}"));
+        assert_eq!(fault["catching"]["input"], json!({ "total": total }));
+        if total == 317 {
+            let line = usize::try_from(fault["line"].as_u64().expect("line")).expect("line");
+            let model = project.dir.path().join("formal/Specs/Bonus.lean");
+            let source = fs::read_to_string(model).expect("model");
+            let text = source.lines().nth(line - 1).expect("a line");
+            assert!(text.contains("if h : "), "{text}");
+        }
+    }
+}
+
+/// Runs more steps than the score allows for some of the numbers that a run draws, and for none that
+/// every run compares.
+const SLOW: &str = "def count : Nat → Nat → Nat
+  | 0, acc => acc
+  | n + 1, acc => count n (acc + 1)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if input.total > 3000 ∧ input.total % 1000 / 60 = 11 ∧ count 150000 0 = 7 then 0 else
+      if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }";
+
+#[test]
+fn an_input_that_only_this_run_drew_does_not_decide_a_threshold() {
+    let Some(project) = Feature::with(&Parts {
+        feature: FEATURE,
+        model: SLOW,
+        rule: "theorem rule_1_the_bonus_is_zero_or_seven (input : SpecInput) :
+    (evaluate input).bonus = 0 ∨ (evaluate input).bonus = 7 := by
+  simp only [evaluate]
+  split
+  · simp
+  · split <;> simp",
+        adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+    }) else {
+        return;
+    };
+    project.config("[strength]\nmin_percent = 10\n");
+    let scores: Vec<Value> = ["2", "21"]
+        .iter()
+        .map(|seed| {
+            let mut command = project.command();
+            let output = command.env("BLUFFPROOF_PARITY_SEED", seed).output();
+            let report = report(&output.expect("run verify"));
+            assert_eq!(report["decision"], "passed", "{report:#}");
+            let spec = &report["strength"][0];
+            assert_eq!(spec["status"], "scored", "{spec:#}");
+            json!([
+                spec["decidedEveryRun"],
+                spec["suites"][0]["noticedEveryRun"]
+            ])
+        })
+        .collect();
+    assert_eq!(scores[0], scores[1]);
+}
+
+#[test]
+fn an_interrupted_run_leaves_no_process_behind() {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    // The brackets keep the pattern from matching the process that looks for it.
+    let name = project.temporary.path().file_name().expect("name");
+    let pattern = format!("{}/[b]luffproof-strength.*run.lean", name.display());
+    let runs = || {
+        let output = Command::new("pgrep").args(["-f", &pattern]).output();
+        !output.expect("run pgrep").stdout.is_empty()
+    };
+    let mut command = project.command();
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut verify = command.spawn().expect("start verify");
+    while !runs() {
+        assert_eq!(verify.try_wait().expect("wait"), None, "no score was seen");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // A test that runs in the background ignores Ctrl-C, and so do its children.
+    let interrupted = Command::new("kill")
+        .args(["-TERM", &verify.id().to_string()])
+        .status();
+    assert!(interrupted.expect("run kill").success());
+    assert!(!verify.wait().expect("wait").success());
+    let since = Instant::now();
+    while runs() {
+        assert!(since.elapsed() < Duration::from_secs(10), "it still runs");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(project.stamp(), None);
+}
+
+#[test]
+fn a_threshold_without_a_suite_fails() {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    let root = project.dir.path();
+    fs::remove_dir_all(root.join("tests")).expect("remove the suite");
+    write(&root.join(".bluffproof.toml"), "[suites]\n");
+    assert_eq!(project.verify(0)["decision"], "not_checked");
+    write(
+        &root.join(".bluffproof.toml"),
+        "[suites]\n[strength]\nmin_percent = 50\n",
+    );
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
+    assert!(message.ends_with("no suite compared it"), "{message}");
+}
+
+#[test]
+fn a_failed_comparison_has_no_score() {
+    let Some(project) = Project::new(FEE, "def answer(v): return 7") else {
+        return;
+    };
+    project.values("weak", &[60_000]);
+    let output = project.verify("json");
+    let failed = report(&output);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(failed["failedStage"], "oracleParity", "{failed:#}");
+    assert_eq!(failed.get("strength"), None);
+}
+
+/// A fault can make each of these functions run for ever: one with a loop, one that fills the
+/// stack and one that asks for all the memory there is.
+const LOOPS: &str = "\
+def count (n acc : Nat) : Nat := if n < 1 then acc else count (n - 1) (acc + 1)
+termination_by n
+decreasing_by omega
+
+def deep (n : Nat) : Nat := if n < 1 then 0 else deep (n - 1) + 1
+termination_by n
+decreasing_by omega
+
+def grow (n : Nat) (xs : List Nat) : Nat := if n < 1 then xs.length else grow (n - 1) (n :: xs)
+termination_by n
+decreasing_by omega
+
+mutual
+def even : Nat → Nat
+  | 0 => 0
+  | n + 1 => odd n
+def odd : Nat → Nat
+  | 0 => 1
+  | n + 1 => even n
+end
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let value := input.value % 200
+  { result := count value 0 + deep value + grow value [] + even value + 7 }
+";
+
+#[test]
+fn faults_that_never_end_are_undecided_and_the_run_passes() {
+    let Some(project) = Project::new(LOOPS, "def answer(v): return 3 * (v % 200) + v % 2 + 7")
+    else {
+        return;
+    };
+    // The proof cannot run a function that recurses on a measure.
+    let module = project.root().join("formal/Specs/Fee.lean");
+    let source = fs::read_to_string(&module).expect("model");
+    let source = source
+        .replace("  decide", "  simp [evaluate, count, deep, grow, even]")
+        .replace(
+            "example : evaluate { value := 0 } = { result := 7 }",
+            "example : (evaluate { value := 0 }).result = 7",
+        );
+    write(&module, &source);
+    project.values("weak", &[]);
+    let report = project.passing();
+    let spec = &report["strength"][0];
+    assert_eq!(spec["status"], "scored", "{spec:#}");
+    let endless: Vec<_> = faults(&report, "undecided")
+        .into_iter()
+        .filter(|fault| fault["reason"] == "didNotFinish")
+        .collect();
+    for name in ["count", "deep", "grow"] {
+        let name = format!("Specs.Fee.{name}");
+        assert!(
+            endless.iter().any(|fault| fault["definition"] == *name),
+            "{name}: {spec:#}"
+        );
+    }
+    let hidden = |name: &str| endless.iter().any(|fault| fault["definition"] == *name);
+    assert!(
+        !hidden("Specs.Fee.even") && !hidden("Specs.Fee.odd"),
+        "{spec:#}"
+    );
+    let suite = &spec["suites"][0];
+    let undecided = faults(&report, "undecided").len();
+    assert_eq!(spec["undecided"], undecided);
+    assert!(suite["noticed"].as_u64().expect("noticed") > 5, "{spec:#}");
+    assert_eq!(
+        project.passing()["strength"],
+        report["strength"],
+        "a second run differs"
+    );
+}
+
+/// Code under test can replace the compiled model after the audit. The score reads it again, and
+/// must neither run what the audit would have refused nor describe another model.
+#[test]
+fn a_compiled_model_that_changed_after_the_audit_is_not_run() {
+    let Some(project) = Project::new(FEE, FEE_ANSWER) else {
+        return;
+    };
+    let root = project.root();
+    project.values("weak", &[60_000]);
+    let marker = root.join("formal/.lake/ran");
+    let source = fs::read_to_string(root.join("formal/Specs/Fee.lean")).expect("model");
+    let compile = "cd formal && cp ../planted.lean Planted.lean && \
+        LEAN_PATH=.lake/build/lib/lean lean -o .lake/build/lib/lean/Specs/Fee.olean Planted.lean; \
+        rm Planted.lean";
+    for (planted, reason) in [
+        (
+            format!("{source}\ninitialize IO.FS.writeFile {marker:?} \"\"\n"),
+            "can run code",
+        ),
+        (
+            source.replace("90000", "90001"),
+            "a copy of the model and the oracle answer the input",
+        ),
+    ] {
+        write(&root.join("planted.lean"), &planted);
+        write(&root.join("after.sh"), compile);
+        let report = project.passing();
+        assert!(!marker.exists(), "the planted initializer ran");
+        let spec = &report["strength"][0];
+        assert_eq!(spec["status"], "unavailable", "{report:#}");
+        assert!(
+            spec["reason"].as_str().expect("reason").contains(reason),
+            "{spec:#}"
+        );
+        // The next run has to build the module again.
+        fs::remove_dir_all(root.join("formal/.lake/build")).expect("remove the build");
+    }
+}

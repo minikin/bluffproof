@@ -482,6 +482,45 @@ fn running_more_or_fewer_suites_at_once_is_not_a_weakening() {
 }
 
 #[test]
+fn asking_for_a_lower_strength_score_is_a_weakening() {
+    let repo = Repo::new();
+    let path = ".bluffproof.toml";
+    for (strength, changes) in [
+        (
+            "min_percent = 80",
+            vec!["addition added setting strength.min_percent"],
+        ),
+        (
+            "min_percent = 90",
+            vec!["addition changed setting strength.min_percent"],
+        ),
+        (
+            "min_percent = 70",
+            vec!["weakening changed setting strength.min_percent"],
+        ),
+        (
+            "enabled = false",
+            vec![
+                "weakening removed setting strength.min_percent",
+                "weakening added setting strength.enabled",
+            ],
+        ),
+        (
+            "enabled = true",
+            vec!["addition changed setting strength.enabled"],
+        ),
+    ] {
+        write(
+            repo.root(),
+            path,
+            format!("{CONFIG}\n[strength]\n{strength}\n"),
+        );
+        assert_eq!(repo.changes(), changes, "{strength}");
+        repo.mark_base();
+    }
+}
+
+#[test]
 fn a_config_file_named_on_the_command_line_is_compared() {
     let repo = Repo::new();
     let root = repo.root();
