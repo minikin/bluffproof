@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::super::parity::{TrustedOracle, VerifiedComparisons, canonical_json};
 use super::plan::{Case, Expected, Plan};
 use super::wire::{Answer, Connection, Lost, SuiteState};
+use crate::diagnostics::{KEEPS_STATE, PROCESS_ENDED};
 use crate::gherkin::sampler::simpler_inputs;
 
 /// How many earlier inputs an adapter gets again, in the opposite order.
@@ -26,7 +27,8 @@ const LAST_GROUP: usize = 512;
 pub(super) enum Verdict {
     Passed(VerifiedComparisons),
     Counterexample {
-        input: Value,
+        /// The input, unless another run can pass it: then it is not worth keeping.
+        input: Option<Value>,
         detail: String,
     },
     /// The adapter did not do its part, so nothing is known about the code.
@@ -38,12 +40,13 @@ pub(super) enum Verdict {
 /// A comparison that ends the session at once.
 enum Stop {
     /// The process ended, or did not answer, with this input. No other input can follow.
-    Died(String),
+    Died(String, &'static str),
     Broken(String),
     Killed,
 }
 
 /// An input on which the adapter and the model differ.
+#[derive(Clone)]
 struct Difference {
     input: String,
     expected: Expected,
@@ -51,9 +54,14 @@ struct Difference {
     note: Option<&'static str>,
 }
 
-const NOT_SIMPLIFIED: &str =
+impl Difference {
+    fn ended_the_session(&self) -> bool {
+        matches!(self.note, Some(PROCESS_ENDED | NO_ANSWER))
+    }
+}
+
+const NO_ANSWER: &str =
     "This input is as it was found, because no simpler one can be tried after the process is gone.";
-const NOT_REPEATABLE: &str = "The same input gave the expected output earlier in this run or right after. So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
 
 pub(super) struct Session<'a, 'c> {
     pub(super) connection: Connection<'c>,
@@ -63,6 +71,8 @@ pub(super) struct Session<'a, 'c> {
     pub(super) adapter: &'a str,
     ids: RandomState,
     asked: u64,
+    /// The inputs that gave the expected output.
+    agreed: BTreeSet<String>,
 }
 
 impl<'a, 'c> Session<'a, 'c> {
@@ -81,6 +91,7 @@ impl<'a, 'c> Session<'a, 'c> {
             adapter,
             ids: RandomState::new(),
             asked: 0,
+            agreed: BTreeSet::new(),
         }
     }
 
@@ -115,9 +126,9 @@ impl<'a, 'c> Session<'a, 'c> {
         let step = plan.cases.len().div_ceil(REPEATED).max(1);
         let again: Vec<&Case> = plan.cases.iter().step_by(step).collect();
         for case in again.into_iter().rev() {
-            if let Some(mut found) = self.compare(&case.input, &case.expected)? {
-                found.note = Some(NOT_REPEATABLE);
-                return Ok(Some(found));
+            let found = self.compare(&case.input, &case.expected)?;
+            if found.is_some() {
+                return Ok(found);
             }
         }
         Ok(None)
@@ -128,25 +139,26 @@ impl<'a, 'c> Session<'a, 'c> {
         let actual = match self.ask(input) {
             Ok(Answer::Output(output)) => canonical_json(&output),
             Ok(Answer::Panicked(message)) => format!("panicked: {message}"),
-            Err(Stop::Died(how)) => {
+            Err(Stop::Died(how, note)) => {
                 let found = Difference {
                     input: input.to_owned(),
                     expected: expected.clone(),
                     actual: how,
-                    note: Some(NOT_SIMPLIFIED),
+                    note: Some(note),
                 };
                 return Ok(Some(found));
             }
             Err(stop) => return Err(stop),
         };
         if !expected.rejected && actual == expected.json {
+            self.agreed.insert(input.to_owned());
             return Ok(None);
         }
         Ok(Some(Difference {
             input: input.to_owned(),
             expected: expected.clone(),
             actual,
-            note: None,
+            note: self.agreed.contains(input).then_some(KEEPS_STATE),
         }))
     }
 
@@ -174,18 +186,20 @@ impl<'a, 'c> Session<'a, 'c> {
     fn lost(&self, lost: Lost, waiting: bool) -> Stop {
         match lost {
             Lost::Killed => Stop::Killed,
-            Lost::Closed if waiting => {
-                Stop::Died("the process ended or closed the connection instead of answering".into())
-            }
+            Lost::Closed if waiting => Stop::Died(
+                "the process ended or closed the connection instead of answering".into(),
+                PROCESS_ENDED,
+            ),
             Lost::Closed => Stop::Broken(format!(
-                "it closed the connection after {} of {} inputs",
+                "it closed the connection after {} of {} inputs. If its process ended, the cause can be an earlier case, for example a thread that it started and that failed later.",
                 self.asked.saturating_sub(1),
                 self.plan.cases.len()
             )),
             Lost::Silent if waiting => {
                 // A process that hangs would use up the time of the whole suite.
                 self.state.stop.store(true, Ordering::Relaxed);
-                Stop::Died(format!("no answer within {:?}", self.state.limits.answer))
+                let limit = self.state.limits.answer;
+                Stop::Died(format!("no answer within {limit:?}"), NO_ANSWER)
             }
             Lost::Silent => {
                 self.state.stop.store(true, Ordering::Relaxed);
@@ -196,21 +210,52 @@ impl<'a, 'c> Session<'a, 'c> {
         }
     }
 
+    /// What to report without looking for simpler inputs: an input that gave the expected output at
+    /// one time in this run and another output at another time, or `found` when the process ended.
+    fn settled(&mut self, found: &Difference) -> Result<Option<Difference>, Stop> {
+        let Some(again) = self.compare(&found.input, &found.expected)? else {
+            return Ok(Some(Difference {
+                note: Some(KEEPS_STATE),
+                ..found.clone()
+            }));
+        };
+        if again.ended_the_session() {
+            return Ok(Some(found.clone()));
+        }
+        // Code that has only now begun to fail also fails for the input that came first.
+        let first = &self.plan.cases[0];
+        if !self.agreed.contains(&first.input) {
+            return Ok(None);
+        }
+        let changed = self.compare(&first.input, &first.expected)?;
+        Ok(changed.map(|changed| {
+            if changed.ended_the_session() {
+                found.clone()
+            } else {
+                changed
+            }
+        }))
+    }
+
     /// Looks for a simpler input that fails too, again and again until there is none.
     fn simplify(&mut self, found: Difference) -> Result<Option<Difference>, Stop> {
         if found.note.is_some() {
             return Ok(Some(found));
         }
-        let Some(mut best) = self.compare(&found.input, &found.expected)? else {
-            let note = Some(NOT_REPEATABLE);
-            return Ok(Some(Difference { note, ..found }));
-        };
+        if let Some(settled) = self.settled(&found)? {
+            return Ok(Some(settled));
+        }
+        let mut best = found;
         let start = Instant::now();
         let mut tried = BTreeSet::new();
         while best.note.is_none() {
             let Some(next) = self.simpler(&best.input, &mut tried, start)? else {
                 break;
             };
+            if next.ended_the_session() {
+                // What ended the process is not sure. The last difference is.
+                break;
+            }
             best = next;
         }
         Ok(Some(best))
@@ -307,8 +352,9 @@ impl<'a, 'c> Session<'a, 'c> {
             detail,
             "seed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)"
         );
+        let repeatable = !matches!(found.note, Some(KEEPS_STATE | PROCESS_ENDED));
         Verdict::Counterexample {
-            input: serde_json::from_str(&found.input).unwrap_or_default(),
+            input: repeatable.then(|| serde_json::from_str(&found.input).unwrap_or_default()),
             detail,
         }
     }
@@ -316,7 +362,7 @@ impl<'a, 'c> Session<'a, 'c> {
     fn stopped(&mut self, stop: Stop) -> Verdict {
         match stop {
             Stop::Killed => Verdict::Killed,
-            Stop::Broken(problem) | Stop::Died(problem) => {
+            Stop::Broken(problem) | Stop::Died(problem, _) => {
                 self.done(false, &problem);
                 Verdict::Broken(format!(
                     "the {} adapter of spec {:?} failed: {problem}",

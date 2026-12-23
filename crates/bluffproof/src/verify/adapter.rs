@@ -12,16 +12,17 @@ mod wire;
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
-use std::{env, fs, thread};
+use std::{env, thread};
 
+use rustix::process::{Pid, getpgid};
 use serde_json::json;
 
+use super::TempDirGuard;
 use super::parity::{AdapterResults, ParityRequirements, TrustedOracle};
 use super::suite_process;
 use crate::gherkin::harness;
@@ -38,7 +39,8 @@ const MAX_CONNECTIONS: usize = 4_096;
 
 /// A socket in a directory that only this user can enter.
 struct Listener {
-    directory: PathBuf,
+    /// Removed at the end, with the socket.
+    _directory: TempDirGuard,
     path: PathBuf,
     socket: UnixListener,
 }
@@ -60,29 +62,14 @@ impl Listener {
             ));
         }
         let failed = |err| format!("cannot listen on {}: {err}", path.display());
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700).create(&directory).map_err(failed)?;
-        let socket = UnixListener::bind(&path).and_then(|socket| {
-            socket.set_nonblocking(true)?;
-            Ok(socket)
-        });
-        match socket {
-            Ok(socket) => Ok(Self {
-                directory,
-                path,
-                socket,
-            }),
-            Err(err) => {
-                let _ = fs::remove_dir_all(&directory);
-                Err(failed(err))
-            }
-        }
-    }
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
+        let directory = TempDirGuard::at(directory).map_err(failed)?;
+        let socket = UnixListener::bind(&path).map_err(failed)?;
+        socket.set_nonblocking(true).map_err(failed)?;
+        Ok(Self {
+            _directory: directory,
+            path,
+            socket,
+        })
     }
 }
 
@@ -141,13 +128,49 @@ impl Adapters<'_, '_> {
                 scope.spawn(|| host.plans());
             }
             scope.spawn(|| host.accept(&listener.socket, scope));
-            let output = suite_process::output_until(cmd, timeout, &host.state.stop);
+            let output = suite_process::output_until(cmd, timeout, &host.state.stop, |group| {
+                let _ = host.state.group.set(group);
+            });
             host.state.end();
             output
         });
         let results = host.results.into_inner();
         (output, results.unwrap_or_else(PoisonError::into_inner))
     }
+}
+
+/// Why the process at the other end does not belong to the running suite. Every program of this
+/// user can open the socket, also one that an earlier suite left behind.
+fn stranger(stream: &UnixStream, group: Pid) -> Option<String> {
+    let Some(peer) = peer_process(stream) else {
+        return Some("the system does not tell which process connected".into());
+    };
+    match getpgid(Some(peer)) {
+        Ok(found) if found == group => None,
+        Ok(found) => Some(format!(
+            "process {peer} runs in the process group {found}, not in the group {group} of this suite. Only a process that the command of the suite started can answer, and it must stay in the suite's process group: do not start it with setsid or as a daemon."
+        )),
+        Err(_) => Some(format!("process {peer} ended right after it connected")),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_process(stream: &UnixStream) -> Option<Pid> {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    let credentials = getsockopt(stream, PeerCredentials).ok()?;
+    Pid::from_raw(credentials.pid())
+}
+
+#[cfg(target_vendor = "apple")]
+fn peer_process(stream: &UnixStream) -> Option<Pid> {
+    use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
+    Pid::from_raw(getsockopt(stream, LocalPeerPid).ok()?)
+}
+
+/// Bluffproof supports only Linux and macOS, so an adapter is refused elsewhere.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn peer_process(_: &UnixStream) -> Option<Pid> {
+    None
 }
 
 /// What the connections of one suite share.
@@ -200,13 +223,26 @@ impl<'a> Host<'_, 'a> {
     }
 
     fn serve(&self, stream: UnixStream) {
+        // The suite can connect before `verify` has noted its process group.
+        let group = loop {
+            match self.state.group.get() {
+                Some(&group) => break group,
+                None if self.state.has_ended() => return,
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let stranger = stranger(&stream, group);
         match Connection::new(stream, &self.state) {
-            Ok(connection) => self.greet(connection),
+            Ok(connection) => self.greet(connection, stranger),
             Err(err) => self.problem(format!("cannot use the connection of an adapter: {err}")),
         }
     }
 
-    fn greet(&self, mut connection: Connection<'_>) {
+    fn greet(&self, mut connection: Connection<'_>, stranger: Option<String>) {
+        if let Some(problem) = stranger {
+            self.refuse(&mut connection, &problem);
+            return self.problem(format!("a connection was refused: {problem}"));
+        }
         let hello = match connection.read_line(self.state.limits.hello) {
             Ok(line) => Hello::parse(&line),
             Err(Lost::Killed) => return,
@@ -294,7 +330,8 @@ impl<'a> Host<'_, 'a> {
                 results.passed.insert(hello.spec.clone(), evidence);
             }
             Verdict::Counterexample { input, detail } => {
-                results.failing.push((hello.spec.clone(), input));
+                let input = input.map(|input| (hello.spec.clone(), input));
+                results.failing.extend(input);
                 results.problems.push(detail);
             }
             Verdict::Broken(problem) => results.problems.push(problem),

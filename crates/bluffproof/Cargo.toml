@@ -23,6 +23,8 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [target.'cfg(unix)'.dependencies]
+# Tells which process is at the other end of a socket. macOS has no other safe interface for it.
+nix = { version = "0.31", default-features = false, features = ["socket"] }
 rustix = { version = "1", features = ["fs", "process"] }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 

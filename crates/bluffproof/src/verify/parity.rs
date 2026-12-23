@@ -346,6 +346,8 @@ pub(super) struct SuiteObservations {
     /// How often a passing suite compared each oracle route.
     pub(super) compared: BTreeMap<String, usize>,
     pub(super) exited_zero: bool,
+    /// Why `verify` rejected an adapter, or what an adapter got wrong.
+    pub(super) problem: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -400,6 +402,15 @@ pub(crate) fn canonical_json(value: &Value) -> String {
         }
     }
     sorted(value).to_string()
+}
+
+/// What the report says about one generated parity test.
+#[derive(Default)]
+struct Tally {
+    started: usize,
+    finished: usize,
+    announced: usize,
+    comparisons: usize,
 }
 
 impl ParityLogs {
@@ -551,20 +562,11 @@ impl ParityLogs {
         Ok(found)
     }
 
-    /// Checks that every generated parity test ran to its last step. Code under test that ends the
-    /// process with status 0 would otherwise hide the inputs that were still to come.
-    fn check_finished(
+    /// Counts the records of each generated parity test, by its slug and language.
+    fn tally<'r>(
         &self,
-        rows: &SuiteRows,
-        observed: &OracleObservations,
-    ) -> Result<(), String> {
-        #[derive(Default)]
-        struct Tally {
-            started: usize,
-            finished: usize,
-            announced: usize,
-            comparisons: usize,
-        }
+        rows: &'r SuiteRows,
+    ) -> Result<BTreeMap<(&'r str, &'r str), Tally>, String> {
         let mut tests: BTreeMap<(&str, &str), Tally> = BTreeMap::new();
         for record in &rows.records {
             if record.run != self.run {
@@ -582,6 +584,17 @@ impl ParityLogs {
                 }
             }
         }
+        Ok(tests)
+    }
+
+    /// Checks that every generated parity test ran to its last step. Code under test that ends the
+    /// process with status 0 would otherwise hide the inputs that were still to come.
+    fn check_finished(
+        &self,
+        rows: &SuiteRows,
+        observed: &OracleObservations,
+    ) -> Result<(), String> {
+        let mut tests = self.tally(rows)?;
         let mut compared: BTreeMap<&(String, String), usize> = BTreeMap::new();
         for row in &rows.comparisons {
             *compared.entry(&row.key).or_default() += 1;
@@ -793,63 +806,14 @@ pub(super) fn run_suite(
 ) -> (SuiteReportEntry, SuiteObservations) {
     let start = Instant::now();
     let mut observations = SuiteObservations::default();
-    let result = (|| {
-        suite.check(path_env)?;
-        let shim_dir = TempDirGuard::new("bluffproof-oracle-shim")?;
-        let logs = ParityLogs::new(shim_dir.path())?;
-        fs::write(&logs.inputs, requirements.inputs.file())
-            .map_err(|err| format!("writing {}: {err}", logs.inputs.display()))?;
-        let shim_bin = create_oracle_shim(&shim_dir, &oracle.binary, &logs)?;
-        let mut cmd = Command::new(suite.program());
-        cmd.args(&suite.argv[1..])
-            .current_dir(&suite.cwd)
-            .envs(&suite.env)
-            .env_remove("__BLUFFPROOF_REAL_ORACLE")
-            .env_remove("__BLUFFPROOF_ORACLE_REPLIES")
-            .env("PATH", suite.path_env(path_env))
-            .env("BLUFFPROOF_ORACLE_BIN", &shim_bin)
-            .env("LEAN_ORACLE_BIN", &shim_bin)
-            .env("BLUFFPROOF_PARITY_REPORT", &logs.report)
-            .env("BLUFFPROOF_PARITY_INPUTS", &logs.inputs)
-            .env("BLUFFPROOF_PARITY_FAILURES", &logs.failures)
-            .env("BLUFFPROOF_PARITY_RUN", &logs.run);
-        if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
-            cmd.env("ELAN_HOME", eh);
-        }
-        if let Some(spec) = &suite.spec {
-            cmd.env("BLUFFPROOF_SPEC", spec);
-        }
-        let (out, mut adapters) = run_with_adapters(cmd, suite, requirements, oracle);
-        let failing = logs.failing_inputs();
-        if let Ok(failing) = &failing {
-            observations.failing.clone_from(failing);
-        }
-        observations.failing.append(&mut adapters.failing);
-        let out = out.map_err(|err| {
-            let err = format!("{}: {err}", suite.program().display());
-            adapters.explain(&err).unwrap_or(err)
-        })?;
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        observations.exited_zero = out.status.success();
-        if let Some(detail) = adapters.explain(&combined) {
-            return Err(detail);
-        }
-        if !out.status.success() {
-            return Err(combined);
-        }
-        let checked = match failing?.first() {
-            None => check_evidence(&logs, requirements, oracle, adapters),
-            Some((slug, input)) => Err(format!(
-                "the suite exited 0 after its parity test for {slug:?} failed\ncounterexample input: {}",
-                canonical_json(input)
-            )),
-        };
-        checked.map_err(|detail| with_output(detail, &combined))
-    })();
+    let result = compare_suite(
+        suite,
+        oracle,
+        path_env,
+        elan_home,
+        requirements,
+        &mut observations,
+    );
     let (evidence, detail) = match result {
         Ok(mut evidence) => {
             observations.tested = std::mem::take(&mut evidence.tested);
@@ -869,6 +833,96 @@ pub(super) fn run_suite(
         comparison_mode: evidence.map(|evidence| evidence.mode),
     };
     (entry, observations)
+}
+
+/// Runs the suite and returns what it compared, or why that is not enough.
+fn compare_suite(
+    suite: &Suite,
+    oracle: &TrustedOracle,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    requirements: &ParityRequirements<'_>,
+    observations: &mut SuiteObservations,
+) -> Result<SuiteEvidence, String> {
+    suite.check(path_env)?;
+    // First, so that a signal removes the directories from the moment they exist.
+    super::suite_process::handle_termination()?;
+    let shim_dir = TempDirGuard::new("bluffproof-oracle-shim")?;
+    let (logs, shim_bin) = prepare_shim(&shim_dir, oracle, requirements)?;
+    let cmd = suite_command(suite, path_env, elan_home, &logs, &shim_bin);
+    let (out, mut adapters) = run_with_adapters(cmd, suite, requirements, oracle);
+    let failing = logs.failing_inputs();
+    if let Ok(failing) = &failing {
+        observations.failing.clone_from(failing);
+    }
+    observations.failing.append(&mut adapters.failing);
+    observations.problem = adapters.problems.first().cloned();
+    let out = out.map_err(|err| {
+        let err = format!("{}: {err}", suite.program().display());
+        adapters.explain(&err).unwrap_or(err)
+    })?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    observations.exited_zero = out.status.success();
+    if let Some(detail) = adapters.explain(&combined) {
+        return Err(detail);
+    }
+    if !out.status.success() {
+        return Err(combined);
+    }
+    let checked = match failing?.first() {
+        None => check_evidence(&logs, requirements, oracle, adapters),
+        Some((slug, input)) => Err(format!(
+            "the suite exited 0 after its parity test for {slug:?} failed\ncounterexample input: {}",
+            canonical_json(input)
+        )),
+    };
+    checked.map_err(|detail| with_output(detail, &combined))
+}
+
+/// Writes everything into `directory` that the suite reads or writes there.
+fn prepare_shim(
+    directory: &TempDirGuard,
+    oracle: &TrustedOracle,
+    requirements: &ParityRequirements<'_>,
+) -> Result<(ParityLogs, PathBuf), String> {
+    let logs = ParityLogs::new(directory.path())?;
+    fs::write(&logs.inputs, requirements.inputs.file())
+        .map_err(|err| format!("writing {}: {err}", logs.inputs.display()))?;
+    let shim_bin = create_oracle_shim(directory, &oracle.binary, &logs)?;
+    Ok((logs, shim_bin))
+}
+
+fn suite_command(
+    suite: &Suite,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    logs: &ParityLogs,
+    shim_bin: &Path,
+) -> Command {
+    let mut cmd = Command::new(suite.program());
+    cmd.args(&suite.argv[1..])
+        .current_dir(&suite.cwd)
+        .envs(&suite.env)
+        .env_remove("__BLUFFPROOF_REAL_ORACLE")
+        .env_remove("__BLUFFPROOF_ORACLE_REPLIES")
+        .env("PATH", suite.path_env(path_env))
+        .env("BLUFFPROOF_ORACLE_BIN", shim_bin)
+        .env("LEAN_ORACLE_BIN", shim_bin)
+        .env("BLUFFPROOF_PARITY_REPORT", &logs.report)
+        .env("BLUFFPROOF_PARITY_INPUTS", &logs.inputs)
+        .env("BLUFFPROOF_PARITY_FAILURES", &logs.failures)
+        .env("BLUFFPROOF_PARITY_RUN", &logs.run);
+    if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
+        cmd.env("ELAN_HOME", eh);
+    }
+    if let Some(spec) = &suite.spec {
+        cmd.env("BLUFFPROOF_SPEC", spec);
+    }
+    cmd
 }
 
 /// `detail`, followed by what the suite printed.
