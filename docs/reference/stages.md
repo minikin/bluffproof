@@ -219,9 +219,14 @@ code `BP207`, except for those about the decoder. It fails when:
 - a declaration has a name that a reader could take for another one (`NAME:`). The whole name
   counts, whatever the arguments are, so `Specs.Clamp.true`, `Specs.Clamp.not`, `Specs.Clamp.insert` and
   `Specs.Clamp.Nat.add` are all refused. So is one that hides a declaration of an outer namespace.
-  Local functions in `where` and `let rec` follow the same rule.
-- the text writes a member of a type of the project without its type, and Lean has something of the
-  same name (`NAME:`). `Money.min`, `price.min other` and `.none` show which one is meant, so such
+  Local functions in `where` and `let rec` follow the same rule. A `structure` or `inductive`
+  without parameters may be called `Task`, `Stream`, `Vector`, `Id` or `Option`, because Lean's type
+  of that name needs an argument and cannot stand in its place. Its constructor and fields must
+  still differ from Lean's, so `structure Vector`, which declares `Vector.mk`, is refused.
+- the text writes a member of a type of the project without its type, and Lean or an outer namespace
+  has something of the same name (`NAME:`). Lean reads the text of `theorem Money.rule_1` and
+  `def Money.half` as if it stood in the namespace `Money`, so a plain `min` there means `Money.min`
+  when that exists. This counts for theorems whose names a statement uses, too. `Money.min`, `price.min other` and `.none` show which one is meant, so such
   members are fine. After `open Money`, a plain `min` is not. A member that hides one of the type behind an
   abbreviation or of a parent structure is refused as well.
 - a variable has the name of a type, a constructor or, when it is a function, of any function

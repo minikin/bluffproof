@@ -168,8 +168,8 @@ each recursive function `f` of the model.
 A spec must mean what its text says. So `notation`, `variable`, `include`, `local`, `export` and
 most other commands are not allowed: write the binders in each theorem and call functions by name.
 An instance must be for a type you declare. A declaration cannot take a name that Lean already
-uses, such as `min`, `insert` or `Task`, except as a member of your own type: `def Cart.insert` is
-fine. [Meaning check](../reference/stages.md#meaning-check)
+uses, such as `min`, `insert` or `Nat`, except as a member of your own type: `def Cart.insert` is
+fine, and you call it `Cart.insert`. [Meaning check](../reference/stages.md#meaning-check)
 has the rules.
 
 Check your work as you go:
