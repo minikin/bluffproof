@@ -117,8 +117,9 @@ above. It has no `passed` and no `decision`, because it decides nothing.
 | Field | Meaning |
 |---|---|
 | `verification` | Always `false` |
-| `result` | `proved` when every theorem has a proof, `missing` is empty and the model matches every scenario, `incomplete` when not, and `error` when `diagnostics` says why nothing was looked at |
+| `result` | `proved` when every theorem has a proof, `missing` is empty, `proofStages` is `passed` and the model matches every scenario, `incomplete` when not, and `error` when `diagnostics` says why nothing was looked at |
 | `written` | The files that got new proofs |
+| `proofStages` | What the proof stages of `verify` say about the whole project: `passed`, `failed` with their finding in `diagnostics` and `nextAction`, or `notRun` when something else is to do first |
 | `specs` | One entry per spec, with `module` and `file` |
 | `specs[].scenarios`, `scenariosCompared` | How many scenarios the feature has, and for how many the model was run |
 | `specs[].mismatches` | `scenario`, `input`, `expected` and `actual` of each scenario that the model gets wrong |
@@ -135,7 +136,7 @@ above. It has no `passed` and no `decision`, because it decides nothing.
 | `proof` | The proof that `prove` found. With `unproved`, it would take the place of the one in the file. |
 | `counterexample` | With `false`: `values` of the variables, `input` and what the `model` gives for it, the `part` of the conclusion that is false with its `left` and `right` side, and `confirmedBy`: `kernel` or `evaluation` |
 | `reason` | Why there is no proof |
-| `conditionsMet` | Whether an input that was tried meets the conditions of the rule. Left out when nothing was tried or the rule has no conditions. |
+| `conditionsMet` | Whether an input that was tried meets the conditions of the rule. Left out when nothing was tried, the rule has no conditions, or it says that nothing meets them. |
 | `search` | What the search for an input covered. Finding none is not evidence. For a proved rule, only that no input tried meets its conditions. |
 
 ## Fields of a diagnostic

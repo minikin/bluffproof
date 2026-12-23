@@ -138,8 +138,9 @@ Files and toolchain:
 - `bluffproof prove` helps with the proofs. For each rule it says whether it is proved, and
   otherwise writes a simple proof in place of the `sorry` or shows an input on which the rule is
   false. It also names the scenarios that the model gets wrong, the rules that `verify` refuses
-  because they say nothing about the model, and what else `verify` needs. `--check` writes nothing.
-  It is not a verification. See [prove](docs/reference/cli.md#prove).
+  because they say nothing about the model, and what else `verify` needs. When no proof is
+  missing, it runs the proof stages of `verify` and exits 0 only when they pass. `--check` writes
+  no proof. It is not a verification. See [prove](docs/reference/cli.md#prove).
 - After a pass, `verify` makes small faults in copies of the model and reports how many of them the
   compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
   names the change and an input that catches it. The JSON report has them in `strength`. The score is

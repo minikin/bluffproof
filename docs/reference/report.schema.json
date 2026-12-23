@@ -1089,6 +1089,7 @@
         "result",
         "written",
         "specs",
+        "proofStages",
         "diagnostics",
         "nextAction"
       ],
@@ -1266,6 +1267,13 @@
               }
             }
           }
+        },
+        "proofStages": {
+          "enum": [
+            "notRun",
+            "passed",
+            "failed"
+          ]
         },
         "diagnostics": {
           "type": "array",

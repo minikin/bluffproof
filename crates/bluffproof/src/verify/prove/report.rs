@@ -12,6 +12,7 @@ use super::progress::Progress;
 use super::write::is_new;
 use super::{Done, Target};
 use crate::diagnostics::{self, Code, Diagnostic, Failure, SCHEMA_VERSION};
+use crate::report::VerifyReport;
 
 const NOT_VERIFIED: &str =
     "This is not a verification. Finish with `bluffproof verify --require-suites`.";
@@ -136,8 +137,19 @@ struct Report {
     result: &'static str,
     written: Vec<String>,
     specs: Vec<Spec>,
+    /// What the proof stages of `verify` said about the files as they are now.
+    proof_stages: ProofStages,
     diagnostics: Vec<Diagnostic>,
     next_action: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ProofStages {
+    /// Something else is to do first.
+    NotRun,
+    Passed,
+    Failed,
 }
 
 fn clip(text: &str) -> String {
@@ -400,12 +412,10 @@ impl<'a> Live<'a> {
             }
             _ => String::new(),
         };
-        self.progress.print(|| {
-            if is_new {
-                println!("{} ({})", target.module, target.file);
-            }
-            print!("{text}");
-        });
+        if is_new {
+            println!("{} ({})", target.module, target.file);
+        }
+        print!("{text}");
     }
 
     /// Says in the terminal what the program begins with.
@@ -537,7 +547,7 @@ fn next_action(specs: &[Spec]) -> (i32, String) {
     }
     let mut rules = specs.iter().flat_map(|spec| &spec.rules);
     if rules.clone().any(|rule| rule.status == Status::Found) {
-        let text = "Run `bluffproof prove` without --check to write the proofs.";
+        let text = "Run `bluffproof prove` without --check to write the proofs. `verify` was not asked about them.";
         return (unproved, text.into());
     }
     let first = (rules.find(|rule| rule.conditions_met == Some(false))).map_or_else(
@@ -579,71 +589,116 @@ fn next_rule(specs: &[Spec], status: Status) -> Option<String> {
 }
 
 /// Prints the end of the report and returns the exit code.
-pub(super) fn finish(done: Done, json: bool) -> i32 {
-    let Done {
-        targets,
-        found,
-        kept,
-        written,
-    } = done;
-    let none = BTreeSet::new();
-    let specs: Vec<Spec> = (targets.iter().zip(&found))
-        .map(|(target, found)| {
-            let kept = kept.get(&target.module).unwrap_or(&none);
-            spec(target, found, kept, written.contains(&target.file))
-        })
-        .collect();
-    let (code, next_action) = next_action(&specs);
-    if json {
+/// The result of a run, before it is shown.
+pub(super) struct Outcome {
+    report: Report,
+    code: i32,
+}
+
+impl Outcome {
+    pub(super) fn new(done: &Done) -> Self {
+        let none = BTreeSet::new();
+        let specs: Vec<Spec> = (done.targets.iter().zip(&done.found))
+            .map(|(target, found)| {
+                let kept = done.kept.get(&target.module).unwrap_or(&none);
+                spec(target, found, kept, done.written.contains(&target.file))
+            })
+            .collect();
+        let (code, next_action) = next_action(&specs);
         let report = Report {
             schema_version: SCHEMA_VERSION,
             command: "prove",
             verification: false,
             result: if code == 0 { "proved" } else { "incomplete" },
-            written,
+            written: done.written.clone(),
             specs,
+            proof_stages: ProofStages::NotRun,
             diagnostics: Vec::new(),
             next_action,
         };
-        println!("{}", diagnostics::to_json(&report));
-        return code;
+        Self { report, code }
     }
-    for spec in &specs {
-        for problem in &spec.problems {
-            println!("  error      {problem}");
+
+    /// Whether nothing is left to do that `prove` itself knows of.
+    pub(super) fn looks_proved(&self) -> bool {
+        self.code == 0
+    }
+
+    /// Adds what the proof stages of `verify` say.
+    pub(super) fn judge(&mut self, code: i32, verified: VerifyReport) {
+        if code == 0 {
+            self.report.proof_stages = ProofStages::Passed;
+            return;
         }
-        for rule in &spec.rules {
-            if rule.status == Status::NotExamined {
-                print!("{}", rule_lines(rule));
+        self.code = code;
+        self.report.proof_stages = ProofStages::Failed;
+        self.report.result = "incomplete";
+        self.report.diagnostics = verified.diagnostics;
+        self.report.next_action = verified.next_action.unwrap_or_default();
+    }
+
+    pub(super) fn show(&self, json: bool) -> i32 {
+        if json {
+            println!("{}", diagnostics::to_json(&self.report));
+        } else {
+            self.report.show();
+        }
+        self.code
+    }
+}
+
+impl Report {
+    fn show(&self) {
+        for spec in &self.specs {
+            for problem in &spec.problems {
+                println!("  error      {problem}");
+            }
+            for rule in &spec.rules {
+                if rule.status == Status::NotExamined {
+                    print!("{}", rule_lines(rule));
+                }
+            }
+            for missing in &spec.missing {
+                println!("  missing    {missing}");
             }
         }
-        for missing in &spec.missing {
-            println!("  missing    {missing}");
+        let count = |wanted: &[Status]| {
+            let rules = self.specs.iter().flat_map(|spec| &spec.rules);
+            rules.filter(|rule| wanted.contains(&rule.status)).count()
+        };
+        println!();
+        let total: usize = self.specs.iter().map(|spec| spec.rules.len()).sum();
+        println!(
+            "{} of {total} theorems proved, {} false, {} open.",
+            count(&[Status::Proved, Status::Written]),
+            count(&[Status::False]),
+            total - count(&[Status::Proved, Status::Written, Status::False]),
+        );
+        if !self.written.is_empty() {
+            let proofs = count(&[Status::Written]);
+            println!(
+                "Wrote {proofs} new proof{} to {}. Read each statement against its rule.",
+                if proofs == 1 { "" } else { "s" },
+                self.written.join(", ")
+            );
+        }
+        self.show_stages();
+        println!("Next: {}", self.next_action);
+        println!("{NOT_VERIFIED}");
+    }
+
+    fn show_stages(&self) {
+        match self.proof_stages {
+            ProofStages::NotRun => {}
+            ProofStages::Passed => println!("The proof stages of `verify` pass."),
+            ProofStages::Failed => {
+                println!("The proof stages of `verify` fail:");
+                for found in &self.diagnostics {
+                    println!("{}", found.human());
+                }
+            }
         }
     }
-    let count = |wanted: &[Status]| {
-        let rules = specs.iter().flat_map(|spec| &spec.rules);
-        rules.filter(|rule| wanted.contains(&rule.status)).count()
-    };
-    println!();
-    let total: usize = specs.iter().map(|spec| spec.rules.len()).sum();
-    println!(
-        "{} of {total} theorems proved, {} false, {} open.",
-        count(&[Status::Proved, Status::Written]),
-        count(&[Status::False]),
-        total - count(&[Status::Proved, Status::Written, Status::False]),
-    );
-    if !written.is_empty() {
-        let proofs = count(&[Status::Written]);
-        println!(
-            "Wrote {proofs} new proof{} to {}. Read each statement against its rule.",
-            if proofs == 1 { "" } else { "s" },
-            written.join(", ")
-        );
-    }
-    println!("Next: {next_action}");
-    println!("{NOT_VERIFIED}");
-    code
 }
 
 /// Reports an error that left nothing to say about the specs.
@@ -659,6 +714,7 @@ pub(super) fn fail(root: &Path, failure: &Failure, json: bool) -> i32 {
             result: "error",
             written: Vec::new(),
             specs: Vec::new(),
+            proof_stages: ProofStages::NotRun,
             diagnostics,
             next_action: format!("{next} Then run `bluffproof prove`."),
         };

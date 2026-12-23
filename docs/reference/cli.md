@@ -372,7 +372,8 @@ accepts. Statements, models, features and other proofs stay as they are. This is
 verification: finish with `bluffproof verify --require-suites`.
 
 EXIT CODES
-  0   Every theorem is proved and the model matches every scenario
+  0   Every theorem is proved, the model matches every scenario, and the proof stages of
+      `verify` pass
   1   Unexpected error, such as a file that changed meanwhile or cannot be written
   2   Invalid arguments, config or feature, or missing Lean tools
   10  Generated files are out of date
@@ -426,7 +427,8 @@ says why it did not search.
 
 A proof does not show that a rule matters. For a proved rule with conditions, `prove` therefore
 looks for an input that meets them. When none of the inputs tried does, it says so below the rule,
-and the next step asks you to check the conditions. `verify` accepts such a rule.
+and the next step asks you to check the conditions. `verify` accepts such a rule. A rule that ends in
+`False` says itself that nothing meets its conditions, so it gets no such note.
 
 **Limits.** A tactic gets 10 seconds, a theorem 30, a search 3, and one evaluation of the model 5.
 On Linux, Lean also stops at 3 GB of memory. When a rule does not finish, `prove` starts
@@ -438,8 +440,16 @@ A spec may import one that still holds a `sorry`. A theorem that uses the open o
 proved. In a terminal, a line on stderr shows what `prove` does now. A pipe or a file does not get
 it.
 
-**It is not a verification.** It writes no stamp and no cache entry, and `verify` checks a proof that
-`prove` wrote like any other. Because `prove` runs the project's Lean code, it first checks the
+**What stands in the way of `verify`.** When every theorem of the selected specs has a proof in its
+file, `prove` runs the proof stages of `verify` on the whole project, as
+`verify --proof-only` does. It exits 0 only when they pass. Otherwise it shows what they found and
+the next step, which can be about another spec. A pass goes to the
+[proof cache](#proof-cache) as it does from `verify`, so the next `verify` of the same files does
+not repeat these stages. With `--check`, proofs that no file holds yet are not looked at in this
+way.
+
+**It is not a verification.** It writes no stamp and runs no test suite, and `verify` checks a proof
+that `prove` wrote like any other. Because `prove` runs the project's Lean code, it first checks the
 toolchain and scans the sources as `verify` does, and builds nothing through a symbolic link. A
 proof shows only what the theorem says, so read
 each statement against its rule. The JSON report is described in

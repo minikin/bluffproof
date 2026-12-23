@@ -573,11 +573,13 @@ def isLemma (state : Command.State) (options : Options) (isProject : Name → Bo
     pure (isProject used) <&&> isRecursiveDefinition used
   return found matches .ok true
 
-/-- Whether a condition stands among the variables of `type`. -/
-partial def hasCondition (type : Expr) : MetaM Bool := do
-  let .forallE name domain body _ := type.consumeMData | return false
-  if ← isProp domain then return true
-  withLocalDeclD name domain fun var => hasCondition (body.instantiate1 var)
+/-- Whether some input should meet the conditions among the variables of `type`. A statement that
+ends in `False` says that none does. -/
+partial def wantsInput (type : Expr) (conditional := false) : MetaM Bool := do
+  let type := type.consumeMData
+  let .forallE name domain body _ := type | return conditional && !type.isConstOf ``False
+  let conditional ← pure conditional <||> isProp domain
+  withLocalDeclD name domain fun var => wantsInput (body.instantiate1 var) conditional
 
 /-- What one `theorem` command holds now. -/
 inductive Standing where
@@ -653,7 +655,7 @@ unsafe def Reader.conditions (reader : Reader) (state : Command.State) (name : N
   let { watch, options, .. } := reader
   let spec := reader.limits name
   if spec.search == .none then return []
-  unless (← inScope state options (hasCondition type)) matches .ok true do return []
+  unless (← inScope state options (wantsInput type)) matches .ok true do return []
   reader.begin name "search"
   let .ok (.ok (check, types)) ← inScope state options (compile type).run | return []
   let (_, tried, matched) ← search watch check (types.map (pool spec)) (untilMet := true)
@@ -721,9 +723,10 @@ unsafe def Reader.help (reader : Reader) (goal : Goal) (declaration : Syntax) (n
   let spec := reader.limits goal.name
   reader.begin goal.name "search"
   let searched ← searchFor watch spec options now.after name info.type
+  let wantsInput := (← inScope now.after options (wantsInput info.type)) matches .ok true
   let known := match searched with
     | .false fields => fields
-    | .nothing tried matched => [("tried", tried), ("matched", matched)]
+    | .nothing tried matched => ("tried", tried) :: if wantsInput then [("matched", matched)] else []
     | .impossible reason => [("unsearched", .str reason)]
   if searched matches .false _ then
     report (helped "false" :: known)

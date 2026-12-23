@@ -1,8 +1,9 @@
 //! `bluffproof prove`: says which rules hold, tries to prove the ones without a proof, and looks
 //! for an input on which a rule is false.
 //!
-//! It helps with the work before `verify` and decides nothing. It writes no stamp and no cache
-//! entry, and `verify` treats a proof it wrote like any other. It runs the project's Lean code, so
+//! It helps with the work before `verify` and decides nothing. It writes no stamp, and `verify`
+//! treats a proof it wrote like any other. When nothing seems to be left, it runs the proof stages
+//! of `verify` themselves, which keep a pass in the proof cache as they always do. It runs the project's Lean code, so
 //! it makes the same checks of the toolchain and the sources first as `verify`.
 
 mod program;
@@ -35,9 +36,11 @@ use crate::lean_audit::{
     scan_forbidden_tokens_with_main, strip_lean_comments, strip_lean_comments_and_literals,
     trivial_theorems,
 };
+use crate::project_fs::ProjectRoot;
 use crate::report::VerifyReport;
 use program::{Found, Record};
 use progress::Progress;
+use report::Outcome;
 use write::is_new;
 
 #[derive(Debug, Default)]
@@ -90,10 +93,19 @@ pub(crate) fn run_prove(repo_root: &Path, opts: &ProveOptions) -> i32 {
     if !opts.json && !progress.is_shown() {
         eprintln!("Reading the specs and building what they import...");
     }
-    let ended = prove(repo_root, opts, &progress);
+    let ended = prove(repo_root, opts, &progress).map(|done| {
+        let mut outcome = Outcome::new(&done);
+        if outcome.looks_proved() {
+            // Only `verify` knows everything that it asks for.
+            progress.step("Running the proof stages of `verify`");
+            let (code, report) = super::check_proofs(repo_root, opts.config_path.as_deref());
+            outcome.judge(code, report);
+        }
+        outcome
+    });
     drop(progress);
     match ended {
-        Ok(done) => report::finish(done, opts.json),
+        Ok(outcome) => outcome.show(opts.json),
         Err(failure) => report::fail(repo_root, &failure, opts.json),
     }
 }
@@ -110,6 +122,9 @@ struct Done {
 fn prove(root: &Path, opts: &ProveOptions, progress: &Progress) -> Result<Done, Failure> {
     let internal = Failure::at::<String>(Stage::LakeBuild, Code::Internal);
     suite_process::handle_termination().map_err(&internal)?;
+    // `verify` writes its stamp there, and refuses a link in the way.
+    (ProjectRoot::new(root).existing_parent(&root.join("formal/.lake/build")))
+        .map_err(|err| internal(format!("cannot build in formal: {err}")))?;
     progress.step("Checking the Lean sources");
     let mut project = check_project(root, opts)?;
     let checked = std::mem::replace(&mut project.checked, no_features());
@@ -210,7 +225,7 @@ fn keep<'t>(
             continue;
         }
         progress.step(format!("{}: checking the whole file", target.module));
-        let warn = |text: &str| progress.print(|| eprintln!("warning: {text}"));
+        let warn = |text: &str| eprintln!("warning: {text}");
         match write::confirmed(tools, options, target, &theorems, &warn) {
             Ok((text, names)) if !names.is_empty() => {
                 kept.insert(target.module.clone(), names.into_iter().collect());

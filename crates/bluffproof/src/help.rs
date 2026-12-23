@@ -274,7 +274,8 @@ accepts. Statements, models, features and other proofs stay as they are. This is
 verification: finish with `bluffproof verify --require-suites`.
 
 EXIT CODES
-  0   Every theorem is proved and the model matches every scenario
+  0   Every theorem is proved, the model matches every scenario, and the proof stages of
+      `verify` pass
   1   Unexpected error, such as a file that changed meanwhile or cannot be written
   2   Invalid arguments, config or feature, or missing Lean tools
   10  Generated files are out of date

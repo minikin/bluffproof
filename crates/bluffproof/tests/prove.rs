@@ -815,3 +815,132 @@ fn a_pipe_gets_one_line_about_what_happens() {
         "Reading the specs and building what they import...\n"
     );
 }
+
+#[test]
+fn what_only_the_proof_stages_of_verify_find_is_the_next_step() {
+    // Every rule holds, but the statements could mean the library's `min` or this one.
+    let model = format!(
+        "def min (a b : Nat) : Nat := if a ≤ b then a else b\n\n{}",
+        capped()
+    );
+    let rules = second_rule(
+        "(input : SpecInput) (h : 10 < input.minutes) :\n    (evaluate input).fee ≤ 20",
+    )
+    .replace("  sorry -- to do", "  grind [evaluate]")
+    .replace("  sorry", "  grind [evaluate, min]");
+    let project = project(&model, &rules);
+    let root = project.path();
+    let Some(report) = proved(root, &[], 11) else {
+        return;
+    };
+    assert_eq!(rule(&report, SECOND)["status"], "proved", "{report:#}");
+    assert_eq!(report["result"], "incomplete");
+    assert_eq!(report["proofStages"], "failed");
+    let refused = verify(root, &["--format", "json"]);
+    assert_eq!(refused.status.code(), Some(11), "{refused:?}");
+    let refused: Value = serde_json::from_slice(&refused.stdout).expect("report");
+    assert_eq!(report["diagnostics"], refused["diagnostics"]);
+    assert_eq!(report["nextAction"], refused["nextAction"]);
+
+    let text = String::from_utf8(prove(root, &[]).expect("Lean").stdout).expect("text");
+    let code = refused["diagnostics"][0]["code"].as_str().expect("code");
+    assert!(text.contains(code) && !text.contains("Next: Run"), "{text}");
+}
+
+#[test]
+fn another_open_spec_is_the_next_step_of_a_finished_one() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    write(
+        &root.join("formal/Specs/Hand.lean"),
+        "namespace Specs.Hand\ntheorem unfinished (n : Nat) (h : n < 3) : n < 4 := by\n  sorry\nend Specs.Hand\n",
+    );
+    write(
+        &root.join("formal/Specs/HandCheck.lean"),
+        "import Specs.Hand\n\n#print axioms Specs.Hand.unfinished\n",
+    );
+    let specs = fs::read_to_string(root.join("formal/Specs.lean")).expect("Specs.lean");
+    write(
+        &root.join("formal/Specs.lean"),
+        &format!("{specs}import Specs.Hand\nimport Specs.HandCheck\n"),
+    );
+    let only = ["--spec", "Parking"];
+
+    // Nothing is promised for proofs that no file holds yet.
+    let Some(report) = proved(root, &[&["--check"], &only[..]].concat(), 11) else {
+        return;
+    };
+    assert_eq!(report["proofStages"], "notRun");
+    let next = report["nextAction"].as_str().expect("next action");
+    assert!(next.contains("without --check"), "{next}");
+
+    let report = proved(root, &only, 11).expect("Lean was there");
+    assert_eq!(rule(&report, SECOND)["status"], "written", "{report:#}");
+    assert_eq!(report["proofStages"], "failed");
+    assert!(
+        report["nextAction"].to_string().contains("Hand"),
+        "{report:#}"
+    );
+
+    let hand = root.join("formal/Specs/Hand.lean");
+    let source = fs::read_to_string(&hand).expect("Hand.lean");
+    write(&hand, &source.replace("sorry", "omega"));
+    let report = proved(root, &only, 0).expect("Lean was there");
+    assert_eq!(report["proofStages"], "passed", "{report:#}");
+    assert!(verify(root, &["--proof-only"]).status.success());
+}
+
+#[test]
+fn a_linked_formal_directory_gets_no_build_output() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let target = elsewhere.path().join("formal");
+    fs::rename(root.join("formal"), &target).expect("move");
+    std::os::unix::fs::symlink(&target, root.join("formal")).expect("link");
+    let Some(output) = prove(root, &["--check"]) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success() && text.contains("formal is a symbolic link"),
+        "{text}"
+    );
+    assert!(!target.join(".lake").exists());
+}
+
+#[test]
+fn a_rule_that_excludes_its_conditions_gets_no_warning_about_them() {
+    let rules = second_rule(
+        "(input : SpecInput) (h : input.minutes ≤ 10) (paid : (evaluate input).fee = 7) :\n    False",
+    ) + "
+
+theorem long_stays_cost (input : SpecInput) (h : 10 < input.minutes) :
+    ¬ (evaluate input).fee = 0 := by
+  sorry";
+    let project = project(&capped(), &rules);
+    let root = project.path();
+    write_check_line(root, "long_stays_cost");
+    let Some(report) = proved(root, &[], 0) else {
+        return;
+    };
+    let again = proved(root, &["--check"], 0).expect("Lean was there");
+    for (report, status) in [(report, "written"), (again, "proved")] {
+        let excluded = rule(&report, SECOND);
+        assert_eq!(excluded["status"], status, "{report:#}");
+        assert!(excluded.get("conditionsMet").is_none(), "{excluded:#}");
+        assert!(excluded.get("search").is_none(), "{excluded:#}");
+        let other = rule(&report, "long_stays_cost");
+        assert_eq!(other["conditionsMet"], true, "{other:#}");
+    }
+}
+
+/// What `compile` adds for a public theorem besides the rules.
+fn write_check_line(root: &Path, theorem: &str) {
+    let path = root.join("formal/Specs/ParkingCheck.lean");
+    let source = fs::read_to_string(&path).expect("check module");
+    write(
+        &path,
+        &format!("{source}#print axioms Specs.Parking.{theorem}\n"),
+    );
+}

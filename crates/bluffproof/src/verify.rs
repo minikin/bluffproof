@@ -1606,6 +1606,43 @@ fn check_strength(
     1
 }
 
+/// Runs the proof stages of `verify` on every spec for `prove`, and returns the exit code and what
+/// they found. Nothing else than `verify` itself writes the stamp.
+fn check_proofs(root: &Path, config_path: Option<&Path>) -> (i32, VerifyReport) {
+    let opts = VerifyOptions {
+        format: OutputFormat::Human,
+        output_path: None,
+        json_output_path: None,
+        github_output_path: None,
+        comment_marker: String::new(),
+        spec_filter: None,
+        proof_only: true,
+        github_annotations: false,
+        fresh: false,
+        cache: proof_cache::CacheOptions::default(),
+        save_proofs: None,
+        suites: SuiteOptions {
+            config_path: config_path.map(Path::to_path_buf),
+            ..SuiteOptions::default()
+        },
+    };
+    let mut report = VerifyReport {
+        toolchain: read_toolchain(root),
+        proof_only: true,
+        ..VerifyReport::default()
+    };
+    let code = match SuitePlan::resolve(root, &opts.suites, true) {
+        Ok(plan) => verify_project(root, &opts, &plan, &lake_policy::load(root), &mut report),
+        Err(err) => {
+            report.preflight_failure = Some("Config");
+            report.failure_excerpt = Some(err);
+            2
+        }
+    };
+    let code = diagnostics::conclude(root, config_path, &mut report, code);
+    (code, report)
+}
+
 fn plan_parity_inputs(
     repo_root: &Path,
     plan: &SuitePlan,

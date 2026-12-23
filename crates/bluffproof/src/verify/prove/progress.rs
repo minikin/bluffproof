@@ -9,14 +9,13 @@ use std::time::{Duration, Instant, SystemTime};
 use super::super::lake_outputs::files_under;
 use crate::output;
 
-/// The longest line, so that it does not wrap in a terminal of the usual width.
+/// The longest line, also in a wide terminal.
 const WIDTH: usize = 79;
 const REDRAW: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct State {
     step: Option<Step>,
-    drawn: bool,
     ended: bool,
 }
 
@@ -77,16 +76,6 @@ impl Progress {
         });
         shared.changed.notify_all();
     }
-
-    /// Runs `print`, which writes lines that stay, without the line of this type in their way.
-    pub(super) fn print(&self, print: impl FnOnce()) {
-        let Some((shared, _)) = &self.0 else {
-            return print();
-        };
-        let mut state = shared.lock();
-        erase(&mut state);
-        print();
-    }
 }
 
 impl Drop for Progress {
@@ -102,25 +91,23 @@ impl Drop for Progress {
     }
 }
 
-fn erase(state: &mut State) {
-    if std::mem::take(&mut state.drawn) {
-        output::replace_line("");
-    }
-}
-
 fn draw(shared: &Shared) {
     let mut state = shared.lock();
     while !state.ended {
         if let Some(step) = &state.step {
-            let line = line(&step.text, step.started.elapsed(), built(step).as_ref());
+            let line = line(
+                &step.text,
+                step.started.elapsed(),
+                built(step).as_ref(),
+                width(),
+            );
             output::replace_line(&line);
-            state.drawn = true;
         }
         state = (shared.changed.wait_timeout(state, REDRAW))
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
-    erase(&mut state);
+    output::replace_line("");
 }
 
 /// How many modules Lake has written since the step began, and the last one.
@@ -146,20 +133,39 @@ fn built(step: &Step) -> Option<(usize, String)> {
     last.map(|(_, name)| (count, name))
 }
 
-fn line(text: &str, elapsed: Duration, built: Option<&(usize, String)>) -> String {
+/// One column stays free, because a full line wraps in some terminals.
+fn width() -> usize {
+    output::columns().map_or(WIDTH, |columns| WIDTH.min(columns - 1))
+}
+
+/// The columns of a character. Those outside ASCII may take two.
+fn columns(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+/// The start of `text` that fits in `width` columns.
+fn cut(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    let end = text.char_indices().find(|&(_, ch)| {
+        used += columns(ch);
+        used > width
+    });
+    end.map_or(text, |(at, _)| &text[..at])
+}
+
+fn line(text: &str, elapsed: Duration, built: Option<&(usize, String)>, width: usize) -> String {
     let mut end = String::new();
     if let Some((count, last)) = built {
         let _ = write!(end, ", {count} built, last {last}");
     }
     let _ = write!(end, " ({} s)", elapsed.as_secs());
-    let mut line = format!("{text}{end}");
-    let length = line.chars().count();
-    if length > WIDTH {
-        let kept = WIDTH.saturating_sub(end.chars().count() + 3);
-        line = text.chars().take(kept).collect::<String>() + "..." + &end;
-        line = line.chars().take(WIDTH).collect();
+    let whole = format!("{text}{end}");
+    if cut(&whole, width) == whole {
+        return whole;
     }
-    line
+    let end = format!("...{end}");
+    let kept = width.saturating_sub(end.chars().map(columns).sum());
+    cut(&format!("{}{end}", cut(text, kept)), width).to_owned()
 }
 
 #[cfg(test)]
@@ -169,25 +175,35 @@ mod tests {
     #[test]
     fn a_line_never_wraps_and_keeps_its_time() {
         let seconds = Duration::from_secs(12);
-        assert_eq!(line("Starting Lean", seconds, None), "Starting Lean (12 s)");
+        assert_eq!(
+            line("Starting Lean", seconds, None, WIDTH),
+            "Starting Lean (12 s)"
+        );
         let built = (3, "Specs.Low".to_owned());
         assert_eq!(
-            line("Building", seconds, Some(&built)),
+            line("Building", seconds, Some(&built), WIDTH),
             "Building, 3 built, last Specs.Low (12 s)"
         );
-        let long = line(&"ä".repeat(200), seconds, None);
+        let long = line(&"a".repeat(200), seconds, None, WIDTH);
         assert_eq!(long.chars().count(), WIDTH);
         assert!(long.ends_with("... (12 s)"), "{long}");
         let built = (3, "x".repeat(200));
-        assert_eq!(line("a", seconds, Some(&built)).chars().count(), WIDTH);
+        assert_eq!(line("a", seconds, Some(&built), WIDTH).len(), WIDTH);
+        assert_eq!(
+            line("Building what the specs import", seconds, None, 24),
+            "Building what ... (12 s)"
+        );
+        // A character of an unknown width counts as two columns.
+        assert_eq!(line("規則規則規則", seconds, None, 14), "規則... (12 s)");
+        for width in 0..12 {
+            assert!(line("Starting Lean", seconds, None, width).len() <= width);
+        }
     }
 
     #[test]
     fn output_that_is_no_terminal_gets_nothing() {
         let progress = Progress::new(false);
         progress.step("Starting Lean");
-        let mut printed = false;
-        progress.print(|| printed = true);
-        assert!(printed && !progress.is_shown());
+        assert!(!progress.is_shown());
     }
 }
