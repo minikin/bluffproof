@@ -169,3 +169,58 @@ theorem two_inputs (input : SpecInput) --! missing universal input parameter
 theorem listed_inputs : --! missing universal input parameter
     ([{ amount := 1, limit := 2, tier := .gold, vip := false, coupon := none, delta := 0, items := [] }].all
       fun input => (evaluate input).total == 1) = true := by decide
+theorem some_input : ∃ input, (evaluate input).outcome = .accepted := --! says that some inputs have this result, but not which ones. Name the inputs
+  ⟨{ amount := 1, limit := 2, tier := .gold, vip := false, coupon := none, delta := 0, items := [] }, by decide⟩
+theorem every_value_occurs (outcome : SpecOutput_Outcome_Enum) : ∃ input, (evaluate input).outcome = outcome := by --! missing universal input parameter
+  let make (amount : Nat) (vip : Bool) : SpecInput :=
+    { amount, limit := 1, tier := .gold, vip, coupon := none, delta := -1, items := [] }
+  cases outcome
+  · exact ⟨make 1 false, by decide⟩
+  · exact ⟨make 2 false, by decide⟩
+  · exact ⟨make 2 true, by decide⟩
+theorem one_input_next_to_a_list (inputs : List SpecInput) (_ : inputs.map evaluate = []) : --! missing universal input parameter
+    (evaluate { amount := 1, limit := 2, tier := .gold, vip := false, coupon := none, delta := 0, items := [] }).total = 1 := by
+  decide
+def isFlagged (input : SpecInput) : Prop := (evaluate input).flagged = true
+theorem hidden_model (input : SpecInput) (h : input.limit < input.amount) : isFlagged input := by --! The definition `isFlagged` hides it
+  unfold isFlagged evaluate; simp [Nat.not_le.mpr h]; split <;> rfl
+
+-- Products and quotients. The proofs unfold `evaluate` without need.
+theorem percent_above_100 (input : SpecInput) (percent : Nat) (small : percent ≤ 100) --! contradictory hypothesis
+    (h : input.amount * percent / 100 > input.amount) : (evaluate input).total = 0 := by
+  have := Nat.mul_le_mul_left input.amount small; unfold evaluate; omega
+theorem product_above_both (input : SpecInput) (percent : Nat) (small : percent ≤ 100) (h : input.amount ≤ 1000) --! contradictory hypothesis
+    (above : input.amount * percent > 100000) : (evaluate input).total = 0 := by
+  have := Nat.mul_le_mul h small; unfold evaluate; omega
+theorem percent_of_result (input : SpecInput) (percent : Nat) (small : percent ≤ 100) : --! holds for any model under its assumptions
+    (evaluate input).total * percent / 100 ≤ (evaluate input).total := by
+  have := Nat.mul_le_mul_left (evaluate input).total small; unfold evaluate at *; omega
+theorem quotient (input : SpecInput) : (evaluate input).total / input.limit ≤ (evaluate input).total := by --! tautological conclusion
+  unfold evaluate; exact Nat.div_le_self _ _
+theorem remainder (input : SpecInput) (h : 0 < input.limit) : (evaluate input).total % input.limit < input.limit := by --! tautological conclusion
+  unfold evaluate; exact Nat.mod_lt _ h
+theorem signs (input : SpecInput) (h : 0 ≤ input.delta) : 0 ≤ input.delta * ((evaluate input).total : Int) := by --! tautological conclusion
+  unfold evaluate; exact Int.mul_nonneg h (Int.natCast_nonneg _)
+
+-- Facts about a recursive helper. The proofs unfold `evaluate` without need.
+def quantities : List SpecInput_Items_Item → Nat
+  | [] => 0
+  | item :: rest => item.quantity + quantities rest
+private theorem quantities_append (some more : List SpecInput_Items_Item) :
+    quantities (some ++ more) = quantities some + quantities more := by
+  induction some with
+  | nil => simp [quantities]
+  | cons item rest ih => simp [quantities, ih]; omega
+theorem empty_list_with_items (input : SpecInput) (h : input.items = []) (above : quantities input.items > 0) : --! contradictory hypothesis
+    (evaluate input).total = 0 := by
+  unfold evaluate; simp [h, quantities] at above
+theorem one_item_twice (input : SpecInput) (item : SpecInput_Items_Item) (h : input.items = [item]) --! contradictory hypothesis
+    (above : quantities input.items = item.quantity + 1) : (evaluate input).total = 0 := by
+  unfold evaluate; simp [h, quantities] at above
+theorem more_items (input : SpecInput) (more : List SpecInput_Items_Item) : --! tautological conclusion
+    (evaluate input).total + quantities input.items ≤ (evaluate input).total + quantities (input.items ++ more) := by
+  unfold evaluate; rw [quantities_append]; omega
+
+-- Empty by its form. `verify` reports it together with the ones above.
+theorem own_assumption (input : SpecInput) (h : (evaluate input).total = 0) (_ : input.vip = true) : --! tautological conclusion
+    (evaluate input).total = 0 := h

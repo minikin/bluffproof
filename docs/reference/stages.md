@@ -185,8 +185,8 @@ on the compiled theorems of a Gherkin feature or an OpenSpec capability.
 
    | Reason | The statement |
    |---|---|
-   | `missing model reference` | Never applies `evaluate` itself, or only in an assumption that says nothing. A copy of `evaluate` under another name does not count. |
-   | `missing universal input parameter` | Applies `evaluate` only to inputs that are written out, as in `(evaluate { cost := 2, limit := 10, used := 8 }).allowed = true` or under `(h : input = { cost := 2, limit := 10, used := 8 })`. Scenarios belong in the feature. |
+   | `missing model reference` | Never applies `evaluate` itself, or only in an assumption that says nothing. A copy of `evaluate` under another name, or a definition that applies it, does not count. |
+   | `missing universal input parameter` | Applies `evaluate` only to inputs that are written out, as in `(evaluate { cost := 2, limit := 10, used := 8 }).allowed = true` or under `(h : input = { cost := 2, limit := 10, used := 8 })`. Scenarios belong in the feature. A claim that some input exists, such as `∃ input, (evaluate input).allowed = true`, is an example too: name the input, as in `evaluate { input with cost := 0 }`. |
    | `contradictory hypothesis` | Has assumptions that no input meets, such as `input.cost < 0` for a `Nat`, two fields of a structure that exclude each other, or an enum that is none of its values |
    | `tautological conclusion` | Holds for any function in the place of `evaluate`. Examples: `(evaluate input).remaining ≤ (evaluate input).remaining + input.cost`, a conclusion that lists every value of an enum, `a = b → evaluate a = evaluate b`, or a theorem that assumes its own rule for all inputs |
    | `same statement as <theorem>` | Is the statement of another rule of the feature, apart from the names of its variables |
@@ -194,9 +194,10 @@ on the compiled theorems of a Gherkin feature or an OpenSpec capability.
    The audit looks for a proof with the arbitrary function in two ways. It gives the project's own
    proof to Lean's kernel again. Then it runs `omega`, `simp_all`, `decide` and `grind` itself, after
    it has unfolded the non-recursive definitions of the project, taken structures apart and split up
-   to 48 combinations of enums, booleans and optional values. Each try has a fixed limit of work that
-   does not depend on the speed of the computer. A try that reaches the limit finds nothing, so it
-   never refuses a theorem.
+   to 48 combinations of enums, booleans and optional values. For a recursive function it also uses
+   the function's equations and up to 12 theorems of the project about it. Each try, and all tries for
+   one theorem together, have a fixed limit of work that does not depend on the speed of the computer.
+   A search that reaches the limit finds nothing, so it never refuses a theorem.
 
    A conclusion with several parts, joined by `∧` or the fields of a structure, passes when one part
    says something about the model.

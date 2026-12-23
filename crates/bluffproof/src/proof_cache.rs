@@ -28,7 +28,7 @@ use crate::lake_policy::LakePackage;
 use crate::repository::Repository;
 
 /// Bump it as well when `verify` accepts less than before, so that older entries do not count.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 const TRUSTED_VAR: &str = "BLUFFPROOF_PROOF_CACHE";
 const CHUNK: u64 = 4 << 20;
 const MAX_ENTRY_BYTES: u64 = 16 << 20;
