@@ -33,7 +33,11 @@ background is refused, and so are tags such as `@skip` below `Feature:`, keyword
 case and `# language:` other than `en`.
 
 A step binds values in one of three ways. When a step has a DataTable or a DocString, its
-own text is prose and must not hold a value.
+own text is prose and must not hold a value. Only text of the form `x is y` or `x = y` is found
+there: a sentence such as `Given the parcel weighs 5 and it is not fragile` above a block with other
+values compiles without a word. `compile` and `verify` also do not read the description under a
+`Feature:`, a rule or a requirement, so a `SHALL NOT` sentence there is checked only when a
+scenario states it.
 
 | Form | Syntax |
 |---|---|
@@ -248,6 +252,10 @@ keyword is a heading, every step is a list item, and a paragraph under `# Featur
 | DataTable | A GFM pipe table under the step: `\| field \| value \|`, a `\| --- \| --- \|` row and the bindings. The separator row is optional (include it when using Prettier `--prose-wrap always`). |
 | JSON DocString | A fenced code block under the step, opened with ```` ```json ````, ```` ``` ```` or `~~~json` |
 | `# text` comment | `<!-- text -->`. A line that starts with `#` is a heading. Close an inline comment on the same line, while standalone `<!-- ... -->` blocks can span lines. |
+
+A struck-through title, such as `## Rule: ~~Old~~` or `### Requirement: ~~Old~~` in OpenSpec,
+stops `compile` with an error: it looks deleted and would still be checked. Delete it with
+everything under it, or remove the `~` marks. Struck text inside inline code is left alone.
 
 A `Rule:` or `Scenario:` line without its heading, or a line that starts with `Given`,
 `When`, `Then`, `And` or `But` without a list bullet, stops `compile` with an error, so a

@@ -202,6 +202,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A decimal or an exponent in a JSON block gets the message that a step value gets, and no longer
+  one about a field name `$serde_json::private::Number`.
+- `@int(field[])` says to write `@int(field)`, which already covers the elements of an array.
+- **Breaking:** a struck-through `Feature:`, `Rule:`, `Scenario:` or `Requirement:` title in
+  Markdown is an error. Before, it was compiled as if it were not struck through.
 - A passing `compile`, `doctor` or `agents` report is no longer cut to 40 entries per list. A failed one
   says in `omitted` how many entries of each list it left out.
 - An `Examples:` column that no step uses is an error. Before, rows that expected `false` could

@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use super::Text;
 
 use super::super::{
-    Attachment, Block, Case, Clause, Dialect, FILE_LINES, Feature, FeatureSpec, Step, error,
-    finish_block, finish_feature, is_gfm_delimiter_row, is_named_tag_prefix, is_table_header,
-    is_unicode_blank, parse_markdown_tags, parse_row, strip_list_marker, title,
+    Attachment, Block, Case, Clause, Dialect, FILE_LINES, Feature, FeatureSpec, STRUCK_HEADING,
+    Step, error, finish_block, finish_feature, is_gfm_delimiter_row, is_named_tag_prefix,
+    is_struck, is_table_header, is_unicode_blank, parse_markdown_tags, parse_row,
+    strip_list_marker, title,
     values::{binding, dropped_value, split_bindings},
     without_invisible,
 };
@@ -613,6 +614,13 @@ fn tag_or_prose(line: &Line, tags: &mut Vec<Line>) -> Result<(), String> {
     check_prose(line)
 }
 
+fn check_struck(at: usize, title: &str) -> Result<(), String> {
+    if is_struck(title) {
+        return Err(error(at, STRUCK_HEADING));
+    }
+    Ok(())
+}
+
 /// Splits a section body into requirement blocks. Lines before the first go to `preamble`.
 fn blocks(
     lines: &[Line],
@@ -624,6 +632,7 @@ fn blocks(
             if name.is_empty() {
                 return Err(error(line.at, "`### Requirement:` needs a name"));
             }
+            check_struck(line.at, name)?;
             found.push(Requirement {
                 name: name.to_owned(),
                 lines: vec![line.clone()],
@@ -862,7 +871,10 @@ fn read_removed(body: &[Line], removed: &mut Vec<(usize, String)>) -> Result<(),
             Some(name) if name.is_empty() => {
                 return Err(error(line.at, "`### Requirement:` needs a name"));
             }
-            Some(name) => removed.push((line.at, name)),
+            Some(name) => {
+                check_struck(line.at, &name)?;
+                removed.push((line.at, name));
+            }
             None if matches!(looks_like(text), Some(Lookalike::Requirement)) => {
                 return Err(error(
                     line.at,
@@ -1538,7 +1550,10 @@ fn read_requirement(
             return Err(error(line.at, "move the HTML comment out of this heading"));
         }
         match labelled(text, "Scenario") {
-            Some(title) if level == 4 && !title.is_empty() => headers.push((index, title)),
+            Some(title) if level == 4 && !title.is_empty() => {
+                check_struck(line.at, title)?;
+                headers.push((index, title));
+            }
             Some(_) if level == 4 => {
                 return Err(error(line.at, "`#### Scenario:` needs a name"));
             }

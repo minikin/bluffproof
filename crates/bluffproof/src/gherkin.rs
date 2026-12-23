@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::verify::{is_valid_slug, strip_numeric_prefix, to_pascal_case};
-use markdown::{FenceOrigin, MdItem};
+use markdown::{FenceOrigin, MdItem, is_struck};
 use values::{dropped_value, scalar, split_bindings, visible};
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
@@ -330,6 +330,17 @@ fn title(line: usize, text: &str) -> Result<&str, String> {
     Ok(text)
 }
 
+/// The title of a heading. In Markdown, struck-through text is refused: it looks deleted, and it
+/// would still be compiled.
+fn heading_title(line: usize, text: &str, dialect: Dialect) -> Result<&str, String> {
+    if dialect == Dialect::Markdown && is_struck(text) {
+        return Err(error(line, STRUCK_HEADING));
+    }
+    title(line, text)
+}
+
+const STRUCK_HEADING: &str = "this heading is struck through, but it would still be checked; delete it with everything under it, or restore it by removing the `~` marks";
+
 fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), String> {
     while !text.is_empty() {
         let (kind, body) = text.split_once('(').ok_or_else(|| {
@@ -389,6 +400,15 @@ fn enum_tag<'a>(feature: &mut Feature<'a>, line: usize, body: &'a str) -> Result
 
 fn int_tag<'a>(feature: &mut Feature<'a>, line: usize, body: &'a str) -> Result<(), String> {
     for field in body.split(',').map(str::trim) {
+        let name = field_name(field);
+        if name != field && key_valid(name) {
+            return Err(error(
+                line,
+                format!(
+                    "write `@int({name})`, not `@int({field})`: it already covers the elements of an array"
+                ),
+            ));
+        }
         if !key_valid(field) || !feature.ints.insert(field) {
             return Err(error(
                 line,
@@ -725,7 +745,8 @@ fn parse_markdown_items<'a>(
                         let Some(name) = clause.strip_prefix("Feature:") else {
                             return Err(error(*line, "expected # Feature:"));
                         };
-                        feature.title = Some((*line, title(*line, name)?));
+                        feature.title =
+                            Some((*line, heading_title(*line, name, Dialect::Markdown)?));
                     } else if let Some(next) =
                         start_block(&mut feature, &mut block, (*line, clause), Dialect::Markdown)?
                     {
@@ -1441,7 +1462,9 @@ fn start_block<'a>(
             dialect,
         )?;
         check_unused_rule_background(feature)?;
-        feature.rules.push(title(line, name)?.to_owned());
+        feature
+            .rules
+            .push(heading_title(line, name, dialect)?.to_owned());
         feature.rule_lines.push(line);
         feature.rule_background.clear();
         feature.rule_background_line = None;
@@ -1480,7 +1503,7 @@ fn start_block<'a>(
             )?;
             feature.rule_has_case = true;
             return Ok(Some(Block::Scenario(Case {
-                title: title(line, name)?,
+                title: heading_title(line, name, dialect)?,
                 line,
                 outline,
                 steps: Vec::new(),
@@ -2709,6 +2732,9 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
 
 struct JsonVisitor;
 
+/// The only key of the map that stands for a number.
+const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
 impl<'de> serde::de::Visitor<'de> for JsonVisitor {
     type Value = Value;
 
@@ -2719,6 +2745,14 @@ impl<'de> serde::de::Visitor<'de> for JsonVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut object = Bindings::new();
         while let Some((key, UniqueJson(value))) = map.next_entry::<String, UniqueJson>()? {
+            // serde_json hands over a number that keeps its digits, such as `1.5`, as a map.
+            if key == NUMBER_TOKEN {
+                return value
+                    .as_str()
+                    .and_then(|digits| digits.parse().ok())
+                    .map(Value::Number)
+                    .ok_or_else(|| serde::de::Error::custom("invalid number"));
+            }
             if object.contains_key(&key) {
                 return Err(serde::de::Error::custom(format!(
                     "duplicate JSON key {key:?}"

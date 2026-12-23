@@ -582,3 +582,25 @@ fn taking_a_spec_off_the_list_does_not_hide_an_edit() {
     let spec = root.join("openspec/specs/billing/tax/spec.md");
     assert_eq!(behind(root, || write(&spec, "# Nothing\n")), "");
 }
+
+#[test]
+fn a_struck_through_heading_is_refused() {
+    let root = project("[openspec]\ncapabilities = \"all\"\n");
+    let spec = fixture("added", "main.md");
+    for (label, name) in [
+        ("### Requirement: ", "requirement"),
+        ("#### Scenario: ", "scenario"),
+    ] {
+        let (_, rest) = spec.split_once(label).expect(name);
+        let title = rest.lines().next().expect(name);
+        write(
+            &root.path().join("openspec/specs/shipping/spec.md"),
+            &spec.replacen(
+                &format!("{label}{title}"),
+                &format!("{label}~~{title}~~"),
+                1,
+            ),
+        );
+        fails(root.path(), &["compile"], "this heading is struck through");
+    }
+}
