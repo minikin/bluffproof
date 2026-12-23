@@ -3218,7 +3218,7 @@ Feature: Types
             (
                 "@int(value[])",
                 "value is 1",
-                "invalid or duplicate @int field",
+                "write `@int(value)`, not `@int(value[])`",
             ),
             (
                 "@int(value) @enum(value: a, b)",
