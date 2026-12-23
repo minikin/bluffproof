@@ -1831,7 +1831,7 @@ WHEN an order is light the system SHALL say so.
         assert!(shown.contains("\"express\": Option(Bool)"), "{shown}");
         refused(
             &edited("weightGrams is 500", "weightGrams is -500"),
-            14,
+            16,
             "declare the field with `@int(weightGrams)`",
         );
         for tag in ["@int(weightGrams)", "@optional(express)"] {

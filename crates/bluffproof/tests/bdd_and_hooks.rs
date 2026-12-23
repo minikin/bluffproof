@@ -2882,7 +2882,8 @@ fn scaffolded_scenario_adapter_is_rejected_only_by_the_parity_gate() {
         .expect("verify parity with scaffold");
     let report: Value = serde_json::from_slice(&output.stdout).expect("read parity report");
     assert_eq!(output.status.code(), Some(13), "{report}");
-    assert_eq!(report["bddScenarios"], "passed", "{report}");
+    // The adapter is checked before the proofs are built, which passed above.
+    assert_eq!(report["lakeBuild"], "pending", "{report}");
     assert_eq!(report["oracleParity"], "failed", "{report}");
     assert!(
         report["failureExcerpt"]

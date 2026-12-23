@@ -262,6 +262,17 @@ Files and toolchain:
 
 ### Fixed
 
+- Error messages name the cause and the next step. Outside a project, `verify` and `doctor` say
+  that there is none (new code `BP017`, exit 2) instead of failing to read `formal/`, and
+  `compile` installs nothing there.
+- A renamed theorem is reported as `BP102` or `BP103` (exit 10) with the old name, not as a
+  faulty feature. A proved theorem with a warning, such as an unused hypothesis, is still
+  refused, as `BP202` instead of "not proved".
+- An unconnected adapter and a missing `Cargo.lock` are reported before Lean builds.
+- A model result above 9007199254740991 has its own code, `BP305`, and no longer blames the
+  implementation. A wrong output key is named, a module that Node cannot find is the headline
+  of the failure, and a number a feature cannot hold is reported at the line of its step.
+
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

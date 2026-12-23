@@ -1696,6 +1696,7 @@ mod tests {
             rules: Vec::new(),
             scenarios: vec![Scenario {
                 line: 1,
+                lines: super::super::StepLines::default(),
                 title: "Sample".into(),
                 input: scenario_input,
                 output,

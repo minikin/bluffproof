@@ -269,7 +269,7 @@ fn a_decimal_in_a_json_block_gets_the_message_of_a_step_value() {
         );
         let root = project(&[("specs/05-sum.feature", &feature)]);
         let error = fails(root.path(), &[], 2);
-        assert!(error.contains("line 2: \"b\": "), "{number}: {error}");
+        assert!(error.contains("line 3: \"b\": "), "{number}: {error}");
         assert!(error.contains(advice), "{number}: {error}");
         assert!(!error.contains("serde_json"), "{number}: {error}");
     }

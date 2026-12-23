@@ -15,6 +15,11 @@ Each entry starts with the text `bluffproof` prints. In `human` output it follow
 
 ## Toolchain
 
+**`no Bluffproof project here: <dir> has no formal/ directory.`** (`BP017`, exit 2) `verify`
+and `doctor` ran outside a project. Change to the project, run `bluffproof compile` when
+`specs/` already holds features, or start one with `bluffproof init <slug> --bdd`. In such a
+directory `compile` writes nothing and says that there is no feature.
+
 **``'lake' not found. Install Lean 4 (leanprover/lean4:v4.36.0) with `bluffproof toolchain --local`.``**
 `verify` checks `$BLUFFPROOF_ELAN_HOME/bin` when set. Otherwise it looks in `.elan/bin`
 at the repository root, then `$ELAN_HOME/bin`,
@@ -75,7 +80,8 @@ module with no public theorems, a check module that only imports it is enough. O
 move the helpers into the spec module that uses them.
 
 **``missing `#print axioms Specs.Foo.bar` ``.** Add that line to `formal/Specs/FooCheck.lean`.
-If `bar` is a helper rather than a contract theorem, mark it `private`. The Axiom Audit
+When the message also says which name the check module still holds, a theorem was probably
+renamed: restore its name. If `bar` is a helper rather than a contract theorem, mark it `private`. The Axiom Audit
 still checks the axioms of a private theorem.
 
 **`no matching spec modules discovered under formal/Specs`.** `formal/Specs/` holds no spec
@@ -86,6 +92,10 @@ name (`Specs.TokenBucket`) or the file stem (`TokenBucket`), not of the slug
 **`lake build --wfail failed:`.** Lake's own output follows. Fix the first error. Warnings
 fail the build too: an unused variable or a deprecated name is enough. A failing `example`
 shows the unsolved goal at its line.
+
+**`rule "<title>" is proved, but Lean warns about its theorem: ...`.** The proof is accepted
+and the warning is not. For a variable that is not referenced, remove that hypothesis from the
+theorem, or use it.
 
 **`leanchecker failed:`.** The output names the module and carries the checker's stderr. Read
 that first: the same heading covers a checker that fails to start, runs out of time, or exits
@@ -359,7 +369,8 @@ axioms are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**
 You added or renamed a public theorem in the module of a Gherkin feature after the last compile. `bluffproof compile` regenerates
-`formal/Specs/ClampCheck.lean` from the theorems in the module.
+`formal/Specs/ClampCheck.lean` from the theorems in the module. If the message says that the
+check module still names another theorem and you did not mean to rename it, restore that name.
 
 **``formal/Specs/Clamp.lean is out of sync. Run `bluffproof compile`.`` from `compile` itself.**
 `compile` needs the six marker lines in their original order: `-- BEGIN GENERATED TYPES`
@@ -726,10 +737,26 @@ Related failures from the same check:
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
 The code outside the two generated blocks of the parity test still names `SCENARIOS`,
 usually because the scaffolded `evaluate` adapter was never connected to your code.
-`verify` checks this before it starts any suite, whenever it runs suites for a Gherkin
-feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
+`verify` checks this before it builds the proofs, and again before it starts any suite, whenever
+it runs suites for a Gherkin feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
 call to your implementation, as in
 the [tutorial](getting-started.md#5-connect-your-code).
+
+**``suite "Rust" runs `cargo test` with --locked, and there is no Cargo.lock in <dir> or above it.``**
+Run `cargo generate-lockfile` there and commit `Cargo.lock`. `verify` checks this before it
+builds the proofs.
+
+**``the Python suite compared input {...}, for which the model's own result "result" is above 9007199254740991 ...``**
+(`BP305`) JSON carries whole numbers exactly up to that limit, so the oracle cannot send the
+result and the code is not to blame. Say in the feature what happens for large inputs, such as
+a cap, with a rule and a scenario, and follow it in `evaluate` and in your code. No setting
+limits the inputs a suite tries.
+
+**``the Python suite: the output for {...} has other keys than the model's: missing ["fee"], not in the model ["free"]``.**
+The adapter in the parity test returns other names than the feature's output fields.
+
+**``the TypeScript suite failed: Error [ERR_MODULE_NOT_FOUND]: Cannot find module '<path>' ...``.**
+Under `node --test`, an import of a file needs its extension, as in `'../src/name.ts'`.
 
 **``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
 Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation

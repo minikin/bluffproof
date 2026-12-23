@@ -1121,15 +1121,30 @@ fn unprinted_theorems(
     let missing = theorems
         .iter()
         .filter(|theorem| !printed.contains(*theorem));
+    let missing: Vec<_> = missing.collect();
+    // A name the check module prints and the module no longer declares is likely the old one.
+    let gone: Vec<_> = (printed.iter())
+        .filter(|name| !theorems.contains(name) && !name.ends_with(".evalWireJson"))
+        .map(|name| format!("`{name}`"))
+        .collect();
+    let renamed = if gone.is_empty() || missing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "It still names {}, which the module does not declare as a public theorem: if you renamed a theorem, restore its name. ",
+            gone.join(", ")
+        )
+    };
     let fix = if content.contains("-- BEGIN GENERATED TYPES") {
-        "Run `bluffproof compile`, or write `private theorem` if it is only a helper lemma."
+        "For a helper lemma, write `private theorem` instead. Run `bluffproof compile`."
     } else {
         "Add that line, or write `private theorem` if it is only a helper lemma."
     };
     Ok(missing
+        .into_iter()
         .map(|theorem| {
             format!(
-                "{}: missing `#print axioms {theorem}`. {fix}",
+                "{}: missing `#print axioms {theorem}`. {renamed}{fix}",
                 check_path.display()
             )
         })
@@ -1174,7 +1189,7 @@ pub(crate) fn discover_specs(
             .collect();
         let Some(check_path) = check_files.get(&stem) else {
             check_gaps.push(format!(
-                "{}: missing paired check module formal/Specs/{stem}Check.lean",
+                "{}: missing paired check module formal/Specs/{stem}Check.lean. Add it, with an `import` of the module and a `#print axioms` line for each public theorem.",
                 path.display()
             ));
             continue;

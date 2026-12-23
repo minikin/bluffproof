@@ -140,6 +140,7 @@ one counts.
 | `BP014` | 2 | `doctor` found a suite or an oracle that cannot run |
 | `BP015` | 2 | `check-approved` or `plan` could not compare the project with the commit |
 | `BP016` | 2 | `--save-proofs` could not save the proofs |
+| `BP017` | 2 | There is no Bluffproof project in this directory |
 | `BP101` | 2 | A feature or an OpenSpec spec does not parse, or two of them collide |
 | `BP102` | 10 | Generated files do not match the features |
 | `BP103` | 10 | A model or theorem you wrote no longer fits the feature |
@@ -157,6 +158,7 @@ one counts.
 | `BP302` | 13 | A parity suite failed without naming an input |
 | `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
+| `BP305` | 13 | The model's result for a compared input is too large for the interface to carry |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
 | `BP402` | 15 | `check-approved` found a protected file that differs |
 
