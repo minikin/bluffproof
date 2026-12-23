@@ -108,8 +108,16 @@ A bug that appears only at a value unrelated to any constant in the model can pa
 [Mistakes parity can miss](../reference/evidence.md#mistakes-parity-can-miss) lists what we measured
 and what to look for in review.
 
+The [strength score](../reference/evidence.md#strength-score) shows how sharp the inputs were: how
+many small faults in the model they would notice. No check depends on it, unless the project sets a
+[threshold](../reference/evidence.md#threshold). To compute it, `verify`
+runs the project's compiled model once more, after all checks have passed, in a process of its own.
+That process refuses compiled modules that could run code while they are loaded, as the audit does.
+It is not a sandbox either.
+
 For a **hand-written spec**, `verify` compares in the same way, but requires only 100 distinct
-inputs. It does not judge whether they reach the interesting cases. Read the generator in review.
+inputs. Whether they reach the interesting cases shows only in the strength score. Read the generator in
+review.
 
 ## Trusted without a check
 
@@ -165,8 +173,14 @@ file in the build directory with the hash that Lake recorded when it wrote the f
 file that was replaced or damaged. It does not find one that was replaced together with its record:
 Lake would have to build everything again to notice. So someone who can write to `formal/.lake` can still leave
 a compiled module or object file there that does not match your sources, and the oracle would be
-linked from it. `leanchecker` still rejects an invalid proof in it, but it cannot see that a valid
-proof belongs to a different source.
+linked from it. `leanchecker` rejects an invalid proof in it, but it cannot see that a valid proof
+belongs to a different source.
+
+Lean stores a file that starts with `module` in three parts, `.olean`, `.olean.server` and
+`.olean.private`. `leanchecker` reads the proofs from the last part that exists, also beside a file
+that is no `module`, where Lean ignores the other parts. An empty part would hide a wrong proof from
+it. So the Axiom Audit, which runs first, refuses a part that does not belong to its module. It
+decides that from the compiled module, not from Lake's record.
 
 When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
 builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).

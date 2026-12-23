@@ -103,6 +103,12 @@ nonzero for another reason.
 Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
 
+**`... does not belong to the compiled module Specs.Foo, ...`** A file such as
+`Foo.olean.private` is beside a compiled module that is no `module`, or the parts of a `module`
+do not fit together. `leanchecker` would read another proof there than Lean does. Lean and Lake do
+not write such files, so find out what did. Then run `lake clean` in `formal/`, or
+`bluffproof verify --fresh`.
+
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,
 `Classical.choice` and `Quot.sound` are allowed. `Lean.ofReduceBool` is the axiom behind
 `native_decide`. The scan forbids `native_decide`, so this appears only when something else
@@ -747,7 +753,7 @@ Run `cargo generate-lockfile` there and commit `Cargo.lock`. `verify` checks thi
 builds the proofs.
 
 **``the Python suite compared input {...}, for which the model's own result "result" is above 9007199254740991 ...``**
-(`BP305`) JSON carries whole numbers exactly up to that limit, so the oracle cannot send the
+(`BP307`) JSON carries whole numbers exactly up to that limit, so the oracle cannot send the
 result and the code is not to blame. Say in the feature what happens for large inputs, such as
 a cap, with a rule and a scenario, and follow it in `evaluate` and in your code. No setting
 limits the inputs a suite tries.

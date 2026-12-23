@@ -41,7 +41,8 @@
         "agents",
         "checkApproved",
         "plan",
-        "proofCache"
+        "proofCache",
+        "strength"
       ]
     },
     "gate": {
@@ -452,6 +453,139 @@
             },
             "note": {
               "type": "string"
+            }
+          }
+        },
+        "strength": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "moduleName",
+              "status",
+              "suites",
+              "undecided",
+              "notRun",
+              "untried",
+              "faults"
+            ],
+            "properties": {
+              "moduleName": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "scored",
+                  "noFaults",
+                  "unavailable"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "suites": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "suite",
+                    "noticed",
+                    "missed"
+                  ],
+                  "properties": {
+                    "suite": {
+                      "type": "string"
+                    },
+                    "noticed": {
+                      "type": "integer"
+                    },
+                    "missed": {
+                      "type": "integer"
+                    },
+                    "noticedEveryRun": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
+              "decidedEveryRun": {
+                "type": "integer"
+              },
+              "notRun": {
+                "type": "integer"
+              },
+              "undecided": {
+                "type": "integer"
+              },
+              "untried": {
+                "type": "integer"
+              },
+              "faults": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "status",
+                    "change",
+                    "definition"
+                  ],
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "missed",
+                        "undecided"
+                      ]
+                    },
+                    "missedBy": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "reason": {
+                      "enum": [
+                        "noInput",
+                        "didNotFinish",
+                        "rejected",
+                        "notBuilt",
+                        "crashed"
+                      ]
+                    },
+                    "change": {
+                      "type": "string"
+                    },
+                    "definition": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    },
+                    "catching": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "input",
+                        "model",
+                        "fault"
+                      ],
+                      "properties": {
+                        "input": {},
+                        "model": {},
+                        "fault": {},
+                        "savedInputs": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }

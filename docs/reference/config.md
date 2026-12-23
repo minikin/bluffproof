@@ -18,6 +18,7 @@ end, a Python service and a Rust crate in the same repository, each against the 
 
 ```toml
 # .bluffproof.toml
+version = 1
 require_suites = true
 max_parallel_suites = 2
 
@@ -40,6 +41,7 @@ env = { RUST_BACKTRACE = "1" }
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
+| `version` | number | `1` | The version of this format. `1` is the only one so far. A later version is refused with a message that says so, instead of an unknown key. |
 | `require_suites` | bool | `false` | Fail when no suite is selected. `--require-suites` turns it on for one run. `--proof-only` ignores it. |
 | `max_parallel_suites` | positive integer | half the CPU cores, at least 1 | How many suites run at the same time. `1` runs them one after another. |
 | `inputs` | array of patterns | none | Files outside the package that its implementation is built from. `plan` reads it: see [Files outside the package](#files-outside-the-package). |
@@ -51,6 +53,9 @@ env = { RUST_BACKTRACE = "1" }
 | `timeout_seconds` | positive integer | `600` | Time limit for the suite process and for its output streams to close. |
 | `[hook]` | table | none | Settings for the agent hook. |
 | `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](hooks.md#allowing-commands-the-hook-cannot-model). |
+| `[strength]` | table | none | Settings for the [strength score](evidence.md#strength-score). |
+| `enabled` | bool | `true` | `false` turns the score off. |
+| `min_percent` | integer from 0 to 100 | none | Fail the run when a suite notices a smaller share of the faults of a feature, or when a feature has no score. Without it, the score never fails a run. It cannot be set together with `enabled = false` or used with hand-written specs. [Threshold](evidence.md#threshold) says how the percentage is computed. `--proof-only` ignores it. |
 | `[openspec]` | table | none | The [OpenSpec](../guides/openspec.md) capabilities to compile and verify. |
 | `capabilities` | array of strings or `"all"` | required | Capability paths under `<root>/specs/`, such as `"identity/user-auth"`. |
 | `changes` | array of strings | none | Changes under `<root>/changes/` whose deltas are applied to those capabilities, in this order. |
@@ -156,12 +161,13 @@ All of these exit with 2 and report `Config` as the failed stage.
 
 | Message | Cause |
 |---|---|
-| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `require_suites`, `max_parallel_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect` `` | A misspelt or unsupported key |
+| `invalid config <path>: TOML parse error at line 1, column 1` and ``unknown field `requires_suites`, expected one of `version`, `require_suites`, `max_parallel_suites`, `inputs`, `suites`, `hook`, `openspec`, `protect`, `strength` `` | A misspelt or unsupported key |
 | ``invalid config <path>: TOML parse error at line 2, column 10`` and ``unknown variant `deny`, expected `ask` or `allow` `` | `unsure` set to anything else |
 | `invalid config <path>: suite "web" must have a non-empty command` | `command = []` or an empty first element |
 | `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |
 | ``invalid config <path>: openspec capability "../x" must be a path under specs/, such as "identity/user-auth"`` | A capability that is not a plain path |
 | ``invalid config <path>: inputs: pattern "../x" must stay inside the repository`` | A pattern in `inputs` or `[protect] paths` that cannot be used |
+| `[strength] min_percent cannot be used with a hand-written spec such as Specs.Clamp. ...` | `min_percent` in a run that covers a [hand-written spec](evidence.md#threshold) |
 | `cannot read config <path>: No such file or directory (os error 2)` | `--config` names a missing file |
 | `unknown suite "rust"; configured suites: api, engine, web` | `--suite` names a table that does not exist |
 

@@ -135,6 +135,16 @@ Files and toolchain:
 
 ### Added
 
+- After a pass, `verify` makes small faults in copies of the model and reports how many of them the
+  compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
+  names the change and an input that catches it. The JSON report has them in `strength`. The score is
+  on by default, adds about 2 seconds on the examples, and fails no run. `[strength]
+  min_percent = 90` makes it a requirement for features, with exit code 13: `BP305` for a lower score
+  and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
+  from run to run. A fault that could not be tested is listed and counts as not noticed for the
+  threshold. `[strength] enabled = false` turns the score off.
+- `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
+  refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
   prompt to paste, and `llms.txt` lists the documents.
 - `bluffproof diff --base <ref>` lists rules, scenarios, theorem statements, hand-written specs,
@@ -250,6 +260,10 @@ Files and toolchain:
   directory with Lake's record of it, and takes nothing from Lake's shared artifact cache. It
   fails when it cannot read a directory of Lean sources, and when `Cargo.toml` keeps Cargo from
   running a generated parity test.
+- `verify` refuses compiled parts that do not belong to a module, such as an empty
+  `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
+  that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
+  `formal/.lake` came from a cache.
 - No command passes escape sequences from the project to the terminal.
 - The GitHub Action puts `human` and `json` reports into a code block, so text printed by a test
   cannot render as Markdown there. It refuses a toolchain that is not an official Lean release, and
@@ -269,7 +283,7 @@ Files and toolchain:
   faulty feature. A proved theorem with a warning, such as an unused hypothesis, is still
   refused, as `BP202` instead of "not proved".
 - An unconnected adapter and a missing `Cargo.lock` are reported before Lean builds.
-- A model result above 9007199254740991 has its own code, `BP305`, and no longer blames the
+- A model result above 9007199254740991 has its own code, `BP307`, and no longer blames the
   implementation. A wrong output key is named, a module that Node cannot find is the headline
   of the failure, and a number a feature cannot hold is reported at the line of its step.
 

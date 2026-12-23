@@ -1720,7 +1720,13 @@ fn diff_config(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Vec
             .named(key)
             .texts(old, new);
         match key.as_str() {
-            "require_suites" | "hook.unsure" | "max_parallel_suites" | "openspec.capabilities" => {}
+            "require_suites"
+            | "hook.unsure"
+            | "max_parallel_suites"
+            | "openspec.capabilities"
+            | "strength.enabled"
+            | "strength.min_percent"
+            | "version" => {}
             "openspec.changes" | "openspec.root" => {
                 item = item.because("the requirements and scenarios this affects are listed");
             }
@@ -1738,7 +1744,11 @@ fn setting_class(key: &str, old: Option<&str>, new: Option<&str>) -> Class {
         "openspec.capabilities" => return capabilities_class(old, new),
         // How many suites run at once changes the speed of a run, not what it checks. Which
         // requirements are verified now is compared by `diff_openspec`.
-        "max_parallel_suites" | "openspec.changes" | "openspec.root" => return Class::Other,
+        "max_parallel_suites" | "openspec.changes" | "openspec.root" | "version" => {
+            return Class::Other;
+        }
+        "strength.min_percent" => return threshold_class(old, new),
+        "strength.enabled" => ("true", "true"),
         _ => return Class::Weakening,
     };
     let (old, new) = (old.unwrap_or(default), new.unwrap_or(default));
@@ -1748,6 +1758,16 @@ fn setting_class(key: &str, old: Option<&str>, new: Option<&str>) -> Class {
         Class::Addition
     } else {
         Class::Weakening
+    }
+}
+
+/// A lower share of noticed faults asks for less.
+fn threshold_class(old: Option<&str>, new: Option<&str>) -> Class {
+    let percent = |text: Option<&str>| text.map_or(Some(0), |text| text.parse::<u8>().ok());
+    match (percent(old), percent(new)) {
+        (Some(old), Some(new)) if new > old => Class::Addition,
+        (Some(old), Some(new)) if new == old => Class::Other,
+        _ => Class::Weakening,
     }
 }
 

@@ -13,6 +13,8 @@ const MAX_CONFIG: u64 = 1024 * 1024;
 #[derive(Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
+    /// The version of this format, [`CONFIG_VERSION`] when the file names none.
+    pub(crate) version: Option<u32>,
     pub(crate) require_suites: Option<bool>,
     pub(crate) max_parallel_suites: Option<NonZeroU32>,
     /// Files outside the package that its implementation is built from, as patterns from the top
@@ -22,6 +24,32 @@ pub(crate) struct Config {
     pub(crate) hook: Option<HookConfig>,
     pub(crate) openspec: Option<OpenSpecConfig>,
     pub(crate) protect: Option<ProtectConfig>,
+    pub(crate) strength: Option<StrengthConfig>,
+}
+
+/// The only version there is.
+const CONFIG_VERSION: u32 = 1;
+
+/// Whether `verify` computes the strength score, and what it must reach.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StrengthConfig {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) min_percent: Option<u8>,
+}
+
+impl StrengthConfig {
+    fn validate(self) -> Result<(), String> {
+        if self.min_percent.is_some_and(|percent| percent > 100) {
+            return Err("strength min_percent must be a whole number from 0 to 100".into());
+        }
+        if self.enabled == Some(false) && self.min_percent.is_some() {
+            return Err(
+                "strength min_percent needs the score, which `enabled = false` turns off".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// More files for `check-approved` to protect, as patterns from the top of the repository.
@@ -198,6 +226,22 @@ impl OpenSpecConfig {
     }
 }
 
+/// Refuses a version this binary does not know before the names in it are read, which could be new.
+fn check_version(content: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Versioned {
+        version: Option<u32>,
+    }
+    match toml::from_str::<Versioned>(content) {
+        Ok(Versioned {
+            version: Some(found),
+        }) if found != CONFIG_VERSION => Err(format!(
+            "version {found} is not supported: this bluffproof reads version {CONFIG_VERSION}"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// One directory name: `OpenSpec` skips the names that start with a dot.
 fn plain_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
@@ -252,6 +296,7 @@ impl Config {
     }
 
     pub(crate) fn parse(content: &str) -> Result<Self, String> {
+        check_version(content)?;
         let config: Self = toml::from_str(content).map_err(|err| err.to_string())?;
         for (name, suite) in config.suites.iter().flatten() {
             if suite
@@ -276,6 +321,7 @@ impl Config {
         if let Some(openspec) = &config.openspec {
             openspec.validate()?;
         }
+        config.strength.unwrap_or_default().validate()?;
         config
             .input_patterns()
             .map_err(|err| format!("inputs: {err}"))?;
@@ -331,6 +377,33 @@ mod tests {
         );
         for invalid in ["0", "-1", "1.5", "\"2\""] {
             assert!(limit(&format!("max_parallel_suites = {invalid}")).is_err());
+        }
+    }
+
+    #[test]
+    fn a_config_of_another_version_is_refused_before_its_names_are_read() {
+        assert!(Config::parse("version = 1\n").is_ok());
+        let err = Config::parse("version = 2\nnew_setting = true\n").expect_err("version 2");
+        assert!(err.contains("version 2 is not supported"), "{err}");
+        assert!(Config::parse("version = \"1\"\n").is_err());
+    }
+
+    #[test]
+    fn the_strength_threshold_is_a_percentage_of_a_score() {
+        let strength = |text: &str| {
+            Config::parse(&format!("[strength]\n{text}")).map(|config| config.strength)
+        };
+        let found = strength("min_percent = 90").expect("a threshold");
+        assert_eq!(found.and_then(|found| found.min_percent), Some(90));
+        assert!(strength("enabled = false").is_ok());
+        for invalid in [
+            "min_percent = 101",
+            "min_percent = -1",
+            "min_percent = 9.5",
+            "enabled = false\nmin_percent = 90",
+            "minimum = 90",
+        ] {
+            assert!(strength(invalid).is_err(), "{invalid}");
         }
     }
 
