@@ -69,12 +69,16 @@ TypeScript example.
 
 CI, in [.github/workflows/ci.yml](.github/workflows/ci.yml), runs `fmt`, `lint` and `doc`,
 builds the CLI, runs the repository's own Action against it with `require-suites: "true"`,
-runs `cargo test --workspace --locked`, and then runs `verify-examples`. A macOS job runs
-the Rust tests and verifies the Rust example. A `v*` tag triggers
+runs `cargo test --workspace --locked`, and then runs `verify-examples`. In a pull request the
+tests run as part of the [CRAP check](#complex-code-needs-tests). A macOS job runs
+the Rust tests and verifies the Rust example. Another job runs `just deny`, which needs
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and fails on a dependency with a known
+vulnerability, a yanked version, or a license or source that [deny.toml](deny.toml) does not
+allow. A `v*` tag triggers
 [.github/workflows/release.yml](.github/workflows/release.yml), which first requires a
 successful CI run on `main` for the tagged commit, then builds four Unix
-release archives, smoke-tests the Linux archive through the Action, attests their build
-provenance, publishes them with `SHA256SUMS`, publishes the crate to crates.io when `CARGO_REGISTRY_TOKEN` is configured,
+release archives, uploads them, smoke-tests the uploaded Linux archive through the Action in a
+separate job, attests their build provenance, publishes them with `SHA256SUMS`, publishes the crate to crates.io when `CARGO_REGISTRY_TOKEN` is configured,
 and moves the floating `v1` tag on stable releases.
 
 ## Releasing
@@ -90,13 +94,43 @@ and moves the floating `v1` tag on stable releases.
 3. Run `just check` and `just verify-examples`, then open a `chore(release): X.Y.Z` pull
    request.
 4. After it merges, tag `vX.Y.Z` on `main` and push the tag. Check that the
-   `CARGO_REGISTRY_TOKEN` secret is set, or the crate is not published.
+   `CARGO_REGISTRY_TOKEN` secret is set, or the crate is not published. Keep it in the
+   `crates-io` environment of the repository settings, with required reviewers and only `v*`
+   tags allowed, and not among the repository secrets, which every workflow can read. The job
+   that publishes then waits for an approval.
 
 Third-party actions are pinned to a commit SHA with the version in a comment, and elan to
 a release and SHA-256 in `crates/bluffproof/src/elan-install.sh`. A test rejects an
 unpinned `uses:`.
 
 Pull requests add their user-visible changes under `[Unreleased]` in the CHANGELOG.
+
+## Complex code needs tests
+
+A pull request fails when a function that it adds or edits has a CRAP score above 15. The score
+combines the cyclomatic complexity of a function with the share of it that the tests run: a
+fully tested function scores its complexity, and an untested one far more. An untested function
+passes only up to complexity 3, and above complexity 15 no test helps, so split the function.
+Code that you do not touch is not judged, and neither is code in `tests/`.
+
+```bash
+just crap               # or: mise run crap
+just crap some-branch   # compare with another base than origin/main
+```
+
+This runs [scripts/crap.sh](scripts/crap.sh), as CI does. It runs all Rust tests, so it needs
+the same setup, and coverage only when it can change the result. The tools are not on crates.io
+in the version that CI uses, or not part of Rust:
+
+```bash
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov
+cargo install --locked --git https://github.com/minikin/cargo-crap --tag v0.12.0 cargo-crap
+```
+
+CI measures on Linux. A function that is compiled only on macOS has no coverage there and counts
+as untested, so keep such a function at complexity 3 or less and move its decisions into code
+that every platform compiles. The threshold is in [.cargo-crap.toml](.cargo-crap.toml).
 
 ## Tests
 
@@ -168,6 +202,7 @@ implementation passes.
 | `tests/` | Corpus differential suites, generators, oracle resolvers and shared fixtures |
 | `examples/` | Six standalone projects that test open-source packages and features against their own specs |
 | `action.yml`, `actions/bluffproof/`, `scripts/action/` | The GitHub Action, its comment script and its installer |
+| `scripts/crap.sh`, `.cargo-crap.toml`, `deny.toml` | The check of complex code without tests, and the rules for dependencies |
 | `docs/` | User documentation, indexed in [docs/SUMMARY.md](docs/SUMMARY.md) |
 
 ## Pull requests

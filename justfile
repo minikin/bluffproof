@@ -32,4 +32,13 @@ release-test:
     bash scripts/release/test.sh
     if command -v shellcheck > /dev/null; then shellcheck -x scripts/release/*.sh; fi
 
+# Run the Rust tests, and fail when a function edited since BASE is complex and untested:
+# just crap (the base defaults to origin/main).
+crap BASE="origin/main":
+    ./scripts/crap.sh {{quote(BASE)}}
+
+# Check the Rust dependencies for known vulnerabilities, yanked versions and licenses.
+deny:
+    cargo deny --locked --workspace check
+
 check: fmt lint doc release-test verify-specs

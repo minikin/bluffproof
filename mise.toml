@@ -41,6 +41,14 @@ run = [
   "if command -v shellcheck > /dev/null; then shellcheck -x scripts/release/*.sh; fi",
 ]
 
+[tasks.crap]
+description = "Run the Rust tests, and fail when a function edited since a revision is complex and untested: mise run crap [origin/main]"
+run = "./scripts/crap.sh"
+
+[tasks.deny]
+description = "Check the Rust dependencies for known vulnerabilities, yanked versions and licenses"
+run = "cargo deny --locked --workspace check"
+
 [tasks.check]
 description = "Run all static checks, Lean proof/axiom audits, and differential tests"
 run = [
