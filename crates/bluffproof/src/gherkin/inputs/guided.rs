@@ -198,8 +198,35 @@ struct Guide<'a> {
     strings: BTreeSet<String>,
 }
 
+/// At most `budget` values near `base`, an object with `fields` that is part of a scenario of
+/// `feature`: numbers at the constants and next to them, and numbers that relate to each other.
+pub(in crate::gherkin) fn near(
+    feature: &FeatureSpec,
+    model: &Constants,
+    fields: &Fields,
+    base: &Value,
+    budget: usize,
+) -> Vec<Value> {
+    let guide = Guide::over(fields, feature, model);
+    let mut inputs = Inputs {
+        seen: BTreeSet::from([canonical_json(base)]),
+        found: Vec::new(),
+        large: 0,
+    };
+    inputs.stage(budget / 2, |emit| guide.related(base, emit));
+    inputs.stage(budget / 4, |emit| {
+        (guide.objects(fields, base, false).into_iter()).try_for_each(emit)
+    });
+    inputs.stage(budget / 4, |emit| guide.sums(base, emit));
+    inputs.found
+}
+
 impl<'a> Guide<'a> {
     fn new(feature: &'a FeatureSpec, model: &Constants) -> Self {
+        Self::over(&feature.input, feature, model)
+    }
+
+    fn over(over: &'a Fields, feature: &FeatureSpec, model: &Constants) -> Self {
         let mut rules = Constants::of_rules(feature);
         rules.merge(model);
         let mut all = Constants::of_feature(feature);
@@ -224,7 +251,7 @@ impl<'a> Guide<'a> {
         let mut wide = all.clone();
         wide.nats.extend(quotients(&core));
         let mut fields = Vec::new();
-        leaves(&feature.input, "", &mut fields);
+        leaves(over, "", &mut fields);
         Self {
             fields,
             nats: wide.boundaries(),

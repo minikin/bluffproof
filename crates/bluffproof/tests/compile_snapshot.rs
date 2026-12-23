@@ -102,6 +102,8 @@ fn compiled(name: &str, target: &str, source: &[u8], library: bool) -> BTreeMap<
     write(&root.join("Cargo.toml"), cargo.as_bytes());
     write(&root.join("package.json"), npm.as_bytes());
     write(&root.join("pyproject.toml"), python.as_bytes());
+    let module = b"module example.com/snapshot\n\ngo 1.21\n";
+    write(&root.join("go.mod"), module);
     if target.starts_with("openspec/") {
         write(
             &root.join(".bluffproof.toml"),

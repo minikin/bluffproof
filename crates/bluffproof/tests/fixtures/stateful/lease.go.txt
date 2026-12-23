@@ -1,0 +1,50 @@
+package lease
+
+import "os"
+
+func bug(name string) bool { return os.Getenv("BUGS") == name }
+
+type holder struct {
+	client string
+	since  uint64
+}
+
+var shared *holder
+
+type Lease struct {
+	ttl    uint64
+	holder *holder
+}
+
+func New(ttl uint64) *Lease {
+	lease := &Lease{ttl: ttl}
+	if bug("shared") {
+		lease.holder = shared
+	}
+	return lease
+}
+
+func (l *Lease) Acquire(client string, now uint64) bool {
+	if l.holder != nil && l.holder.client != client {
+		if bug("panic") {
+			panic("lost " + l.holder.client)
+		}
+		if bug("expiry") || now < l.holder.since+l.ttl {
+			return false
+		}
+	}
+	l.holder = &holder{client, now}
+	shared = l.holder
+	return true
+}
+
+func (l *Lease) Release(client string) bool {
+	if l.holder == nil || l.holder.client != client {
+		return false
+	}
+	l.holder = nil
+	shared = nil
+	return true
+}
+
+func (l *Lease) Held() bool { return l.holder != nil }

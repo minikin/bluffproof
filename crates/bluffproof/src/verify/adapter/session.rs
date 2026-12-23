@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::super::parity::{TrustedOracle, VerifiedComparisons, canonical_json};
 use super::plan::{Case, Expected, Plan};
 use super::wire::{Answer, Connection, Lost, SuiteState};
+use crate::gherkin::machine::sequences;
 use crate::gherkin::sampler::simpler_inputs;
 
 /// How many earlier inputs an adapter gets again, in the opposite order.
@@ -44,6 +45,7 @@ enum Stop {
 }
 
 /// An input on which the adapter and the model differ.
+#[derive(Clone)]
 struct Difference {
     input: String,
     expected: Expected,
@@ -54,6 +56,10 @@ struct Difference {
 const NOT_SIMPLIFIED: &str =
     "This input is as it was found, because no simpler one can be tried after the process is gone.";
 const NOT_REPEATABLE: &str = "The same input gave the expected output earlier in this run or right after. So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
+
+const LEAKED: &str = "This sequence agrees with the model at another point of the same run. So state from other sequences is still there. Each sequence has to start with a new object: create everything it changes in the adapter's start, and do not use a global variable, a file or a database that keeps its contents.";
+/// How many sequences that agreed go to the adapter again when one differs.
+const LEAK_CHECKS: usize = 10;
 
 pub(super) struct Session<'a, 'c> {
     pub(super) connection: Connection<'c>,
@@ -99,13 +105,52 @@ impl<'a, 'c> Session<'a, 'c> {
 
     fn first_difference(&mut self) -> Result<Option<Difference>, Stop> {
         let plan = self.plan;
-        for case in &plan.cases {
-            let found = self.compare(&case.input, &case.expected)?;
-            if found.is_some() {
-                return Ok(found);
+        for (index, case) in plan.cases.iter().enumerate() {
+            if let Some(found) = self.compare(&case.input, &case.expected)? {
+                let leaked = self.leak(&plan.cases[..index], &found)?;
+                return Ok(leaked.or(Some(found)));
             }
         }
         Ok(None)
+    }
+
+    /// Whether what one sequence left behind changed the answer to a later one, which would
+    /// otherwise look like a mistake in the later one. Then a sequence that agreed before differs
+    /// now, or the one that differs agrees after another one.
+    fn leak(&mut self, agreed: &[Case], found: &Difference) -> Result<Option<Difference>, Stop> {
+        let (Some(before), true) = (agreed.last(), self.plan.feature.machine.is_some()) else {
+            return Ok(None);
+        };
+        if found.note.is_some() {
+            return Ok(None);
+        }
+        let (first, last) = agreed.split_at(agreed.len().min(LEAK_CHECKS));
+        let last = &last[last.len().saturating_sub(LEAK_CHECKS)..];
+        let note = Some(LEAKED);
+        for case in first.iter().chain(last) {
+            // The one just before is what left something behind for the one that differs.
+            for case in [before, case] {
+                if let Some(leaked) = self.compare(&case.input, &case.expected)? {
+                    return Ok(Some(Difference { note, ..leaked }));
+                }
+            }
+            if self.compare(&found.input, &found.expected)?.is_none() {
+                return Ok(Some(Difference {
+                    note,
+                    ..found.clone()
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Why an input that agreed before differs now.
+    fn not_repeatable(&self) -> &'static str {
+        if self.plan.feature.machine.is_some() {
+            LEAKED
+        } else {
+            NOT_REPEATABLE
+        }
     }
 
     /// Sends inputs from all over the run again. State that one call leaves behind for the next
@@ -116,7 +161,7 @@ impl<'a, 'c> Session<'a, 'c> {
         let again: Vec<&Case> = plan.cases.iter().step_by(step).collect();
         for case in again.into_iter().rev() {
             if let Some(mut found) = self.compare(&case.input, &case.expected)? {
-                found.note = Some(NOT_REPEATABLE);
+                found.note = Some(self.not_repeatable());
                 return Ok(Some(found));
             }
         }
@@ -202,11 +247,17 @@ impl<'a, 'c> Session<'a, 'c> {
             return Ok(Some(found));
         }
         let Some(mut best) = self.compare(&found.input, &found.expected)? else {
-            let note = Some(NOT_REPEATABLE);
+            let note = Some(self.not_repeatable());
             return Ok(Some(Difference { note, ..found }));
         };
         let start = Instant::now();
         let mut tried = BTreeSet::new();
+        // Nothing after the first wrong step matters.
+        if let Some(input) = cut(self.plan.feature.machine.is_some(), &best)
+            && let Some(shorter) = self.first_of(vec![input])?
+        {
+            best = shorter;
+        }
         while best.note.is_none() {
             let Some(next) = self.simpler(&best.input, &mut tried, start)? else {
                 break;
@@ -325,6 +376,17 @@ impl<'a, 'c> Session<'a, 'c> {
             }
         }
     }
+}
+
+/// The input of `found` without the commands after the first one that differs.
+fn cut(stateful: bool, found: &Difference) -> Option<String> {
+    let parse = |text: &str| serde_json::from_str::<Value>(text).ok();
+    if !stateful {
+        return None;
+    }
+    let (input, expected) = (parse(&found.input)?, parse(&found.expected.json)?);
+    let input = sequences::cut(&input, &expected, &parse(&found.actual)?)?;
+    Some(canonical_json(&input))
 }
 
 pub(super) const OUTLIVED: &str = "a process that the suite started still holds the connection after the suite ended. End every process that the test starts, and close the connection after the message \"done\".";

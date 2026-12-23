@@ -64,8 +64,9 @@ fn inputs(feature: &FeatureSpec, requirements: &ParityRequirements<'_>, seed: u3
     inputs
 }
 
-/// Asks the oracle about every input of every feature at once.
+/// Asks the oracle about every input of `targets` at once.
 pub(super) fn plan_all<'a>(
+    targets: impl Iterator<Item = &'a FeatureSpec>,
     requirements: &ParityRequirements<'a>,
     oracle: &TrustedOracle,
     seed: Option<&str>,
@@ -73,7 +74,7 @@ pub(super) fn plan_all<'a>(
     let seed = choose_seed(seed)?;
     let mut planned = Vec::new();
     let mut questions = BTreeSet::new();
-    for &feature in &requirements.targets {
+    for feature in targets {
         let inputs = inputs(feature, requirements, seed);
         let invalid = harness::invalid_inputs(feature);
         let route = &feature.slug;

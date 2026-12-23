@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::gherkin::{self, FeatureSpec, Scenario};
 use crate::lean_audit::bdd_rules;
 use crate::report::{self, SuiteReportEntry, VerifyReport, clip_line, is_shell_safe, strip_ansi};
+use crate::sequence_text;
 use crate::verify::{STOPPED, UNREADABLE, strip_numeric_prefix};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -115,7 +116,7 @@ codes! {
         "Prove the theorem, and correct the model if the rule does not hold for it";
     RuleMissing "BP204" exit 11:
         "A rule has no theorem of its own, or a theorem says nothing",
-        "State the rule as a theorem about `evaluate`, or run `bluffproof compile` for a stub";
+        "State the rule as a theorem about the model, or run `bluffproof compile` for a stub";
     Kernel "BP205" exit 11:
         "The Lean kernel rejected a module",
         "Fix the module it names";
@@ -417,7 +418,7 @@ fn empty_theorem_hint(message: &str) -> Option<String> {
         ),
         (
             "missing model reference",
-            "State the theorem about `evaluate input`",
+            "State the theorem about `evaluate input`, or in a `@stateful` feature about what a command returns",
         ),
         (
             "missing universal input parameter",
@@ -429,7 +430,7 @@ fn empty_theorem_hint(message: &str) -> Option<String> {
         ),
         (
             "tautological conclusion",
-            "State what the rule promises about `evaluate input`: this holds for any model",
+            "State what the rule promises about `evaluate input`, or about what a command returns: this holds for any model",
         ),
         (
             "proves nothing",
@@ -656,9 +657,15 @@ impl<'a> Index<'a> {
     fn model_place(&self, feature: &FeatureSpec) -> Option<Location> {
         let file = format!("formal/Specs/{}.lean", feature.module);
         let source = fs::read_to_string(self.root.join(&file)).ok()?;
+        // `evaluate` is generated for a sequence of commands, and the model starts at `init`.
+        let start = if feature.machine.is_some() {
+            "def init "
+        } else {
+            "def evaluate "
+        };
         let line = source
             .lines()
-            .position(|line| line.trim_start().starts_with("def evaluate "));
+            .position(|line| line.trim_start().starts_with(start));
         Some(Location {
             file,
             line: line.map(|line| line + 1),
@@ -931,14 +938,21 @@ impl<'a> Index<'a> {
             // A line of a diff can end with the comma of a longer object.
             clip_line(text.replace('\n', " ").trim_end_matches(','), 160)
         };
+        let one_input = || {
+            let [input, expected, actual] =
+                [&witness.input, &witness.expected, &witness.actual].map(shown);
+            (format!("for {input}"), input, expected, actual)
+        };
+        let (at, place, expected, actual) =
+            sequence_text::Difference::of(&witness).map_or_else(one_input, |steps| {
+                let (place, expected, actual) = steps.summary();
+                (format!("at {place}"), place, expected, actual)
+            });
         let mut found = Diagnostic::new(
             stage,
             Code::Mismatch,
             format!(
-                "the {name} suite disagrees with the model for {}: expected {}, got {}",
-                shown(&witness.input),
-                shown(&witness.expected),
-                shown(&witness.actual)
+                "the {name} suite disagrees with the model {at}: expected {expected}, got {actual}"
             ),
         );
         let too_large = witness.expected["error"]
@@ -950,11 +964,7 @@ impl<'a> Index<'a> {
                 shown(&witness.input)
             )
         } else {
-            format!(
-                "Fix the implementation so that {} gives {}.",
-                shown(&witness.input),
-                shown(&witness.expected)
-            )
+            format!("Fix the implementation so that {place} gives {expected}.")
         };
         let only = match self.features.as_slice() {
             [only] => Some(only),

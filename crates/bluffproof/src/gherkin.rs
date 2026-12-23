@@ -3,6 +3,7 @@ pub(crate) mod compiler;
 mod go;
 pub(crate) mod harness;
 pub(crate) mod inputs;
+pub(crate) mod machine;
 mod markdown;
 pub(crate) mod openspec;
 mod outcome;
@@ -117,6 +118,8 @@ pub(crate) struct Scenario {
     pub(crate) title: String,
     pub(crate) input: Bindings,
     pub(crate) output: Bindings,
+    /// The line of each command of a stateful scenario.
+    commands: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -127,6 +130,8 @@ pub(crate) struct FeatureSpec {
     pub(crate) scenarios: Vec<Scenario>,
     input: Fields,
     output: Fields,
+    /// Set for a `@stateful` feature, whose `input` and `output` have no fields here.
+    pub(crate) machine: Option<machine::Machine>,
     lines: SourceLines,
     /// Each field with an `@int` or `@optional` tag, and those tags.
     pub(crate) declared: BTreeMap<String, String>,
@@ -147,6 +152,9 @@ struct SourceLines {
 impl FeatureSpec {
     fn uses(&self, matches: fn(&KnownWireType) -> bool) -> bool {
         (self.input.values().chain(self.output.values())).any(|ty| ty.contains(matches))
+            || (self.machine.iter())
+                .flat_map(machine::Machine::types)
+                .any(|ty| ty.contains(matches))
     }
 
     fn uses_int(&self) -> bool {
@@ -228,6 +236,8 @@ struct Case<'a> {
 #[derive(Default)]
 struct Feature<'a> {
     slug: Option<&'a str>,
+    /// Whether a scenario is a sequence of commands.
+    stateful: bool,
     enums: BTreeMap<&'a str, Vec<String>>,
     ints: BTreeSet<&'a str>,
     /// Field names, with one `[]` for each array level the tag looks into.
@@ -358,18 +368,22 @@ fn heading_title(line: usize, text: &str, dialect: Dialect) -> Result<&str, Stri
 
 const STRUCK_HEADING: &str = "this heading is struck through, but it would still be checked; delete it with everything under it, or restore it by removing the `~` marks";
 
+/// The text after a `@stateful` tag at the start of `text`.
+fn after_stateful(text: &str) -> Option<&str> {
+    text.strip_prefix("@stateful")
+        .filter(|rest| rest.is_empty() || rest.starts_with(|ch: char| ch.is_whitespace()))
+        .map(str::trim_start)
+}
+
 fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), String> {
     while !text.is_empty() {
-        let (kind, body) = text.split_once('(').ok_or_else(|| {
-            error(
-                line,
-                "expected @slug(...), @enum(...), @int(...) or @optional(...)",
-            )
-        })?;
-        let (body, remaining) = body
-            .split_once(')')
-            .ok_or_else(|| error(line, "unterminated tag"))?;
-        text = remaining.trim();
+        if let Some(rest) = after_stateful(text) {
+            stateful_tag(feature, line)?;
+            text = rest;
+            continue;
+        }
+        let (kind, body, remaining) = split_tag((line, text))?;
+        text = remaining;
         match kind {
             "@slug" if feature.slug.is_none() => feature.slug = Some(body.trim()),
             "@enum" => enum_tag(feature, line, body)?,
@@ -378,6 +392,28 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
             _ => return Err(error(line, format!("unexpected or duplicate tag {kind}"))),
         }
     }
+    Ok(())
+}
+
+/// The first tag of `text` with what its parentheses hold, and the text after it.
+fn split_tag((line, text): Line<'_>) -> Result<(&str, &str, &str), String> {
+    let (kind, body) = text.split_once('(').ok_or_else(|| {
+        error(
+            line,
+            "expected @slug(...), @stateful, @enum(...), @int(...) or @optional(...)",
+        )
+    })?;
+    let (body, remaining) = body
+        .split_once(')')
+        .ok_or_else(|| error(line, "unterminated tag"))?;
+    Ok((kind, body, remaining.trim()))
+}
+
+fn stateful_tag(feature: &mut Feature<'_>, line: usize) -> Result<(), String> {
+    if feature.stateful {
+        return Err(error(line, "unexpected or duplicate tag @stateful"));
+    }
+    feature.stateful = true;
     Ok(())
 }
 
@@ -519,7 +555,8 @@ fn draft_markdown_slug(slug_hint: Option<&str>, source: &str) -> Option<String> 
                 let ints = line_feature.ints.iter().map(|field| ("int", field));
                 let optionals = line_feature.optionals.iter();
                 let optionals = optionals.map(|field| ("optional", field));
-                for (kind, field) in enums.chain(ints).chain(optionals) {
+                let stateful = line_feature.stateful.then_some(("stateful", &""));
+                for (kind, field) in enums.chain(ints).chain(optionals).chain(stateful) {
                     if !seen_fields.insert((kind, (*field).to_owned())) {
                         return slug_hint.map(str::to_owned);
                     }
@@ -592,7 +629,7 @@ fn finish_feature(
         str::to_owned,
     );
     let module = module_name(&slug).map_err(|message| error(line, message))?;
-    let (input, output) = infer_feature(&feature)?;
+    let (input, output, machine) = infer_feature(&feature)?;
     let mut expectations = BTreeMap::new();
     for scenario in &feature.scenarios {
         let input =
@@ -626,6 +663,7 @@ fn finish_feature(
         scenarios: feature.scenarios,
         input,
         output,
+        machine,
         lines: SourceLines {
             files: Vec::new(),
             title: line,
@@ -1051,7 +1089,7 @@ pub(super) fn is_thematic_break(text: &str) -> bool {
 }
 
 fn is_tag_name(name: &str) -> bool {
-    matches!(name, "@slug" | "@enum" | "@int" | "@optional")
+    matches!(name, "@slug" | "@enum" | "@int" | "@optional" | "@stateful")
 }
 
 fn starts_with_tag_call(text: &str) -> bool {
@@ -1376,7 +1414,7 @@ pub(crate) fn section_heading(text: &str) -> bool {
     )
 }
 
-const UNSUPPORTED_TAG: &str = "tags on a rule, scenario or table have no effect, so they are refused; delete the tag, or move `@slug`, `@enum`, `@int` and `@optional` above the feature";
+const UNSUPPORTED_TAG: &str = "tags on a rule, scenario or table have no effect, so they are refused; delete the tag, or move `@slug`, `@stateful`, `@enum`, `@int` and `@optional` above the feature";
 const MARKDOWN_SYNTAX: &str = "in .feature.md, prefix headings with '#' and steps with '-' or '*'";
 const EXPECTED_MARKDOWN_CLAUSE: &str = "expected a step, attachment, or section heading";
 const UNICODE_SPACE_HEADING: &str =
@@ -1863,7 +1901,7 @@ fn check_step_order(steps: &[Step<'_>]) -> Result<(), String> {
         .map_or(Ok(()), |step| {
             Err(error(
                 step.text.0,
-                "a Given or When after a Then starts a second action, but a scenario checks one input against one output; move the step above the first Then, or write another scenario",
+                "a Given or When after a Then starts a second action, but a scenario checks one input against one output; move the step above the first Then, or write another scenario. If the feature is about a sequence of commands, tag it `@stateful`",
             ))
         })
 }
@@ -1892,7 +1930,11 @@ fn finish_background<'a>(
     if dialect == Dialect::Markdown {
         remove_data_table_separators(&mut steps)?;
     }
-    check_step_order(&steps)?;
+    if feature.stateful {
+        machine::check_order(&steps, true)?;
+    } else {
+        check_step_order(&steps)?;
+    }
     for step in &steps {
         if step.clause == Clause::When && !matches!(step.attachment, Attachment::None) {
             return Err(error(
@@ -1919,7 +1961,11 @@ fn finish_scenario(
         remove_data_table_separators(&mut case.steps)?;
         remove_examples_separators(&mut case.examples)?;
     }
-    check_step_order(&case.steps)?;
+    if feature.stateful {
+        machine::check_order(&case.steps, false)?;
+    } else {
+        check_step_order(&case.steps)?;
+    }
     expand_case(feature, &case, dialect)
 }
 
@@ -1941,6 +1987,20 @@ fn remove_examples_separators(examples: &mut [Vec<Row<'_>>]) -> Result<(), Strin
 /// One row of an `Examples:` table by column name.
 type Columns = BTreeMap<String, String>;
 
+/// Reads the steps of a scenario as one call, or as a sequence of commands.
+fn read_scenario<'a>(
+    feature: &Feature<'_>,
+    title: Line<'_>,
+    steps: &mut dyn Iterator<Item = &'a Step<'a>>,
+    values: Option<&Columns>,
+    dialect: Dialect,
+) -> Result<Scenario, String> {
+    if feature.stateful {
+        return machine::scenario(title, steps, values, &feature.enums, dialect);
+    }
+    scenario(title, steps, values, &feature.enums, dialect)
+}
+
 fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>, dialect: Dialect) -> Result<(), String> {
     let steps = || {
         feature
@@ -1949,9 +2009,11 @@ fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>, dialect: Dialect) -> 
             .chain(&feature.rule_background)
             .chain(&case.steps)
     };
-    let enums = &feature.enums;
+    let read = |line: usize, values: Option<&Columns>| {
+        read_scenario(feature, (line, case.title), &mut steps(), values, dialect)
+    };
     if !case.outline {
-        let scenario = scenario(case.line, case.title, steps(), None, enums, dialect)?;
+        let scenario = read(case.line, None)?;
         feature.scenarios.push(scenario);
         return Ok(());
     }
@@ -1977,7 +2039,7 @@ fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>, dialect: Dialect) -> 
         }
         let names: Vec<_> = header.iter().map(|name| cell(name)).collect();
         for name in &names {
-            check_column_use(name, *line, case.title, steps())?;
+            check_column_use(name, *line, case.title, feature.stateful, steps())?;
         }
         for (line, row) in data {
             if row.len() != header.len() {
@@ -1997,25 +2059,20 @@ fn expand_case(feature: &mut Feature<'_>, case: &Case<'_>, dialect: Dialect) -> 
                 .cloned()
                 .zip(row.iter().map(|value| cell_value(value)))
                 .collect();
-            expanded.push(scenario(
-                *line,
-                case.title,
-                steps(),
-                Some(&values),
-                enums,
-                dialect,
-            )?);
+            expanded.push(read(*line, Some(&values))?);
         }
     }
     feature.scenarios.extend(expanded);
     Ok(())
 }
 
-/// Refuses a column whose values nothing checks. One in the title is a label.
+/// Refuses a column whose values nothing checks. One in the title is a label. A `When` holds values
+/// in a stateful feature only.
 fn check_column_use<'a>(
     name: &str,
     line: usize,
     title: &str,
+    stateful: bool,
     steps: impl Iterator<Item = &'a Step<'a>>,
 ) -> Result<(), String> {
     let placeholder = format!("<{name}>");
@@ -2026,7 +2083,7 @@ fn check_column_use<'a>(
     for step in steps {
         let in_text = step.text.1.contains(&placeholder);
         let checked = match &step.attachment {
-            Attachment::None => step.clause != Clause::When && in_text,
+            Attachment::None => (stateful || step.clause != Clause::When) && in_text,
             Attachment::Table(rows) => rows
                 .iter()
                 .any(|(_, cells)| cells.iter().any(|text| cell(text).contains(&placeholder))),
@@ -2227,9 +2284,8 @@ fn check_field_words(
 }
 
 fn scenario<'a>(
-    line: usize,
-    name: &str,
-    steps: impl Iterator<Item = &'a Step<'a>>,
+    (line, name): Line<'_>,
+    steps: &mut dyn Iterator<Item = &'a Step<'a>>,
     values: Option<&Columns>,
     enums: &BTreeMap<&str, Vec<String>>,
     dialect: Dialect,
@@ -2250,7 +2306,8 @@ fn scenario<'a>(
                 continue;
             }
         };
-        read_bindings(step, values, dest, enums, &mut words, dialect)?;
+        let source = (step.text, &step.attachment);
+        read_bindings(source, values, dest, enums, &mut words, dialect)?;
     }
     if output.is_empty() {
         return Err(error(line, "scenario requires at least one Then binding"));
@@ -2261,6 +2318,7 @@ fn scenario<'a>(
         title,
         input,
         output,
+        commands: Vec::new(),
     })
 }
 
@@ -2284,16 +2342,15 @@ fn read_value(
 }
 
 fn read_bindings(
-    step: &Step<'_>,
+    ((line, source), attachment): (Line<'_>, &Attachment<'_>),
     values: Option<&Columns>,
     dest: &mut Bindings,
     enums: &BTreeMap<&str, Vec<String>>,
     words: &mut Vec<(usize, String, String)>,
     dialect: Dialect,
 ) -> Result<(), String> {
-    let (line, source) = step.text;
     let text = substitute(source, values, line, Site::Text, dialect)?;
-    if !matches!(step.attachment, Attachment::None)
+    if !matches!(attachment, Attachment::None)
         && let Some(lost) = dropped_value(&text, true)
     {
         return Err(error(
@@ -2311,7 +2368,7 @@ fn read_bindings(
         words,
         dialect,
     };
-    match &step.attachment {
+    match attachment {
         Attachment::None => reader.read_text(source, &text),
         Attachment::Table(rows) => reader.read_table(rows),
         Attachment::Json(body) => reader.read_json(body),
@@ -2495,12 +2552,32 @@ struct SeenTags {
     optionals: BTreeSet<String>,
 }
 
-fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
+type Inferred = (Fields, Fields, Option<machine::Machine>);
+
+/// Whether an output of these fields looks like the oracle's answer to a rejected input.
+fn is_wire_error(output: &InferredFields) -> bool {
+    let is_text = |ty: &WireType| {
+        let value = match ty {
+            WireType::Option(inner) => inner,
+            other => other,
+        };
+        matches!(value, WireType::String | WireType::Enum { .. })
+    };
+    output.len() == 1 && output.get("error").is_some_and(is_text)
+}
+
+fn infer_feature(feature: &Feature<'_>) -> Result<Inferred, String> {
     if let Some(key) = (feature.ints.iter()).find(|key| feature.enums.contains_key(**key)) {
         return Err(error(
             feature.title.map_or(1, |(line, _)| line),
             format!("{key:?} is declared both @int and @enum; keep one of them"),
         ));
+    }
+    let line = feature.scenarios.first().map_or(1, |first| first.line);
+    if feature.stateful {
+        let (machine, seen) = machine::infer(feature)?;
+        check_tags_used(feature, &seen, line)?;
+        return Ok((Fields::new(), Fields::new(), Some(machine)));
     }
     let mut input = WireType::Unknown;
     let mut output = WireType::Unknown;
@@ -2527,16 +2604,7 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
             "Feature requires at least one scenario",
         ));
     };
-    let line = feature.scenarios[0].line;
-    if output.len() == 1
-        && output.get("error").is_some_and(|ty| {
-            let value = match ty {
-                WireType::Option(inner) => inner,
-                other => other,
-            };
-            matches!(value, WireType::String | WireType::Enum { .. })
-        })
-    {
+    if is_wire_error(&output) {
         return Err(error(
             line,
             "single string field \"error\" is reserved for wire rejections",
@@ -2544,6 +2612,12 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
     }
     let input = known_fields(input, "").map_err(|message| error(line, message))?;
     let output = known_fields(output, "").map_err(|message| error(line, message))?;
+    check_tags_used(feature, &seen, line)?;
+    Ok((input, output, None))
+}
+
+/// Refuses a tag for a field that no scenario has.
+fn check_tags_used(feature: &Feature<'_>, seen: &SeenTags, line: usize) -> Result<(), String> {
     let unused = |tag: &str, key: &str| error(line, format!("{tag} field {key:?} has no binding"));
     if let Some(key) = (feature.enums.keys()).find(|key| !seen.enums.contains(**key)) {
         return Err(unused("@enum", key));
@@ -2554,7 +2628,7 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
     if let Some(key) = (feature.optionals.iter()).find(|key| !seen.optionals.contains(**key)) {
         return Err(unused("@optional", key));
     }
-    Ok((input, output))
+    Ok(())
 }
 
 type Side = fn(&Scenario) -> &Bindings;
@@ -2643,6 +2717,9 @@ fn infer_present(
     let key = field_name(path);
     let tagged = !value.is_array() && !value.is_null();
     if tagged && let Some(variants) = feature.enums.get(key) {
+        // The commands and the state of a machine share the type of a field.
+        let shared = feature.stateful.then(|| to_pascal_case(key));
+        let name = shared.as_deref().unwrap_or(name);
         return infer_enum(value, key, name, variants, seen);
     }
     if tagged && feature.ints.contains(key) {

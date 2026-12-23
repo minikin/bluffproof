@@ -11,7 +11,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 system=" check_approved compile_snapshot compile_transaction docs feature_reading guard_and_cli
  json_report output plan spec_diff supply_chain untrusted_project "
-parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs proof_cache typed_fields "
+parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs proof_cache stateful_parity typed_fields "
 
 part="${1:-}"
 case "$part" in

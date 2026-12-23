@@ -8,6 +8,10 @@ of `evaluate`. What still holds then says nothing about `evaluate`. Two ways to 
    for every model.
 2. A bounded search with Lean's automation, for a proof that uses the definition without need.
 
+The model of a `@stateful` feature is a machine. There the functions that a person writes for it, such
+as `init` and `onAcquire`, are the arbitrary ones, and the generated `step`, `evaluate` and
+`Reachable` are declared again on top of them.
+
 Neither can refuse a statement that depends on `evaluate`. Both can miss one that does not: the
 question is undecidable, and a search that reaches its limit counts as "not found". -/
 
@@ -29,6 +33,16 @@ private def originalName (name : Name) : Name := name.replacePrefix anyModel .an
 
 structure Context where
   model : Name
+  /-- Whether the model is a machine that runs commands. -/
+  machine : Bool
+  /-- What an arbitrary function takes the place of. -/
+  atoms : Array Name
+  /-- The functions whose result a statement can be about. -/
+  functions : Array Name
+  /-- Those that take no argument, such as `init` without a setup. -/
+  constants : Array Name
+  /-- Those that give a whole state, such as `init`. -/
+  silent : Array Name
   isProject : Name → Bool
   /-- Whether a constant depends on `evaluate`. -/
   depends : IO.Ref (NameMap Bool)
@@ -74,7 +88,7 @@ private def usedBy (env : Environment) (name : Name) : Array Name :=
   | none => #[]
 
 private partial def Context.dependsOnModel (ctx : Context) (name : Name) : MetaM Bool := do
-  if name == ctx.evaluate then return true
+  if ctx.atoms.contains name then return true
   unless ctx.isProject name do return false
   let env ← getEnv
   let name := representative env name
@@ -107,7 +121,7 @@ private partial def original (expr : Expr) : Expr :=
 /-- Declares `name` again about the arbitrary model. False when it does not hold for one, when a
 constant it uses does not, or when the kernel gives up. -/
 private partial def Context.declare (ctx : Context) (name : Name) : MetaM Bool := do
-  if name == ctx.evaluate then return true
+  if ctx.atoms.contains name then return true
   unless ← ctx.dependsOnModel name do return true
   let env ← getEnv
   let name := representative env name
@@ -143,20 +157,27 @@ where
     return true
 
 /-- Prepares the arbitrary model. -/
-def Context.new (model : Name) (isProject : Name → Bool) : MetaM (Option Context) := do
+def Context.new (model : Name) (isProject : Name → Bool) (machine : Bool) : MetaM (Option Context) := do
   let env ← getEnv
   let lemmas := env.header.moduleData.filter (·.constNames[0]?.any isProject) |>.flatMap fun data =>
     data.constNames.filter fun name =>
       (env.find? name matches some (.thmInfo _)) && !(privateToUserName name).isInternalDetail
-  let ctx := {
-    model, isProject, lemmas
+  let atoms := if machine then machineFunctions env model else #[model ++ `evaluate]
+  let mut constants := #[]
+  let mut silent := #[]
+  for atom in atoms do
+    let some info := env.find? atom | return none
+    unless info.type.isForall do constants := constants.push atom
+    if info.type.getForallBody.isConstOf (model ++ `State) then silent := silent.push atom
+    let declaration := .axiomDecl {
+      name := twinName atom, levelParams := info.levelParams, type := info.type, isUnsafe := false }
+    let .ok env := (← getEnv).addDeclCore 0 0 declaration none | return none
+    setEnv env
+  let generated := if machine then [`step, `runFrom, `evaluate, `evalWireJson] else [`evalWireJson]
+  return some {
+    model, machine, atoms, constants, silent, isProject, lemmas
+    functions := atoms ++ generated.toArray.map (model ++ ·)
     depends := ← IO.mkRef {}, twins := ← IO.mkRef {}, budget := ← IO.mkRef 0 }
-  let some info := env.find? ctx.evaluate | return none
-  let declaration := .axiomDecl {
-    name := twinName ctx.evaluate, levelParams := info.levelParams, type := info.type, isUnsafe := false }
-  match (← getEnv).addDeclCore 0 0 declaration none with
-  | .ok env => setEnv env; return some ctx
-  | .error _ => return none
 
 /-! ## The search -/
 
@@ -219,10 +240,10 @@ private partial def collect (select : Expr → Bool) (expr : Expr) (found : Arra
     | _ => found
 
 private def Context.isModel (ctx : Context) (expr : Expr) : Bool :=
-  [ctx.evaluate, ctx.decoder].any fun name => expr.isConstOf (twinName name)
+  ctx.functions.any fun name => !ctx.constants.contains name && expr.isConstOf (twinName name)
 
 private def Context.isCall (ctx : Context) (expr : Expr) : Bool :=
-  expr.isApp && ctx.isModel expr.getAppFn
+  (expr.isApp && ctx.isModel expr.getAppFn) || ctx.constants.any fun name => expr.isConstOf (twinName name)
 
 /-- A variable, what the model returns, or a field of one of them. -/
 private partial def Context.isValue (ctx : Context) (env : Environment) : Expr → Bool
@@ -304,12 +325,16 @@ private partial def Context.closesByWitness (ctx : Context) (goal : MVarId) (dep
         goal.assign (mkApp4 (.const ``Exists.intro f.constLevels!) type property value rest)
         closesOutright rest.mvarId! <||> ctx.closesByWitness rest.mvarId! (depth - 1)
 
-/-- Closes `goal`, which compares two inputs, by their fields. -/
+/-- Whether `type` is that of an input, or of a state of a machine. -/
+private def Context.isInput (ctx : Context) (type : Expr) : Bool :=
+  type.isConstOf (ctx.model ++ `SpecInput) || (ctx.machine && type.isConstOf (ctx.model ++ `State))
+
+/-- Closes `goal`, which compares two inputs or two states, by their fields. -/
 private def Context.closesByFields (ctx : Context) (goal : MVarId) : MetaM Bool := attempt do
   let some goal ← goal.withContext do
     let mut goal := goal
     for decl in ← getLCtx do
-      if decl.type.isConstOf (ctx.model ++ `SpecInput) then
+      if ctx.isInput decl.type then
         let #[case] ← goal.cases decl.fvarId | return none
         goal := case.mvarId
     return some goal | return false
@@ -406,7 +431,7 @@ private def Context.unfolds (ctx : Context) (name : Name) : MetaM Bool := do
   let env ← getEnv
   let name := originalName name
   let some (.defnInfo _) := env.find? name | return false
-  return ctx.isProject name && name != ctx.evaluate && name != ctx.decoder
+  return ctx.isProject name && !ctx.atoms.contains name && name != ctx.decoder
     && !(privateToUserName name).isInternalDetail
     && !env.isProjectionFn name && !isInstanceCore env name && !(← isRecursiveDefinition name)
 
@@ -484,6 +509,8 @@ private inductive Content where
   | noModel
   /-- It uses the model for written inputs only. -/
   | fixedInput
+  /-- It is only about the state inside a machine, which nothing outside can see. -/
+  | hiddenState
   /-- It says that there are inputs with some result, and not which ones. -/
   | someInput
   /-- It holds for an arbitrary model. -/
@@ -525,13 +552,40 @@ private def Context.laws (ctx : Context) (goal : MVarId) : MetaM (Array LocalDec
   let mut found := #[]
   for decl in ← getLCtx do
     if !decl.isImplementationDetail && (← isProp decl.type)
-        && (decl.type.find? fun expr => ctx.isCall expr && expr.appArg!.hasLooseBVars).isSome then
+        && (decl.type.find? fun expr => ctx.isCall expr && expr.getAppArgs.any (·.hasLooseBVars)).isSome then
       found := found.push decl
   return found
 
+private def Context.isReachable (ctx : Context) (expr : Expr) : Bool :=
+  ctx.machine && expr.getAppFn.isConstOf (twinName (ctx.model ++ `Reachable))
+
+/-- Whether a value of `type` can stand for any point in the life of a machine: a state, a sequence
+of commands, or a structure with one. A theorem without such a variable is about the first command
+only. -/
+private partial def Context.isMoment (ctx : Context) (type : Expr) (depth : Nat := 4) : MetaM Bool := do
+  if depth == 0 then return false
+  let type ← whnfR type
+  if ctx.isInput type then return true
+  if type.getAppNumArgs == 1 && type.appArg!.isConstOf (ctx.model ++ `Command) then return true
+  let some ctor ← ctx.constructor? type | return false
+  withFields type ctor fun fields => fields.anyM fun field => do ctx.isMoment (← inferType field) (depth - 1)
+
+/-- Whether `expr` holds something of a machine that shows outside: what a command returns, what
+`observe` gives, or the equality of two whole states. -/
+private def Context.shows (ctx : Context) (expr : Expr) : Bool :=
+  let isState (type : Expr) : Bool := type.isConstOf (ctx.model ++ `State)
+  let isNext : Expr → Bool
+    | .proj ``Prod 0 _ => true
+    | expr => expr.isAppOfArity ``Prod.fst 3 && isState expr.appFn!.appFn!.appArg!
+  let visible := expr.replace fun expr => if isNext expr then some (mkConst ``True) else none
+  let isStates (expr : Expr) : Bool :=
+    expr.isAppOfArity ``Eq 3 && isState expr.appFn!.appFn!.appArg! && (expr.find? ctx.isCall).isSome
+  let isSilent (expr : Expr) : Bool := ctx.silent.any fun name => expr.getAppFn.isConstOf (twinName name)
+  (expr.find? isStates).isSome || (visible.find? fun expr => ctx.isCall expr && !isSilent expr).isSome
+
 /-- What `goal` says, as far as its form shows it. -/
 private def Context.form (ctx : Context) (goal : MVarId) : MetaM (Option Content) := goal.withContext do
-  let inputs ← (← getLCtx).getFVarIds.filterM fun id => return (← id.getType).isConstOf (ctx.model ++ `SpecInput)
+  let inputs ← (← getLCtx).getFVarIds.filterM fun id => return ctx.isInput (← id.getType)
   let mut fixed := #[]
   let mut restricted := false
   for decl in ← getLCtx do
@@ -539,19 +593,22 @@ private def Context.form (ctx : Context) (goal : MVarId) : MetaM (Option Content
     let type ← instantiateMVars decl.type
     unless ← isProp type do continue
     fixed := fixed ++ inputs.filter (fixes · type)
-    if mentionsTwin type then
+    if mentionsTwin type && !ctx.isReachable type then
       let alone ← mkFreshExprSyntheticOpaqueMVar type
       unless ← ctx.proves (← alone.mvarId!.tryClear decl.fvarId) do restricted := true
   let target ← instantiateMVars (← goal.getType)
   unless restricted || mentionsTwin target do return some .noModel
-  let values ← (← getLCtx).getFVarIds.filterM fun id => return !fixed.contains id && !(← isProof (.fvar id))
+  if ctx.machine && !(← statements goal).any ctx.shows then return some .hiddenState
+  let values ← (← getLCtx).getFVarIds.filterM fun id => do
+    if fixed.contains id || (← isProof (.fvar id)) then return false
+    pure !ctx.machine <||> ctx.isMoment (← id.getType)
   let varies (expr : Expr) : Bool := values.any expr.containsFVar
   let calls := (← statements goal).foldl (fun found expr => collect ctx.isCall expr found) #[]
-  if calls.any (varies ·.appArg!) then return none
+  if calls.any (·.getAppArgs.any varies) then return none
   -- The model can also be applied to the items of a list, as in `inputs.map evaluate`. A claim that
   -- some input exists is an example.
   let claim := target.replace fun expr => if expr.isAppOf ``Exists then some (mkConst ``True) else none
-  let isInner (expr : Expr) : Bool := ctx.isModel expr || (ctx.isCall expr && expr.appArg!.hasLooseBVars)
+  let isInner (expr : Expr) : Bool := ctx.isModel expr || (ctx.isCall expr && expr.getAppArgs.any (·.hasLooseBVars))
   let hasInner (expr : Expr) : Bool := collect (fun expr => ctx.isCall expr || ctx.isModel expr) expr |>.any isInner
   if hasInner claim && varies claim then return none
   -- The items can also stand in an assumption, as in `out ∈ inputs.map evaluate`.
@@ -600,24 +657,40 @@ private def Context.contradiction? (ctx : Context) (vars : Array Expr) : MetaM (
   let shown ← assumptions.mapM fun var => do ctx.show (← inferType var)
   return some s!"{", ".intercalate shown.toList} can never hold together"
 
+/-- What a theorem has to be about, in a message. -/
+private def Context.subject (ctx : Context) : String :=
+  if ctx.machine then "any command" else "`evaluate`"
+
 /-- Says what is empty about `part`. `under` stands after what holds only with assumptions. -/
 private def Context.describe (ctx : Context) (under : String) (part : Expr) : Content → MetaM String
-  | .noModel => return s!"{← ctx.show part} {if mentionsTwin part then "does not depend on" else "is not about"} `evaluate`"
-  | .fixedInput => return s!"{← ctx.show part} is only about inputs that are written out"
+  | .noModel => return s!"{← ctx.show part} {if mentionsTwin part then "does not depend on" else "is not about"} {ctx.subject}"
+  | .fixedInput =>
+    let what := if ctx.machine then "the first command after the start" else "inputs that are written out"
+    return s!"{← ctx.show part} is only about {what}"
+  | .hiddenState => return s!"{← ctx.show part} is only about the state inside the model, which no implementation shows"
   | .someInput => return s!"{← ctx.show part} says that some inputs have this result, but not which ones"
   | .anyModel => return s!"{← ctx.show part} holds for any model{under}"
   | .unusedModel =>
     let doubt := if under.isEmpty then "" else ". Check that some input meets all assumptions"
-    return s!"{← ctx.show part} holds for any model{under}, because its proof never uses what `evaluate` does{doubt}"
+    return s!"{← ctx.show part} holds for any model{under}, because its proof never uses what {ctx.subject} does{doubt}"
   | .assumed law =>
     return s!"{← ctx.show part} follows from the assumption {law}, which is itself a claim about every input"
   | .something => return ""
 
-private def fixNoModel := "State what `evaluate input` returns"
-private def fixFixed := "State it for every `input`, with conditions on its fields. A single input belongs in a scenario"
+/-- One command of a machine, as a call in a message. -/
+private def Context.command (ctx : Context) : String :=
+  ctx.atoms[1]?.elim "step" (·.getString!)
+
+private def Context.fixNoModel (ctx : Context) : String :=
+  if ctx.machine then s!"State what a command returns, as in `({ctx.command} ...).2`, or what `observe` shows"
+  else "State what `evaluate input` returns"
+private def Context.fixFixed (ctx : Context) : String :=
+  if ctx.machine then "State it for every state, with `(h : Reachable setup state)`. For what holds only at the start, use `evaluate` with first commands and `:: rest` after them"
+  else "State it for every `input`, with conditions on its fields. A single input belongs in a scenario"
 private def fixSome := "Name the inputs, as in `evaluate { input with ... }`. A single example belongs in a scenario"
 private def fixContradiction := "Assume only what some input can meet"
-private def fixAny := "State which result `evaluate input` gives, and when"
+private def Context.fixAny (ctx : Context) : String :=
+  if ctx.machine then "State which result a command gives, and when" else "State which result `evaluate input` gives, and when"
 
 /-- The reason to refuse the theorem `name`, if there is one. -/
 private def Context.reason? (ctx : Context) (statement : Expr) (holds : Bool) : MetaM (Option String) := do
@@ -631,16 +704,18 @@ private def Context.reason? (ctx : Context) (statement : Expr) (holds : Bool) : 
     let under := if ← vars.anyM isProof then " under its assumptions" else ""
     let said := "; ".intercalate (← (parts.zip contents).toList.mapM fun (part, content) => ctx.describe under part content)
     if contents.all (· matches .noModel) && !parts.any mentionsTwin then
-      return some s!"missing model reference: {said}, and no assumption that is needed says something about it. {fixNoModel}"
+      return some s!"missing model reference: {said}, and no assumption that is needed says something about it. {ctx.fixNoModel}"
+    if contents.all (· matches .noModel | .hiddenState) && contents.any (· matches .hiddenState) then
+      return some s!"missing model reference: {said}. {ctx.fixNoModel}"
     if contents.any (· matches .fixedInput | .someInput)
         && contents.all (· matches .noModel | .fixedInput | .someInput) then
-      let fix := if contents.any (· matches .someInput) then fixSome else fixFixed
+      let fix := if contents.any (· matches .someInput) then fixSome else ctx.fixFixed
       return some s!"missing universal input parameter: {said}. {fix}"
     -- A refused theorem has work of its own left to tell which message is right.
     ctx.budget.set theoremLimit
     if let some text ← ctx.contradiction? vars then
       return some s!"contradictory hypothesis: {text}. {fixContradiction}"
-    return some s!"tautological conclusion: {said}. {fixAny}"
+    return some s!"tautological conclusion: {said}. {ctx.fixAny}"
 
 /-- A statement with each proof in its conclusion that rests on the model turned into an assumption,
 as for the index in `(evaluate input).items[0]`. -/
@@ -663,14 +738,15 @@ private def Context.withoutProofs (ctx : Context) (statement : Expr) : MetaM Exp
 /-- Refuses the public theorem `name` when it says nothing about the model. -/
 def Context.checkTheorem (ctx : Context) (name : Name) (type : Expr) : MetaM Unit := do
   let statement ← Core.betaReduce (← zetaReduce type)
-  unless [ctx.evaluate, ctx.decoder].any statement.getUsedConstants.contains do
+  unless ctx.functions.any statement.getUsedConstants.contains do
     let env ← getEnv
     let hidden ← statement.getUsedConstants.filterM fun name => do
       pure ((env.find? name matches some (.defnInfo _)) && !name.isInternalDetail) <&&> ctx.dependsOnModel name
     let place := match hidden[0]? with
       | some name => s!" The definition `{name.replacePrefix ctx.model .anonymous}` hides it."
       | none => ""
-    reject name s!"missing model reference: it never applies `{ctx.evaluate}` itself.{place} {fixNoModel} in the theorem itself"
+    let applied := if ctx.machine then "a function of the model" else s!"`{ctx.evaluate}`"
+    reject name s!"missing model reference: it never applies {applied} itself.{place} {ctx.fixNoModel} in the theorem itself"
     return
   ctx.budget.set theoremLimit
   let holds ← ctx.declare name

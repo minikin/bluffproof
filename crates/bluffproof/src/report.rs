@@ -18,6 +18,7 @@ use crate::diagnostics::{
 };
 
 use crate::proof_cache::Source;
+use crate::sequence_text;
 
 /// Safe ceiling below GitHub's 65,536-character PR comment limit.
 ///
@@ -964,6 +965,23 @@ fn render_human_verdict(out: &mut String, report: &VerifyReport) {
     }
 }
 
+/// The input and both outputs, or the steps of a sequence of commands.
+fn values(found: &Counterexample, shown: impl Fn(&Value) -> String) -> String {
+    if let Some(steps) = sequence_text::Difference::of(found) {
+        let lines = steps.steps(&found.input["setup"]);
+        return format!(", {}\n{}", steps.length(), lines.trim_end());
+    }
+    let mut out = String::new();
+    for (label, value) in [
+        ("Input", &found.input),
+        ("Expected", &found.expected),
+        ("Actual", &found.actual),
+    ] {
+        let _ = write!(out, "\n  {label}: {}", shown(value));
+    }
+    out
+}
+
 fn render_human_failure(out: &mut String, report: &VerifyReport, stages: [Stage; 5]) {
     const DETAILS: usize = 7_000;
     const LISTED: usize = 6;
@@ -983,14 +1001,7 @@ fn render_human_failure(out: &mut String, report: &VerifyReport, stages: [Stage;
             || String::from("Corpus"),
             |suite| format!("{} suite", clip_inline(suite, 40)),
         );
-        let _ = writeln!(out, "\nCounterexample ({origin})");
-        for (label, value) in [
-            ("Input", &found.input),
-            ("Expected", &found.expected),
-            ("Actual", &found.actual),
-        ] {
-            let _ = writeln!(out, "  {label}: {}", shown(value));
-        }
+        let _ = writeln!(out, "\nCounterexample ({origin}){}", values(found, shown));
     }
     if !report.diagnostics.is_empty() {
         out.push('\n');
