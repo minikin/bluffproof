@@ -284,6 +284,8 @@ Files and toolchain:
   refused, as `BP202` instead of "not proved".
 - An unconnected adapter and a missing `Cargo.lock` are reported before Lean builds. Where
   Cargo can keep the lock file elsewhere, Cargo still decides.
+- A `--spec` name that matches no spec is `BP011` (exit 2) and lists the names there are, not
+  a faulty feature. A long list of names for `--suite` is cut.
 - A hand-written Lean spec without its `Check.lean` module is `BP103` (exit 10), as the other
   missing checks are; it was `BP101` (exit 2).
 - A hand-written model that computes its result, such as `{ result := 2 * input.value :

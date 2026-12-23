@@ -75,7 +75,7 @@ codes! {
         "The project changed while `verify` ran, or the verification stamp could not be written",
         "Stop editing the project while `verify` runs";
     Config "BP011" exit 2:
-        "Invalid configuration, or an unknown `--suite`",
+        "Invalid configuration, or an unknown `--spec` or `--suite`",
         "Correct .bluffproof.toml or the option";
     Toolchain "BP012" exit 2:
         "Lean, Lake or the pinned toolchain is missing",

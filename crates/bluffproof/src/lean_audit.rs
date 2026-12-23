@@ -1151,6 +1151,27 @@ fn unprinted_theorems(
         .collect())
 }
 
+/// Why no spec is left: the name given to `--spec` matches none, or there is none at all.
+fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
+    match filter {
+        Some(name) if !stems.is_empty() => format!(
+            "no spec is called `{name}`. `--spec` takes one of these names, or a part of it: {}.",
+            listed_names(stems)
+        ),
+        _ => "no matching spec modules discovered under formal/Specs".into(),
+    }
+}
+
+/// The first names of a list, and how many follow.
+pub(crate) fn listed_names(names: &[String]) -> String {
+    const LISTED: usize = 10;
+    let mut shown = names[..names.len().min(LISTED)].join(", ");
+    if names.len() > LISTED {
+        shown = format!("{shown} and {} more", names.len() - LISTED);
+    }
+    shown
+}
+
 /// Specs and their paired checks under `specs_root`, the `Specs` directory of the source root
 /// Lake builds them from. `rel_path` is relative to that source root, as in `Specs/X.lean`.
 pub(crate) fn discover_specs(
@@ -1169,6 +1190,7 @@ pub(crate) fn discover_specs(
 
     let mut discovered = Vec::new();
     let mut check_gaps = Vec::new();
+    let stems: Vec<String> = spec_files.iter().map(|(stem, _)| stem.clone()).collect();
 
     for (stem, path) in spec_files {
         let module_name = format_spec_module_name(&stem);
@@ -1219,9 +1241,7 @@ pub(crate) fn discover_specs(
         return Err(check_gaps.join("\n"));
     }
     if discovered.is_empty() {
-        return Err(String::from(
-            "no matching spec modules discovered under formal/Specs",
-        ));
+        return Err(nothing_discovered(filter, &stems));
     }
 
     Ok(discovered)

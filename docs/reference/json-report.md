@@ -134,7 +134,7 @@ one counts.
 | `BP001` | 1 | Unexpected error, such as a file that cannot be read or written |
 | `BP002` | 1 | A report file could not be written |
 | `BP003` | 1 | The project changed while `verify` ran, or the verification stamp could not be written |
-| `BP011` | 2 | Invalid configuration, or an unknown `--suite` |
+| `BP011` | 2 | Invalid configuration, or an unknown `--spec` or `--suite` |
 | `BP012` | 2 | Lean, Lake or the pinned toolchain is missing |
 | `BP013` | 2 | A report path is a verification input |
 | `BP014` | 2 | `doctor` found a suite or an oracle that cannot run |

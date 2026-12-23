@@ -3,6 +3,7 @@
 
 mod lean_support;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -194,6 +195,28 @@ fn a_placeholder_is_not_read_into_a_model_that_computes() {
     );
     let output = run(project.path(), &["compile", "--check"]);
     assert!(output.status.success(), "{}", text(&output));
+}
+
+#[test]
+fn a_mistyped_spec_or_suite_name_is_named_with_those_there_are() {
+    let project = project("(input : SpecInput)");
+    let Some((report, first)) = failing(project.path(), &["--proof-only", "--spec", "Nope"], 2)
+    else {
+        return;
+    };
+    assert_eq!(first["code"], "BP011", "{report}");
+    let message = said(&first, "message");
+    assert!(message.contains("no spec is called `Nope`"), "{report}");
+    assert!(message.ends_with("Twice."), "{report}");
+
+    let mut config = String::new();
+    for at in 0..12 {
+        let _ = writeln!(config, "[suites.s{at:02}]\ncommand = [\"true\"]");
+    }
+    write(&project.path().join(".bluffproof.toml"), &config);
+    let shown = text(&run(project.path(), &["verify", "--suite", "Nope"]));
+    assert!(shown.contains("unknown suite \"Nope\""), "{shown}");
+    assert!(shown.contains("s09 and 2 more"), "{shown}");
 }
 
 #[test]

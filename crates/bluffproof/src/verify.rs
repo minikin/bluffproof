@@ -36,8 +36,8 @@ use crate::gherkin::FeatureSpec;
 use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
     AuditRecords, DiscoveredSpec, canonical_lean_ident_segment, discover_specs,
-    format_spec_module_name, module_axioms, parse_audit, scan_forbidden_tokens_with_main,
-    verify_audit, verify_meaning,
+    format_spec_module_name, listed_names, module_axioms, parse_audit,
+    scan_forbidden_tokens_with_main, verify_audit, verify_meaning,
 };
 use crate::project_fs::ProjectRoot;
 use crate::report::TOOLCHAIN_IN_PROJECT;
@@ -294,7 +294,7 @@ fn check_suite_names(config: &Config, names: &[String]) -> Result<(), String> {
         if !configured.contains_key(name) {
             return Err(format!(
                 "unknown suite {name:?}; configured suites: {}",
-                configured.keys().cloned().collect::<Vec<_>>().join(", ")
+                listed_names(&configured.keys().cloned().collect::<Vec<_>>())
             ));
         }
     }
@@ -1859,9 +1859,11 @@ fn refuse(report: &mut VerifyReport, failure: Failure) -> i32 {
     1
 }
 
-/// A check module out of step with its spec is no fault of a feature.
-fn check_module_failure(err: &str) -> Option<Failure> {
-    let code = if !err.contains("missing `#print axioms")
+/// A check module out of step with its spec, or a mistyped `--spec`, is no fault of a feature.
+fn discovery_failure(err: &str) -> Option<Failure> {
+    let code = if err.starts_with("no spec is called") {
+        Code::Config
+    } else if !err.contains("missing `#print axioms")
         && !err.contains("missing paired check module")
     {
         return None;
@@ -2759,7 +2761,7 @@ fn find_specs(
     });
     discovered
         .map_err(|err| {
-            report.failure = check_module_failure(&err);
+            report.failure = discovery_failure(&err);
             report.failure_excerpt = Some(format!("Spec discovery failed:\n{err}"));
         })
         .ok()
@@ -3661,7 +3663,7 @@ mod tests {
 
     #[test]
     fn a_check_module_out_of_step_is_not_blamed_on_a_feature() {
-        let code = |err: &str| check_module_failure(err).map(|failure| failure.code);
+        let code = |err: &str| discovery_failure(err).map(|failure| failure.code);
         assert_eq!(
             code("A.lean: missing `#print axioms Specs.A.b`. Add that line."),
             Some(Code::StaleEdit)
