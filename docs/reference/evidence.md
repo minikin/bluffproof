@@ -292,7 +292,8 @@ others are **undecided**, and `11 of 12 faults noticed` leaves them out:
 
 To find an input that shows a fault, `verify` changes the compared inputs, and looks for the limit of
 each condition between two inputs where the condition differs. It can overlook a limit when all
-inputs it tried lie on one side of it.
+inputs it tried lie on one side of it. An input outside a [`@range`](gherkin.md#number-ranges)
+never counts, because the oracle refuses it.
 
 With several suites, each has its own score, and a fault is listed when any of them misses it. The
 report lists five faults of each kind, and the [JSON report](json-report.md#strength-score) all of them.

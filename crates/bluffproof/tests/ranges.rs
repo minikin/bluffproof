@@ -2,12 +2,14 @@
 #![cfg(unix)]
 
 mod lean_support;
+mod report_schema;
 
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
 use lean_support::{bluffproof, missing_lean_is_fatal, report, toolchain, write};
+use report_schema::assert_matches_schema;
 use serde_json::{Value, json};
 
 const TIMER: &str = "@slug(01-timer) @range(minutes, 0..525600)
@@ -187,6 +189,8 @@ fn a_range_and_a_constant_in_the_code_reach_every_language_and_the_report() {
         "spec": "Timer", "field": "minutes", "min": 0, "max": 525_600, "input": true, "output": false
     });
     assert_eq!(passed["ranges"], json!([range]));
+    assert_eq!(passed["strength"][0]["status"], "scored", "{passed:#}");
+    assert_matches_schema(&passed);
     let constants = &passed["codeConstants"][0];
     assert_eq!(constants["spec"], "Timer", "{passed:#}");
     assert_eq!(constants["skippedFiles"], 0, "{constants}");
