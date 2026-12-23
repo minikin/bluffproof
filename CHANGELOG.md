@@ -201,6 +201,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CLI can, and does not install an archive without a valid one.
 - Release archives are uploaded before anything runs them, so a test cannot change what is
   attested and published.
+- `serde_json` 1.0.157, which no longer overflows the stack on deeply nested JSON.
 
 ### Fixed
 
