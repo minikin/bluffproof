@@ -228,7 +228,11 @@ fn a_conflict_between_a_spec_and_a_change_names_both_files() {
 #[test]
 fn features_in_the_docs_compile() {
     let mut compiled = 0;
-    for guide in ["docs/guides/writing-a-spec.md", "docs/getting-started.md"] {
+    for guide in [
+        "docs/guides/writing-a-spec.md",
+        "docs/reference/gherkin.md",
+        "docs/getting-started.md",
+    ] {
         let text = fs::read_to_string(workspace_root().join(guide)).expect("guide");
         let mut lines = text.lines();
         while let Some(line) = lines.next() {

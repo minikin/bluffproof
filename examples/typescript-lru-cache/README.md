@@ -1,6 +1,6 @@
-# TypeScript LRU Session Cache Example
+# TypeScript: a session cache
 
-This standalone example compares `evaluateSessionCache` in `src/sessionCache.ts` against a Lean 4 specification in `formal/Specs/LruSessionCache.lean`. Both implement bounded MRU-to-LRU cache behavior for `set`, `get`, `peek`, and `delete` over unsigned integers up to `9007199254740991`.
+This example checks a cache of limited size that drops the entry used longest ago. It compares `evaluateSessionCache` in `src/sessionCache.ts`, for `set`, `get`, `peek` and `delete`, with a hand-written spec and its model in `formal/Specs/LruSessionCache.lean`.
 
 ## Files
 

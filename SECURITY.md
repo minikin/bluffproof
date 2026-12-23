@@ -63,7 +63,7 @@ file counts.
 ## Documented limits
 
 These are how Bluffproof works, not vulnerabilities.
-[What is proven and what is tested](docs/explanation/how-it-works.md#what-is-proven-and-what-is-tested)
+[Trust boundary](docs/explanation/trust-boundary.md)
 has the full list.
 
 - Your implementation is tested, not proven. A difference on an input that was never

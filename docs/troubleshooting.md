@@ -2,7 +2,16 @@
 
 Each entry starts with the text `bluffproof` prints. In `human` output it follows a
 `Failed stage:` line, under a heading such as `Lake Build details:` or
-`TypeScript suite details:`.
+`TypeScript suite details:`. Search this page for the message, or start from the stage:
+
+| `Failed stage:` | Go to |
+|---|---|
+| `Toolchain` | [Toolchain](#toolchain) |
+| `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit` | [Lean stages](#lean-stages), then [Gherkin features](#gherkin-features) |
+| `Corpus` | [Gherkin features](#gherkin-features) |
+| `Oracle Parity` | [Oracle Parity](#oracle-parity). For a `Counterexample`, see [Work with failing inputs](guides/failing-inputs.md). |
+| `Config`, `Output`, `Stamp` | [Configuration and flags](#configuration-and-flags) |
+| None: an agent was refused, asked or sent back | [Agent hooks](#agent-hooks) |
 
 ## Toolchain
 
@@ -46,9 +55,9 @@ Action caches `~/.elan` and `formal/.lake`, so later runs rebuild only changed m
 
 **`Forbidden Lean construct scan failed:` followed by `formal/Specs/Foo.lean:42: forbidden 'native_decide'`.**
 Replace the construct. `decide`, `rfl`, `simp` and `omega` cover what `native_decide`
-was doing in every corpus spec. For `partial`, give the function a structural or
+was doing in every spec of the spec library. For `partial`, give the function a structural or
 `termination_by` measure. The full list is in
-[How it works](explanation/how-it-works.md#forbidden-scan). Keywords inside comments and
+[Forbidden Scan](reference/stages.md#forbidden-scan). Keywords inside comments and
 string literals are ignored, so a match means the token is in code.
 
 **`unterminated Lean block comment` or `unterminated Lean string literal`.** The scanner
@@ -129,7 +138,7 @@ watch. The message says what to write instead. The most common ones:
 | `#guard_msgs`, `#eval` | An `example` that states the result |
 | `include_str` | The text itself |
 
-[How it works](explanation/how-it-works.md#forbidden-scan) lists what is allowed.
+[Forbidden Scan](reference/stages.md#forbidden-scan) lists what is allowed.
 
 **`INSTANCE:Specs.Foo.instOfNatNat:it is for ..., which names no type of the project, ...`** or
 **`` INSTANCE:Specs.Foo.instBEqOut:`BEq Out` already has the instance ..., so this one changes what the same text means. ... ``**
@@ -165,7 +174,7 @@ update Bluffproof.
 
 **``formal/lakefile.toml: `moreLinkArgs` is not an allowed Lake setting. ...``** or
 **`` `leanOptions` sets `debug.skipKernelTC`, which is not an allowed option. ...``** Remove the
-setting. [How it works](explanation/how-it-works.md#lake-configuration) lists the allowed ones.
+setting. [Lake configuration](reference/stages.md#lake-configuration) lists the allowed ones.
 
 **`formal/lakefile.lean is not supported. ...`.** Lake runs that file as a program. Convert it
 with `cd formal && lake translate-config toml` and delete it.
@@ -235,7 +244,7 @@ messages.
 | Message | Fix |
 |---|---|
 | `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
-| `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](guides/writing-a-spec.md#text-without-quotes) has the rules. |
+| `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](reference/gherkin.md#text-without-quotes) has the rules. |
 | `no step uses the Examples column "ok"` or `appears only in text that is not checked` | Use `<ok>` in a `Given` or `Then` value, put it in the scenario title if it is a note, or delete the column |
 | `reads as a value, but When text is not checked` | Move the value to a `Given` step. If it is not a value, reword it: `When the checkout is submitted` is fine. In OpenSpec the message says `WHEN`. |
 | `reads as a value, but this step takes its values from the table or JSON under it` | Move the value into the table or the JSON, or reword the text above it |
@@ -270,14 +279,13 @@ heading, or a `Given`, `When`, `Then`, `And` or `But` step without a `-`, `*` or
 bullet, is an error rather than a description. Write `## Rule: <title>`, `### Scenario: <title>` and
 `- Given ...`. An `Examples:` table needs a `| --- |` separator row after its header row.
 
-[Writing a spec](guides/writing-a-spec.md#gherkin-reference) has the full grammar, and
-[Cucumber Markdown](guides/writing-a-spec.md#cucumber-markdown) the Markdown form.
+[Gherkin reference](reference/gherkin.md) has the full grammar and the Markdown form.
 
 **`public theorem Specs.Clamp.rule_1_result_within_bounds has a tautological conclusion`.**
-Spec Discovery rejects a public theorem in a compiled module whose conclusion is `True` or
+Spec Discovery rejects a public theorem in the module of a Gherkin feature whose conclusion is `True` or
 an equation with the same text on both sides, such as the generated stub
 `evaluate input = evaluate input`. State the rule as a property of the model, as in
-[Writing a spec](guides/writing-a-spec.md#3-write-the-model-and-prove-the-rules).
+[Write a spec](guides/writing-a-spec.md#3-write-the-model-and-prove-the-rules).
 
 **`missing a distinct public theorem for Rule 2: High wins when the bounds cross (expected rule_2_high_wins_when_the_bounds_cross or an immediately preceding rule annotation)`.**
 Every `Rule:` needs its own public theorem, named `rule_<n>_<title>` or placed directly
@@ -303,7 +311,7 @@ block, for example, fails as an `INSTANCE:` that differs from the derived one. D
 wire format expects.
 
 **`VACUOUS_THM:Specs.Clamp.rule_1_result_within_bounds:<reason>` in the Axiom Audit.**
-The audit inspects every public theorem of a compiled module after Lean elaborates it and
+The audit inspects every public theorem of a Gherkin feature after Lean elaborates it and
 names one of four reasons.
 
 | Reason | Meaning |
@@ -321,7 +329,7 @@ the rule is about. Mark a helper lemma `private` to keep it out of this check. I
 are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**
-You added or renamed a public theorem in a compiled module after the last compile. `bluffproof compile` regenerates
+You added or renamed a public theorem in the module of a Gherkin feature after the last compile. `bluffproof compile` regenerates
 `formal/Specs/ClampCheck.lean` from the theorems in the module.
 
 **``formal/Specs/Clamp.lean is out of sync. Run `bluffproof compile`.`` from `compile` itself.**
@@ -378,7 +386,7 @@ and `@slug(01-oracle-wire)` fail with `invalid feature slug`, while **`reserved 
 means a slug such as `oraclewire` or `01-example-check` maps to `OracleWire` or ends in `Check`.
 
 **`<repo>/formal/lakefile.lean overrides the generated <repo>/formal/lakefile.toml: Lake reads it first, so the oracle would not be the one Bluffproof generated. Remove it.`**
-With compiled features, the oracle must be the generated `bluffproof-oracle` built from
+With Gherkin features, the oracle must be the generated `bluffproof-oracle` built from
 `formal/Main.lean`. Delete `formal/lakefile.lean`. `verify` rejects that file in every project.
 
 **`<repo>/formal/Main.lean calls Specs.Custom.evalWireJson, but no import chain through formal/Specs reaches Specs.Custom.`**
@@ -447,16 +455,16 @@ the `@slug` tag the message shows, or run the commands it lists to move the file
 uses the tag or asks you to run the commands.
 
 **``formal/Specs/Clamp.lean has generated Bluffproof markers without a matching feature in specs/. Delete formal/Specs/Clamp.lean, formal/Specs/ClampCheck.lean, and any generated parity test for Clamp under tests/, then run `bluffproof compile`.``**
-A compiled feature under `specs/` was deleted or given a new `@slug`, leaving its old
+A Gherkin feature under `specs/` was deleted or given a new `@slug`, leaving its old
 generated module behind. Remove the retired `formal/Specs/<Module>.lean`,
 `formal/Specs/<Module>Check.lean`, and generated parity test under `tests/`, then run
-`bluffproof compile` to prune `formal/Specs.lean` and `formal/Main.lean`. If no compiled
+`bluffproof compile` to prune `formal/Specs.lean` and `formal/Main.lean`. If no Gherkin
 features remain, `bluffproof compile` keeps a fallback `formal/Main.lean` so `lake build`
 continues to succeed.
 
 **`no selected parity suite covers feature "02-other"`.** In a run without `--suite`, or
 with both `--spec` and `--suite` set, when `[suites]` is configured in `.bluffproof.toml`,
-every selected compiled feature needs a suite without `spec` or a suite whose `spec` matches
+every selected Gherkin feature needs a suite without `spec` or a suite whose `spec` matches
 that feature's slug.
 
 **`refusing to overwrite existing feature <repo>/specs/01-clamp.feature.md.`** `init --from`
@@ -478,13 +486,14 @@ under another file name.
 ## Agent hooks
 
 These messages come from `bluffproof hook`, which the installed hooks run.
-[Coding agents](guides/agents.md) describes each event.
+[Agent hooks](reference/hooks.md) describes each event.
 
 **The agent asks ``Update the feature with human approval, then run `bluffproof compile`.``**
 The agent tried to change an existing `specs/*.feature.md` or `specs/*.feature` file.
 Claude Code asks you,
 Antigravity forces a prompt even for an action you allowed before, and Codex is denied.
-Approve it only when you agree with the change. To let an agent edit features for a whole
+Approve it only when you agree with the change. An agent that runs without a terminal, such as
+`claude -p`, cannot show the question, so the edit is refused: make it yourself. To let an agent edit features for a whole
 session, `export BLUFFPROOF_ALLOW_SPEC_EDIT=1` in the shell before you start the agent. The
 hook ignores the variable when the agent sets it inside its own command. Editing the
 feature yourself never involves the hook.
@@ -555,12 +564,12 @@ dependency folders, `docs/`, files such as `README.md` and the agent files. It h
 file's execute bits, a symbolic link's target and the content it resolves to, and it walks a suite's `cwd` and a
 path-like `command[0]` from `.bluffproof.toml` when they lie outside the root. Run it again
 once the files are quiet.
-[The verification stamp](guides/agents.md#the-verification-stamp) lists the exclusions.
+[The verification stamp](reference/hooks.md#the-verification-stamp) lists the exclusions.
 
 **``Run `bluffproof verify` before stopping. Then tell the user that this hook cannot check whether the files are verified: ...``**
 The project is larger than what the hook reads in one go, or a file could not be read. The end of
 the message names the limit or the file. Move generated data to a directory that
-[the stamp skips](guides/agents.md#the-verification-stamp), such as `target/`.
+[the stamp skips](reference/hooks.md#the-verification-stamp), such as `target/`.
 
 **`warning: <link> leads to a place outside the project that is too large to track.`** `verify`
 passes, and the hook does not see a later change behind that link. Run `verify` again after one.
@@ -637,15 +646,15 @@ also get at least 100 non-error replies through `BLUFFPROOF_ORACLE_BIN`.
 
 **`spec "01-clamp" needs at least 3113 non-error oracle replies, found 3103`.** With a
 compiled feature, each suite that covers it needs one non-error reply per scenario row,
-[guided or saved input](explanation/how-it-works.md#which-inputs-are-compared) and generated
-input, counted only for requests whose `spec` is the full slug. `01-clamp`
-has number fields, so it generates 1,000 inputs and the minimum is 1,000 plus 5 scenario
-rows and 2,108 guided inputs. A feature of only booleans, enums and objects of those, with at most 1,000
+[guided or saved input](reference/evidence.md#which-inputs-are-compared) and generated input, counted
+only for requests whose `spec` is the full slug. `01-clamp` has number fields, so it generates 1,000
+inputs and the minimum is 1,000 plus 5 scenario rows and 2,108 guided inputs. A feature of only
+booleans, enums and objects of those, with at most 1,000
 combinations, generates each combination once: 128 combinations and 5 scenarios need 133
 replies. Requests to the
 `clamp` alias, wire rejections and generated inputs that the oracle rejects do not count.
 A generated parity test meets the minimum unless its loop was shortened or its generator
-was changed to produce invalid input. A hand-written suite in a project with compiled
+was changed to produce invalid input. A hand-written suite in a project with Gherkin
 features is held to the same minimum for every feature, or only for the one that its
 `spec` key in `.bluffproof.toml` names.
 
@@ -663,7 +672,7 @@ hand-written test, leave `harness` out of the lines.
 The oracle answered, but no test reported its comparisons. The generated parity test
 appends one line per comparison, `{"spec":"01-clamp","input":<input>,"actual":<actual>}`,
 to the file in `BLUFFPROOF_PARITY_REPORT`, and `verify` counts a line only when the oracle
-answered the same input during the suite and gives the same output again. A hand-written suite for a compiled feature has to
+answered the same input during the suite and gives the same output again. A hand-written suite for a Gherkin feature has to
 write the same lines. A count of 0 also appears when the `BEGIN GENERATED PARITY TESTS`
 block was replaced by a test that never records a comparison.
 
@@ -687,10 +696,10 @@ Related failures from the same check:
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
 The code outside the two generated blocks of the parity test still names `SCENARIOS`,
 usually because the scaffolded `evaluate` adapter was never connected to your code.
-`verify` checks this before it starts any suite, whenever it runs suites for a compiled
+`verify` checks this before it starts any suite, whenever it runs suites for a Gherkin
 feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
 call to your implementation, as in
-[Getting started](getting-started.md#6-connect-the-parity-test).
+the [tutorial](getting-started.md#5-connect-your-code).
 
 **``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
 Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation
@@ -716,7 +725,7 @@ inside `formal/`.
 `<buildDir>/<binDir>/<exeName>`. Check those settings in `formal/lakefile.toml`.
 
 **`suite "sample" targets spec "Alpha", but no oracle route can be credited to a spec:`**
-followed by a reason. Classic parity counts a reply for a spec only when the route that
+followed by a reason. For a hand-written spec, a reply counts only when the route that
 produced it leads to the `evalWireJson` of that spec. The reasons are:
 
 - ``no route table is reachable from `main` in formal/Main.lean``: no declaration that
@@ -790,7 +799,7 @@ arm. Without `--spec`, a suite with no `spec` key counts only replies on proven 
 
 **`suite "sample" targets spec "Alpha" (Alpha), which has no oracle route proven to evaluate it in formal/Main.lean`.**
 No route is proven to reach that module. A suite without a `spec` key needs evidence on proven
-routes for each selected classic module, and fails the same way when one has none.
+routes for each selected hand-written spec, and fails the same way when one has none.
 
 **`BLUFFPROOF_ORACLE_BIN does not exist: <path>`.** The variable is set in your
 environment and points at a missing file. Unset it, and `verify` uses the Lake build
@@ -863,7 +872,7 @@ The oracle reads a whole line before it replies.
 **The failure shows no counterexample.** The report found no expected and actual lines in
 the suite output. Put the oracle value on the expected side of the assertion, or print a
 one-line JSON object with `expected` and `actual` keys. See
-[Failure evidence](explanation/how-it-works.md#failure-evidence).
+[Parity evidence](reference/evidence.md#how-the-report-finds-a-counterexample).
 
 **The report shows only part of the log.** A failed `verify` prints less than 16 KB. The line
 `Full log:`, or `logPath` in the JSON report, names the file with everything the failed stage
@@ -950,29 +959,3 @@ summary either way.
 
 **`Bluffproof requires formal/lean-toolchain in the working directory to verify Lean proofs.`**
 Set `working-directory` to the directory that contains `formal/`.
-
-## Known limitations
-
-Each item below is a known gap that this release does not fix.
-
-### Agent hooks
-
-- `bash -c "$X"` and `eval "$X"`, whose code the hook cannot see, are allowed unless the
-  command could reach a protected file, and then they ask.
-
-### Oracle Parity
-
-- `BLUFFPROOF_ORACLE_BIN` and `LEAN_ORACLE_BIN` overrides are not checked against the
-  sources that built them. `verify` warns, marks the report with `oracleOverride`, and
-  writes a complete stamp only when the override's bytes match the oracle it built. With
-  required suites, an override with other bytes fails the run.
-- `verify` compares the outputs a test reports, not where they came from. A test that reports
-  the oracle's reply, or a value it did not get from your code, passes. Review the adapter.
-- Custom helper dispatch is not credited, by design. Only the generated
-  `Specs.<Module>.evalWireJson inputJson` arm counts.
-
-### Compile transactions
-
-- On Windows, a regenerated file loses its alternate data streams, and the Windows build is
-  compile-checked but not tested, since no release targets Windows.
-

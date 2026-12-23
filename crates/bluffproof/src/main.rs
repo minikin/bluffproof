@@ -19,6 +19,7 @@ mod spec_diff;
 mod verify;
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -33,6 +34,9 @@ use verify::{
     InitLanguage, InstallScope, SuiteOptions, VerifyOptions, find_init_root, find_repo_root,
     run_doctor, run_init, run_toolchain, run_verify,
 };
+
+/// What `bluffproof guide` prints. The README sends coding agents to this file on GitHub.
+const AGENT_GUIDE: &str = include_str!("agent_guide.md");
 
 enum ParseOutcome<T> {
     Ready(T),
@@ -309,6 +313,25 @@ fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<AgentsOptions>, Strin
     Ok(ParseOutcome::Ready(options))
 }
 
+fn parse_guide_args(args: &[&str]) -> Result<ParseOutcome<()>, String> {
+    match args {
+        [] => Ok(ParseOutcome::Ready(())),
+        ["-h" | "--help"] => Ok(ParseOutcome::Help),
+        [other, ..] => Err(help::unknown_argument("guide", other)),
+    }
+}
+
+/// Prints the guide. A reader that stops early, such as `head`, is not an error.
+fn guide() -> i32 {
+    match std::io::stdout().write_all(AGENT_GUIDE.as_bytes()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("error: writing the guide: {error}");
+            1
+        }
+        _ => 0,
+    }
+}
+
 fn parse_hook_args(
     args: &[&str],
 ) -> Result<ParseOutcome<(agents::Agent, Option<agents::Event>)>, String> {
@@ -463,6 +486,7 @@ fn run(args: &[&str]) -> i32 {
         ["agents", args @ ..] => dispatch("agents", parse_agents_args(args), |opts| {
             agents::run_agents(&find_init_root(&cwd), opts)
         }),
+        ["guide", args @ ..] => dispatch("guide", parse_guide_args(args), |()| guide()),
         ["hook", args @ ..] => dispatch("hook", parse_hook_args(args), |(agent, event)| {
             agents::run_hook(&cwd, agent, event)
         }),

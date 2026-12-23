@@ -823,3 +823,18 @@ fn an_argument_that_is_not_utf8_is_a_usage_error() {
         "{out:?}"
     );
 }
+
+/// `npm ci` cannot install what `package.json` does not name, and a generated test needs no Vitest.
+#[test]
+fn doctor_asks_for_vitest_only_when_the_project_declares_it() {
+    let root = TempDir::new().expect("project");
+    write(root.path(), "package.json", r#"{"type":"module"}"#);
+    let printed = stdout(&run(root.path(), &["doctor"]));
+    assert!(printed.contains("`bluffproof init`"), "{printed}");
+    assert!(!printed.contains("npm ci"), "{printed}");
+
+    let declared = r#"{"devDependencies":{"vitest":"4"}}"#;
+    write(root.path(), "package.json", declared);
+    let printed = stdout(&run(root.path(), &["doctor"]));
+    assert!(printed.contains("run `npm ci`"), "{printed}");
+}

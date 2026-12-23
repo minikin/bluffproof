@@ -23,7 +23,7 @@ Every request and reply on this page was produced by
 
 | Source | Value |
 |---|---|
-| `BLUFFPROOF_ORACLE_BIN` | Set by `bluffproof verify` for every suite it runs. Points at a recording shim, not at the binary itself. See [How it works](../explanation/how-it-works.md#oracle-parity). |
+| `BLUFFPROOF_ORACLE_BIN` | Set by `bluffproof verify` for every suite it runs. Points at a recording shim, not at the binary itself. See [Parity evidence](evidence.md#how-the-evidence-is-collected). |
 | `LEAN_ORACLE_BIN` | Legacy alias. `verify` sets it to the same shim. |
 | `formal/.lake/build/bin/bluffproof-oracle` | Default build output. A hand-written harness may fall back to it when neither variable is set, as the language guides do, so its tests also run outside `verify`. The parity tests that `compile` generates have no fallback: without `BLUFFPROOF_ORACLE_BIN`, the Rust and TypeScript tests return early and the Python test is skipped. Run them through `bluffproof verify --require-suites`. |
 
@@ -46,7 +46,7 @@ A request is an envelope object with exactly two keys:
 
 `spec` dispatches to the module's `evalWireJson` function through the `dispatchSpec` match
 in `formal/Main.lean`. Each spec documents its input and output shapes in its own Wire
-contract section. [specs/README.md](../../specs/README.md) lists every slug in the corpus.
+contract section. [specs/README.md](../../specs/README.md) lists every slug in the spec library.
 
 The `formal/Main.lean` in this repository also routes a bare object with `config` and
 `requests` keys, with no envelope, to `Specs.TokenBucket`. This keeps the first token-bucket harness
@@ -79,7 +79,7 @@ and the implementation reject them.
 ## Number encoding
 
 Every numeric field is an unsigned integer in `0 .. 9007199254740991` (2^53 - 1), the range
-JavaScript represents exactly. An [`@int`](../guides/writing-a-spec.md#signed-integers) field
+JavaScript represents exactly. An [`@int`](gherkin.md#signed-integers) field
 of a compiled feature is an integer in `-9007199254740991 .. 9007199254740991`. `validateRawNumberTokens` in `formal/Specs/OracleWire.lean`
 scans the raw request text before parsing, so these forms never reach the model:
 
@@ -113,7 +113,7 @@ oracle cannot tell them from a real U+FFFD and rejects both with an error that s
 | Structures are objects, not positional arrays | `"intervals":[[1,3]]` | `{"error":"object expected"}` |
 | Unit enum variants are strings, not objects | `"events":[{"kind":{"ack":null}}]` (`aimd-backoff`) | `{"error":"events[0].kind: expected JSON string"}` |
 
-An [`@optional`](../guides/writing-a-spec.md#optional-values) field holds `null` or a value.
+An [`@optional`](gherkin.md#optional-values) field holds `null` or a value.
 Its key must be present either way.
 
 Keys are `camelCase`. A field listed in a spec's wire contract must be present, and
@@ -132,7 +132,7 @@ Keys are `camelCase`. A field listed in a spec's wire contract must be present, 
 ## Shared fixtures
 
 [tests/fixtures/shared_wire_rejections.json](../../tests/fixtures/shared_wire_rejections.json)
-holds 42 rejections and 2 acceptances that the Rust, TypeScript and Python corpus suites
+holds 42 rejections and 2 acceptances that the Rust, TypeScript and Python suites of the spec library
 all replay. Each entry has a `spec` slug, a human-readable `reason` and the `raw` input
 text:
 

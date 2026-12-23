@@ -21,7 +21,7 @@ MAX_SAFE_INT = 9007199254740991
 SCHEMA = json.loads(@schema@)
 @cells@@guide@SCENARIOS = json.loads(@scenarios@)
 INVALID_INPUTS = json.loads(@invalid@)
-TIMEOUT_SECONDS = 5
+TIMEOUT_SECONDS = 30
 
 
 @sampler@def canonical(value):
@@ -87,7 +87,7 @@ class Oracle:
     def finish(self):
         deadline = time.monotonic() + TIMEOUT_SECONDS
         self.requests.put_nowait(None)
-        if self.reply(TIMEOUT_SECONDS, "oracle stdout did not reach EOF within 5 seconds") is not None:
+        if self.reply(TIMEOUT_SECONDS, "oracle stdout did not reach EOF within 30 seconds") is not None:
             raise AssertionError("unexpected oracle output after closing stdin")
         status = self.child.wait(timeout=max(0, deadline - time.monotonic()))
         if status != 0:

@@ -1,4 +1,3 @@
-
 use super::*;
 
 /// A name is refused in the feature or gives a module that the forbidden scan accepts.

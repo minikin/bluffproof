@@ -19,7 +19,7 @@ check() {
     fi
 }
 
-files="crates/bluffproof/Cargo.toml Cargo.lock README.md docs/install.md docs/guides/github-action.md docs/guides/agents.md"
+files="crates/bluffproof/Cargo.toml Cargo.lock README.md docs/install.md docs/guides/github-action.md docs/reference/hooks.md"
 current="$(awk -F'"' '/^version = /{print $2; exit}' "$repo/crates/bluffproof/Cargo.toml")"
 IFS=. read -r major minor _ <<< "$current"
 next="$major.$((minor + 1)).0"
@@ -83,11 +83,10 @@ released_changelog > "$dir/CHANGELOG.md"
 check "a release succeeds" "0" "$?"
 check "the CLI manifest" "$next" "$(awk -F'"' '/^version = /{print $2; exit}' "$dir/crates/bluffproof/Cargo.toml")"
 check "the lock entry" "1" "$(grep -A1 '^name = "bluffproof"$' "$dir/Cargo.lock" | grep -c "^version = \"$next\"$")"
-check "the README archive tag" "1" "$(grep -c "^tag=v$next$" "$dir/README.md")"
 check "the README pinned Action" "1" "$(grep -c "\`@v$next\`" "$dir/README.md")"
 check "the install guide" "3" "$(grep -c -e "^tag=v$next$" -e "--tag v$next bluffproof" -e "For release \`v$next\`" "$dir/docs/install.md")"
 check "the Action guide" "1" "$(grep -c "\`@v$next\` or a commit SHA" "$dir/docs/guides/github-action.md")"
-check "the stamp example" "1" "$(grep -c "\"version\":\"$next\"}" "$dir/docs/guides/agents.md")"
+check "the stamp example" "1" "$(grep -c "\"version\":\"$next\"}" "$dir/docs/reference/hooks.md")"
 check "no edited line names the old release" "0" \
     "$(cat "$dir/README.md" "$dir/docs/install.md" "$dir/docs/guides/github-action.md" | grep -c -e "^tag=v$current$" -e "@v$current\`" -e "--tag v$current " -e "release \`v$current\`")"
 check "the dated heading follows an empty Unreleased" "## [Unreleased]||## [$next] - 2031-02-03|" \

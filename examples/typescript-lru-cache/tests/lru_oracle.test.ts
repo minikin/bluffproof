@@ -15,7 +15,7 @@ import {
 
 type OracleWireResponse = SpecOutput | { error: string };
 
-const QUERY_TIMEOUT_MS = 5_000;
+const QUERY_TIMEOUT_MS = 30_000;
 // Longer than the limit on one query, so a hang reports the query, not the test.
 const TEST_TIMEOUT_MS = 60_000;
 

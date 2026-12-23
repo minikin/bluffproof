@@ -67,6 +67,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
         .collect::<BTreeSet<_>>();
     for command in [
+        "guide",
         "verify",
         "doctor",
         "toolchain",
@@ -86,6 +87,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
     }
     let full_help = [
         primary_help,
+        help(&["guide"]),
         help(&["verify"]),
         help(&["doctor"]),
         help(&["init"]),
@@ -333,11 +335,23 @@ fn index_counts(markdown: &str) -> BTreeMap<String, (usize, usize)> {
 }
 
 fn documentation_files(root: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<_> = ["README.md", "CONTRIBUTING.md", "specs/README.md"]
-        .map(|path| root.join(path))
-        .into_iter()
-        .filter(|path| path.is_file())
-        .collect();
+    let mut files: Vec<_> = [
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "specs/README.md",
+    ]
+    .map(|path| root.join(path))
+    .into_iter()
+    .filter(|path| path.is_file())
+    .collect();
+    if let Ok(examples) = fs::read_dir(root.join("examples")) {
+        files.extend(
+            examples
+                .map(|entry| entry.unwrap().path().join("README.md"))
+                .filter(|path| path.is_file()),
+        );
+    }
     let docs = root.join("docs");
     if docs.is_dir() {
         files.extend(files_with_extension(&docs, "md"));

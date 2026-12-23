@@ -2615,7 +2615,10 @@ fn generated_rust_and_python_queries_bound_blocked_large_writes() {
     let oracle = root.join("oracle-sleeps");
     executable(&oracle, "#!/bin/sh\nexec /bin/sleep 9\n");
     let rust_file = root.join("tests/01_example_oracle.rs");
-    let mut source = fs::read_to_string(&rust_file).expect("read Rust harness");
+    // The generated limit of 30 seconds would only make this test slower.
+    let harness = fs::read_to_string(&rust_file).expect("read Rust harness");
+    let mut source = harness.replace("Duration::from_secs(30)", "Duration::from_secs(5)");
+    assert_ne!(source, harness, "the harness has its limit");
     source.push_str(
         r#"
 #[test]
@@ -2634,7 +2637,10 @@ fn blocked_write() {
     fs::write(rust_file, source).expect("add Rust writer regression");
     let python = r#"
 import os, runpy, time
-oracle = runpy.run_path("tests/test_01_example_oracle.py")["Oracle"](os.environ["BLUFFPROOF_ORACLE_BIN"])
+Oracle = runpy.run_path("tests/test_01_example_oracle.py")["Oracle"]
+assert Oracle.query.__globals__["TIMEOUT_SECONDS"] == 30
+Oracle.query.__globals__["TIMEOUT_SECONDS"] = 5
+oracle = Oracle(os.environ["BLUFFPROOF_ORACLE_BIN"])
 start = time.monotonic()
 try:
     oracle.query(" " * (1 << 20))

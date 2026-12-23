@@ -60,7 +60,7 @@ fi
 unreleased="$(awk '/^## \[Unreleased\]/{f=1; next} /^## /{f=0} /^\[[^]]+\]: /{f=0} f && NF && !/^#/' CHANGELOG.md)"
 [ -n "$unreleased" ] || die "CHANGELOG.md has nothing under [Unreleased] to release"
 
-files="$manifest Cargo.lock README.md docs/install.md docs/guides/github-action.md docs/guides/agents.md CHANGELOG.md"
+files="$manifest Cargo.lock README.md docs/install.md docs/guides/github-action.md docs/reference/hooks.md CHANGELOG.md"
 # Inside the checkout, so the swap below is a rename on one filesystem.
 stage="$(mktemp -d ./.release-prep.XXXXXX)"
 trap 'rm -rf "$stage"' EXIT
@@ -84,13 +84,12 @@ edit() {
 
 edit "$manifest" 's/^version = "\Q$ENV{OLD}\E"$/version = "$ENV{NEW}"/mg'
 edit Cargo.lock 's/^(name = "bluffproof"\n)version = "\Q$ENV{OLD}\E"$/$1version = "$ENV{NEW}"/mg'
-edit README.md 's/^tag=v\Q$ENV{OLD}\E$/tag=v$ENV{NEW}/mg'
 edit README.md 's/`\@v\Q$ENV{OLD}\E` or a release commit SHA/`\@v$ENV{NEW}` or a release commit SHA/g'
 edit docs/install.md 's/^tag=v\Q$ENV{OLD}\E$/tag=v$ENV{NEW}/mg'
 edit docs/install.md 's/--tag v\Q$ENV{OLD}\E bluffproof/--tag v$ENV{NEW} bluffproof/g'
 edit docs/install.md 's/For release `v\Q$ENV{OLD}\E`/For release `v$ENV{NEW}`/g'
 edit docs/guides/github-action.md 's/`\@v\Q$ENV{OLD}\E` or a commit SHA of a release/`\@v$ENV{NEW}` or a commit SHA of a release/g'
-edit docs/guides/agents.md 's/"verifier":\{"rules":(\d+),"version":"\Q$ENV{OLD}\E"\}/"verifier":{"rules":$1,"version":"$ENV{NEW}"}/g'
+edit docs/reference/hooks.md 's/"verifier":\{"rules":(\d+),"version":"\Q$ENV{OLD}\E"\}/"verifier":{"rules":$1,"version":"$ENV{NEW}"}/g'
 edit CHANGELOG.md 's/^## \[Unreleased\]\n/## [Unreleased]\n\n## [$ENV{NEW}] - $ENV{DATE}\n/mg'
 if [ "$first" = true ]; then
     edit CHANGELOG.md 's{^\[Unreleased\]: (\S+)/commits/main$}{[Unreleased]: $1/compare/v$ENV{NEW}...HEAD\n[$ENV{NEW}]: $1/releases/tag/v$ENV{NEW}}mg'
