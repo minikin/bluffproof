@@ -150,12 +150,15 @@ it, as in `structure Cents where value : Nat`. To keep a handwritten `BEq`, remo
 
 **`` NAME:Specs.Foo.min:the text `min` means this declaration and hides `Min.min` of Lean. ... ``**
 A reader takes `min` for Lean's function, but the text means yours. Rename your declaration, or
-make it a member of a type of yours, as in `def Money.min`. Names that models often use and Lean has
-too: `insert`, `get`, `set`, `max`, `min`, `not`, `id`, `Id`, `Task`, `Stream`, `compare`, `modify` and `default`.
+make it a member of a type of yours, as in `def Money.min`, and write `Money.min` wherever you use
+it. Rename a type, for example to `ResultState`. Names that models often use and Lean has
+too: `insert`, `get`, `set`, `max`, `min`, `not`, `id`, `compare`, `modify` and `default`.
 
 **`` NAME:Specs.Foo.Color.none:line 12 of Specs.Foo writes `none`, which means this declaration and not `Option.none` of Lean. ... ``**
 An enum value or a member was written without its type. Write `Color.none`, or `.none` where the
-type is known.
+type is known. In `theorem Color.rule_1` and `def Color.next` Lean looks in `Color` first, so a plain
+`none` means `Color.none` there as well. The same error appears for a function that calls itself by a
+short name that Lean also has: inside `def Tree.insert`, write `Tree.insert`.
 
 **`` NAME:Specs.Foo.rule_1_...:its variable `not` hides `Bool.not` of Lean. ... ``** Rename the
 variable in the theorem or definition.
@@ -281,7 +284,7 @@ messages.
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
 | `scenario requires at least one Then binding` | Give the scenario an output, such as `Then result is 5` |
 | `unknown Examples column <name>` | Add the column to `Examples:`, or fix the placeholder's spelling. For a literal `<`, write `\u003c` in quoted text. |
-| `invalid or reserved Lean field name "match"` | Rename the key. Keys are `camelCase` and cannot be common Lean keywords or names that Lean declares for every type. |
+| `invalid or reserved Lean field name "match"` | Rename the field, for example to `matchValue`. Names are `camelCase` and cannot be common Lean keywords, such as `end`, `from`, `at`, `in`, `open` and `class`, or names that Lean declares for every type. |
 | `is a name that Lean declares itself for every type` | Rename the `@enum` variant, such as `rec` or `casesOn` |
 | `is negative; declare the field with` | Add the `@int(<field>)` tag the message names above the feature heading |
 | `declare it with` followed by an `@optional` tag | The field is `null` in a scenario. Add the tag the message names above the feature heading. |

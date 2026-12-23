@@ -63,7 +63,7 @@ number in a field without `@int` and `null` in a field without `@optional`.
 
 A key starts with a lowercase letter and continues with letters and digits, so `camelCase`
 works and `snake_case` does not. Lean keywords such as `match`, `from`, `at` and `end` are
-rejected. Every scenario binds the same input keys and the same output keys, with the same
+rejected. Rename such a field, for example to `endValue`. Every scenario binds the same input keys and the same output keys, with the same
 types at every depth. Two scenarios with the same input and different outputs are
 rejected, and so is an array that is empty in every scenario, which has no element type.
 

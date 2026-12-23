@@ -253,6 +253,12 @@
         "oracleOverride": {
           "type": "string"
         },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "openspec": {
           "type": "object",
           "additionalProperties": false,

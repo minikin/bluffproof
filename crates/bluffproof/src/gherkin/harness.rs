@@ -11,7 +11,7 @@ use super::compiler::{
     block_offsets, exists_or_symlink, generated_markers, out_of_sync, read_optional,
 };
 use super::inputs::Constants;
-use super::{FeatureSpec, Fields, KnownWireType};
+use super::{FeatureSpec, Fields, KnownWireType, catch_all};
 use crate::verify::{InitLanguage, canonical_target};
 
 const RUST: &str = include_str!("templates/parity.rs.txt");
@@ -449,14 +449,17 @@ pub(super) fn check(
     Ok(())
 }
 
+/// Refuses an adapter that answers from the scaffold or the oracle. Returns a warning for each one
+/// that hides errors.
 pub(crate) fn check_production_adapters(
     root: &Path,
     features: &[&FeatureSpec],
     config_path: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let custom = crate::config::Config::load(root, config_path)?
         .is_some_and(|(_, config)| config.suites.is_some());
     let required = required_languages(root, config_path)?;
+    let mut warnings = Vec::new();
     for &feature in features {
         for language in LANGUAGES {
             let path = path(root, feature, language);
@@ -470,9 +473,35 @@ pub(crate) fn check_production_adapters(
             if let Some(problem) = scaffold_use(&source, &header, &footer, language) {
                 return Err(format!("{} {problem}", path.display()));
             }
+            if let Some(line) = catch_all_line(&source, &header, &footer, language) {
+                let shown = path.strip_prefix(root).unwrap_or(&path).display();
+                warnings.push(format!(
+                    "{shown}:{line}: this code catches every error, so a crash of the implementation can pass for an answer. Let errors through, because the generated test reports them, or catch only the errors that the rules describe."
+                ));
+            }
         }
     }
-    Ok(())
+    Ok(warnings)
+}
+
+/// The first line outside the generated blocks that catches every error.
+fn catch_all_line(
+    source: &str,
+    header: &Range<usize>,
+    footer: &Range<usize>,
+    language: InitLanguage,
+) -> Option<usize> {
+    let mut code = erase_comments_and_literals(source, language);
+    for generated in [header, footer] {
+        for byte in &mut code[generated.clone()] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    let code = std::str::from_utf8(&code).ok()?;
+    let at = catch_all::find(code, language)?;
+    Some(1 + code[..at].matches('\n').count())
 }
 
 /// What the code outside the generated blocks takes from the scaffold or the oracle, which would
@@ -1559,6 +1588,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_catch_all_counts_only_outside_the_generated_blocks() {
+        let line = |generated: &str, between: &str| {
+            let source = format!(
+                "# except:\n# BEGIN GENERATED PARITY HARNESS\n{generated}\n# END GENERATED PARITY HARNESS\n{between}\n# BEGIN GENERATED PARITY TESTS\n{generated}\n# END GENERATED PARITY TESTS\n"
+            );
+            let [header, footer] = regions(&source, InitLanguage::Python).expect("blocks");
+            catch_all_line(&source, &header, &footer, InitLanguage::Python)
+        };
+        let hides = "try:\n    x\nexcept Exception:\n    pass";
+        assert_eq!(line(hides, "y = 'except Exception:'"), None);
+        assert_eq!(line("", hides), Some(7));
     }
 
     #[test]

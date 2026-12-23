@@ -2307,6 +2307,16 @@ enum AccessLevel {
     ImportAll,
 }
 
+impl AccessLevel {
+    const fn of(import_all: bool) -> Self {
+        if import_all {
+            Self::ImportAll
+        } else {
+            Self::Visible
+        }
+    }
+}
+
 fn push_graph_node(
     seen: &mut BTreeSet<GraphNode>,
     queue: &mut std::collections::VecDeque<GraphNode>,
@@ -2389,6 +2399,42 @@ fn check_single_import(
     Ok(())
 }
 
+/// Refuses an import of the spec `stem` that Lean refuses because of the line `module`. `compile`
+/// leaves the imports of a spec alone, so running it again would not help.
+fn check_module_mode(
+    stem: &str,
+    has_module: bool,
+    imp: &HeaderImport,
+    spec_sources: &[SpecSource],
+    entry: &Path,
+) -> Result<(), String> {
+    let path = || spec_file_beside(entry, stem);
+    if !has_module && (!imp.modifiers.is_empty() || imp.has_all) {
+        return Err(format!(
+            "{} imports {} with `public`, `meta` or `all`, which only a file that starts with `module` can do. Write `import {}`. Then run `bluffproof compile` again.",
+            path().display(),
+            imp.module_path,
+            imp.module_path
+        ));
+    }
+    let target = || find_spec_source(spec_sources, &imp.spec.as_ref()?.fs_stem);
+    if has_module && target().is_some_and(|target| !target.has_module) {
+        return Err(format!(
+            "{} starts with `module` but imports {}, which does not, and Lean refuses that. {NO_MODULE_MODE}",
+            path().display(),
+            imp.module_path
+        ));
+    }
+    Ok(())
+}
+
+const NO_MODULE_MODE: &str = "Remove the line `module`, and `public`, `meta` and `all` from the imports. Then run `bluffproof compile` again.";
+
+/// The file of the spec `stem`, given `Main.lean` or `Specs.lean`.
+fn spec_file_beside(entry: &Path, stem: &str) -> PathBuf {
+    entry.with_file_name("Specs").join(format!("{stem}.lean"))
+}
+
 fn node_edges<'a>(
     node: &GraphNode,
     specs_entry: Option<&'a SpecsEntry>,
@@ -2410,6 +2456,65 @@ fn import_graph_node(imp: &HeaderImport) -> Option<GraphNode> {
         imp.spec
             .as_ref()
             .map(|spec| GraphNode::Spec(spec.fs_stem.clone()))
+    }
+}
+
+/// Checks the import `child` of `node`, which an entrypoint reaches.
+fn check_nested_import(
+    node: &GraphNode,
+    node_has_module: bool,
+    child: &HeaderImport,
+    spec_sources: &[SpecSource],
+    ctx: &RootReachCtx<'_>,
+) -> Result<(), String> {
+    if let GraphNode::Spec(stem) = node {
+        check_module_mode(stem, node_has_module, child, spec_sources, ctx.err_path)?;
+    }
+    check_single_import(node_has_module, child, ctx)
+}
+
+/// Follows the imports of the modules in `queue` and notes in `access` what the root can see.
+fn spread_access(
+    root_has_module: bool,
+    specs_entry: Option<&SpecsEntry>,
+    spec_sources: &[SpecSource],
+    access: &mut BTreeMap<GraphNode, AccessLevel>,
+    queue: &mut std::collections::VecDeque<(GraphNode, AccessLevel)>,
+) {
+    while let Some((node, cur_level)) = queue.pop_front() {
+        if access.get(&node) > Some(&cur_level) {
+            continue;
+        }
+        let Some((node_has_module, imports)) = node_edges(&node, specs_entry, spec_sources) else {
+            continue;
+        };
+        for child in imports {
+            // Without `module` at the root every transitive import is in scope, `meta` included.
+            if root_has_module && child.is_meta() {
+                continue;
+            }
+            let Some(child_node) = import_graph_node(child) else {
+                continue;
+            };
+            if !root_has_module || !node_has_module || child.is_public() {
+                upgrade_access(access, queue, child_node, AccessLevel::Visible);
+            } else if cur_level == AccessLevel::ImportAll {
+                upgrade_access(access, queue, child_node, AccessLevel::of(child.has_all));
+            }
+        }
+    }
+}
+
+impl ReachableSpecs {
+    fn record(&mut self, access: BTreeMap<GraphNode, AccessLevel>) {
+        for (node, level) in access {
+            if let GraphNode::Spec(stem) = node {
+                if level == AccessLevel::ImportAll {
+                    self.import_all.insert(stem.clone());
+                }
+                self.visible.insert(stem);
+            }
+        }
     }
 }
 
@@ -2436,11 +2541,7 @@ fn collect_reachability(
         if let Some(node) = import_graph_node(imp) {
             push_graph_node(&mut seen_all, &mut all_queue, node.clone());
             if !imp.is_meta() {
-                let level = if root_has_module && imp.has_all {
-                    AccessLevel::ImportAll
-                } else {
-                    AccessLevel::Visible
-                };
+                let level = AccessLevel::of(root_has_module && imp.has_all);
                 upgrade_access(&mut access, &mut vis_queue, node, level);
             }
         }
@@ -2454,52 +2555,21 @@ fn collect_reachability(
         };
         for child in imports {
             if let Some(ctx) = strict {
-                check_single_import(node_has_module, child, ctx)?;
+                check_nested_import(&node, node_has_module, child, spec_sources, ctx)?;
             }
             if let Some(target) = import_graph_node(child) {
                 push_graph_node(&mut seen_all, &mut all_queue, target);
             }
         }
     }
-    while let Some((node, cur_level)) = vis_queue.pop_front() {
-        if access.get(&node) > Some(&cur_level) {
-            continue;
-        }
-        let Some((node_has_module, imports)) = node_edges(&node, specs_entry, spec_sources) else {
-            continue;
-        };
-        for child in imports {
-            // Without `module` at the root every transitive import is in scope, `meta` included.
-            if root_has_module && child.is_meta() {
-                continue;
-            }
-            let Some(child_node) = import_graph_node(child) else {
-                continue;
-            };
-            let next_level = if !root_has_module || !node_has_module || child.is_public() {
-                Some(AccessLevel::Visible)
-            } else if cur_level == AccessLevel::ImportAll {
-                Some(if child.has_all {
-                    AccessLevel::ImportAll
-                } else {
-                    AccessLevel::Visible
-                })
-            } else {
-                None
-            };
-            if let Some(level) = next_level {
-                upgrade_access(&mut access, &mut vis_queue, child_node, level);
-            }
-        }
-    }
-    for (node, level) in access {
-        if let GraphNode::Spec(stem) = node {
-            if level == AccessLevel::ImportAll {
-                reachable.import_all.insert(stem.clone());
-            }
-            reachable.visible.insert(stem);
-        }
-    }
+    spread_access(
+        root_has_module,
+        specs_entry,
+        spec_sources,
+        &mut access,
+        &mut vis_queue,
+    );
+    reachable.record(access);
     Ok(reachable)
 }
 
@@ -2580,6 +2650,59 @@ fn check_import_sources(
     Ok(())
 }
 
+fn check_main_imports(
+    main: &Path,
+    specs_root: &Path,
+    spec_sources: &[SpecSource],
+    specs_entry: Option<&SpecsEntry>,
+    modules: &BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(main_raw) = read_optional(main)? else {
+        return Ok(());
+    };
+    let main_code = strip_lean_comments_and_literals(&main_raw)?;
+    check_import_sources(
+        specs_root,
+        main,
+        collect_spec_imports(&main_raw, &main_code),
+    )?;
+    let (preamble, main_imps, _) = parse_header(&main_raw, &main_code);
+    let reachable = validate_and_collect_reachable(
+        preamble.has_module,
+        &main_imps,
+        specs_entry,
+        spec_sources,
+        &BTreeSet::new(),
+        main,
+    )?;
+    if reachable.all.contains("OracleWire") && !specs_root.join("OracleWire.lean").is_file() {
+        return Err(out_of_sync(&specs_root.join("OracleWire.lean")));
+    }
+    check_eval_wire_refs(
+        &main_raw,
+        &main_code,
+        spec_sources,
+        &reachable,
+        modules,
+        main,
+    )?;
+    if !modules.is_empty() {
+        let dispatch = main_dispatch(&main_raw, spec_sources, specs_entry, modules)
+            .ok_or_else(|| unrouted(main, spec_sources, modules))?;
+        if dispatch
+            .spec_imports
+            .iter()
+            .filter_map(|imp| imp.spec.as_ref())
+            .any(|spec| !specs_module_file(specs_root, &spec.fs_stem).is_file())
+        {
+            return Err(out_of_sync(main));
+        }
+    } else if is_generated_bdd_main(&main_raw)? {
+        check_zero_feature_bdd_main(&main_raw, &main_code, main)?;
+    }
+    Ok(())
+}
+
 fn check_entrypoint_imports(
     root: &Path,
     specs_root: &Path,
@@ -2593,49 +2716,13 @@ fn check_entrypoint_imports(
     let specs_entry = load_specs_entry(library_dir)?;
     let empty_bypass = BTreeSet::new();
 
-    let main = formal_dir.join("Main.lean");
-    if let Some(main_raw) = read_optional(&main)? {
-        let main_code = strip_lean_comments_and_literals(&main_raw)?;
-        check_import_sources(
-            specs_root,
-            &main,
-            collect_spec_imports(&main_raw, &main_code),
-        )?;
-        let (preamble, main_imps, _) = parse_header(&main_raw, &main_code);
-        let reachable = validate_and_collect_reachable(
-            preamble.has_module,
-            &main_imps,
-            specs_entry.as_ref(),
-            &spec_sources,
-            &empty_bypass,
-            &main,
-        )?;
-        if reachable.all.contains("OracleWire") && !wire.is_file() {
-            return Err(out_of_sync(&wire));
-        }
-        check_eval_wire_refs(
-            &main_raw,
-            &main_code,
-            &spec_sources,
-            &reachable,
-            modules,
-            &main,
-        )?;
-        if !modules.is_empty() {
-            let dispatch = main_dispatch(&main_raw, &spec_sources, specs_entry.as_ref(), modules)
-                .ok_or_else(|| out_of_sync(&main))?;
-            if dispatch
-                .spec_imports
-                .iter()
-                .filter_map(|imp| imp.spec.as_ref())
-                .any(|spec| !specs_module_file(specs_root, &spec.fs_stem).is_file())
-            {
-                return Err(out_of_sync(&main));
-            }
-        } else if is_generated_bdd_main(&main_raw)? {
-            check_zero_feature_bdd_main(&main_raw, &main_code, &main)?;
-        }
-    }
+    check_main_imports(
+        &formal_dir.join("Main.lean"),
+        specs_root,
+        &spec_sources,
+        specs_entry.as_ref(),
+        modules,
+    )?;
     let specs = library_dir.join("Specs.lean");
     if let Some(specs_raw) = read_optional(&specs)? {
         let specs_code = strip_lean_comments_and_literals(&specs_raw)?;
@@ -3223,7 +3310,7 @@ fn check_entrypoints(
         specs_entry.as_ref(),
         active_modules,
     )
-    .ok_or_else(|| out_of_sync(&main))?;
+    .ok_or_else(|| unrouted(&main, &spec_sources, active_modules))?;
     let imported = imported_stems(&dispatch.spec_imports);
     let routed = features.iter().all(|feature| {
         imported.contains(feature.module.as_str())
@@ -3233,7 +3320,7 @@ fn check_entrypoints(
     if routed {
         Ok(())
     } else {
-        Err(out_of_sync(&main))
+        Err(unrouted(&main, &spec_sources, active_modules))
     }
 }
 
@@ -5828,6 +5915,31 @@ pub(super) fn out_of_sync(path: &Path) -> String {
     )
 }
 
+/// Why `main` cannot route to the specs in `modules`, which are their names in lowercase.
+fn unrouted(main: &Path, spec_sources: &[SpecSource], modules: &BTreeSet<String>) -> String {
+    let mut wired = spec_sources
+        .iter()
+        .filter(|spec| modules.contains(&spec.fs_stem.to_ascii_lowercase()));
+    let imports = wired.clone().try_for_each(|spec| {
+        spec.imports.iter().try_for_each(|imp| {
+            check_module_mode(&spec.fs_stem, spec.has_module, imp, spec_sources, main)
+        })
+    });
+    if let Err(reason) = imports {
+        return reason;
+    }
+    wired.find(|spec| spec.has_module).map_or_else(
+        || out_of_sync(main),
+        |spec| {
+            format!(
+                "{} starts with `module`, which hides its generated `evalWireJson` from {}. {NO_MODULE_MODE}",
+                spec_file_beside(main, &spec.fs_stem).display(),
+                main.display()
+            )
+        },
+    )
+}
+
 fn regions(source: &str) -> Option<[Range<usize>; 3]> {
     let markers = generated_markers(source, "--");
     let [types, wire, examples] = block_offsets(&markers)?.try_into().ok()?;
@@ -6465,14 +6577,16 @@ fn plan_wire_project(
         existing => existing,
     };
     if let Some(source) = with_routes(kept, features)? {
+        let wired = wired_modules(features);
         let rendered = render_dispatch(
             &source,
             &spec_sources,
             &planned_specs_entry,
-            &wired_modules(features),
+            &wired,
             features,
-        );
-        files.push((main.clone(), rendered.ok_or_else(|| out_of_sync(&main))?));
+        )
+        .ok_or_else(|| unrouted(&main, &spec_sources, &wired))?;
+        files.push((main, rendered));
     }
     Ok(files)
 }

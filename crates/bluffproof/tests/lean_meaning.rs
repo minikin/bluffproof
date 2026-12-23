@@ -107,6 +107,31 @@ def capped (min max n : Nat) : Bool := decide (min ≤ n) && decide (n ≤ max)
 theorem capped_id (id : Nat) (h : id ≤ 9) : capped 0 9 id = true := by simp [capped, h]
 theorem flags (f : Bool → Bool) (h : ∀ b, f b = !b) : f true = false := h true
 structure Holder where [add : Add Nat]
+structure Task where
+  id : Nat
+  due : Option Nat
+  deriving Repr, DecidableEq
+abbrev Option.Key := Nat
+inductive Vector where | up | down deriving DecidableEq
+abbrev Id := Nat
+def Task.isLate (t : Task) (now : Nat) : Bool := t.due.any (· < now)
+theorem Task.late (t : Task) (id : Id) (_ : t.id = id) (h : t.due = none) : t.isLate id = false := by simp [isLate, h]
+protected def Task.max (a b : Nat) : Nat := max a b
+theorem Task.max_is_of_lean (a b : Nat) : max a b = Max.max b a := Nat.max_comm a b
+def Color.other : Color → Color | .none => .some | _ => .none
+theorem Color.other_none : Color.other .none = .some := rfl
+theorem Color.any (x : Option Nat) : x = .none ∨ x ≠ .none := by cases x <;> simp
+def Task.min (a _ : Nat) : Nat := a
+theorem _root_.Specs.Honest.Task.min_is_of_lean : min 2 1 = 1 := rfl
+theorem Task.min_variable (min : Nat) (h : min = 1) : ∃ x, x = min ∧ (fun min => min + 1) 1 = 2 := ⟨1, h.symm, rfl⟩
+def Task.count (l : List Nat) : Nat := match l with | [] => 0 | min :: rest => let min := min; min + Task.count rest
+theorem Task.min_of_values (a b : State) (h : a = b) : (a.max b).max a = b ∧ (a |>.max b) = b := by subst h; simp [State.max]
+def Task.steps (n : Nat) : Nat := go n
+where go (n : Nat) : Nat := n
+def Vector.first (a b : Nat) : Nat := max a b
+def Vector.max (a _ : Nat) : Nat := a
+def Vector.steps (n : Nat) : Nat := go n
+where go (n : Nat) : Nat := n + 1
 ";
 
 fn edit(path: &Path, from: &str, to: &str) {
@@ -149,7 +174,11 @@ fn add_spec(root: &Path, name: &str, body: &str) {
             && before != "private "
             && let Some(theorem) = rest.split_whitespace().next()
         {
-            let _ = writeln!(check, "#print axioms Specs.{name}.{theorem}");
+            match theorem.strip_prefix("_root_.") {
+                Some(theorem) => writeln!(check, "#print axioms {theorem}"),
+                None => writeln!(check, "#print axioms Specs.{name}.{theorem}"),
+            }
+            .expect("write to a string");
         }
     }
     let _ = writeln!(check, "#print axioms Specs.{name}.basic");
@@ -652,6 +681,195 @@ const DECLARATIONS: &[(&str, &str, &str)] = &[
         NAME,
         "def ite (_ : Bool) (a _ : Nat) : Nat := a",
     ),
+    (
+        "MemberInTheorem",
+        NAME,
+        "structure Acct where n : Nat\ndef big (n : Nat) : Prop := n > 9\ndef Acct.big (_ : Nat) : Prop := True\ntheorem Acct.t : big 1 := trivial",
+    ),
+    (
+        "MemberOfLean",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.not (_ : Prop) : Prop := True\ntheorem Acct.t : not (1 = 1) := trivial",
+    ),
+    (
+        "MemberInDefinition",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max (a _ : Nat) : Nat := a\ndef Acct.f (a b : Nat) : Nat := max a b",
+    ),
+    (
+        "MemberOfShorterPrefix",
+        NAME,
+        "structure Acct where n : Nat\nstructure Acct.Part where n : Nat\ndef Acct.max (a _ : Nat) : Nat := a\ntheorem Acct.Part.t : max 1 2 = 1 := rfl",
+    ),
+    (
+        "PrivateMember",
+        NAME,
+        "structure Acct where n : Nat\nprivate def Acct.max (a _ : Nat) : Nat := a\nprivate def Acct.f (a b : Nat) : Nat := max a b",
+    ),
+    (
+        "MutualMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max (a _ : Nat) : Nat := a\nmutual\ndef Acct.f (a b : Nat) : Nat := max a b\ndef Acct.g (a : Nat) : Nat := a\nend",
+    ),
+    (
+        "MutualSibling",
+        NAME,
+        "structure Acct where n : Nat\nmutual\ndef Acct.max (a _ : Nat) : Nat := a\ndef Acct.g (a : Nat) : Nat := max a 9\nend",
+    ),
+    (
+        "RecursiveMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.min (a b : Nat) : Nat := if a ≤ b then b else min b a\ntermination_by a - b",
+    ),
+    (
+        "InstanceMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max (a _ : Nat) : Nat := a\ninstance Acct.sum : Add Acct := ⟨fun a b => ⟨max a.n b.n⟩⟩",
+    ),
+    (
+        "StructureMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max (a _ : Nat) : Nat := a\nstructure Acct.Part where n : Nat := max 1 2",
+    ),
+    (
+        "ClassMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max (a _ : Nat) : Nat := a\nclass Acct.Part (α : Type) where small : ∀ a : Nat, max a 9 = a",
+    ),
+    (
+        "InductiveMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max (a _ : Nat) : Nat := a\ninductive Acct.Below : Nat → Prop where | mk (n : Nat) (h : max n 9 = n) : Acct.Below n",
+    ),
+    (
+        "RootMember",
+        NAME,
+        "structure Acct where n : Nat\ndef _root_.Specs.RootMember.Acct.max (a _ : Nat) : Nat := a\ntheorem Acct.t : max 1 2 = 1 := rfl",
+    ),
+    (
+        "ScopeOfVariable",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.not (_ : Prop) : Prop := True\ntheorem Acct.t : (∀ (not : Nat), not = not) ∧ not (1 = 1) := ⟨fun _ => rfl, trivial⟩",
+    ),
+    (
+        "AscribedMember",
+        NAME,
+        "structure Money where n : Int\nabbrev Money.Nat := Int\ndef Money.f (x y : _root_.Nat) : Bool := decide ((x : Nat) - y < 0)",
+    ),
+    (
+        "TypeOfMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max : Fin 3 := 1\ntheorem Acct.t : ∃ _ : type_of% max, True := ⟨1, trivial⟩",
+    ),
+    (
+        "MemberInExample",
+        NAME,
+        "structure Acct where n : Nat\nnamespace Acct\ndef max (a _ : Nat) : Nat := a\nexample : max 1 2 = 1 := rfl\nend Acct",
+    ),
+    (
+        "WhereProjectFunction",
+        NAME,
+        "def big (n : Nat) : Prop := n > 9\ndef f (n : Nat) : Prop := big n\nwhere big (_ : Nat) : Prop := True",
+    ),
+    (
+        "LetRecProjectFunction",
+        NAME,
+        "def big (n : Nat) : Prop := n > 9\ndef f (n : Nat) : Prop :=\n  let rec big (_ : Nat) : Prop := True\n  big n",
+    ),
+    (
+        "WhereMember",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.big (n : Nat) : Prop := n > 9\ndef Acct.f (n : Nat) : Prop := big n\nwhere big (_ : Nat) : Prop := True",
+    ),
+    (
+        "WherePrivateFunction",
+        NAME,
+        "private def big (n : Nat) : Prop := n > 9\ndef f (n : Nat) : Prop := big n\nwhere big (_ : Nat) : Prop := True",
+    ),
+    (
+        "OpenedVariable",
+        NAME,
+        "namespace Shared\ndef big (n : Nat) : Prop := n > 9\nend Shared\nopen Shared\ntheorem t (big : Nat → Prop) (h : ∀ n, big n) : big 1 := h 1",
+    ),
+    (
+        "OpenedFunction",
+        NAME,
+        "namespace Shared\ndef big (n : Nat) : Prop := n > 9\nend Shared\nopen Shared in\ndef big (_ : Nat) : Prop := True",
+    ),
+    (
+        "OpenedLocal",
+        NAME,
+        "namespace Shared\ndef big (n : Nat) : Prop := n > 9\nend Shared\nopen Shared in\ndef f (n : Nat) : Prop := big n\nwhere big (_ : Nat) : Prop := True",
+    ),
+    (
+        "InternalName",
+        NAME,
+        "structure Acct where n : Nat\ndef match_1 (n : Nat) : Prop := n > 9\ndef Acct.match_1 (_ : Nat) : Prop := True\ntheorem Acct.t : match_1 1 := trivial",
+    ),
+    ("TypeOfLean", NAME, "structure Float where n : Nat"),
+    ("ClassOfLean", NAME, "structure Monad where n : Nat"),
+    (
+        "TypeWithParameter",
+        NAME,
+        "structure Vector (α : Type) where toArray : α",
+    ),
+    ("ConstructorOfLean", NAME, "structure Vector where n : Nat"),
+    (
+        "FunctionOfType",
+        NAME,
+        "structure Id where n : Nat\ndef Id.run (n : Nat) : Nat := n + 1",
+    ),
+    ("PropositionOfLean", NAME, "def Or : Prop := True"),
+    (
+        "MemberOfLeanThroughType",
+        NAME,
+        "structure Task where n : Nat\ntheorem t : Task.Priority.max = 8 := rfl",
+    ),
+    (
+        "FunctionLikeVariable",
+        NAME,
+        "structure Rule where f : Prop → Prop\ninstance : CoeFun Rule (fun _ => Prop → Prop) := ⟨Rule.f⟩\ntheorem t (not : Rule) (h : ∀ p, not p) : not (1 = 1) := h _",
+    ),
+    (
+        "VariableHidesConstant",
+        NAME,
+        "def limit : Nat := 9\ntheorem t (limit : Nat) (h : limit = 3) : limit = 1 + 2 := h",
+    ),
+    (
+        "ExtendedMember",
+        NAME,
+        "structure Acct where n : Nat\nstructure Base where big : Nat\nstructure Acct.Base where small : Nat\nstructure Acct.Part extends Base",
+    ),
+    (
+        "InstanceArgumentMember",
+        NAME,
+        "structure Acct where n : Nat\nclass Law (α : Type) where v : ∀ a b : α, a = b\nclass Acct.Law (α : Type) where v : α\ntheorem Acct.t [Law Nat] (n : Nat) : n + 0 = n := rfl",
+    ),
+    (
+        "PatternMember",
+        NAME,
+        "inductive Acct where | none | one\ndef Acct.f : Acct → Nat | none => 1 | _ => 2",
+    ),
+    (
+        "TermOpen",
+        NAME,
+        "structure Acct where n : Nat\ndef Acct.max (_ : Nat) : Prop := True\ntheorem t : (open Acct in max 1) := trivial",
+    ),
+    (
+        "TypeOfTheorem",
+        NAME,
+        "structure Acct where n : Nat\ntheorem key : (3 : Nat) - 5 = 0 := rfl\ntheorem Acct.key : (3 : Nat) - 4 = 0 := rfl\ntheorem Acct.t : type_of% key := key",
+    ),
+    (
+        "ArgumentFromProof",
+        NAME,
+        "structure Acct where n : Nat\ndef bound {n : Nat} (_ : n < 9) : Nat := n\ntheorem key : 5 < 9 := by decide\ntheorem Acct.key : 1 < 9 := by decide\ntheorem Acct.t : bound key + 0 = 1 := rfl",
+    ),
+    (
+        "PredicateNamespace",
+        NAME,
+        "def Even (n : Nat) : Prop := n % 2 = 0\ndef Even.max (a _ : Nat) : Nat := a\ntheorem Even.t : max 1 2 = 1 := rfl",
+    ),
 ];
 
 /// Ordinary declarations that give the same text another meaning. They build, and their theorems
@@ -679,6 +897,18 @@ fn instances_and_names_that_change_what_text_means_are_refused() {
         assert!(found, "{module}: {log}");
     }
     assert!(!log.contains(":Specs.Honest"), "{log}");
+    // Where to look, and a name that will not be refused again.
+    for expected in [
+        "NAME:Specs.TypeOfLean.Float:line 4 of Specs.TypeOfLean: the text `Float` means this declaration and hides `Float` of Lean. Rename it, for example `FloatState`\n",
+        "NAME:Specs.ConstructorOfLean.Vector.mk:line 4 of Specs.ConstructorOfLean: the text `Vector.mk` means this declaration and hides `Vector.mk` of Lean. Rename the type, for example `VectorState`, or this part of it\n",
+        "NAME:Specs.Minimum.min:line 4 of Specs.Minimum: the text `min` means this declaration and hides `Min.min` of Lean. Give it a name of its own, or make it a member of a type and write the type wherever you use it, as in `Money.min`\n",
+        "NAME:Specs.MemberInTheorem.Acct.big:line 7 of Specs.MemberInTheorem writes `big`, which means this declaration and not `Specs.MemberInTheorem.big`. Write `Acct.big`, or `.big` where its type is known\n",
+        "NAME:Specs.FunctionVariable.t:line 4 of Specs.FunctionVariable: its variable `not` hides",
+    ] {
+        assert!(log.contains(expected), "{expected}: {log}");
+    }
+    let refused = log.matches(":Specs.TypeWithParameter.").count();
+    assert_eq!(refused, 1, "one refusal for a type and its parts: {log}");
 }
 
 /// Attacks on the compiled feature itself. Each one edits the project after a first build.

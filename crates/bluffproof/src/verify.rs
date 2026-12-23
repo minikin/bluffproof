@@ -1732,7 +1732,10 @@ fn run_parity(
 
     let aliases = slug_aliases(features.iter().map(|feature| feature.slug.as_str()));
     let suite_runs = match prepare_suites(root, plan, specs, &aliases) {
-        Ok(runs) => runs,
+        Ok((runs, warnings)) => {
+            report.warnings.extend(warnings);
+            runs
+        }
         Err(err) => return parity_failed(report, err),
     };
     if suite_runs.is_empty() {
@@ -1776,13 +1779,16 @@ fn slug_aliases<'a>(slugs: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, &
     aliases
 }
 
-/// The suites to run with what each must show, after the checks of the parity tests themselves.
+type SuiteRuns<'a> = Vec<(&'a Suite, ParityRequirements<'a>)>;
+
+/// The suites to run with what each must show, after the checks of the parity tests themselves,
+/// and what those checks warn about.
 fn prepare_suites<'a>(
     root: &Path,
     plan: &'a SuitePlan,
     specs: ParityFeatures<'a>,
     aliases: &'a BTreeMap<&'a str, &'a str>,
-) -> Result<Vec<(&'a Suite, ParityRequirements<'a>)>, String> {
+) -> Result<(SuiteRuns<'a>, Vec<String>), String> {
     check_cargo_targets(root, specs.selected)?;
     let runs = plan_suite_requirements(&plan.suites, specs, aliases, plan.filtered_by_name)?;
     let active_slugs: BTreeSet<&str> = specs.all_slugs.iter().map(String::as_str).collect();
@@ -1793,10 +1799,12 @@ fn prepare_suites<'a>(
         .flat_map(|(_, requirements)| requirements.targets.iter().copied())
         .filter(|feature| seen.insert(feature.slug.as_str()))
         .collect();
-    if !covered.is_empty() {
-        gherkin::harness::check_production_adapters(root, &covered, plan.config_path.as_deref())?;
-    }
-    Ok(runs)
+    let warnings = if covered.is_empty() {
+        Vec::new()
+    } else {
+        gherkin::harness::check_production_adapters(root, &covered, plan.config_path.as_deref())?
+    };
+    Ok((runs, warnings))
 }
 
 /// Adds the finished suites to the report. Returns the slug and language of each generated parity

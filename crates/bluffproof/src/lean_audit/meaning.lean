@@ -104,15 +104,24 @@ structure File where
 structure Scopes where
   /-- Every namespace that some text stands in or opens. -/
   namespaces : NameSet := {}
-  opens : Array OpenDecl := #[]
+  /-- Every `open` and the module it stands in. -/
+  opens : Array (Name × OpenDecl) := #[]
   /-- The lines of the `instance` commands, by module. -/
   instances : Array (Name × LineRange) := #[]
   /-- The theorems that `theorem` commands of the specs declare, except private ones. -/
   theorems : Array Name := #[]
+  /-- The names that the text gives to declarations. -/
+  written : NameSet := {}
 
 private def lines (header : Source.Header) (stx : Syntax) : LineRange :=
   let line (position? : Option String.Pos.Raw) := header.input.fileMap.toPosition (position?.getD 0) |>.line
   (line stx.getPos?, line stx.getTailPos?)
+
+/-- The syntax of the name that `declaration` gives, which an instance can leave out. -/
+private def declId? (declaration : Syntax) : Option Syntax :=
+  if declaration[1].isOfKind ``Parser.Command.declId then some declaration[1]
+  else if declaration.isOfKind ``Parser.Command.instance then declaration[3].getArgs[0]?
+  else none
 
 /-- `declId` with the last part of its name replaced, so that it stands in the same namespace. -/
 private def rename (declId : Syntax) (name : Name) : Syntax :=
@@ -132,6 +141,40 @@ private def elaborate (header : Source.Header) (state : Command.State) (command 
 
 private def noModifiers (modifiers : Syntax) : Syntax :=
   modifiers.setArgs (modifiers.getArgs.map fun _ => mkNullNode)
+
+/-- `command` as an axiom called `copy` that states `signature`. -/
+private def asAxiom (command declId signature : Syntax) (copy : Name) : Syntax :=
+  mkNode command.getKind #[noModifiers command[0],
+    mkNode ``Parser.Command.axiom #[mkAtom "axiom ", rename declId copy, signature]]
+
+/-- What the names in `command` mean, by the place where each one starts: Lean elaborates a copy
+under another name and says it. An anonymous name stands for a variable. The copy may fail, for
+example because its recursion is one no more. A name that Lean did not reach is then missing. -/
+private def meanings (header : Source.Header) (state : Command.State) (command : Syntax) :
+    IO (Std.HashMap String.Pos.Raw (Array Name)) := do
+  let copy := `«copy of the declaration»
+  let declaration := command[1]
+  let copied := match declaration.getKind with
+    | ``Parser.Command.theorem => asAxiom command declaration[1] declaration[2] copy
+    | ``Parser.Command.example =>
+      asAxiom command (mkNode ``Parser.Command.declId #[mkIdent copy, mkNullNode]) declaration[1] copy
+    | ``Parser.Command.instance =>
+      let named := declaration[3].setArgs (declaration[3].getArgs.map (rename · copy))
+      mkNode command.getKind #[noModifiers command[0], declaration.setArg 3 named]
+    | _ => mkNode command.getKind #[noModifiers command[0], declaration.setArg 1 (rename declaration[1] copy)]
+  let context := { fileName := header.input.fileName, fileMap := header.input.fileMap,
+                   snap? := none, cancelTk? := none }
+  let state := { state with messages := {}, infoState := { enabled := true } }
+  let .ok ((), after) ← ((Command.elabCommand copied).run context |>.run state).toBaseIO | return {}
+  let mut found := {}
+  for tree in after.infoState.substituteLazy.get.trees do
+    found := tree.foldInfo (init := found) fun _ info found => match info with
+      | .ofTermInfo term => match term.stx, term.stx.getPos? with
+        | .ident .., some place =>
+          found.insert place ((found.getD place #[]).push (term.expr.getAppFn.constName?.getD .anonymous))
+        | _, _ => found
+      | _ => found
+  return found
 
 private def sameMeaning (env : Environment) (options : Options) (one other : Expr) : IO Bool := do
   if one == other then return true
@@ -157,9 +200,7 @@ private def checkStatement (file : File) (state : Command.State) (command : Synt
   let some info := (declaredTheorem? file state command).bind state.env.find?
     | reject "STATEMENT" name "the compiled module does not declare this theorem"
   let copy := `«statement of the theorem»
-  let statement := mkNode ``Parser.Command.axiom
-    #[mkAtom "axiom ", rename declaration[1] copy, declaration[2]]
-  match ← elaborate file.header state (mkNode command.getKind #[noModifiers command[0], statement]) with
+  match ← elaborate file.header state (asAxiom command declaration[1] declaration[2] copy) with
   | .error text => reject "STATEMENT" name s!"its statement does not elaborate on its own: {text}"
   | .ok env =>
     let some again := env.find? (name.getPrefix ++ copy)
@@ -203,27 +244,32 @@ private partial def openInside (header : Source.Header) (state : Command.State) 
 
 /-- Reads a file, runs the checks of a spec and collects the scopes. -/
 def checkFile (env : Environment) (options : Options) (file : File) (scopes : IO.Ref Scopes)
-    (checkNames : Command.State → Syntax → IO Unit) : IO Unit := do
+    (checkNames : Command.State → Syntax → Nat → IO Unit) : IO Unit := do
   let examples ← IO.mkRef 0
   let wires ← IO.mkRef 0
   -- Private declarations of a file resolve in its own module only.
   let env := env.setMainModule file.module
   let error? ← Source.forCommands file.header env options fun state command => do
+    let (_, last) := lines file.header command
     Source.forDeclarations state file.header command fun state command => do
       let state ← openInside file.header state command
-      checkNames state command
+      checkNames state command last
       let scope := state.scopes.head!
       let declaration := command[1]
       let kind := declaration.getKind
-      let inner := if declaration[1].isOfKind ``Parser.Command.declId then
-          Source.fullName scope declaration[1][0].getId |>.getPrefix
-        else scope.currNamespace
+      let inner := match declId? declaration with
+        | some declId => Source.fullName scope declId[0].getId |>.getPrefix
+        | none => scope.currNamespace
+      if let some declId := declId? declaration then
+        scopes.modify fun scopes =>
+          { scopes with written := scopes.written.insert (Source.fullName scope declId[0].getId) }
       scopes.modify fun scopes => { scopes with
         namespaces := (prefixes inner ++ scope.openDecls.filterMap fun
           | .simple name _ => some name
           | .explicit .. => none).foldl .insert scopes.namespaces
         opens := scope.openDecls.foldl (init := scopes.opens) fun opens decl =>
-          if opens.any (toString · == toString decl) then opens else opens.push decl }
+          if opens.any (toString · == toString (file.module, decl)) then opens
+          else opens.push (file.module, decl) }
       if kind == ``Parser.Command.instance
           || (command[0].find? (·.isOfKind ``Parser.Attr.instance)).isSome then
         scopes.modify fun scopes =>
@@ -338,6 +384,8 @@ structure Names where
   env : Environment
   inToolchain : Name → Bool
   isProject : Name → Bool
+  /-- The types of the project that an instance turns into something else, such as a function. -/
+  coerced : NameSet
 
 /-- What a reader can take for the meaning of a name: not a theorem, and not what Lean adds. -/
 private def Names.isNamed (names : Names) (name : Name) : Bool :=
@@ -347,19 +395,18 @@ private def Names.isNamed (names : Names) (name : Name) : Bool :=
     | some _ => !isAuxRecursor names.env name && !isNoConfusion names.env name
 
 /-- What `short` means in the namespace `outer` besides `own`: a declaration of Lean, or one of the
-project in a namespace further out. -/
-private def Names.others (names : Names) (opens : Array OpenDecl) (outer short own : Name) : Array Name := Id.run do
-  let { env, inToolchain, isProject } := names
+project in a namespace further out. `module` is where the text stands. -/
+private def Names.others (names : Names) (opens : Array OpenDecl) (module outer short own : Name) :
+    Array Name := Id.run do
+  let { env, inToolchain, isProject, .. } := names
   let lean (name : Name) : Array Name :=
     let named := (name :: getAliases env name (skipProtected := false)).toArray
     named.filter fun name => inToolchain name && names.isNamed name
   let mut found := #[]
-  for space in outer :: outer :: prefixes outer.getPrefix ++ [.anonymous] do
+  for space in prefixes outer ++ [.anonymous] do
     let name := space ++ short
     found := found ++ lean name
-    let privates := (env.getModuleIdxFor? own).toArray.map fun index =>
-      mkPrivateNameCore env.header.moduleNames[index.toNat]! name
-    found := found ++ (privates.push name).filter fun name =>
+    found := found ++ #[mkPrivateNameCore module name, name].filter fun name =>
       isProject name && name != own && names.isNamed name
   for decl in opens do
     match decl with
@@ -372,6 +419,50 @@ private def Names.others (names : Names) (opens : Array OpenDecl) (outer short o
       (lean parent).filter (fun name => !(env.find? name).any isType) ++ values parent
     | _ => #[]
   return found ++ values short
+
+/-- The declarations of the project besides `own` that `short` means through one of `opens`. -/
+private def Names.opened (names : Names) (opens : Array OpenDecl) (module short own : Name) :
+    Array Name :=
+  opens.flatMap fun decl =>
+    let target? := match decl with
+      | .simple space except => if except.contains short then none else some (space ++ short)
+      | .explicit id target => if id == short then some target else none
+    target?.toArray.flatMap fun name => #[mkPrivateNameCore module name, name].filter fun name =>
+      names.isProject name && name != own && names.isNamed name
+
+/-- Whether `type` is the type of a type that holds data, and not of a proposition. -/
+private def isDataSort : Expr → Bool
+  | .sort level => !level.isZero
+  | _ => false
+
+/-- Whether Lean cannot take the name of the type `name` for `other`: `name` is a type of the
+project without parameters, and `other` one of Lean that needs an argument, such as `Task α`. In
+`x : Task` only the project's can be meant, and `Task Nat` is an error. Lean adds no missing
+argument, and only an instance for `Type` could turn one of the two into the other, which
+`checkInstance` refuses. A class is refused all the same, because `[Stream]` reads as one. -/
+private def Names.differInKind (names : Names) (name other : Name) : Bool :=
+  let { env, .. } := names
+  let rec needsArgument : Expr → Bool
+    | .forallE _ type body binder =>
+      (binder.isExplicit && !type.isOptParam && !type.isAutoParam) || needsArgument body
+    | _ => false
+  names.isProject name && names.inToolchain other && !isClass env name && !isClass env other &&
+    (env.find? name).any (isDataSort ·.type) &&
+    (env.find? other).any fun info => isDataSort info.type.getForallBody && needsArgument info.type
+
+/-- What the text `short` for the declaration `own` hides, for a reader who knows Lean and has seen
+the namespaces further out. -/
+private def Names.hidden? (names : Names) (opens : Array OpenDecl) (module outer short own : Name) :
+    Option Name :=
+  (names.others opens module outer short own).find? (!names.differInKind own ·)
+
+/-- What the name of the theorem `own` means further out. A proof in a statement can decide what the
+statement says, as in `type_of% key` or through an implicit argument. -/
+private def Names.otherProof? (names : Names) (module outer short own : Name) : Option Name :=
+  let found : List Name := (prefixes outer ++ [Name.anonymous]).flatMap fun space =>
+    [mkPrivateNameCore module (space ++ short), space ++ short]
+  found.find? fun name =>
+    name != own && names.env.contains name && (names.isProject name || names.inToolchain name)
 
 /-- Whether `space` is a type of the project, so that its members are written with the name of the
 type or after a value of it. -/
@@ -394,6 +485,29 @@ private partial def Names.behind (names : Names) (type : Name) : Array Name :=
     #[parent.structName] ++ names.behind parent.structName
   | _ => #[]
 
+/-- Where `name` is declared, for a message. -/
+private def Names.place (names : Names) (name : Name) : String :=
+  let line? := (declRangeExt.find? (level := .server) names.env name).map (·.range.pos.line)
+  let module? := (names.env.getModuleIdxFor? name).bind (names.env.header.moduleNames[·.toNat]?)
+  match line?, module? with
+  | some line, some module => s!"line {line} of {module}: "
+  | _, _ => ""
+
+/-- The text for a declaration that hides another one of the same name, and that one. -/
+private def Names.hides? (names : Names) (scopes : Scopes) (name : Name) : Option (Name × Name) := do
+  let { env, .. } := names
+  let user := (privateToUserName? name).getD name
+  let module := (env.getModuleIdxFor? name).bind (env.header.moduleNames[·.toNat]?) |>.getD .anonymous
+  (prefixes user.getPrefix ++ [Name.anonymous]).findSome? fun (outer : Name) => do
+    guard <| outer.isAnonymous || scopes.namespaces.contains outer
+    guard <| !names.isProjectType outer
+    let short := user.replacePrefix outer .anonymous
+    guard <| !(short.isAtomic && isProtected env name)
+    let here := scopes.opens.filterMap fun (owner, decl) => if owner == module then some decl else none
+    let other ← names.hidden? (scopes.opens.map (·.2)) module outer short name
+      <|> (names.opened here module short name)[0]?
+    return (short, other)
+
 /-- Refuses a declaration with the name of another one, so that text means something else than a
 reader takes it for. The members of a type are the exception: `Money.min` and `a.min b` show which
 one is meant. `checkText` finds the text that writes such a name without the type. -/
@@ -402,28 +516,36 @@ def Names.checkDeclaration (names : Names) (scopes : Scopes) (name : Name) : Met
   let user := (privateToUserName? name).getD name
   -- What Lean adds to a type, such as `ctorIdx`, has no place in the text.
   unless names.isNamed name && (declRangeExt.find? (level := .server) env name).isSome do return
-  for outer in prefixes user.getPrefix ++ [.anonymous] do
-    unless outer.isAnonymous || scopes.namespaces.contains outer do continue
-    if names.isProjectType outer then continue
-    let short := user.replacePrefix outer .anonymous
-    if short.isAtomic && isProtected env name then continue
-    if let some other := (names.others scopes.opens outer short name)[0]? then
-      reject "NAME" name s!"the text `{short}` means this declaration and hides {names.owner other}. Give it a name of its own, or make it a member of a type, as in `def Money.{short.getString!}`"
-      return
+  -- Lean makes up the names of the other instances.
+  if isInstanceCore env name && !scopes.written.contains user then return
   let type := user.getPrefix
   let member := user.replacePrefix type .anonymous
+  let isPart := env.isProjectionFn name || (env.find? name) matches some (.ctorInfo _)
+  if let some (short, other) := names.hides? scopes name then
+    -- Another name for the type changes the names of its constructors and fields too.
+    let types := #[type, name.getPrefix].filter fun type => isPart && names.isProjectType type
+    if types.any (names.hides? scopes · |>.isSome) then return
+    let fix := if let some type := types[0]? then
+        s!"Rename the type, for example `{type.getString!}State`, or this part of it"
+      else if (env.find? name).any (fun (info : ConstantInfo) => isDataSort info.type.getForallBody) then
+        s!"Rename it, for example `{short.getString!}State`"
+      else s!"Give it a name of its own, or make it a member of a type and write the type wherever you use it, as in `Money.{short.getString!}`"
+    reject "NAME" name s!"{names.place name}the text `{short}` means this declaration and hides {names.owner other}. {fix}"
+    return
   let isFunction := (env.find? name) matches some (.defnInfo _) && !env.isProjectionFn name
   if isFunction && names.isProjectType type then
     for behind in names.behind type do
       let other := behind ++ member
       if other != name && (names.inToolchain other || names.isProject other) && names.isNamed other then
-        reject "NAME" name s!"after a value of `{type}`, `.{member}` means this declaration and hides {names.owner other}. Give it a name of its own"
+        reject "NAME" name s!"{names.place name}after a value of `{type}`, `.{member}` means this declaration and hides {names.owner other}. Give it a name of its own"
         return
 
 /-- The nodes in `stx` that name a field or an argument, or declare the name. -/
 private def isLabel (stx : Syntax) : Bool :=
   [``Parser.Command.declId, ``Parser.Term.structInstLVal, ``Parser.Command.structSimpleBinder,
-    ``Parser.Command.ctor, ``Parser.Termination.suffix].contains stx.getKind
+    ``Parser.Command.ctor, ``Parser.Termination.suffix,
+    -- `.min` means the member of the type that Lean expects there, whatever the namespace.
+    ``Parser.Term.dotIdent].contains stx.getKind
 
 /-- The names that `stx` writes, with their places. -/
 private partial def namesIn (stx : Syntax) (found : Array Syntax := #[]) : Array Syntax :=
@@ -434,13 +556,11 @@ private partial def namesIn (stx : Syntax) (found : Array Syntax := #[]) : Array
       stx.getArgs.foldl (init := found) fun found arg => if arg.isIdent then found else namesIn arg found
     else found
   else if stx.isOfKind ``Parser.Term.namedArgument then namesIn stx[3] found
+  -- In `(a.f).min b` and `a |>.min b` the type of the value decides what `min` means.
+  else if [``Parser.Term.proj, ``Parser.Term.pipeProj].contains stx.getKind then
+    stx.getArgs.toList.zipIdx.foldl (init := found) fun found (arg, index) =>
+      if index == 2 && arg.isIdent then found else namesIn arg found
   else stx.getArgs.foldl (fun found arg => namesIn arg found) found
-
-/-- The arguments a declaration names before its colon. -/
-private partial def parameters (stx : Syntax) (found : Array Syntax := #[]) : Array Syntax :=
-  if [``Parser.Term.explicitBinder, ``Parser.Term.implicitBinder, ``Parser.Term.strictImplicitBinder].contains stx.getKind then
-    found ++ stx[1].getArgs.filter (·.isIdent)
-  else stx.getArgs.foldl (fun found arg => parameters arg found) found
 
 /-- The names of the functions that `where` and `let rec` declare in `stx`. -/
 private partial def localFunctions (stx : Syntax) (found : Array Syntax := #[]) : Array Syntax :=
@@ -449,62 +569,106 @@ private partial def localFunctions (stx : Syntax) (found : Array Syntax := #[]) 
     else found
   stx.getArgs.foldl (fun found arg => localFunctions arg found) found
 
-/-- Every constant that the compiled declaration `name` and what Lean derives from it mention. -/
-private def Names.usedBy (names : Names) (module name : Name) : NameSet := Id.run do
-  let some index := names.env.getModuleIdx? module | return {}
-  let mut used := {}
-  let data := names.env.header.moduleData[index.toNat]!
-  for const in data.constNames, info in data.constants do
-    if name.isPrefixOf (privateToUserName const) then
-      used := (info.type.getUsedConstants ++ (info.value? (allowOpaque := true)).elim #[] (·.getUsedConstants)).foldl .insert used
-  return used
-
 /-- Refuses text that names a member of a type without the type, where the same text also names
-something else. In a theorem and an example only the statement counts. -/
-def Names.checkText (names : Names) (file : File) (state : Command.State) (command : Syntax) :
-    IO Unit := do
+something else, and a local function with the name of another one. In a theorem and an example only
+the statement counts. `last` is the last line of the command, which can be a `mutual` block. -/
+def Names.checkText (names : Names) (file : File) (state : Command.State) (command : Syntax)
+    (last : Nat) : IO Unit := do
   let scope := state.scopes.head!
+  let opens := scope.openDecls.toArray
   let declaration := command[1]
   let isProof := [``Parser.Command.theorem, ``Parser.Command.example].contains declaration.getKind
   let text := if declaration.isOfKind ``Parser.Command.theorem then declaration[2]
     else if isProof then declaration[1] else declaration
-  let own? := if declaration[1].isOfKind ``Parser.Command.declId then
-      some (Source.fullName scope declaration[1][0].getId) else none
+  let own? := (declId? declaration).map fun declId => Source.fullName scope declId[0].getId
   let own := own?.getD .anonymous
-  let bound := parameters text
-  let used? := if isProof then none else own?.map (names.usedBy file.module)
+  let at_ (stx : Syntax) : String := s!"line {(lines file.header stx).1} of {file.module}"
   if isProof then
     if let some found := text.find? fun part => [``Parser.Term.letI, ``Parser.Term.haveI].contains part.getKind then
-      reject "INSTANCE" own s!"line {(lines file.header found).1} of {file.module} writes `{found[0].getAtomVal}` in a statement. The instance it makes can change what the rest means. State the theorem without it"
+      reject "INSTANCE" own s!"{at_ found} writes `{found[0].getAtomVal}` in a statement. The instance it makes can change what the rest means. State the theorem without it"
       return
+  else if own.isInternalDetail then
+    reject "NAME" own s!"{at_ declaration}: Lean gives names such as `{own.getString!}` to what it adds itself. Give it a name that starts with a letter and says what it is"
+    return
+  -- Lean reads the text of `def Money.half` as if it stood in `namespace Money`.
+  let inner := own?.elim scope.currNamespace (·.getPrefix)
   for ident in localFunctions text do
-    if let some other := (names.others #[] .anonymous ident.getId.eraseMacroScopes .anonymous)[0]? then
-      reject "NAME" (own ++ ident.getId) s!"the text `{ident.getId}` means this local function and hides {names.owner other}. Give it a name of its own"
+    let name := ident.getId.eraseMacroScopes
+    if let some other := (names.others opens file.module inner name (own ++ name)
+        ++ names.opened opens file.module name (own ++ name))[0]? then
+      reject "NAME" (own ++ name) s!"{at_ ident}: the text `{name}` means this local function and hides {names.owner other}. Give it a name of its own"
       return
+  -- What stands further down did not exist yet when Lean read this text.
+  let isLater (name : Name) : Bool :=
+    let module? := (names.env.getModuleIdxFor? name).bind (names.env.header.moduleNames[·.toNat]?)
+    module? == some file.module &&
+      (declRangeExt.find? (level := .server) names.env name).any (·.range.pos.line > last)
+  let mut suspects := #[]
   for ident in namesIn text do
     let id := ident.getId.eraseMacroScopes
     if (`_root_).isPrefixOf id then continue
-    if bound.any fun param => param.getId == id && param.getPos?.getD 0 < ident.getPos?.getD 0 then continue
-    for (found, fields) in ResolveName.resolveGlobalName state.env scope.opts scope.currNamespace scope.openDecls id do
+    -- In a `mutual` block Lean may leave out the end of the prefix.
+    let spaces := prefixes inner ++ [scope.currNamespace]
+    let results := spaces.flatMap (ResolveName.resolveGlobalName state.env scope.opts · scope.openDecls id)
+    for (found, fields) in results do
       let user := privateToUserName found
-      unless names.isProject found && names.isNamed found && user != own do continue
-      if used?.any (!·.contains found) then continue
       let short := fields.foldl (fun id _ => id.getPrefix) id
+      if names.inToolchain found then
+        -- `Task.pure` stays Lean's when the project has a type `Task` without that member.
+        let types := (prefixes short.getPrefix).flatMap fun type =>
+          (spaces.flatMap (ResolveName.resolveGlobalName state.env scope.opts · scope.openDecls type)).filterMap
+            fun (type, fields) => if fields.isEmpty && names.isProjectType type then some type else none
+        if let some type := types.find? (!isLater ·) then
+          reject "NAME" own s!"{at_ ident} writes `{short}`, which means {names.owner found}, although `{privateToUserName type}` is a type of the project. Rename the type, for example `{type.getString!}State`"
+          return
+      let isProof := names.env.find? found matches some (.thmInfo _)
+      unless names.isProject found && (isProof || names.isNamed found) && !isLater found do continue
       let outer := short.components.foldl (fun name _ => name.getPrefix) user
-      -- `checkDeclaration` covers every other namespace.
-      unless names.isProjectType outer do continue
-      if let some other := (names.others scope.openDecls.toArray outer short found)[0]? then
-        reject "NAME" found s!"line {(lines file.header ident).1} of {file.module} writes `{short}`, which means this declaration and not {names.owner other}. Write `{user.getPrefix.getString!}.{user.getString!}`, or `.{user.getString!}` where its type is known"
-        return
+      if isProof then
+        if let some other := names.otherProof? file.module outer short found then
+          suspects := suspects.push (ident, found, short, other)
+        continue
+      -- `checkDeclaration` covers the other declarations of a namespace that is no type.
+      let hidden? := if names.isProjectType outer then names.hidden? opens file.module outer short found
+        else none
+      if let some other := hidden? <|> (names.opened opens file.module short found)[0]? then
+        suspects := suspects.push (ident, found, short, other)
+  if suspects.isEmpty then return
+  let meanings ← meanings file.header state command
+  for (ident, found, short, other) in suspects do
+    let meant := (ident.getPos?.bind (meanings[·]?)).getD #[found]
+    unless meant.contains found do continue
+    let user := privateToUserName found
+    let member := user.replacePrefix user.getPrefix .anonymous
+    let isProof := names.env.find? found matches some (.thmInfo _)
+    let fix := match user.getPrefix with
+      | .str _ space =>
+        let known := if names.isProjectType user.getPrefix && !isProof then s!", or `.{member}` where its type is known" else ""
+        let full := Name.mkSimple space ++ member
+        if full == short then s!"`_root_.{user}`" else s!"`{full}`{known}"
+      | _ => s!"`_root_.{user}`"
+    reject "NAME" found s!"{at_ ident} writes `{short}`, which means this declaration and not {names.owner other}. Write {fix}"
+    return
+
+/-- The instances that the module at `index` declares. -/
+def instancesOf (env : Environment) (index : ModuleIdx) : Array Name :=
+  (instanceExtension.ext.getModuleEntries env index).filterMap fun
+    | .global entry | .scoped _ entry => entry.globalName?
+
+/-- Whether the instance `info` turns values of one type into values of another. -/
+def isCoercion (info : ConstantInfo) : Bool :=
+  match info.type.getForallBody.getAppFn.constName? with
+  | some (.str .anonymous cls) => cls.startsWith "Coe"
+  | _ => false
 
 /-- What Lean unfolds a type to, as far as that shows whether its values are functions. -/
-private partial def isDataType (env : Environment) (type : Expr) : Bool :=
+private partial def Names.isDataType (names : Names) (type : Expr) : Bool :=
   match type.consumeMData with
   | .forallE .. | .sort _ => false
   | type => match type.getAppFn with
-    | .const name levels => match env.find? name with
+    | .const name levels => !names.coerced.contains name && match names.env.find? name with
       | some (.defnInfo info) =>
-        isDataType env ((info.value.instantiateLevelParams info.levelParams levels).beta type.getAppArgs)
+        names.isDataType ((info.value.instantiateLevelParams info.levelParams levels).beta type.getAppArgs)
       | some (.inductInfo _) => true
       | _ => false
     | _ => true
@@ -512,12 +676,14 @@ private partial def isDataType (env : Environment) (type : Expr) : Bool :=
 /-- Refuses a variable with the name of a value, a type or an operator of Lean, such as
 `(true : Bool)`, and an instance argument that changes what ordinary text means. A variable such as
 `(min : Nat)` is fine, because it cannot stand where the function `min` does. -/
-def Names.checkBinders (names : Names) (name : Name) : MetaM Unit := do
+def Names.checkBinders (names : Names) (scopes : Scopes) (name : Name) : MetaM Unit := do
   let { env, .. } := names
   let info ← getConstInfo name
   unless names.isNamed name || info matches .thmInfo _ do return
   unless (declRangeExt.find? (level := .server) env name).isSome do return
   let space := ((privateToUserName? name).getD name).getPrefix
+  let module := (env.getModuleIdxFor? name).bind (env.header.moduleNames[·.toNat]?) |>.getD .anonymous
+  let opens := scopes.opens.filterMap fun (owner, decl) => if owner == module then some decl else none
   let found ← IO.mkRef false
   let visit (expr : Expr) : MetaM Unit := do
     let (binder, type, body) ← match expr with
@@ -525,12 +691,13 @@ def Names.checkBinders (names : Names) (name : Name) : MetaM Unit := do
       | _ => return
     unless body.hasLooseBVar 0 && !(← found.get) do return
     if !binder.hasMacroScopes && binder.isAtomic then
-      for other in names.others #[] space binder name do
-        let isValue := names.inToolchain other && match env.find? other with
+      for other in names.others opens module space binder name ++ names.opened opens module binder name do
+        let isValue := match env.find? other with
           | some (.ctorInfo _) | some (.inductInfo _) => true
-          | _ => false
-        if isValue || !isDataType env type then
-          reject "NAME" name s!"its variable `{binder}` hides {names.owner other}. Give it another name"
+          | some info => names.isProject other && names.isDataType info.type
+          | none => false
+        if isValue || !names.isDataType type then
+          reject "NAME" name s!"{names.place name}its variable `{binder}` hides {names.owner other}. Give it another name"
           found.set true
           return
     if (← isClass? type).isSome then
@@ -565,7 +732,15 @@ unsafe def main (args : List String) : IO UInt32 := do
   let owned (project : Bool) (name : Name) : Bool := match env.getModuleIdxFor? name with
     | some index => fromToolchain[index.toNat]! != project
     | none => false
-  let table : Meaning.Names := { env, inToolchain := owned false, isProject := owned true }
+  let mut coerced : NameSet := {}
+  for module in env.header.moduleNames, position in [0:env.header.moduleNames.size] do
+    if fromToolchain[position]! then continue
+    let some index := env.getModuleIdx? module | continue
+    for name in Meaning.instancesOf env index do
+      let some info := env.find? name | continue
+      if Meaning.isCoercion info then
+        coerced := (info.type.getUsedConstants.filter (owned true)).foldl .insert coerced
+  let table : Meaning.Names := { env, inToolchain := owned false, isProject := owned true, coerced }
   let scopes ← IO.mkRef ({} : Meaning.Scopes)
   for module in env.header.moduleNames, position in [0:env.header.moduleNames.size] do
     if fromToolchain[position]! then continue
@@ -578,9 +753,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   for module in env.header.moduleNames, position in [0:env.header.moduleNames.size] do
     if fromToolchain[position]! then continue
     let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
-    let instances := (instanceExtension.ext.getModuleEntries env index).filterMap fun
-      | .global entry | .scoped _ entry => entry.globalName?
-    for name in instances do
+    for name in Meaning.instancesOf env index do
       let line? := (declRangeExt.find? (level := .server) env name).map (·.range.pos.line)
       let handWritten := !(name matches .str _ "_sizeOf_inst") && match line? with
         | some line => scopes.instances.any fun (owner, range) => owner == module && range.contains line
@@ -588,7 +761,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       run <| Meaning.checkInstance (owned true) handWritten name
     for name in env.header.moduleData[index.toNat]!.constNames do
       run <| table.checkDeclaration scopes name
-      run <| table.checkBinders name
+      run <| table.checkBinders scopes name
   let mut specs : Nat := 0
   let mut theorems : Nat := 0
   for { module, blocks? } in input.specs, position in [0:input.specs.size] do

@@ -54,8 +54,15 @@ Lean code and Lake settings:
   `include_str` and all others could change what a theorem means or hide an error. The Forbidden
   Scan names the line and what to write instead.
 - **Breaking:** a declaration cannot have a name that Lean already uses, whatever its arguments
-  are. Rename `insert`, `get`, `Task` or `Id`, or make it a member of a type of yours, as in
-  `def Cart.insert`. The same holds for local functions and for variables that are functions.
+  are. Rename `insert` or `get`, or make it a member of a type of yours, as in `def Cart.insert`.
+  The same holds for local functions and for variables that are functions. A project type without
+  parameters may be called `Task`, `Stream`, `Vector`, `Id` or `Option` when its members do not
+  collide with those of Lean's type.
+- **Breaking:** `verify` reads names the way Lean does in `theorem Money.rule_1` and
+  `def Money.half`: a plain `min` there means `Money.min` when that exists, and is refused when
+  Lean or an outer namespace has a `min` too. Write `Money.min`. The same holds for functions in
+  `where` and `let rec` and for variables that hide something of the project, and for a function
+  that calls itself by a short name that Lean also has.
   An instance argument such as `[Add Nat]` and `letI` in a statement are refused.
 - **Breaking:** an instance must be for a type the project declares, so `100`, `=` and `≤` keep
   their meaning. A handwritten instance that differs from one Lean already finds is refused, and
@@ -195,6 +202,12 @@ Files and toolchain:
 
 ### Changed
 
+- Errors about names give the file and the line, and suggest a new name for a type. With several
+  errors, the headline, the file and `--spec` in the next step belong to the same one.
+- A feature field named like a Lean keyword gets a message that says to rename it, and a spec file
+  with a `module` header gets the reason and the fix instead of `out of sync`.
+- `verify` warns when a parity adapter catches every error, in the text and as `warnings` in the
+  JSON report. The run does not fail for it.
 - Compiled features whose inputs are only booleans, enums and objects of those, with at most 1,000
   combinations, compare every combination. Each needs one more comparison for each scenario.
 - Generated parity tests wait up to 30 seconds for one oracle answer instead of 5. `verify` waits
