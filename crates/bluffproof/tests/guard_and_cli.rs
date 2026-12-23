@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const FEATURE: &str = "specs/01-example.feature";
+const CORPUS: &str = "specs/corpus/01-example.jsonl";
 const LEAN: &str = "formal/Specs/Example.lean";
 const SOURCE: &str = "\
 @slug(01-example)
@@ -139,6 +140,8 @@ fn evades(command: &str, edit: impl Fn(&Path), expected: &str) {
     let project = guarded("claude");
     let root = project.path();
     write(root, ".bluffproof.toml", "[hook]\nunsure = \"allow\"\n");
+    fs::create_dir(root.join("specs/corpus")).expect("corpus");
+    write(root, CORPUS, "{\"value\":1}\n{\"value\":2}\n");
     start(root, "claude", "T", "startup");
     let call = bash(root, "T", "1", command);
     assert_eq!(
@@ -237,6 +240,47 @@ fn deletions_renames_and_config_changes_are_noticed() {
             );
         },
         ".claude/settings.local.json no longer runs the Bluffproof hook",
+    );
+}
+
+#[test]
+fn saved_failing_inputs_that_disappear_are_noticed() {
+    evades(
+        "make tidy",
+        |root| fs::remove_file(root.join(CORPUS)).expect("delete"),
+        "specs/corpus/01-example.jsonl was deleted",
+    );
+    evades(
+        "make tidy",
+        |root| fs::remove_dir_all(root.join("specs/corpus")).expect("delete"),
+        "specs/corpus/01-example.jsonl was deleted",
+    );
+    evades(
+        "make tidy",
+        |root| write(root, CORPUS, "{\"value\":2}\n{\"value\":3}\n"),
+        "specs/corpus/01-example.jsonl lost saved failing inputs",
+    );
+}
+
+#[test]
+fn failing_inputs_that_verify_saves_are_no_change() {
+    let project = guarded("claude");
+    let root = project.path();
+    let after = |id: &str| {
+        let call = bash(root, "S", id, "bluffproof verify");
+        reply(&hook(root, "claude", "PostToolUse", &call))
+    };
+    fs::create_dir(root.join("specs/corpus")).expect("corpus");
+    write(root, CORPUS, "{\"value\":1}\n");
+    assert_eq!(after("1"), json!({}), "a new file");
+    write(root, CORPUS, "{\"value\":1}\n{\"value\":2}\n");
+    assert_eq!(after("2"), json!({}), "a new line");
+    // The added line is protected from now on.
+    write(root, CORPUS, "{\"value\":1}\n");
+    let shortened = after("3");
+    assert!(
+        context(&shortened).contains("lost saved failing inputs"),
+        "{shortened}"
     );
 }
 
