@@ -198,7 +198,7 @@ assert all(d['type'] == 'done' and d['passed'] for d in done), done",
     assert_eq!(observed.compared["01-ship"], 1_002);
     assert_eq!(observed.compared["02-flag"], 3);
     assert!(observed.tested.contains(&("01-ship".into(), "fake".into())));
-    assert!(observed.failing.is_empty());
+    assert_eq!(observed.failing, Vec::new());
 }
 
 #[test]
