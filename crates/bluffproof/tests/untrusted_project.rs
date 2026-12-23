@@ -171,7 +171,7 @@ fn only_old_records_of_the_guard_are_pruned() {
     let foreign = [
         "notes.txt".to_owned(),
         "notes.json".to_owned(),
-        format!("{}.json", name("A")),
+        format!("{}.json", name("E")),
         format!("{}.json.bak", name("a")),
         format!("{}.tmp-12", name("b")),
         format!("{}.tmp-12-x", name("b")),
