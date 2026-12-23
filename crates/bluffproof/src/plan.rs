@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::approved::{Format, package_text};
 use crate::build_config::{config_dir, is_build_config};
 use crate::config::PathPattern;
-use crate::diagnostics::{Outcome, SCHEMA_VERSION, Stage};
+use crate::diagnostics::{Outcome, SCHEMA_VERSION, Stage, names_module};
 use crate::digest::object_id;
 use crate::gherkin;
 use crate::lake_policy;
@@ -983,7 +983,7 @@ impl Subject {
         if found.is_empty() {
             return Ok(Vec::new());
         }
-        // A spec that names a changed one may import it.
+        // A spec that names a changed one, or a module below it, may import it.
         let mut sources = BTreeMap::new();
         for path in &changes.present {
             if let Some(module) = self.module_of_lean(path)
@@ -998,7 +998,10 @@ impl Subject {
         loop {
             let before = found.len();
             for (module, source) in &sources {
-                if found.iter().any(|name| source.contains(name.as_str())) {
+                let names_changed = found.iter().any(|name| {
+                    names_module(source, name) || names_module(source, &format!("{name}Check"))
+                });
+                if names_changed {
                     found.insert(module.clone());
                 }
             }

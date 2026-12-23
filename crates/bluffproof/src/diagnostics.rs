@@ -496,6 +496,34 @@ fn locate(root: &Path, text: &str) -> Option<Location> {
     })
 }
 
+/// The names in `text`, whole: `Specs.Cart` is not one of those in `Specs.CartItems.total`.
+fn lean_names(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !(ch.is_alphanumeric() || "_'!?.«»".contains(ch)))
+        .map(|name| name.trim_end_matches('.'))
+        .filter(|name| !name.is_empty())
+}
+
+/// Whether `text` names `module` or something in it.
+pub(crate) fn names_module(text: &str, module: &str) -> bool {
+    lean_names(text).any(|name| {
+        name.strip_prefix(module)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// Whether `text` holds the name `name`, alone or after a namespace.
+fn mentions(text: &str, name: &str) -> bool {
+    lean_names(text).any(|found| found.rsplit('.').next() == Some(name))
+}
+
+/// The line and module of a message that says `line <n> of <module>`.
+fn stated_place(text: &str) -> Option<(usize, &str)> {
+    text.match_indices("line ").find_map(|(at, word)| {
+        let (line, rest) = text[at + word.len()..].split_once(" of ")?;
+        Some((line.parse().ok()?, lean_names(rest).next()?))
+    })
+}
+
 /// How the meaning check starts its messages.
 const MEANING_LABELS: [&str; 6] = [
     "INSTANCE:",
@@ -811,29 +839,51 @@ impl<'a> Index<'a> {
         } else {
             stage.code()
         };
-        let mut found = Diagnostic::new(stage, code, headline(text));
-        // Each line of a meaning error names a problem of its own.
+        // Each line of a meaning error names a problem of its own, so everything else in the
+        // diagnostic has to come from the line in the headline.
         let text = match code {
-            Code::Meaning => text.lines().nth(1).unwrap_or(text),
+            Code::Meaning => text
+                .lines()
+                .find(|line| MEANING_LABELS.iter().any(|label| line.starts_with(label)))
+                .unwrap_or(text),
             _ => text,
         };
-        for feature in &self.features {
-            if !text.contains(&format!("Specs.{}", feature.module)) {
-                continue;
-            }
-            found.lean = Some(Location {
-                file: format!("formal/Specs/{}.lean", feature.module),
-                line: None,
-            });
+        let mut found = Diagnostic::new(stage, code, headline(text));
+        let place = stated_place(text)
+            .and_then(|(line, module)| Some((Some(line), self.lean_file(module)?)));
+        let place = place.or_else(|| {
+            lean_names(text).find_map(|name| self.lean_file(name).map(|file| (None, file)))
+        });
+        let Some((line, file)) = place else {
+            return found;
+        };
+        if let Some(feature) = self.by_lean_file(&file) {
             let named = bdd_rules(&feature.rules)
-                .find(|(_, _, name)| text.contains(name.as_str()))
+                .find(|(_, _, name)| mentions(text, name))
                 .map(|(number, _, _)| number);
             if let Some(number) = named {
                 self.set_rule(&mut found, feature, number);
             }
-            break;
         }
+        found.lean = Some(Location { file, line });
         found
+    }
+
+    /// The file of the module that declares `name`: the longest start of the name that is the
+    /// module of a feature or a file in `formal`.
+    fn lean_file(&self, name: &str) -> Option<String> {
+        let name = name.strip_prefix("Specs.")?;
+        name.char_indices()
+            .filter(|(_, ch)| *ch == '.')
+            .map(|(at, _)| at)
+            .chain([name.len()])
+            .rev()
+            .map(|end| &name[..end])
+            .find_map(|module| {
+                let file = format!("formal/Specs/{}.lean", module.replace('.', "/"));
+                let is_feature = self.features.iter().any(|feature| feature.module == module);
+                (is_feature || self.root.join(&file).is_file()).then_some(file)
+            })
     }
 
     fn suite(&self, suite: &SuiteReportEntry, facts: &SuiteFacts) -> Diagnostic {
@@ -1170,7 +1220,7 @@ fn name_missing_rule(index: &Index<'_>, found: &mut [Diagnostic]) {
         };
         let message = diagnostic.message.clone();
         let rule = bdd_rules(&feature.rules).find(|(number, title, name)| {
-            message.contains(&format!("Rule {number}: {title} (")) || message.contains(name)
+            message.contains(&format!("Rule {number}: {title} (")) || mentions(&message, name)
         });
         if let Some((number, _, _)) = rule {
             index.set_rule(diagnostic, feature, number);
@@ -1180,11 +1230,17 @@ fn name_missing_rule(index: &Index<'_>, found: &mut [Diagnostic]) {
 
 /// The hint of the first diagnostic and the smallest command that checks the fix.
 fn next_action(root: &Path, config_path: Option<&Path>, first: &Diagnostic) -> String {
+    // `--spec` takes the specs only, not a helper module beside them.
     let module = first
         .lean
         .as_ref()
-        .and_then(|place| Path::new(&place.file).file_stem()?.to_str())
-        .filter(|name| is_shell_safe(name) && *name != "Main");
+        .and_then(|place| {
+            place
+                .file
+                .strip_prefix("formal/Specs/")?
+                .strip_suffix(".lean")
+        })
+        .filter(|name| is_shell_safe(name) && !name.contains('/') && *name != "OracleWire");
     let command = match first.code {
         Code::Forbidden
         | Code::Build
@@ -1575,6 +1631,60 @@ end Specs.Shipping
             assert_eq!(report.diagnostics[0].code, code);
             assert_eq!(report.decision, decision);
         }
+    }
+
+    #[test]
+    fn a_meaning_error_names_the_place_of_the_problem_in_its_headline() {
+        let feature = |slug: &str| {
+            let source = "Feature: Count\n  Rule: Count\n    Scenario: One\n      Given value is 1\n      Then result is 1\n  Rule: Count all\n    Scenario: Two\n      Given value is 2\n      Then result is 2\n";
+            gherkin::parse_feature(Some(slug), source).expect("feature")
+        };
+        let index = Index {
+            root: Path::new("/nowhere"),
+            features: vec![
+                feature("01-cart"),
+                feature("02-cart-items"),
+                feature("03-order"),
+            ],
+            model_values: &[],
+        };
+        let other = "NAME:Specs.Cart.max:line 7 of Specs.Cart: the text `max` hides `Max.max`";
+        for (first, file, line) in [
+            (
+                "NAME:Specs.CartItems.max:line 12 of Specs.CartItems: the text `max` hides `Max.max`",
+                "formal/Specs/CartItems.lean",
+                Some(12),
+            ),
+            (
+                "NAME:Specs.CartItems.max:line 3 of Specs.Order writes `max`",
+                "formal/Specs/Order.lean",
+                Some(3),
+            ),
+            (
+                "STATEMENT:Specs.CartItems.rule_2_count_all:it states something else",
+                "formal/Specs/CartItems.lean",
+                None,
+            ),
+        ] {
+            for text in [first.to_owned(), format!("{first}\n{other}")] {
+                let found = index.proof(Stage::AxiomAudit, &text);
+                assert_eq!(found.message, first);
+                let place = found.lean.as_ref().expect("a place");
+                assert_eq!((place.file.as_str(), place.line), (file, line), "{first}");
+                let module = file
+                    .trim_start_matches("formal/Specs/")
+                    .trim_end_matches(".lean");
+                let next = next_action(Path::new("/nowhere"), None, &found);
+                assert!(next.ends_with(&format!("--spec {module}`.")), "{next}");
+            }
+        }
+        let text = "leanchecker: Specs.CartItems.rule_2_count_all fails after Specs.Cart";
+        let found = index.proof(Stage::KernelCheck, text);
+        assert_eq!(
+            found.lean.expect("a place").file,
+            "formal/Specs/CartItems.lean"
+        );
+        assert_eq!(found.rule.as_deref(), Some("Count all"));
     }
 
     #[test]
