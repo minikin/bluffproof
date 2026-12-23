@@ -1,0 +1,512 @@
+//! Adapters that lie, hang, crash or forge evidence. Each must fail its suite.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use super::super::parity::run_suite;
+use super::super::tests::{temp_test_dir, write_script};
+use super::super::{
+    CLASSIC_MIN_DISTINCT, Suite, SuiteObservations, comparison_minimum, slug_aliases,
+};
+use super::*;
+use crate::gherkin::inputs::ParityInputs;
+use crate::gherkin::{FeatureSpec, parse_feature};
+use crate::report::SuiteReportEntry;
+
+const SHIP: &str = "@slug(01-ship)
+Feature: Ship
+  Rule: Orders from 5000 ship free
+    Scenario: Small
+      Given total is 10
+      Then free is false
+    Scenario: Large
+      Given total is 6000
+      Then free is true
+";
+
+const FLAG: &str = "@slug(02-flag)
+Feature: Flag
+  Rule: The flag is turned over
+    Scenario: On
+      Given flag is true
+      Then off is false
+";
+
+/// Answers like a Lean oracle for the two features.
+const ORACLE: &str = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    spec, value = request["spec"], request["input"]
+    reply = {"error": "invalid"}
+    if spec == "01-ship" and isinstance(value, dict) and list(value) == ["total"]:
+        total = value["total"]
+        if type(total) is int and 0 <= total < 2**53:
+            reply = {"free": total >= 5000}
+    if spec == "02-flag" and isinstance(value, dict) and list(value) == ["flag"]:
+        if type(value["flag"]) is bool:
+            reply = {"off": not value["flag"]}
+    print(json.dumps(reply), flush=True)
+"#;
+
+/// What every adapter below starts from.
+const LIBRARY: &str = r#"
+import json, os, signal, socket, subprocess, sys, time
+
+SCHEMAS = json.loads(os.environ["SCHEMAS"])
+
+class Adapter:
+    def __init__(self, spec="01-ship", **changes):
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.connect(os.environ["BLUFFPROOF_ADAPTER_SOCKET"])
+        self.lines = self.socket.makefile("r", encoding="utf-8")
+        hello = {"type": "hello", "protocols": [1], "adapter": "fake", "spec": spec, "schema": SCHEMAS.get(spec, "")}
+        hello.update(changes)
+        self.send(hello)
+        self.first = self.receive()
+
+    def raw(self, data):
+        self.socket.sendall(data)
+
+    def send(self, message):
+        self.raw(json.dumps(message).encode() + b"\n")
+
+    def receive(self):
+        line = self.lines.readline()
+        return json.loads(line) if line else None
+
+    def close(self):
+        self.lines.close()
+        self.socket.close()
+
+    def result(self, case, output):
+        self.send({"type": "result", "id": case["id"], "output": output})
+
+    def serve(self, evaluate, answer=None):
+        while True:
+            case = self.receive()
+            if case is None or case["type"] != "case":
+                self.done = case
+                return case
+            (answer or self.result)(case, evaluate(case["input"]))
+
+    def run(self, evaluate, answer=None):
+        done = self.serve(evaluate, answer)
+        self.close()
+        return done
+
+def ship(value):
+    return {"free": value["total"] >= 5000}
+
+def flag(value):
+    return {"off": not value["flag"]}
+"#;
+
+struct Project {
+    root: PathBuf,
+    features: Vec<FeatureSpec>,
+    inputs: ParityInputs,
+}
+
+impl Project {
+    fn new(name: &str, sources: &[&str]) -> Self {
+        let root = temp_test_dir(name);
+        write_script(&root.join("oracle"), ORACLE);
+        let features = sources.iter().map(|source| parse_feature(None, source));
+        Self {
+            root,
+            features: features.collect::<Result<_, _>>().expect("features"),
+            inputs: ParityInputs::default(),
+        }
+    }
+
+    fn oracle(&self) -> TrustedOracle {
+        TrustedOracle::new(&self.root, self.root.join("oracle")).expect("oracle")
+    }
+
+    /// Runs a suite that is one Python program.
+    fn run(&self, program: &str) -> (SuiteReportEntry, SuiteObservations) {
+        let script = self.root.join("adapter.py");
+        fs::write(&script, format!("{LIBRARY}\n{program}\n")).expect("adapter");
+        let mut suite = Suite::new("Fake", &self.root, &["python3", "adapter.py"]);
+        let schemas: BTreeMap<_, _> = (self.features.iter())
+            .map(|feature| (&feature.slug, harness::schema_hash(feature)))
+            .collect();
+        let schemas = serde_json::to_string(&schemas).expect("schemas");
+        suite.env.insert("SCHEMAS".into(), schemas);
+        suite
+            .env
+            .insert("BLUFFPROOF_PARITY_SEED".into(), "7".into());
+        suite.timeout = Duration::from_secs(60);
+        let aliases = slug_aliases(self.features.iter().map(|feature| feature.slug.as_str()));
+        let minimum = |feature| comparison_minimum(feature, &self.inputs);
+        let requirements = ParityRequirements {
+            min_valid_replies: self.features.iter().map(minimum).sum(),
+            min_distinct: CLASSIC_MIN_DISTINCT,
+            targets: self.features.iter().collect(),
+            inputs: &self.inputs,
+            aliases: &aliases,
+            route_groups: Vec::new(),
+            unscoped: true,
+        };
+        let path = env::var_os("PATH").unwrap_or_default();
+        run_suite(&suite, &self.oracle(), &path, None, &requirements)
+    }
+
+    fn fails(&self, program: &str, problem: &str) -> String {
+        let (entry, _) = self.run(program);
+        assert!(!entry.passed, "passed: {program}");
+        assert!(
+            entry.detail.contains(problem),
+            "{program}\nhas no {problem:?} in\n{}",
+            entry.detail
+        );
+        entry.detail
+    }
+
+    /// Creates the generated Go test, which makes the messages expect an adapter.
+    fn with_go_test(self) -> Self {
+        let test = self.root.join("tests/01_ship_oracle/bluffproof_test.go");
+        fs::create_dir_all(test.parent().expect("parent")).expect("directory");
+        fs::write(test, "package oracle\n").expect("test");
+        self
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn an_adapter_that_agrees_passes_with_every_comparison_counted() {
+    let project = Project::new("adapter-agrees", &[SHIP, FLAG]);
+    let (entry, observed) = project.run(
+        "print('noise', flush=True); print('{\"type\":\"result\"}', file=sys.stderr)
+a, b = Adapter(), Adapter('02-flag')
+assert a.first == {'type': 'welcome', 'protocol': 1}
+done = [a.run(ship), b.run(flag)]
+assert all(d['type'] == 'done' and d['passed'] for d in done), done",
+    );
+    assert!(entry.passed, "{}", entry.detail);
+    assert_eq!(entry.comparison_mode, Some("runner"));
+    // Two scenarios and 1,000 samples, then one scenario and both values of the flag.
+    assert_eq!(entry.suite_reported_comparisons, Some(1_002 + 3));
+    assert_eq!(observed.compared["01-ship"], 1_002);
+    assert_eq!(observed.compared["02-flag"], 3);
+    assert!(observed.tested.contains(&("01-ship".into(), "fake".into())));
+    assert!(observed.failing.is_empty());
+}
+
+#[test]
+fn a_wrong_boundary_is_reported_at_exactly_that_input() {
+    let project = Project::new("adapter-boundary", &[SHIP]);
+    let program = "done = Adapter().run(lambda v: {'free': v['total'] > 5000})
+assert done['passed'] is False and 'true' not in json.dumps(done)
+sys.exit(EXIT)";
+    // The suite's own exit status changes nothing.
+    for exit in ["0", "1"] {
+        let (entry, observed) = project.run(&program.replace("EXIT", exit));
+        assert!(!entry.passed);
+        assert!(
+            entry.detail.contains(
+                "counterexample input: {\"total\":5000}\nexpected: {\"free\":true}\nactual: {\"free\":false}\nseed: 7 "
+            ),
+            "{}",
+            entry.detail
+        );
+        assert_eq!(
+            observed.failing,
+            [("01-ship".to_owned(), json!({"total": 5000}))]
+        );
+        assert_eq!(observed.exited_zero, exit == "0");
+    }
+}
+
+#[test]
+fn an_output_that_only_looks_right_is_a_counterexample() {
+    let project = Project::new("adapter-output", &[SHIP]);
+    for (output, actual) in [
+        ("{}", "{}"),
+        ("None", "null"),
+        ("{'free': 1}", "{\"free\":1}"),
+        ("{'error': ''}", "{\"error\":\"\"}"),
+        ("{'free': False, 'more': 1}", "{\"free\":false,\"more\":1}"),
+    ] {
+        project.fails(
+            &format!("Adapter().run(lambda v: {output})"),
+            &format!("counterexample input: {{\"total\":0}}\nexpected: {{\"free\":false}}\nactual: {actual}\n"),
+        );
+    }
+}
+
+#[test]
+fn a_panic_is_simplified_and_a_dead_or_silent_process_is_named() {
+    let project = Project::new("adapter-crash", &[SHIP]);
+    let panics = "a = Adapter()
+def answer(case, output):
+    if case['input']['total'] >= 70:
+        a.send({'type': 'panic', 'id': case['id'], 'message': 'index\\nout of range'})
+    else:
+        a.result(case, output)
+a.run(ship, answer)";
+    project.fails(
+        panics,
+        "input: {\"total\":70}\nexpected: {\"free\":false}\nactual: panicked: index out of range",
+    );
+    let detail = project.fails(
+        "Adapter().run(lambda v: ship(v) if v['total'] < 5000 else os._exit(0))",
+        "input: {\"total\":6000}\nexpected: {\"free\":true}\nactual: the process ended",
+    );
+    assert!(detail.contains("This input is as it was found"), "{detail}");
+    let start = Instant::now();
+    let detail = project.fails(
+        "Adapter().run(lambda v: ship(v) if v['total'] < 5000 else time.sleep(50))",
+        "actual: no answer within 3s",
+    );
+    assert!(detail.contains("suite was stopped"), "{detail}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn answers_that_do_not_belong_to_the_case_break_the_protocol() {
+    let project = Project::new("adapter-protocol", &[SHIP]);
+    for (program, problem) in [
+        // Twice.
+        (
+            "a = Adapter()\na.run(ship, lambda c, o: (a.result(c, o), a.result(c, o)))",
+            "Send exactly one answer",
+        ),
+        // Before the case.
+        (
+            "a = Adapter()\nfor i in range(1, 9): a.send({'type': 'result', 'id': i, 'output': {'free': False}})\na.run(ship)",
+            "Send exactly one answer",
+        ),
+        // Late: every answer is for the case before.
+        (
+            "a = Adapter(); old = []
+def late(case, output):
+    old.append((case, output)); a.result(*old[max(0, len(old) - 2)])
+a.run(ship, late)",
+            "Send exactly one answer",
+        ),
+        (
+            "a = Adapter()\na.run(ship, lambda c, o: a.send({'type': 'passed', 'id': c['id']}))",
+            "unknown message type \"passed\"",
+        ),
+        (
+            "a = Adapter()\na.run(ship, lambda c, o: a.raw(b'\\xff\\n'))",
+            "not valid UTF-8",
+        ),
+        (
+            "a = Adapter()\na.run(ship, lambda c, o: a.raw(b'{\"type\":\"result\",\"id\":%d,\"output\":{\"free\":true,\"free\":false}}\\n' % c['id']))",
+            "duplicate JSON key",
+        ),
+        // After the end.
+        (
+            "a = Adapter()\na.serve(ship)\na.send({'type': 'result', 'id': 1, 'output': {}})\na.close()",
+            "a message came after the last answer",
+        ),
+    ] {
+        project.fails(program, problem);
+    }
+}
+
+#[test]
+fn an_adapter_must_introduce_itself_in_time_and_for_the_current_feature() {
+    let project = Project::new("adapter-hello", &[SHIP]);
+    let connect =
+        "s = socket.socket(socket.AF_UNIX); s.connect(os.environ['BLUFFPROOF_ADAPTER_SOCKET'])\n";
+    for (program, problem) in [
+        (
+            "time.sleep(8)".to_owned(),
+            "sent no first message within 3s",
+        ),
+        (
+            String::new(),
+            "closed the connection before its first message",
+        ),
+        (
+            "s.sendall(b'{\"type\":\"result\"}\\n'); s.recv(100)".to_owned(),
+            "the first message must have the type",
+        ),
+        (
+            "\ntry:\n    while True: s.sendall(b'x' * 65536)\nexcept OSError: pass".to_owned(),
+            "longer than 8388608 bytes",
+        ),
+    ] {
+        project.fails(&format!("{connect}{program}"), problem);
+    }
+    let detail = project.fails(
+        "first = Adapter(schema='sha256:old').first; assert first['type'] == 'refuse', first",
+        "made for other fields",
+    );
+    let schema = harness::schema_hash(&project.features[0]);
+    assert!(detail.contains("bluffproof compile") && detail.contains(&schema));
+    project.fails(
+        "Adapter(protocols=[2])",
+        "speaks version 1 of the adapter protocol",
+    );
+}
+
+#[test]
+fn a_second_connection_for_a_feature_is_refused_and_fails_the_suite() {
+    let project = Project::new("adapter-twice", &[SHIP]);
+    // The first one answers everything, so only the second one can fail the suite.
+    for program in [
+        "a, b = Adapter(), Adapter()\nassert b.first['type'] == 'refuse', b.first\nb.close()\na.run(ship)",
+        "Adapter().run(ship)\nAdapter()",
+    ] {
+        project.fails(program, "another connection already answers for this spec");
+    }
+}
+
+#[test]
+fn an_adapter_that_asks_the_oracle_fails_however_it_names_the_spec() {
+    let project = Project::new("adapter-echo", &[SHIP]);
+    let echo = "def ask(request):
+    out = subprocess.run([os.environ['BLUFFPROOF_ORACLE_BIN']], input=request.encode(), stdout=subprocess.PIPE)
+    return json.loads(out.stdout)
+seen = {}
+def evaluate(value):
+    if not seen: seen['x'] = ask(REQUEST)
+    return ship(value)
+Adapter().run(evaluate)";
+    for request in [
+        r#"'{"spec":"01-ship","input":{"total":3}}\n'"#,
+        r#"'{"spec":"ship","input":{"total":3}}\n'"#,
+        r#"'{"spec":"\\u0030\\u0031-ship","input":{"total":3}}\n'"#,
+        r#"'{"spec":"other","spec":"01-ship","input":{"total":3}}\n'"#,
+        // A rejected request asks the oracle too.
+        r#"'{"spec":"01-ship","input":{}}\n'"#,
+    ] {
+        project.fails(
+            &echo.replace("REQUEST", request),
+            "Remove every use of BLUFFPROOF_ORACLE_BIN",
+        );
+    }
+}
+
+#[test]
+fn a_suite_without_an_adapter_says_which_one_is_missing() {
+    let project = Project::new("adapter-missing", &[SHIP]).with_go_test();
+    let missing =
+        "no adapter connected for spec \"01-ship\", although tests/01_ship_oracle has one";
+    project.fails("print('ok, no tests to run')", missing);
+    let detail = project.fails(
+        "a = Adapter('09-other'); assert a.first['type'] == 'skip', a.first; a.close()",
+        missing,
+    );
+    assert!(detail.contains("connected for 09-other"), "{detail}");
+    // One feature of two does not stand for both.
+    let both = Project::new("adapter-missing-two", &[FLAG, SHIP]).with_go_test();
+    both.fails("Adapter('02-flag').run(flag)", missing);
+}
+
+#[test]
+fn a_feature_without_an_adapter_still_needs_its_own_comparisons() {
+    let project = Project::new("adapter-mixed", &[FLAG, SHIP]);
+    project.fails(
+        "Adapter('02-flag').run(flag)",
+        "without invoking BLUFFPROOF_ORACLE_BIN",
+    );
+}
+
+#[test]
+fn state_between_calls_shows_when_inputs_come_again() {
+    let project = Project::new("adapter-state", &[SHIP]);
+    let detail = project.fails(
+        "count = [0]
+def evaluate(value):
+    count[0] += 1
+    return ship(value) if count[0] <= 1002 else {'free': False}
+Adapter().run(evaluate)",
+        "evaluate keeps state between calls",
+    );
+    assert!(detail.contains("expected: {\"free\":true}"), "{detail}");
+}
+
+#[test]
+fn a_process_that_outlives_the_suite_fails_it() {
+    let project = Project::new("adapter-leftover", &[SHIP]);
+    let start = Instant::now();
+    project.fails(
+        "a = Adapter(); a.serve(ship)
+if os.fork() == 0:
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2): os.dup2(null, fd)
+    time.sleep(30)
+os._exit(0)",
+        "still holds the connection after the suite ended",
+    );
+    assert!(start.elapsed() < Duration::from_secs(25));
+}
+
+#[test]
+fn a_suite_that_fails_after_a_clean_session_fails() {
+    let project = Project::new("adapter-exit", &[SHIP]);
+    let (entry, observed) =
+        project.run("Adapter().run(ship)\nprint('other test failed'); sys.exit(3)");
+    assert!(!entry.passed && !observed.exited_zero);
+    assert!(entry.detail.contains("other test failed"));
+}
+
+#[test]
+fn the_time_limit_of_the_suite_is_not_blamed_on_the_code() {
+    let mut project = Project::new("adapter-suite-time", &[SHIP]);
+    project.features.truncate(1);
+    let feature = &project.features;
+    let aliases = slug_aliases(feature.iter().map(|feature| feature.slug.as_str()));
+    let requirements = ParityRequirements {
+        min_valid_replies: 1,
+        min_distinct: 1,
+        targets: feature.iter().collect(),
+        inputs: &project.inputs,
+        aliases: &aliases,
+        route_groups: Vec::new(),
+        unscoped: true,
+    };
+    let oracle = project.oracle();
+    let adapters = Adapters {
+        requirements: &requirements,
+        oracle: &oracle,
+        seed: None,
+        eager: true,
+    };
+    let script = project.root.join("slow.py");
+    let body = "Adapter().run(lambda v: (time.sleep(0.4), ship(v))[1])";
+    fs::write(&script, format!("{LIBRARY}\n{body}")).expect("adapter");
+    let schemas = json!({"01-ship": harness::schema_hash(&feature[0])}).to_string();
+    let mut command = Command::new("python3");
+    command.arg(&script).env("SCHEMAS", schemas);
+    let (output, results) = adapters.run(command, Duration::from_secs(3));
+    assert!(output.expect_err("time limit").contains("timed out"));
+    assert!(
+        results.problems.is_empty() && results.failing.is_empty(),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_socket_has_a_short_path_in_a_directory_of_its_own() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = temp_test_dir("adapter-socket");
+    let short = Path::new("/tmp");
+    let listener = Listener::bind_in(short).expect("listener");
+    assert!(listener.path.as_os_str().len() <= MAX_SOCKET_PATH);
+    let mode = fs::metadata(&listener.directory)
+        .expect("directory")
+        .permissions();
+    assert_eq!(mode.mode() & 0o777, 0o700);
+    let directory = listener.directory.clone();
+    drop(listener);
+    assert!(!directory.exists());
+    let long = root.join("x".repeat(120));
+    fs::create_dir_all(&long).expect("long directory");
+    assert!(Listener::bind_in(&long).is_err_and(|err| err.contains("too long")));
+    let _ = fs::remove_dir_all(&root);
+}

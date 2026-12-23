@@ -6,6 +6,7 @@ mod unix {
     use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, ExitStatus, Output, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -166,6 +167,7 @@ mod unix {
         stderr: &mut Stream,
         timeout: Duration,
         what: &str,
+        stop: Option<&AtomicBool>,
     ) -> io::Result<ExitStatus> {
         let start = Instant::now();
         let mut buffer = [0; 8192];
@@ -178,6 +180,9 @@ mod unix {
                 && let Some(status) = child.try_reap()?
             {
                 return Ok(status);
+            }
+            if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                return Err(io::Error::other(format!("{what} was stopped")));
             }
             if !stdout_progress && !stderr_progress {
                 thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -193,6 +198,7 @@ mod unix {
         mut cmd: Command,
         timeout: Duration,
         what: &str,
+        stop: Option<&AtomicBool>,
     ) -> Result<Output, String> {
         let (mut stdout, stdout_writer) = Stream::pipe().map_err(|err| err.to_string())?;
         let (mut stderr, stderr_writer) = Stream::pipe().map_err(|err| err.to_string())?;
@@ -204,7 +210,7 @@ mod unix {
         let mut child =
             RunningSuite::spawn(cmd).map_err(|err| format!("failed spawning {what}: {err}"))?;
 
-        match wait(&mut child, &mut stdout, &mut stderr, timeout, what) {
+        match wait(&mut child, &mut stdout, &mut stderr, timeout, what, stop) {
             Ok(status) => Ok(Output {
                 status,
                 stdout: stdout.bytes,
@@ -260,12 +266,22 @@ mod unix {
 
 pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {
     #[cfg(unix)]
-    return unix::output(cmd, timeout, "suite");
+    return unix::output(cmd, timeout, "suite", None);
     #[cfg(not(unix))]
     {
         let _ = (cmd, timeout);
         Err("running parity suites requires a Unix host (use WSL on Windows)".into())
     }
+}
+
+/// Like `output`, but also kills the suite as soon as `stop` is set.
+#[cfg(unix)]
+pub(super) fn output_until(
+    cmd: Command,
+    timeout: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Output, String> {
+    unix::output(cmd, timeout, "suite", Some(stop))
 }
 
 /// Runs a Lean tool named `what` like a suite: in its own process group, which is killed on
@@ -276,7 +292,7 @@ pub(super) fn tool_output(
     what: &str,
 ) -> Result<Output, String> {
     #[cfg(unix)]
-    return unix::output(cmd, timeout, what);
+    return unix::output(cmd, timeout, what, None);
     #[cfg(not(unix))]
     {
         let _ = timeout;

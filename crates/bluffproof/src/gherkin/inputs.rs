@@ -12,6 +12,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::harness::exhaustive_inputs;
+use super::sampler::Favourites;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
 
@@ -173,6 +174,29 @@ impl ParityInputs {
     /// The canonical JSON of each input a suite for `slug` must compare.
     pub(crate) fn required(&self, slug: &str) -> &[String] {
         self.required.get(slug).map_or(&[], Vec::as_slice)
+    }
+
+    /// The values that random inputs of `feature` should often hold.
+    pub(crate) fn favourites(&self, feature: &FeatureSpec) -> Favourites {
+        let own;
+        let guide = if let Some(guide) = self.guides.get(&feature.slug) {
+            guide
+        } else {
+            own = Constants::of_feature(feature).guide(&[]);
+            &own
+        };
+        let list = |key: &str| guide[key].as_array().into_iter().flatten();
+        Favourites {
+            nats: list("nats").filter_map(Value::as_u64).collect(),
+            strings: list("strings")
+                .filter_map(|text| text.as_str().map(str::to_owned))
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check(feature: &FeatureSpec, input: &Value) -> Result<(), String> {
+        check_object(&feature.input, input, "input")
     }
 }
 

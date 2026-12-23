@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod adapter;
 mod build_output;
 mod cached;
 mod fresh;

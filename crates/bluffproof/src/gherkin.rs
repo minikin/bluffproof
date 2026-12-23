@@ -7,6 +7,7 @@ pub(crate) mod openspec;
 mod outcome;
 mod placeholder;
 mod rename;
+pub(crate) mod sampler;
 mod values;
 
 use std::borrow::Cow;
@@ -2820,6 +2821,13 @@ fn check_known(ty: WireType, context: &str) -> Result<KnownWireType, String> {
             fields: known_fields(fields, &format!("{context}."))?,
         },
     })
+}
+
+/// Reads JSON whose objects name each key once.
+pub(crate) fn parse_unique_json(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text)
+        .map(|UniqueJson(value)| value)
+        .map_err(|err| err.to_string())
 }
 
 struct UniqueJson(Value);

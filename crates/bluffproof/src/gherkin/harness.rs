@@ -12,6 +12,7 @@ use super::compiler::{
 };
 use super::inputs::Constants;
 use super::{FeatureSpec, Fields, KnownWireType, catch_all};
+use crate::digest::{Algorithm, Digest};
 use crate::verify::{InitLanguage, canonical_target};
 
 const RUST: &str = include_str!("templates/parity.rs.txt");
@@ -197,6 +198,13 @@ pub(crate) fn generated_tests(root: &Path, feature: &FeatureSpec) -> Vec<(&'stat
         .into_iter()
         .map(|language| (report_tag(language), path(root, feature, language)))
         .collect()
+}
+
+/// The directory with the Go test of `feature`, relative to `root`, when there is one.
+pub(crate) fn adapter_directory(root: &Path, feature: &FeatureSpec) -> Option<String> {
+    let directory = format!("tests/{}_oracle", feature.slug.replace('-', "_"));
+    let test = root.join(&directory).join("bluffproof_test.go");
+    test.is_file().then_some(directory)
 }
 
 fn has_raw_harness_marker(bytes: &[u8], language: InitLanguage) -> bool {
@@ -1141,6 +1149,18 @@ fn substitute(template: &str, replacements: &[(&str, &str)]) -> String {
     output
 }
 
+/// Names the fields and types of `feature`, so that an adapter made for others is noticed.
+pub(crate) fn schema_hash(feature: &FeatureSpec) -> String {
+    let schema = json!({
+        "slug": feature.slug,
+        "input": shape_object(&feature.input),
+        "output": shape_object(&feature.output),
+    });
+    let mut digest = Digest::new(Algorithm::Sha256);
+    digest.update(schema.to_string().as_bytes());
+    format!("sha256:{}", digest.hex())
+}
+
 fn shape_object(fields: &Fields) -> Value {
     Value::Object(
         fields
@@ -1204,7 +1224,7 @@ fn rust_scenarios(scenarios: &[Value]) -> String {
     lines
 }
 
-fn invalid_inputs(feature: &FeatureSpec) -> Vec<String> {
+pub(crate) fn invalid_inputs(feature: &FeatureSpec) -> Vec<String> {
     let input = &feature.scenarios[0].input;
     let mut invalid = vec![String::from("[]")];
     let mut extra = input.clone();
