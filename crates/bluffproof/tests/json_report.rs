@@ -830,3 +830,42 @@ fn the_action_summary_keeps_reports_inside_a_code_block() {
         assert_eq!(fs::read_to_string(&summary).expect("summary"), expected);
     }
 }
+
+/// Fifty features are more than a failed report keeps of a list.
+fn project_with_many_features() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    fs::create_dir_all(dir.path().join("specs")).expect("specs");
+    for number in 10..60 {
+        fs::write(
+            dir.path().join(format!("specs/{number}-echo{number}.feature.md")),
+            format!(
+                "# Feature: Echo {number}\n## Scenario: s\n- Given a is {number}\n- Then b is {number}\n"
+            ),
+        )
+        .expect("feature");
+    }
+    assert!(
+        Command::new("git")
+            .current_dir(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("git")
+            .success()
+    );
+    dir
+}
+
+#[test]
+fn a_passing_report_keeps_every_entry() {
+    let project = project_with_many_features();
+    let output = Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+        .current_dir(project.path())
+        .args(["compile", "--no-agents", "--format", "json"])
+        .output()
+        .expect("run bluffproof");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("a report");
+    assert_eq!(report["passed"], true, "{report}");
+    assert_eq!(report["features"].as_array().map(Vec::len), Some(50));
+    assert!(report.get("omitted").is_none(), "{report}");
+    assert_matches_schema(&report);
+}

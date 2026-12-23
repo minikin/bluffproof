@@ -185,6 +185,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A passing `compile`, `doctor` or `agents` report is no longer cut to 40 entries per list. A failed one
+  says in `omitted` how many entries of each list it left out.
 - An `Examples:` column that no step uses is an error. Before, rows that expected `false` could
   compile as `true`. A placeholder can have any column name, such as `<max.a>` or `<größe>`,
   instead of staying in the text, and an unknown one is an error.

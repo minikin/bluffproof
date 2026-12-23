@@ -3,6 +3,7 @@
 //! Inside a stage an error is still a string. It becomes a [`Failure`] where it leaves the
 //! stage, and a [`Diagnostic`] when it is reported.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1188,6 +1189,9 @@ pub(crate) struct CommandReport {
     diagnostics: Vec<Diagnostic>,
     next_action: Option<String>,
     log_path: Option<String>,
+    /// How many entries of each list [`fit`] left out.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    omitted: BTreeMap<String, usize>,
     /// What only this command reports.
     #[serde(flatten)]
     details: Map<String, Value>,
@@ -1203,6 +1207,7 @@ impl CommandReport {
             diagnostics: Vec::new(),
             next_action: None,
             log_path: None,
+            omitted: BTreeMap::new(),
             details,
         }
     }
@@ -1225,13 +1230,29 @@ impl CommandReport {
         self
     }
 
+    /// A passing report is what the command found out, so nothing of it is left out.
+    pub(crate) fn to_json(&self) -> String {
+        if self.passed {
+            to_json(self)
+        } else {
+            fit(self)
+        }
+    }
+
     pub(crate) fn print(&self) {
-        println!("{}", fit(self));
+        println!("{}", self.to_json());
+    }
+
+    fn leave_out(&mut self, name: &str, count: usize) {
+        if count > 0 {
+            self.omitted.insert(name.to_owned(), count);
+        }
     }
 }
 
 impl Shrink for CommandReport {
     fn shrink(&mut self, bytes: usize, items: usize, passed: usize) {
+        self.leave_out("diagnostics", self.diagnostics.len().saturating_sub(items));
         self.diagnostics.truncate(items);
         for found in &mut self.diagnostics {
             found.shrink(bytes);
@@ -1239,10 +1260,17 @@ impl Shrink for CommandReport {
         if let Some(next) = &mut self.next_action {
             *next = clip_line(next, bytes);
         }
+        let kept = passed.max(items);
+        let long: Vec<_> = (self.details.iter())
+            .filter_map(|(name, value)| Some((name.clone(), value.as_array()?.len())))
+            .collect();
+        for (name, length) in long {
+            self.leave_out(&name, length.saturating_sub(kept));
+        }
         for value in self.details.values_mut() {
             match value {
                 Value::Array(list) => {
-                    list.truncate(passed.max(items));
+                    list.truncate(kept);
                     for item in list {
                         *item = clip_value(std::mem::take(item), bytes);
                     }
@@ -1518,5 +1546,30 @@ error: build failed
         assert_eq!(place("a b.feature is gone").as_deref(), Some("a b.feature"));
         assert_eq!(place("c.feature: line 4: bad"), None);
         assert_eq!(place("/etc/hosts: line 1: bad"), None);
+    }
+
+    #[test]
+    fn a_shortened_command_report_counts_what_it_leaves_out() {
+        let names: Vec<_> = (0..50).map(|number| format!("feature {number}")).collect();
+        let mut details = Map::new();
+        details.insert("features".into(), json!(names));
+        details.insert("notes".into(), json!(["one"]));
+        let failures: Vec<_> = (0..30)
+            .map(|number| Failure::at(Stage::Compile, Code::Build)(format!("failure {number}")))
+            .collect();
+
+        let passed = CommandReport::new("compile", details.clone());
+        let report: Value = serde_json::from_str(&passed.to_json()).expect("JSON");
+        assert_eq!(report["features"].as_array().map(Vec::len), Some(50));
+        assert!(report.get("omitted").is_none(), "{report}");
+
+        let failed = CommandReport::new("compile", details).failed(Path::new("."), &failures);
+        let report: Value = serde_json::from_str(&failed.to_json()).expect("JSON");
+        assert_eq!(report["features"].as_array().map(Vec::len), Some(40));
+        assert_eq!(report["diagnostics"].as_array().map(Vec::len), Some(20));
+        assert_eq!(
+            report["omitted"],
+            json!({"diagnostics": 10, "features": 10})
+        );
     }
 }

@@ -157,7 +157,9 @@ one counts.
 
 ## Size
 
-A failed `verify`, `compile`, `doctor` or `agents` prints less than 16 KB, in JSON and in the default format. `verify` shortens long
+A failed `verify`, `compile`, `doctor` or `agents` prints less than 16 KB, in JSON and in the default format. A
+report that passed is not shortened. `verify` shortens long
 excerpts and values, drops blocks that a log repeats, and lists fewer passing specs, with the
 number it left out in `specsOmitted`. Everything the failed stage printed is in the file that
-`logPath` names. The next failed run replaces it.
+`logPath` names. The next failed run replaces it. A failed `compile`, `doctor` or `agents` may shorten its lists
+too, and then `omitted` holds the number of entries left out of each, such as `{"features": 30}`.
