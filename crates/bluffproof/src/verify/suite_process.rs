@@ -78,10 +78,24 @@ mod unix {
 
     struct RunningSuite(Option<Child>);
 
+    /// A program that this process just wrote is busy while a child that another thread starts at
+    /// the same time still holds the file.
+    fn spawn(cmd: &mut Command) -> io::Result<Child> {
+        for _ in 0..100 {
+            match cmd.spawn() {
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        cmd.spawn()
+    }
+
     impl RunningSuite {
         fn spawn(mut cmd: Command) -> io::Result<Self> {
             let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
-            let child = cmd.spawn()?;
+            let child = spawn(&mut cmd)?;
             groups.push(Pid::from_child(&child));
             Ok(Self(Some(child)))
         }

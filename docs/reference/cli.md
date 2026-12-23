@@ -187,6 +187,10 @@ project's repository.
 
 A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
+`$XDG_CACHE_HOME/bluffproof/programs` keeps the last 24 of Bluffproof's own
+[compiled checks](../explanation/how-it-works.md#compiled-checks), less than 1 MB each. The runs that
+use no proof cache do not use it either. `BLUFFPROOF_COMPILE_CHECKS=0` lets Lean interpret the checks.
+
 ### Output
 
 | Flag | Default | Effect |

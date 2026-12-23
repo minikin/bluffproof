@@ -164,7 +164,7 @@ impl ProofCache {
             (Source::Local, _) => {}
             (Source::Trusted, _) => unpacked = Some(unpack(store, &entry, &mut packages)?),
         }
-        let tools = LeanTools::resolve(check.repo_root, &packages, path_env, elan_home)?;
+        let tools = LeanTools::resolve(check, &packages, path_env, elan_home)?;
         check_same_lean(&entry, &tools)?;
         if let (Some(dir), Ok(target)) = (&unpacked, oracle) {
             target.binary = dir.path().join("oracle");

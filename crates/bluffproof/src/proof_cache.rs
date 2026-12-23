@@ -35,6 +35,11 @@ const MAX_ENTRY_BYTES: u64 = 16 << 20;
 /// The oldest keys are removed above either limit.
 const MAX_KEYS: usize = 256;
 const MAX_BYTES: u64 = 4 << 30;
+/// A compiled program of Bluffproof has less than 1 MB, and each toolchain in use needs its own.
+const MAX_PROGRAM_BYTES: u64 = 64 << 20;
+const MAX_PROGRAMS: usize = 24;
+/// A SHA-256 in hexadecimal, in front of each program.
+const HASH_BYTES: usize = 64;
 /// A file no entry names may belong to a run that is still writing.
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
@@ -446,6 +451,83 @@ fn outside_project(dir: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Bluffproof's compiled programs, next to the proofs in the user's cache directory.
+impl Store {
+    /// `None` where the user's cache is not used: in CI, with `--fresh` and with `--no-cache`.
+    pub(crate) fn programs(options: &CacheOptions, fresh: bool, root: &Path) -> Option<Self> {
+        if options.disabled || fresh || in_ci() {
+            return None;
+        }
+        let dir = default_dir()?.with_file_name("programs");
+        outside_project(&dir, root).ok()?;
+        Some(Self {
+            dir,
+            source: Source::Local,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            source: Source::Local,
+        }
+    }
+
+    /// The program that was kept as `name`, unless it is damaged or another user can write to it.
+    pub(crate) fn program(&self, name: &str) -> Option<Vec<u8>> {
+        let mut file = self.open(&format!("{name}.program")).ok()??;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_PROGRAM_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let program = bytes.split_off(bytes.len().min(HASH_BYTES));
+        if bytes != checksum(&program).as_bytes() {
+            return None;
+        }
+        // Recently used programs are kept longest.
+        let _ = file.set_modified(SystemTime::now());
+        Some(program)
+    }
+
+    /// Creates the directory. Fails when another user can write to it.
+    pub(crate) fn create(&self) -> Result<(), String> {
+        create(&self.dir)?;
+        self.owner().map(|_| ())
+    }
+
+    pub(crate) fn keep_program(&self, name: &str, program: &[u8]) -> Result<(), String> {
+        self.create()?;
+        self.write(&format!("{name}.program"), |mut file| {
+            file.write_all(checksum(program).as_bytes())
+                .and_then(|()| file.write_all(program))
+                .map_err(|err| format!("cannot write to {}: {err}", self.dir.display()))
+        })?;
+        self.prune_programs();
+        Ok(())
+    }
+
+    fn prune_programs(&self) {
+        let mut programs = Vec::new();
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let time = entry.metadata().and_then(|meta| meta.modified());
+            let time = time.unwrap_or(SystemTime::UNIX_EPOCH);
+            let path = entry.path();
+            let unfinished = entry.file_name().to_string_lossy().starts_with(".tmp-");
+            if unfinished && time.elapsed().is_ok_and(|age| age > ABANDONED) {
+                let _ = fs::remove_file(path);
+            } else if path.extension().is_some_and(|kind| kind == "program") {
+                programs.push((time, path));
+            }
+        }
+        programs.sort();
+        for (_, path) in programs.iter().rev().skip(MAX_PROGRAMS) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl Store {
     /// The cache to read for the project at `root`: the trusted one if it is named, else the
     /// user's own, except in CI and with `--fresh`.
@@ -830,9 +912,9 @@ impl Store {
     }
 }
 
-fn checksum(body: &str) -> String {
+fn checksum(body: impl AsRef<[u8]>) -> String {
     let mut digest = Digest::new(Algorithm::Sha256);
-    digest.update(body.as_bytes());
+    digest.update(body.as_ref());
     digest.hex()
 }
 

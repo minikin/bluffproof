@@ -156,6 +156,11 @@ Files and toolchain:
   `--fresh` and with `--no-cache`. `verify --fresh --save-proofs <dir>` saves proofs, and
   `--proof-cache <dir>` or `BLUFFPROOF_PROOF_CACHE` accepts them from a trusted directory, also in
   CI. See [Proof cache](docs/explanation/how-it-works.md#proof-cache).
+- `verify` compiles its own Lean checks once for each toolchain and keeps them next to the proof
+  cache, instead of having Lean interpret them in every run. In CI, with `--fresh` and with
+  `--no-cache` Lean still interprets them. Where compiling does not work, `verify` says so once and Lean
+  interprets them, with the same result. `BLUFFPROOF_COMPILE_CHECKS=0` turns it off. See
+  [Compiled checks](docs/explanation/how-it-works.md#compiled-checks).
 - `verify` names the Lean installation it used (`toolchainPath` in JSON) and warns when it is
   inside the repository (`toolchainInProject`).
 - OpenSpec projects can compile and verify their capabilities in place. List them under

@@ -4,6 +4,7 @@ mod fresh;
 mod lake_outputs;
 mod lean_tools;
 mod model_values;
+mod native;
 mod outputs;
 mod parity;
 mod source_check;
@@ -19,6 +20,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,6 +56,7 @@ use lake_outputs::{
 pub(crate) use lean_tools::audit_fixture;
 use lean_tools::{LeanTools, run_lake_build};
 pub(crate) use lean_tools::{STOPPED, UNREADABLE};
+use native::{Preparation, Programs};
 use outputs::{finalize_verify, reject_report_outputs, validate_report_outputs};
 pub(crate) use parity::canonical_json;
 #[cfg(test)]
@@ -1558,7 +1561,7 @@ fn plan_parity_inputs(
             inputs::model_constants(sampled, |modules| {
                 gates
                     .tools
-                    .run_lean(inputs::EXTRACTOR, modules, "the model constant extractor")
+                    .run_lean(&native::CONSTANTS, modules, "the model constant extractor")
             })
         },
     )
@@ -2419,6 +2422,7 @@ fn run_lean_gates(
         entry_path: &main_path,
         lakefile,
         filtered: spec_filter.is_some(),
+        programs: Arc::new(Programs::new(&opts.cache, opts.fresh, repo_root)),
     };
     let tool_env = (path_env, elan_home);
     let proofs = reuse_or_check_proofs(&check, opts, tool_env, &mut oracle, cache, report)?;
@@ -2517,6 +2521,12 @@ fn reuse_or_check_proofs(
             return None;
         }
     };
+    // The checks after the build need these, and compiling them can use the time that Lake takes.
+    let mut needed = vec![&native::MEANING, &native::AUDIT];
+    if !opts.proof_only && !check.features.is_empty() {
+        needed.push(&native::CONSTANTS);
+    }
+    let _preparation = Preparation::start(&check.programs, &needed);
     let binary = oracle.as_ref().ok().map(|target| target.binary.as_path());
     let built = build_modules(check, binary, path_env, elan_home);
     if let Err(err) = built {
@@ -2613,6 +2623,7 @@ struct LeanCheck<'a> {
     lakefile: &'a toml::Table,
     /// Whether `--spec` limits the run.
     filtered: bool,
+    programs: Arc<Programs>,
 }
 
 /// Audits the built modules and replays them through the kernel. The audit runs first because it
@@ -2628,8 +2639,8 @@ fn run_proof_checks(
         report.axiom_audit = GateStatus::Failed;
         report.failure_excerpt = Some(message);
     };
-    let audited = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home)
-        .and_then(|tools| {
+    let audited =
+        LeanTools::resolve(check, check.packages, path_env, elan_home).and_then(|tools| {
             tools.check_module_roots()?;
             let output = tools.audit(check.specs, check.entry)?;
             let records = parse_audit(&output, check.specs.len())?;
