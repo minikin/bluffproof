@@ -371,10 +371,13 @@ fn an_adapter_must_introduce_itself_in_time_and_for_the_current_feature() {
             "time.sleep(8)".to_owned(),
             "sent no first message within 3s",
         ),
+        // This process is still there when `verify` looks which one connected.
         (
-            String::new(),
+            "s.shutdown(socket.SHUT_WR); s.recv(100)".to_owned(),
             "closed the connection before its first message",
         ),
+        // This one can be gone by then.
+        (String::new(), "closed the connection before "),
         (
             "s.sendall(b'{\"type\":\"result\"}\\n'); s.recv(100)".to_owned(),
             "the first message must have the type",

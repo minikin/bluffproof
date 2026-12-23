@@ -110,8 +110,17 @@ impl<'a> Connection<'a> {
     pub(super) fn new(stream: UnixStream, state: &'a SuiteState) -> std::io::Result<Self> {
         // On macOS an accepted connection does not block, like the listener.
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(TICK))?;
-        stream.set_write_timeout(Some(TICK))?;
+        for limited in [
+            stream.set_read_timeout(Some(TICK)),
+            stream.set_write_timeout(Some(TICK)),
+        ] {
+            // macOS refuses a limit once the other side has closed the connection. Nothing blocks
+            // then: reading returns what was sent and the end, and writing fails.
+            limited.or_else(|err| match err.kind() {
+                ErrorKind::InvalidInput => Ok(()),
+                _ => Err(err),
+            })?;
+        }
         Ok(Self {
             stream,
             received: Vec::new(),

@@ -139,18 +139,21 @@ impl Adapters<'_, '_> {
     }
 }
 
+const GONE: &str = "it closed the connection before `verify` could see which process it belongs to";
+
 /// Why the process at the other end does not belong to the running suite. Every program of this
 /// user can open the socket, also one that an earlier suite left behind.
 fn stranger(stream: &UnixStream, group: Pid) -> Option<String> {
+    // macOS forgets the process as soon as it closes the connection.
     let Some(peer) = peer_process(stream) else {
-        return Some("the system does not tell which process connected".into());
+        return Some(GONE.into());
     };
     match getpgid(Some(peer)) {
         Ok(found) if found == group => None,
         Ok(found) => Some(format!(
             "process {peer} runs in the process group {found}, not in the group {group} of this suite. Only a process that the command of the suite started can answer, and it must stay in the suite's process group: do not start it with setsid or as a daemon."
         )),
-        Err(_) => Some(format!("process {peer} ended right after it connected")),
+        Err(_) => Some(GONE.into()),
     }
 }
 
