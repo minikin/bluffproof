@@ -54,7 +54,7 @@ env = { RUST_BACKTRACE = "1" }
 | `[hook]` | table | none | Settings for the agent hook. |
 | `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](hooks.md#allowing-commands-the-hook-cannot-model). |
 | `[strength]` | table | none | Settings for the [strength score](evidence.md#strength-score). |
-| `enabled` | bool | `true` | `false` turns the score off. |
+| `enabled` | bool | `true` | `false` turns the score off, and with it the warning about [answers that the rules leave open](evidence.md#answers-that-the-rules-leave-open). |
 | `min_percent` | integer from 0 to 100 | none | Fail the run when a suite notices a smaller share of the faults of a feature, or when a feature has no score. Without it, the score never fails a run. It cannot be set together with `enabled = false` or used with hand-written specs. [Threshold](evidence.md#threshold) says how the percentage is computed. `--proof-only` ignores it. |
 | `[openspec]` | table | none | The [OpenSpec](../guides/openspec.md) capabilities to compile and verify. |
 | `capabilities` | array of strings or `"all"` | required | Capability paths under `<root>/specs/`, such as `"identity/user-auth"`. |

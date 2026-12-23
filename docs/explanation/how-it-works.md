@@ -80,6 +80,10 @@ change and an input that would catch it. This says something about the tests, no
 so it fails no run unless you set a threshold.
 [Strength score](../reference/evidence.md#strength-score) has the details.
 
+The same faults test the rules. When no theorem and no scenario is false for a broken model, the
+rules leave its answer open, and `verify` shows
+[the answer and the rule](../reference/evidence.md#answers-that-the-rules-leave-open).
+
 <!-- pending: stateful testing -->
 
 ## One oracle process per suite

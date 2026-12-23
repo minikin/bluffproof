@@ -84,7 +84,9 @@ them when you read the statements:
 - **A copy of the model**, such as `evaluate input = compute input` where `evaluate` is defined as
   `compute`. It holds whatever `compute` does.
 - **A weaker rule**: a result that is `accepted` or `review` where the rule says `accepted`, or a
-  condition that the rule does not have.
+  condition that the rule does not have. After a pass, `verify` warns about
+  [some of these](../reference/evidence.md#answers-that-the-rules-leave-open). No warning does not
+  mean that there are none.
 - **A theorem for another rule** than the one it is named after, and two rules that say the same in
   different words.
 - **A part without content** next to one with content: `0 ≤ total ∧ total ≤ amount` passes for its

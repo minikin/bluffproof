@@ -339,11 +339,68 @@ What a full score does not show: that the code is right, that the rules are righ
 faults would be noticed. A fault in your code that resembles no small change in the model, such as
 a special case for one value, is not among them.
 
+### Answers that the rules leave open
+
+A proof shows that the model follows its theorems. It does not show that a theorem says all that its
+rule says. For the rule "A longer stay costs 2 per started hour, at most 20", the theorem `fee ≤ 20`
+also holds for a model that charges nothing for a whole day. So `verify` also puts each fault that
+every run decides into the theorems and scenarios of the module, and evaluates them. When none of
+them is false for the faulty model, the report shows it:
+
+```text
+Strength: 28 of 28 faults noticed
+  No rule or scenario excludes these faults, as far as the tried inputs show:
+    `input.minutes + 59` became `input.minutes + 58`
+      in Specs.Parking.evaluate, formal/Specs/Parking.lean:24
+      For {"minutes":61,"resident":true}: the model gives {"fee":2}, the fault {"fee":1}
+      Both answers satisfy rule "A longer stay costs 2 per started hour, at most 20" (line 67) and 1 more.
+    If the text of a rule excludes the second answer, make its theorem say so.
+    Otherwise ask the owner of the feature whether a rule is missing. Do not change the feature yourself.
+```
+
+The model may be right all the same. The warning says that nothing but the model decides this answer,
+so a wrong model would have been proven too. When both answers are fine, leave it.
+
+A fault has one of these results, which the [JSON report](json-report.md#strength-score) counts:
+
+| Result | Meaning |
+|---|---|
+| `contradicted` | A theorem or scenario is false for the faulty model. This is certain. |
+| `accepted` | None is false for any tried values. Values that were not tried could still contradict the fault, so this is a hint and not a proof that a rule is weak. |
+| `unclear` | None is false, but one that could be was not evaluated, or only in part. The report lists these statements in `unread` with the cause. Or the faulty model gives no answer for one of the values: it does not end within the limit of steps, or it ends the program. |
+| `untried` | It was not checked. It has no input that every run compares or that `verify` builds from those, or the score left it out, or the time ran out. |
+
+The values come from up to about 400 inputs, half of them the shortest, from the answers to them, and
+from the constants of the model. Of the accepted faults that change the same fields, the report shows
+the one with the shortest input. The text lists up to two for each spec and four in all.
+
+Lean cannot evaluate a statement about all numbers inside a conclusion, such as `∀ n, f n ≤ f (n + 1)`,
+or one with `∃` without a list to search. A theorem whose conditions no tried value meets is in
+`unread` too. A statement that reads an array with the help of a proof is not evaluated for a fault that
+breaks a proof, because it could read outside of the array. The check changes only what the score changes, so it says nothing about logic outside
+of its faults, or about a spec without a score.
+
+Like the score, the check counts steps, so a busy computer does not change its result. Two limits of
+time remain for what steps do not count, such as a loop in a function that only a theorem uses: 5
+seconds for one evaluation and 20 seconds for a spec. A fault that needed more counts as `untried`,
+never as another result, and the report says so:
+
+```text
+  Not checked whether the rules of Specs.Parking exclude 3 faults: the time ran out. Another run may check them.
+```
+
+This is a warning. It fails no run, is not part of `min_percent`, and changes neither the evidence nor
+the proof cache. `[strength] enabled = false` turns it off together with the score. A fault that
+ends the program costs only itself. When a statement does so for the proven model, or faults of
+the spec end more than 10 processes in the score and this check together, the score stays and the
+report says that the rules were not checked.
+
 ### What it costs
 
 On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
 about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
-take about 30 seconds more on four cores. Turn it off with `[strength] enabled = false` where that is
+take about 30 seconds more on four cores. Checking the rules adds about a quarter to the
+computing time of the score on these specs. Turn both off with `[strength] enabled = false` where that is
 too long.
 
 ## Saved failing inputs

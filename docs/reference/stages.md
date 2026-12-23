@@ -368,7 +368,9 @@ instead of counting replies another spec produced.
 
 After every other check has passed, `verify` puts small faults into copies of the model and counts
 how many of them the compared inputs would notice. [Strength score](evidence.md#strength-score)
-says which faults it tries and how to read the result.
+says which faults it tries and how to read the result. It also warns when
+[no rule or scenario excludes a fault](evidence.md#answers-that-the-rules-leave-open). That warning
+never fails a run.
 
 The score cannot turn a failure into a pass. It starts only when nothing has failed, runs in a
 process of its own, and changes neither the evidence nor the proof cache. When it cannot be

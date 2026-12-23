@@ -204,7 +204,23 @@ compared. It is left out when the score is off or the run failed before it.
 | `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |
 | `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |
 | `file`, `line` | Where the changed text stands. Lean keeps no line for a part of a definition, so `verify` looks for the text. `line` is that of the name of the definition when the text is there more than once or is written in another way. |
+| `rules` | Whether the rules notice the faults, described below. Left out when the check did not start. |
 | `catching.savedInputs` | The file of [saved failing inputs](evidence.md#saved-failing-inputs) to add the input to. Left out for a hand-written spec. |
+
+`rules` says whether the theorems and scenarios
+[exclude the faults](evidence.md#answers-that-the-rules-leave-open):
+
+| Field | Meaning |
+|---|---|
+| `contradicted`, `accepted`, `unclear`, `untried` | How many faults have each result. `accepted` means only that no tried value contradicts the fault. |
+| `outOfTime` | How many of the `untried` faults a limit of time left out. Another run may check them. |
+| `inputs` | How many inputs the values came from |
+| `reason` | Why the rules were not checked. All counts are then 0. |
+| `gaps` | One accepted fault for each set of changed fields, the best first. `similar` counts the others that change the same fields. |
+| `gaps[].input`, `gaps[].model`, `gaps[].fault` | An input, the answer of the model and that of the faulty model |
+| `gaps[].fields` | The top-level fields that differ |
+| `gaps[].theorems` | The theorems that apply to this input, mention a field that differs, and allow both answers, each with its `line` and the title of its `rule` |
+| `unread` | The statements that were not evaluated, or only in part, with the `line` and the `reason`. A scenario has no `theorem`. |
 
 ## Size
 

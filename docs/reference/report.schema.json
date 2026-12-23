@@ -588,6 +588,130 @@
                     }
                   }
                 }
+              },
+              "rules": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "inputs",
+                  "contradicted",
+                  "accepted",
+                  "unclear",
+                  "untried",
+                  "outOfTime",
+                  "gaps",
+                  "unread"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "inputs": {
+                    "type": "integer"
+                  },
+                  "contradicted": {
+                    "type": "integer"
+                  },
+                  "accepted": {
+                    "type": "integer"
+                  },
+                  "unclear": {
+                    "type": "integer"
+                  },
+                  "untried": {
+                    "type": "integer"
+                  },
+                  "outOfTime": {
+                    "type": "integer"
+                  },
+                  "gaps": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "change",
+                        "definition",
+                        "input",
+                        "model",
+                        "fault",
+                        "fields",
+                        "theorems",
+                        "similar"
+                      ],
+                      "properties": {
+                        "change": {
+                          "type": "string"
+                        },
+                        "definition": {
+                          "type": "string"
+                        },
+                        "file": {
+                          "type": "string"
+                        },
+                        "line": {
+                          "type": "integer"
+                        },
+                        "input": {},
+                        "model": {},
+                        "fault": {},
+                        "fields": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "theorems": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "theorem",
+                              "line"
+                            ],
+                            "properties": {
+                              "theorem": {
+                                "type": "string"
+                              },
+                              "line": {
+                                "type": "integer"
+                              },
+                              "rule": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "similar": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  },
+                  "unread": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "line",
+                        "reason"
+                      ],
+                      "properties": {
+                        "theorem": {
+                          "type": "string"
+                        },
+                        "line": {
+                          "type": "integer"
+                        },
+                        "reason": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
