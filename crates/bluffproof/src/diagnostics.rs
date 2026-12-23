@@ -900,6 +900,21 @@ impl<'a> Index<'a> {
             })
     }
 
+    /// The feature that a suite recorded a failing input for, or else the one its output names.
+    fn feature_of(&self, shrunk: Option<&(String, Value)>, text: &str) -> Option<&FeatureSpec> {
+        let named = || {
+            let place = |feature: &&FeatureSpec| text.find(&format!("spec {:?}", feature.slug));
+            let named = self
+                .features
+                .iter()
+                .filter(|feature| place(feature).is_some());
+            named.min_by_key(place)
+        };
+        shrunk
+            .and_then(|(slug, _)| self.by_slug(slug))
+            .or_else(named)
+    }
+
     fn suite(&self, suite: &SuiteReportEntry, facts: &SuiteFacts) -> Diagnostic {
         let stage = Stage::OracleParity;
         let name = &suite.language;
@@ -916,17 +931,16 @@ impl<'a> Index<'a> {
                 (Code::Mismatch, format!("its parity test fails for {input}"))
             } else if facts.exited_zero {
                 (Code::Evidence, headline(&text))
+            } else if let Some(problem) = &facts.problem {
+                (Code::Suite, headline(problem))
             } else {
                 (Code::Suite, failure_line(&text))
             };
             let mut found =
                 Diagnostic::new(stage, code, format!("the {name} suite failed: {message}"));
-            let feature = shrunk.and_then(|(slug, _)| self.by_slug(slug)).or_else(|| {
-                self.features
-                    .iter()
-                    .find(|feature| text.contains(&format!("spec {:?}", feature.slug)))
-            });
-            found.spec = feature.and_then(|feature| located(self.root, feature.title_place()));
+            found.spec = self
+                .feature_of(shrunk, &text)
+                .and_then(|feature| located(self.root, feature.title_place()));
             return found;
         };
         witness.suite = Some(name.clone());
@@ -955,25 +969,12 @@ impl<'a> Index<'a> {
                 "the {name} suite disagrees with the model {at}: expected {expected}, got {actual}"
             ),
         );
-        let too_large = witness.expected["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("exceeds MAX_SAFE_INT"));
-        found.hint = if too_large {
-            format!(
-                "The model's result for {} is larger than 9007199254740991, the largest number an output can hold. Change the model so that it limits the result, and the implementation to match.",
-                shown(&witness.input)
-            )
-        } else if text.contains(sequence_text::LEAKED) {
-            sequence_text::LEAKED.to_owned()
-        } else {
-            format!("Fix the implementation so that {place} gives {expected}.")
-        };
+        found.hint = mismatch_hint(&text, &witness, (&place, &expected), shown);
         let only = match self.features.as_slice() {
             [only] => Some(only),
             _ => None,
         };
-        let feature = shrunk.and_then(|(slug, _)| self.by_slug(slug)).or(only);
-        if let Some(feature) = feature {
+        if let Some(feature) = self.feature_of(shrunk, &text).or(only) {
             found.lean = self.model_place(feature);
             found.spec = located(self.root, feature.title_place());
             let input = witness.input.as_object();
@@ -1002,6 +1003,43 @@ impl<'a> Index<'a> {
     }
 }
 
+/// What to do about `witness`, which `text` describes.
+/// `place` is the input or the command that `expected` belongs to.
+fn mismatch_hint(
+    text: &str,
+    witness: &Counterexample,
+    (place, expected): (&str, &str),
+    shown: impl Fn(&Value) -> String,
+) -> String {
+    let input = shown(&witness.input);
+    let too_large = witness.expected["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("exceeds MAX_SAFE_INT"));
+    if too_large {
+        format!(
+            "The model's result for {input} is larger than 9007199254740991, the largest number an output can hold. Change the model so that it limits the result, and the implementation to match."
+        )
+    } else if text.contains(sequence_text::LEAKED) {
+        sequence_text::LEAKED.to_owned()
+    } else if text.contains(KEEPS_STATE) {
+        format!(
+            "Find what evaluate keeps between calls, such as a global variable or a cache. {input} alone is not the cause, because it gave the expected output at another time in this run."
+        )
+    } else if text.contains(PROCESS_ENDED) {
+        format!(
+            "Find out why the process ended. The suite's output can tell. {input} was the last case, but an earlier one can be the cause."
+        )
+    } else {
+        format!("Fix the implementation so that {place} gives {expected}.")
+    }
+}
+
+/// Says that an input passed at one time and failed at another.
+pub(crate) const KEEPS_STATE: &str = "The same input gave the expected output at another time in this run. So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
+
+/// Says that an input may be innocent.
+pub(crate) const PROCESS_ENDED: &str = "The process ended during this case, so no simpler input could be tried. The cause can be an earlier case, for example a goroutine or a thread that it started and that failed later. What the suite printed can tell more.";
+
 /// Starts the error of a suite whose log of oracle replies is not what the oracle answers.
 pub(crate) const DISTRUSTED_REPLY: &str = "the logged oracle reply for spec";
 
@@ -1012,6 +1050,8 @@ pub(crate) struct SuiteFacts {
     pub(crate) failing: Vec<(String, Value)>,
     /// The runner passed, and `verify` rejected its evidence.
     pub(crate) exited_zero: bool,
+    /// Why `verify` rejected an adapter. An error that the adapter prints then only follows from it.
+    pub(crate) problem: Option<String>,
 }
 
 /// What a model returns for the scenario at `scenario`, counted from zero.
@@ -1111,8 +1151,8 @@ fn failure_line(text: &str) -> String {
     let found = ["panicked at", "Error: ", "error: ", "FAIL"]
         .iter()
         .find_map(|word| lines().find(|line| line.contains(word)))
-        // For Go code that does not compile, the line with `FAIL` names only the package.
-        .filter(|line| !line.ends_with("[build failed]"))
+        // For Go code that cannot be compiled or found, the line with `FAIL` names only the package.
+        .filter(|line| !line.ends_with("[build failed]") && !line.ends_with("[setup failed]"))
         .or_else(|| lines().find(|line| is_go_error(line)))
         .or_else(|| lines().next_back());
     match found {
@@ -1799,6 +1839,7 @@ end Specs.Shipping
         let facts = SuiteFacts {
             failing: Vec::new(),
             exited_zero: true,
+            problem: None,
         };
         let index = Index {
             root: Path::new("."),
@@ -1808,6 +1849,79 @@ end Specs.Shipping
         let found = index.suite(&entry, &facts);
         assert_eq!(found.code, Code::Evidence);
         assert_eq!(found.counterexample, None);
+    }
+
+    fn failed_suite(detail: &str, facts: &SuiteFacts) -> Diagnostic {
+        let entry = SuiteReportEntry {
+            language: "Go".into(),
+            command: "go test".into(),
+            passed: false,
+            duration_ms: 1,
+            detail: detail.into(),
+            oracle_replies: None,
+            suite_reported_comparisons: None,
+            comparison_mode: None,
+        };
+        let index = Index {
+            root: Path::new("."),
+            features: Vec::new(),
+            model_values: &[],
+        };
+        index.suite(&entry, facts)
+    }
+
+    #[test]
+    fn the_first_line_names_the_cause_and_not_what_follows_from_it() {
+        let facts = SuiteFacts::default();
+        for (output, cause) in [
+            (
+                "FAIL\tx/tests/a [setup failed]\nFAIL\n# x/tests/a\ntests/a/adapter_test.go:3:8: no required module provides package y; to add it:\n\tgo get y",
+                "to add it: go get y",
+            ),
+            (
+                "FAIL\t./tests/... [setup failed]\nFAIL\n# ./tests/...\npattern ./tests/...: directory prefix tests does not contain modules",
+                "pattern ./tests/...: directory prefix",
+            ),
+            (
+                "FAIL\tx/tests/a [build failed]\nFAIL\ntests/a/adapter_test.go:3:8: undefined: z",
+                "undefined: z",
+            ),
+        ] {
+            let found = failed_suite(output, &facts);
+            assert!(found.message.contains(cause), "{}", found.message);
+        }
+        let refusal = "the go adapter of spec \"a\" failed: an answer has the id 0";
+        let facts = SuiteFacts {
+            problem: Some(refusal.into()),
+            ..SuiteFacts::default()
+        };
+        let found = failed_suite(
+            &format!("{refusal}\n\nBrokenPipeError: [Errno 32] Broken pipe"),
+            &facts,
+        );
+        assert_eq!(found.code, Code::Suite);
+        assert!(found.message.ends_with(refusal), "{}", found.message);
+    }
+
+    #[test]
+    fn the_hint_does_not_ask_to_fix_an_input_that_can_be_innocent() {
+        let facts = SuiteFacts::default();
+        for (note, hint) in [
+            (KEEPS_STATE, "keeps between calls"),
+            (PROCESS_ENDED, "why the process ended"),
+            ("", "Fix the implementation so that {\"n\":1} gives 2"),
+        ] {
+            let text = format!(
+                "counterexample input: {{\"n\":1}}\nexpected: 2\nactual: 3\n{note}\nseed: 1"
+            );
+            let found = failed_suite(&text, &facts);
+            assert_eq!(found.code, Code::Mismatch);
+            assert!(found.hint.contains(hint), "{}", found.hint);
+            assert_eq!(
+                found.hint.contains("Fix the implementation"),
+                note.is_empty()
+            );
+        }
     }
 
     #[test]

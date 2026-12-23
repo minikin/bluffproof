@@ -36,7 +36,10 @@ stream socket. Without the variable, `verify` is not running: skip the test.
 - Ignore fields that you do not know. Treat an unknown `type` as an error.
 - A key must not appear twice in an object.
 
-The socket is only reachable on the same machine. A suite that runs in a container cannot connect.
+Connect from a process that the command of the suite started and that stays in its process group.
+`verify` refuses every other one, so that a program left behind by another suite cannot answer. A
+test runner that puts its tests into groups or sessions of their own cannot connect, for example
+`cargo nextest`, `setsid`, or a server that runs all the time. Neither can a suite in a container.
 
 ## Messages from the adapter
 
@@ -106,7 +109,8 @@ Send it as well when the output cannot be written as JSON. Do not turn an except
 
 `verify` sends the next `case` after it has read the answer to the last one. The same input can come
 more than once. That is how it finds code that keeps state between calls, and how it repeats a
-failure.
+failure. An input that gave the expected output at one time and not at another is reported with a
+note, and is not saved to `specs/corpus/`.
 
 Numbers in an input go up to 9007199254740991, and signed ones down to its negative. Read them into
 a type that holds all of them.
@@ -115,8 +119,9 @@ a type that holds all of them.
 
 1. Return only what your code computes. An adapter never needs the oracle. When a suite asks the
    oracle about a spec that an adapter answers for, `verify` fails.
-2. Answer every case. When the process ends, hangs or closes the connection instead, the input that
-   it got last counts as a failure. `verify` stops a suite that does not answer in time.
+2. Answer every case. When the process ends, hangs or closes the connection instead, the suite
+   fails and the report names the input that came last. If the process ended, an earlier case can be
+   the cause, so `verify` does not save that input. It stops a suite that does not answer in time.
 3. End everything that you started. A process that still holds the connection a second after the
    suite has ended fails the suite.
 4. Exit with status 0 only when the test passed. `verify` decides by itself, but it also fails a
@@ -175,15 +180,68 @@ def main():
 main()
 ```
 
-Run it through a [suite](config.md) in `.bluffproof.toml`:
+[Set up a project](#set-up-a-project) shows how to run it.
 
-```toml
-[suites.shipping]
-command = ["python3", "tests/shipping_adapter.py"]
-```
+## Set up a project
 
-A project in a language that `compile` does not know has no generated parity test. With a
-`[suites]` table, `verify` does not ask for one.
+These steps start a project in a language that `compile` does not know. They use the program above.
+Do not start with `init --bdd`, because it creates a Rust project when it finds no manifest.
+
+1. Write the feature `specs/01-shipping.feature.md`:
+
+   ```markdown
+   `@slug(01-shipping)`
+   # Feature: Shipping
+
+   ## Rule: Orders from 100 ship free
+
+   ### Scenario: Large order
+
+   - Given total is 250
+   - Then fee is 0
+
+   ### Scenario: Small order
+
+   - Given total is 99
+   - Then fee is 7
+   ```
+
+2. Name the command that runs the adapter in `.bluffproof.toml`. Without a [suite](config.md),
+   `verify --require-suites` stops with `BP304`.
+
+   ```toml
+   [suites.shipping]
+   command = ["python3", "tests/shipping_adapter.py"]
+   ```
+
+3. Create the Lean files, and delete the Rust test that `compile` adds when it knows no language of
+   the project. `verify` fails while a generated test is there that no suite runs, so delete it after
+   each `compile`.
+
+   ```bash
+   bluffproof compile
+   rm tests/01_shipping_oracle.rs
+   bluffproof toolchain --local
+   ```
+
+4. Write the model and the proof in `formal/Specs/Shipping.lean`. Replace `evaluate` with:
+
+   ```lean
+   def evaluate (input : SpecInput) : SpecOutput :=
+     { fee := if input.total ≥ 100 then 0 else 7 }
+   ```
+
+   Replace the theorem at the end with:
+
+   ```lean
+   theorem rule_1_orders_from_100_ship_free (input : SpecInput) (h : input.total ≥ 100) :
+       (evaluate input).fee = 0 := by
+     simp [evaluate, h]
+   ```
+
+5. Save the program as `tests/shipping_adapter.py`.
+6. Run `bluffproof verify --require-suites`. It refuses the adapter and prints the schema. Copy that
+   into the adapter, and run the command again. It passes.
 
 ## Sequences of commands
 

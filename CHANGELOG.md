@@ -143,8 +143,10 @@ Files and toolchain:
   The [Go guide](docs/guides/go.md) and [examples/go-rate-limit](examples/go-rate-limit) show it.
 - The [adapter protocol](docs/reference/adapter-protocol.md) connects a test in any language. The test
   answers inputs that `verify` sends over a local socket. `verify` picks the inputs, compares the
-  outputs and finds the simplest failing input. In JSON reports these suites have the
-  `comparisonMode` `runner`.
+  outputs and finds the simplest failing input. Only a process in the suite's own process group can
+  connect. In JSON reports these suites have the `comparisonMode` `runner`.
+- When no suite is selected, `verify` names a manifest in a subfolder and the `[suites]` table that
+  it needs.
 - `@stateful` features describe a sequence of commands, such as acquiring and releasing a lock. Lean
   proves each rule for every state that commands can lead to, and `verify` compares 1,000 or more
   sequences with Rust, TypeScript, Python and Go code. A failure shows the shortest sequence it
@@ -277,6 +279,7 @@ Files and toolchain:
 
 ### Fixed
 
+- Ctrl-C and SIGTERM remove the temporary directories of `verify`.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

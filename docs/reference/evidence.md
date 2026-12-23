@@ -64,8 +64,14 @@ come from the test:
   has now.
 - The adapter never sees the expected output, also not in the message about a failure.
 - The suite fails when anything in it asks the oracle about a spec that an adapter answers for.
-- A generated adapter that never connects fails the suite. So does a suite that exits with an error
-  after a good session, and a process that keeps the connection open after the suite has ended.
+- Only a process in the process group of the running suite can connect.
+- A spec with a generated Go test, for which no adapter connects, fails the suite. So does a suite that
+  exits with an error after a good session, and a process that keeps the connection open after the
+  suite has ended.
+
+`verify` cannot see which test is behind a connection. An adapter names its language and its spec
+itself, so another test that the suite's command starts can answer in place of the generated one.
+Read the [command](config.md) in review as well.
 
 A session that agrees on every input is recorded with the `comparisonMode` `runner`. As with every other
 test, code that is written to deceive can start the built oracle under its own path and copy

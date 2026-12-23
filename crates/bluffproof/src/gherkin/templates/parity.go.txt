@@ -149,10 +149,10 @@ func parityPath(file string) (string, bool) {
 
 // parityPlain prepares an output for JSON. A nil slice becomes an empty list, and text that is not
 // valid UTF-8 is an error, because encoding/json would change it silently.
-func parityPlain(value reflect.Value, place string) (any, error) {
+func parityPlain(value reflect.Value, place string) (interface{}, error) {
 	switch value.Kind() {
 	case reflect.Struct:
-		fields := make(map[string]any, value.NumField())
+		fields := make(map[string]interface{}, value.NumField())
 		for index := 0; index < value.NumField(); index++ {
 			name := value.Type().Field(index).Tag.Get("json")
 			field, err := parityPlain(value.Field(index), place+"."+name)
@@ -163,7 +163,7 @@ func parityPlain(value reflect.Value, place string) (any, error) {
 		}
 		return fields, nil
 	case reflect.Slice:
-		items := make([]any, value.Len())
+		items := make([]interface{}, value.Len())
 		for index := range items {
 			item, err := parityPlain(value.Index(index), place+"[]")
 			if err != nil {

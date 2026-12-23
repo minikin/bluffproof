@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::super::parity::{TrustedOracle, VerifiedComparisons, canonical_json};
 use super::plan::{Case, Expected, Plan};
 use super::wire::{Answer, Connection, Lost, SuiteState};
+use crate::diagnostics::{KEEPS_STATE, PROCESS_ENDED};
 use crate::gherkin::machine::sequences;
 use crate::gherkin::sampler::simpler_inputs;
 use crate::sequence_text::LEAKED;
@@ -28,7 +29,8 @@ const LAST_GROUP: usize = 512;
 pub(super) enum Verdict {
     Passed(VerifiedComparisons),
     Counterexample {
-        input: Value,
+        /// The input, unless another run can pass it: then it is not worth keeping.
+        input: Option<Value>,
         detail: String,
     },
     /// The adapter did not do its part, so nothing is known about the code.
@@ -40,7 +42,7 @@ pub(super) enum Verdict {
 /// A comparison that ends the session at once.
 enum Stop {
     /// The process ended, or did not answer, with this input. No other input can follow.
-    Died(String),
+    Died(String, &'static str),
     Broken(String),
     Killed,
 }
@@ -54,12 +56,19 @@ struct Difference {
     note: Option<&'static str>,
 }
 
-const NOT_SIMPLIFIED: &str =
+impl Difference {
+    fn ended_the_session(&self) -> bool {
+        matches!(self.note, Some(PROCESS_ENDED | NO_ANSWER))
+    }
+}
+
+const NO_ANSWER: &str =
     "This input is as it was found, because no simpler one can be tried after the process is gone.";
-const NOT_REPEATABLE: &str = "The same input gave the expected output earlier in this run or right after. So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
 
 /// How many sequences that agreed go to the adapter again when one differs.
 const LEAK_CHECKS: usize = 10;
+/// How many times the shortened sequence has to fail again.
+const RECHECKS: usize = 20;
 
 pub(super) struct Session<'a, 'c> {
     pub(super) connection: Connection<'c>,
@@ -69,6 +78,8 @@ pub(super) struct Session<'a, 'c> {
     pub(super) adapter: &'a str,
     ids: RandomState,
     asked: u64,
+    /// The inputs that gave the expected output.
+    agreed: BTreeSet<String>,
 }
 
 impl<'a, 'c> Session<'a, 'c> {
@@ -87,6 +98,7 @@ impl<'a, 'c> Session<'a, 'c> {
             adapter,
             ids: RandomState::new(),
             asked: 0,
+            agreed: BTreeSet::new(),
         }
     }
 
@@ -105,52 +117,13 @@ impl<'a, 'c> Session<'a, 'c> {
 
     fn first_difference(&mut self) -> Result<Option<Difference>, Stop> {
         let plan = self.plan;
-        for (index, case) in plan.cases.iter().enumerate() {
-            if let Some(found) = self.compare(&case.input, &case.expected)? {
-                let leaked = self.leak(&plan.cases[..index], &found)?;
-                return Ok(leaked.or(Some(found)));
+        for case in &plan.cases {
+            let found = self.compare(&case.input, &case.expected)?;
+            if found.is_some() {
+                return Ok(found);
             }
         }
         Ok(None)
-    }
-
-    /// Whether what one sequence left behind changed the answer to a later one, which would
-    /// otherwise look like a mistake in the later one. Then a sequence that agreed before differs
-    /// now, or the one that differs agrees after another one.
-    fn leak(&mut self, agreed: &[Case], found: &Difference) -> Result<Option<Difference>, Stop> {
-        let (Some(before), true) = (agreed.last(), self.plan.feature.machine.is_some()) else {
-            return Ok(None);
-        };
-        if found.note.is_some() {
-            return Ok(None);
-        }
-        let (first, last) = agreed.split_at(agreed.len().min(LEAK_CHECKS));
-        let last = &last[last.len().saturating_sub(LEAK_CHECKS)..];
-        let note = Some(LEAKED);
-        for case in first.iter().chain(last) {
-            // The one just before is what left something behind for the one that differs.
-            for case in [before, case] {
-                if let Some(leaked) = self.compare(&case.input, &case.expected)? {
-                    return Ok(Some(Difference { note, ..leaked }));
-                }
-            }
-            if self.compare(&found.input, &found.expected)?.is_none() {
-                return Ok(Some(Difference {
-                    note,
-                    ..found.clone()
-                }));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Why an input that agreed before differs now.
-    fn not_repeatable(&self) -> &'static str {
-        if self.plan.feature.machine.is_some() {
-            LEAKED
-        } else {
-            NOT_REPEATABLE
-        }
     }
 
     /// Sends inputs from all over the run again. State that one call leaves behind for the next
@@ -160,9 +133,9 @@ impl<'a, 'c> Session<'a, 'c> {
         let step = plan.cases.len().div_ceil(REPEATED).max(1);
         let again: Vec<&Case> = plan.cases.iter().step_by(step).collect();
         for case in again.into_iter().rev() {
-            if let Some(mut found) = self.compare(&case.input, &case.expected)? {
-                found.note = Some(self.not_repeatable());
-                return Ok(Some(found));
+            let found = self.compare(&case.input, &case.expected)?;
+            if found.is_some() {
+                return Ok(found);
             }
         }
         Ok(None)
@@ -173,25 +146,26 @@ impl<'a, 'c> Session<'a, 'c> {
         let actual = match self.ask(input) {
             Ok(Answer::Output(output)) => canonical_json(&output),
             Ok(Answer::Panicked(message)) => format!("panicked: {message}"),
-            Err(Stop::Died(how)) => {
+            Err(Stop::Died(how, note)) => {
                 let found = Difference {
                     input: input.to_owned(),
                     expected: expected.clone(),
                     actual: how,
-                    note: Some(NOT_SIMPLIFIED),
+                    note: Some(note),
                 };
                 return Ok(Some(found));
             }
             Err(stop) => return Err(stop),
         };
         if !expected.rejected && actual == expected.json {
+            self.agreed.insert(input.to_owned());
             return Ok(None);
         }
         Ok(Some(Difference {
             input: input.to_owned(),
             expected: expected.clone(),
             actual,
-            note: None,
+            note: self.agreed.contains(input).then_some(self.varies()),
         }))
     }
 
@@ -219,18 +193,20 @@ impl<'a, 'c> Session<'a, 'c> {
     fn lost(&self, lost: Lost, waiting: bool) -> Stop {
         match lost {
             Lost::Killed => Stop::Killed,
-            Lost::Closed if waiting => {
-                Stop::Died("the process ended or closed the connection instead of answering".into())
-            }
+            Lost::Closed if waiting => Stop::Died(
+                "the process ended or closed the connection instead of answering".into(),
+                PROCESS_ENDED,
+            ),
             Lost::Closed => Stop::Broken(format!(
-                "it closed the connection after {} of {} inputs",
+                "it closed the connection after {} of {} inputs. If its process ended, the cause can be an earlier case, for example a thread that it started and that failed later.",
                 self.asked.saturating_sub(1),
                 self.plan.cases.len()
             )),
             Lost::Silent if waiting => {
                 // A process that hangs would use up the time of the whole suite.
                 self.state.stop.store(true, Ordering::Relaxed);
-                Stop::Died(format!("no answer within {:?}", self.state.limits.answer))
+                let limit = self.state.limits.answer;
+                Stop::Died(format!("no answer within {limit:?}"), NO_ANSWER)
             }
             Lost::Silent => {
                 self.state.stop.store(true, Ordering::Relaxed);
@@ -241,30 +217,125 @@ impl<'a, 'c> Session<'a, 'c> {
         }
     }
 
+    /// What to report without looking for simpler inputs: an input that gave the expected output at
+    /// one time in this run and another output at another time, or `found` when the process ended.
+    fn settled(&mut self, found: &Difference) -> Result<Option<Difference>, Stop> {
+        if let Some(settled) = self.varying(found)? {
+            return Ok(Some(settled));
+        }
+        // Code that has only now begun to fail also fails for the input that came first.
+        let first = &self.plan.cases[0];
+        if !self.agreed.contains(&first.input) {
+            return Ok(None);
+        }
+        let changed = self.compare(&first.input, &first.expected)?;
+        let changed = changed.map(|changed| {
+            if changed.ended_the_session() {
+                found.clone()
+            } else {
+                changed
+            }
+        });
+        if changed.is_none() && self.plan.feature.machine.is_some() {
+            return self.depends_on_others(found);
+        }
+        Ok(changed)
+    }
+
+    /// Whether another sequence changes the answer to `found`. What one sequence left behind would
+    /// otherwise look like a mistake in a later one.
+    fn depends_on_others(&mut self, found: &Difference) -> Result<Option<Difference>, Stop> {
+        let mut cases = self.plan.cases.iter();
+        let count = (cases.position(|case| case.input == found.input)).unwrap_or_default();
+        let agreed = &self.plan.cases[..count];
+        // The one just before is what left something behind for the one that differs.
+        let Some(before) = agreed.last() else {
+            return Ok(None);
+        };
+        let (first, last) = agreed.split_at(count.min(LEAK_CHECKS));
+        let last = &last[last.len().saturating_sub(LEAK_CHECKS)..];
+        for case in first.iter().chain(last) {
+            for case in [before, case] {
+                if let Some(changed) = self.compare(&case.input, &case.expected)? {
+                    let ended = changed.ended_the_session();
+                    return Ok(Some(if ended { found.clone() } else { changed }));
+                }
+            }
+            if let Some(varying) = self.varying(found)? {
+                return Ok(Some(varying));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `found` with a note, when its input now gives the expected output. It is final without one
+    /// when the process has ended.
+    fn varying(&mut self, found: &Difference) -> Result<Option<Difference>, Stop> {
+        let note = match self.compare(&found.input, &found.expected)? {
+            None => Some(self.varies()),
+            Some(again) if again.ended_the_session() => None,
+            Some(_) => return Ok(None),
+        };
+        Ok(Some(Difference {
+            note,
+            ..found.clone()
+        }))
+    }
+
+    /// Why an input gives one output at one time and another at another time.
+    fn varies(&self) -> &'static str {
+        if self.plan.feature.machine.is_some() {
+            LEAKED
+        } else {
+            KEEPS_STATE
+        }
+    }
+
     /// Looks for a simpler input that fails too, again and again until there is none.
     fn simplify(&mut self, found: Difference) -> Result<Option<Difference>, Stop> {
         if found.note.is_some() {
             return Ok(Some(found));
         }
-        let Some(mut best) = self.compare(&found.input, &found.expected)? else {
-            let note = Some(self.not_repeatable());
-            return Ok(Some(Difference { note, ..found }));
-        };
+        if let Some(settled) = self.settled(&found)? {
+            return Ok(Some(settled));
+        }
+        let mut best = found;
         let start = Instant::now();
         let mut tried = BTreeSet::new();
         // Nothing after the first wrong step matters.
         if let Some(input) = cut(self.plan.feature.machine.is_some(), &best)
             && let Some(shorter) = self.first_of(vec![input])?
         {
+            if shorter.ended_the_session() {
+                return Ok(Some(best));
+            }
             best = shorter;
         }
         while best.note.is_none() {
             let Some(next) = self.simpler(&best.input, &mut tried, start)? else {
                 break;
             };
+            if next.ended_the_session() {
+                // What ended the process is not sure. The last difference is.
+                return Ok(Some(best));
+            }
             best = next;
         }
-        Ok(Some(best))
+        self.confirm(best).map(Some)
+    }
+
+    /// Runs a shortened sequence again. Code that uses the clock or a random number can have failed
+    /// by chance each time so far.
+    fn confirm(&mut self, best: Difference) -> Result<Difference, Stop> {
+        if self.plan.feature.machine.is_none() || best.note.is_some() {
+            return Ok(best);
+        }
+        for _ in 0..RECHECKS {
+            if let Some(varying) = self.varying(&best)? {
+                return Ok(varying);
+            }
+        }
+        Ok(best)
     }
 
     /// The first input one step simpler than `input` that fails.
@@ -358,8 +429,9 @@ impl<'a, 'c> Session<'a, 'c> {
             detail,
             "seed: {seed} (set BLUFFPROOF_PARITY_SEED={seed} to repeat this run)"
         );
+        let repeatable = !matches!(found.note, Some(KEEPS_STATE | LEAKED | PROCESS_ENDED));
         Verdict::Counterexample {
-            input: serde_json::from_str(&found.input).unwrap_or_default(),
+            input: repeatable.then(|| serde_json::from_str(&found.input).unwrap_or_default()),
             detail,
         }
     }
@@ -367,7 +439,7 @@ impl<'a, 'c> Session<'a, 'c> {
     fn stopped(&mut self, stop: Stop) -> Verdict {
         match stop {
             Stop::Killed => Verdict::Killed,
-            Stop::Broken(problem) | Stop::Died(problem) => {
+            Stop::Broken(problem) | Stop::Died(problem, _) => {
                 self.done(false, &problem);
                 Verdict::Broken(format!(
                     "the {} adapter of spec {:?} failed: {problem}",

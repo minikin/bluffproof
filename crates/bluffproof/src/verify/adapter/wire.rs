@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rustix::process::Pid;
 use serde_json::Value;
 
 use crate::gherkin::parse_unique_json;
@@ -48,6 +49,8 @@ pub(super) struct SuiteState {
     pub(super) stop: AtomicBool,
     /// When the suite is killed.
     pub(super) deadline: Instant,
+    /// The process group of the suite, once it runs.
+    pub(super) group: OnceLock<Pid>,
     ended: OnceLock<Instant>,
 }
 
@@ -58,6 +61,7 @@ impl SuiteState {
             limits,
             stop: AtomicBool::new(false),
             deadline: now.checked_add(timeout).unwrap_or(now),
+            group: OnceLock::new(),
             ended: OnceLock::new(),
         }
     }
@@ -106,8 +110,17 @@ impl<'a> Connection<'a> {
     pub(super) fn new(stream: UnixStream, state: &'a SuiteState) -> std::io::Result<Self> {
         // On macOS an accepted connection does not block, like the listener.
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(TICK))?;
-        stream.set_write_timeout(Some(TICK))?;
+        for limited in [
+            stream.set_read_timeout(Some(TICK)),
+            stream.set_write_timeout(Some(TICK)),
+        ] {
+            // macOS refuses a limit once the other side has closed the connection. Nothing blocks
+            // then: reading returns what was sent and the end, and writing fails.
+            limited.or_else(|err| match err.kind() {
+                ErrorKind::InvalidInput => Ok(()),
+                _ => Err(err),
+            })?;
+        }
         Ok(Self {
             stream,
             received: Vec::new(),
@@ -221,8 +234,28 @@ pub(super) enum Answer {
     Panicked(String),
 }
 
+/// Whether a string in `line` holds the reserved key, also when escapes hide it.
+fn names_a_number(line: &str) -> bool {
+    if !line.contains('\\') {
+        return line.contains(NUMBER_KEY);
+    }
+    let mut rest = line;
+    while let Some(start) = rest.find('"') {
+        // A string that cannot be read makes the whole message invalid.
+        let mut strings = serde_json::Deserializer::from_str(&rest[start..]).into_iter::<String>();
+        let Some(Ok(text)) = strings.next() else {
+            return false;
+        };
+        if text.contains(NUMBER_KEY) {
+            return true;
+        }
+        rest = &rest[start + strings.byte_offset()..];
+    }
+    false
+}
+
 fn parse(line: &str) -> Result<Value, String> {
-    if line.contains(NUMBER_KEY) {
+    if names_a_number(line) {
         return Err("a message uses a reserved key".into());
     }
     let message = parse_unique_json(line).map_err(|err| format!("a message is not JSON: {err}"))?;
@@ -357,6 +390,14 @@ mod tests {
             ),
             (
                 r#"{"type":"result","id":7,"output":{"$serde_json::private::Number":"1"}}"#,
+                "reserved key",
+            ),
+            (
+                r#"{"type":"result","id":7,"output":{"$serde_json\u003a:private::Number":"5"}}"#,
+                "reserved key",
+            ),
+            (
+                r#"{"type":"result","id":7,"output":{"a":"\"{\\","b":{"\u0024serde_json::private::Number":"5"}}}"#,
                 "reserved key",
             ),
         ] {

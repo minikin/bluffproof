@@ -257,16 +257,21 @@ a.run(ship, answer)";
         panics,
         "input: {\"total\":70}\nexpected: {\"free\":false}\nactual: panicked: index out of range",
     );
+    let ends = "Adapter().run(lambda v: ship(v) if v['total'] < 5000 else os._exit(0))";
     let detail = project.fails(
-        "Adapter().run(lambda v: ship(v) if v['total'] < 5000 else os._exit(0))",
+        ends,
         "input: {\"total\":6000}\nexpected: {\"free\":true}\nactual: the process ended",
     );
-    assert!(detail.contains("This input is as it was found"), "{detail}");
+    assert!(
+        detail.contains("no simpler input could be tried"),
+        "{detail}"
+    );
     let start = Instant::now();
     let detail = project.fails(
         "Adapter().run(lambda v: ship(v) if v['total'] < 5000 else time.sleep(50))",
         "actual: no answer within 3s",
     );
+    assert!(detail.contains("This input is as it was found"), "{detail}");
     assert!(detail.contains("suite was stopped"), "{detail}");
     assert!(start.elapsed() < Duration::from_secs(20));
 }
@@ -366,10 +371,13 @@ fn an_adapter_must_introduce_itself_in_time_and_for_the_current_feature() {
             "time.sleep(8)".to_owned(),
             "sent no first message within 3s",
         ),
+        // This process is still there when `verify` looks which one connected.
         (
-            String::new(),
+            "s.shutdown(socket.SHUT_WR); s.recv(100)".to_owned(),
             "closed the connection before its first message",
         ),
+        // This one can be gone by then.
+        (String::new(), "closed the connection before "),
         (
             "s.sendall(b'{\"type\":\"result\"}\\n'); s.recv(100)".to_owned(),
             "the first message must have the type",
@@ -471,6 +479,142 @@ Adapter().run(evaluate)",
 }
 
 #[test]
+fn an_input_that_agreed_before_is_not_blamed_for_state() {
+    let project = Project::new("adapter-earlier", &[SHIP]);
+    let after = "count = [0]
+def evaluate(value):
+    count[0] += 1
+    return ship(value) if count[0] <= 600 else {'free': 'late'}
+Adapter().run(evaluate)";
+    let repeated = "seen = set()
+def evaluate(value):
+    again = value['total'] in seen
+    seen.add(value['total'])
+    # The first wrong answer comes early, and simpler inputs came before it.
+    return {'free': 'again'} if again or value['total'] == 6001 else ship(value)
+Adapter().run(evaluate)";
+    for program in [after, repeated] {
+        let (entry, observed) = project.run(program);
+        assert!(!entry.passed);
+        assert!(
+            entry.detail.contains("evaluate keeps state between calls"),
+            "{}",
+            entry.detail
+        );
+        assert_eq!(observed.failing, Vec::new());
+    }
+}
+
+#[test]
+fn an_earlier_case_can_end_the_process() {
+    let project = Project::new("adapter-background", &[SHIP]);
+    let (entry, observed) = project.run(
+        "import threading
+def evaluate(value):
+    if value['total'] == 6000:
+        threading.Timer(0.02, lambda: os._exit(2)).start()
+    return ship(value)
+Adapter().run(evaluate)",
+    );
+    assert!(!entry.passed);
+    assert!(
+        entry.detail.contains("cause can be an earlier case"),
+        "{}",
+        entry.detail
+    );
+    assert_eq!(observed.failing, Vec::new());
+}
+
+#[test]
+fn a_process_ending_while_an_input_is_simplified_does_not_replace_what_was_found() {
+    let project = Project::new("adapter-simplify-end", &[SHIP]);
+    let detail = project.fails(
+        "def evaluate(value):
+    if value['total'] == 0 and state: os._exit(0)
+    if value['total'] >= 70:
+        state.append(1)
+        return {'free': 'x'}
+    return ship(value)
+state = []
+Adapter().run(evaluate)",
+        "actual: {\"free\":\"x\"}",
+    );
+    assert!(!detail.contains("the process ended"), "{detail}");
+}
+
+#[test]
+fn only_a_process_of_the_running_suite_can_answer() {
+    let project = Project::new("adapter-stranger", &[SHIP]);
+    let child = "code = 'from adapter import *; Adapter().run(ship)'
+if __name__ == '__main__':
+    subprocess.run([sys.executable, '-c', code], start_new_session=DETACHED)";
+    let (entry, _) = project.run(&child.replace("DETACHED", "False"));
+    assert!(entry.passed, "{}", entry.detail);
+    let (entry, observed) = project.run(&child.replace("DETACHED", "True"));
+    assert!(!entry.passed);
+    assert!(
+        entry.detail.contains("not in the group") && entry.detail.contains("setsid"),
+        "{}",
+        entry.detail
+    );
+    let problem = observed.problem.expect("a problem");
+    assert!(
+        problem.starts_with("a connection was refused: process"),
+        "{problem}"
+    );
+}
+
+#[test]
+fn a_signal_removes_the_directories_of_the_run() {
+    const PROBE: &str = "BLUFFPROOF_TEST_SIGNAL_CLEANUP";
+    /// A shell starts background jobs with SIGINT ignored, and tests can run in one.
+    const DEFAULT_SIGNALS: &str = "import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execv(sys.argv[1], sys.argv[1:])";
+    const NAME: &str = "verify::adapter::tests::a_signal_removes_the_directories_of_the_run";
+    if env::var_os(PROBE).is_some() {
+        Project::new("adapter-signal", &[SHIP]).run("a = Adapter(); time.sleep(50)");
+        return;
+    }
+    let base = tempfile::Builder::new()
+        .prefix("bps")
+        .tempdir_in("/tmp")
+        .expect("directory");
+    let left = || -> Vec<String> {
+        let entries = fs::read_dir(base.path()).expect("directory");
+        let names = entries.map(|entry| entry.expect("entry").file_name().display().to_string());
+        let own = |name: &String| name.starts_with("bp-") || name.contains("oracle-shim");
+        names.filter(own).collect()
+    };
+    for signal in ["INT", "TERM"] {
+        let mut child = Command::new("python3")
+            .args(["-c", DEFAULT_SIGNALS])
+            .arg(env::current_exe().expect("test binary"))
+            .args(["--exact", NAME])
+            .env(PROBE, "1")
+            .env("TMPDIR", base.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("run a suite");
+        let start = Instant::now();
+        while left().len() < 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "no suite started"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let kill = Command::new("kill")
+            .args(["-s", signal, &child.id().to_string()])
+            .status();
+        assert!(kill.expect("kill").success());
+        let status = child.wait().expect("wait");
+        assert!(!status.success());
+        assert_eq!(left(), Vec::<String>::new(), "after SIG{signal}");
+    }
+}
+
+#[test]
 fn a_process_that_outlives_the_suite_fails_it() {
     let project = Project::new("adapter-leftover", &[SHIP]);
     let start = Instant::now();
@@ -539,11 +683,9 @@ fn a_socket_has_a_short_path_in_a_directory_of_its_own() {
     let short = Path::new("/tmp");
     let listener = Listener::bind_in(short).expect("listener");
     assert!(listener.path.as_os_str().len() <= MAX_SOCKET_PATH);
-    let mode = fs::metadata(&listener.directory)
-        .expect("directory")
-        .permissions();
+    let directory = listener.path.parent().expect("directory").to_path_buf();
+    let mode = fs::metadata(&directory).expect("directory").permissions();
     assert_eq!(mode.mode() & 0o777, 0o700);
-    let directory = listener.directory.clone();
     drop(listener);
     assert!(!directory.exists());
     let long = root.join("x".repeat(120));

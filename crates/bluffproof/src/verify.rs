@@ -10,15 +10,17 @@ mod outputs;
 mod parity;
 mod source_check;
 mod suite_process;
+mod temporary;
 mod toolchain;
 
+pub(crate) use temporary::TempDirGuard;
 pub(crate) use toolchain::run_toolchain;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 use serde_json::{Value, json};
 
@@ -74,49 +76,6 @@ const REASK_TIMEOUT: Duration = Duration::from_secs(30);
 const TIMEOUT_PER_REQUEST: Duration = Duration::from_millis(10);
 const DEFAULT_SUITE_TIMEOUT: Duration = Duration::from_secs(600);
 const SHARED_ELAN_HOME: &str = "BLUFFPROOF_ELAN_HOME";
-
-static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
-
-pub(crate) struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    /// Creates a private directory. A name that exists is never reused: a run that was killed
-    /// leaves its directory behind, and its process ID can come back.
-    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
-        #[cfg_attr(not(unix), expect(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        let mut attempts = 0;
-        loop {
-            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-            attempts += 1;
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists && attempts < 1000 => {}
-                Err(err) => {
-                    return Err(format!(
-                        "failed creating temp dir {}: {err}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallScope {
@@ -372,12 +331,15 @@ fn detect_suites(repo_root: &Path) -> Vec<Suite> {
             suites.push(suite);
         }
     }
-    if repo_root.join("go.mod").is_file() && gherkin::harness::has_go_tests(repo_root) {
-        // Go keeps the result of a test that passed. `-count=1` runs it again.
-        let command = ["go", "test", "-count=1", "./tests/..."];
-        suites.push(Suite::new("Go", repo_root, &command));
-    }
+    suites.extend(go_suite(repo_root));
     suites
+}
+
+fn go_suite(root: &Path) -> Option<Suite> {
+    // Go keeps the result of a test that passed. `-count=1` runs it again.
+    let command = ["go", "test", "-count=1", "./tests/..."];
+    let tested = root.join("go.mod").is_file() && gherkin::harness::has_go_tests(root);
+    tested.then(|| Suite::new("Go", root, &command))
 }
 
 fn bdd_tests(root: &Path, suffix: &str) -> Vec<String> {
@@ -1728,17 +1690,63 @@ impl<'a> ParityFeatures<'a> {
     }
 }
 
-fn empty_suite_parity(require_suites: bool, report: &mut VerifyReport) -> i32 {
+fn empty_suite_parity(root: &Path, require_suites: bool, report: &mut VerifyReport) -> i32 {
     if require_suites {
         report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(
-            "no differential test suites were selected (--require-suites or require_suites)".into(),
+        let mut message = String::from(
+            "no differential test suites were selected (--require-suites or require_suites)",
         );
+        if let Some(manifest) = manifest_below(root) {
+            let _ = write!(
+                message,
+                ". `verify` starts a suite by itself only for a manifest in the main folder, and found {}. Name the command that runs the tests in a [suites.<name>] table of .bluffproof.toml, with its folder as `cwd`",
+                manifest.display()
+            );
+        }
+        report.failure_excerpt = Some(message);
         return 1;
     }
     report.oracle_parity = GateStatus::Pending;
     report.passed = true;
     0
+}
+
+/// A manifest at most two folders below `root`, when `root` itself has none.
+fn manifest_below(root: &Path) -> Option<PathBuf> {
+    let manifest_in = |folder: &Path| {
+        let mut paths = gherkin::harness::MANIFESTS
+            .iter()
+            .map(|name| folder.join(name));
+        paths.find(|path| path.is_file())
+    };
+    if manifest_in(root).is_some() {
+        return None;
+    }
+    let mut folders = vec![root.to_path_buf()];
+    for _ in 0..2 {
+        folders = folders
+            .iter()
+            .flat_map(|folder| folders_in(folder))
+            .collect();
+        folders.sort();
+        if let Some(found) = folders.iter().find_map(|folder| manifest_in(folder)) {
+            return found.strip_prefix(root).ok().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+/// The folders in `folder` that can hold a project's own code.
+fn folders_in(folder: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let own = |name: &str| {
+        !name.starts_with('.') && !matches!(name, "node_modules" | "target" | "vendor" | "formal")
+    };
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_str().is_some_and(own))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 fn parity_failed(report: &mut VerifyReport, reason: String) -> i32 {
@@ -1758,7 +1766,7 @@ fn run_parity(
 ) -> i32 {
     let features = specs.selected;
     if plan.suites.is_empty() {
-        return empty_suite_parity(plan.require_suites, report);
+        return empty_suite_parity(root, plan.require_suites, report);
     }
 
     let aliases = slug_aliases(features.iter().map(|feature| feature.slug.as_str()));
@@ -1770,7 +1778,7 @@ fn run_parity(
         Err(err) => return parity_failed(report, err),
     };
     if suite_runs.is_empty() {
-        return empty_suite_parity(plan.require_suites, report);
+        return empty_suite_parity(root, plan.require_suites, report);
     }
     let oracle = match oracle_bin.and_then(|binary| TrustedOracle::new(root, binary)) {
         Ok(oracle) => oracle,
@@ -1853,6 +1861,7 @@ fn record_suites(
             SuiteFacts {
                 failing: observed.failing.clone(),
                 exited_zero: observed.exited_zero,
+                problem: observed.problem,
             },
         );
         for note in save_failing_inputs(root, specs.selected, &observed.failing) {
@@ -3522,20 +3531,29 @@ command = ["broken"]
     }
 
     #[test]
-    fn directories_of_a_killed_run_are_passed_over() {
-        let prefix = "bluffproof-left-behind";
-        let next = NEXT_TEMP_ID.load(Ordering::Relaxed);
-        let left: Vec<PathBuf> = (next..next + 50)
-            .map(|id| env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id())))
-            .collect();
-        for path in &left {
-            fs::create_dir(path).expect("left behind");
+    fn a_manifest_in_a_subfolder_is_named_when_no_suite_starts() {
+        let root = temp_test_dir("nested-manifest");
+        let message = || {
+            let mut report = VerifyReport::default();
+            assert_eq!(empty_suite_parity(&root, true, &mut report), 1);
+            report.failure_excerpt.expect("message")
+        };
+        for ignored in ["node_modules/a", "formal", ".cache/b"] {
+            fs::create_dir_all(root.join(ignored)).expect("directory");
+            fs::write(root.join(ignored).join("package.json"), "{}").expect("manifest");
         }
-        let fresh = TempDirGuard::new(prefix);
-        for path in &left {
-            fs::remove_dir(path).expect("clean up");
-        }
-        assert!(!left.contains(&fresh.expect("a new directory").path().to_path_buf()));
+        assert!(!message().contains("[suites."), "{}", message());
+        fs::create_dir_all(root.join("svc")).expect("directory");
+        fs::write(root.join("svc/go.mod"), "module x\n").expect("manifest");
+        let hint = message();
+        assert!(hint.starts_with("no differential test suites were selected"));
+        assert!(
+            hint.contains("found svc/go.mod") && hint.contains("`cwd`"),
+            "{hint}"
+        );
+        fs::write(root.join("go.mod"), "module y\n").expect("manifest");
+        assert!(!message().contains("[suites."), "{}", message());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

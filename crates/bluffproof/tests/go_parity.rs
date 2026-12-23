@@ -355,6 +355,53 @@ fn the_adapter_in_the_protocol_page_works() {
     assert!(passed, "{text}");
 }
 
+/// Runs the steps of the page for a language that `compile` does not know.
+#[test]
+fn the_setup_in_the_protocol_page_works() {
+    let page = lean_support::workspace_root().join("docs/reference/adapter-protocol.md");
+    let page = fs::read_to_string(page).expect("protocol page");
+    let (before, steps) = page.split_once("## Set up a project").expect("steps");
+    let block = |text: &str, kind: &str, number: usize| {
+        let blocks = text.split(&format!("```{kind}\n")).nth(number);
+        let block = blocks
+            .and_then(|text| text.split_once("```"))
+            .expect(kind)
+            .0;
+        // The blocks are indented as parts of a list.
+        let lines: Vec<_> = (block.lines())
+            .map(|line| line.strip_prefix("   ").unwrap_or(line))
+            .collect();
+        lines.join("\n") + "\n"
+    };
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    let feature = block(steps, "markdown", 1);
+    write(&root.join("specs/01-shipping.feature.md"), &feature);
+    write(&root.join(".bluffproof.toml"), &block(steps, "toml", 1));
+    let commands = block(steps, "bash", 1);
+    assert!(commands.starts_with("bluffproof compile\nrm tests/01_shipping_oracle.rs\n"));
+    run(root, &["compile"]);
+    fs::remove_file(root.join("tests/01_shipping_oracle.rs")).expect("the Rust test");
+    let [model, theorem] = [1, 2].map(|number| block(steps, "lean", number));
+    fill_model(root, "Shipping", &model, &theorem);
+    let adapter = root.join("tests/shipping_adapter.py");
+    let (_, program) = before.split_once("```python\n").expect("program");
+    let (program, _) = program.split_once("```").expect("end of program");
+    write(&adapter, program);
+
+    let Some((passed, report)) = verify(root, "", &[]) else {
+        return;
+    };
+    assert!(!passed, "{report}");
+    let text = message(&report);
+    let (_, schema) = text.split_once("schema \"").expect("schema");
+    let (schema, _) = schema.split_once('"').expect("schema");
+    let program = program.replace("copy the hash that verify prints", schema);
+    write(&adapter, &program);
+    let (passed, report) = verify(root, "", &[]).expect("Lean toolchain");
+    assert!(passed, "{report}");
+}
+
 #[test]
 fn the_go_adapter_reports_everything_that_can_go_wrong() {
     if !has_go() {
@@ -430,6 +477,31 @@ fn generated_go_is_formatted_and_free_of_warnings() {
             .expect(command[0]);
         assert!(output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
+/// Without a `go` line, Go reads a module as Go 1.16, which has no `any`.
+#[test]
+fn generated_go_needs_no_new_language_version() {
+    if !has_go() {
+        return;
+    }
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = source.join("tests/fixtures/compile-snapshot/every-type.feature");
+    let source = fs::read_to_string(source).expect("fixture");
+    write(&root.join("specs/every-type.feature"), &source);
+    for version in ["", "\ngo 1.16\n"] {
+        let module = format!("module example.com/shop\n{version}");
+        write(&root.join("go.mod"), &module);
+        run(root, &["compile", "--no-agents"]);
+        let output = Command::new("go")
+            .args(["vet", "-mod=mod", "./..."])
+            .current_dir(root)
+            .output()
+            .expect("go vet");
+        assert!(output.status.success(), "{version:?}: {output:?}");
     }
 }
 
