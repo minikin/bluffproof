@@ -55,7 +55,7 @@ env = { RUST_BACKTRACE = "1" }
 | `unsure` | `"ask"` or `"allow"` | `"ask"` | What the `PreToolUse` hook does with a command it cannot model. See [Allowing commands the hook cannot model](hooks.md#allowing-commands-the-hook-cannot-model). |
 | `[strength]` | table | none | Settings for the [strength score](evidence.md#strength-score). |
 | `enabled` | bool | `true` | `false` turns the score off. |
-| `min_percent` | integer from 0 to 100 | none | Fail the run when a suite notices a smaller share of the faults of a spec. Without it, the score never fails a run. It cannot be set together with `enabled = false`. |
+| `min_percent` | integer from 0 to 100 | none | Fail the run when a suite notices a smaller share of the faults of a feature, or when a feature has no score. Without it, the score never fails a run. It cannot be set together with `enabled = false` or used with hand-written specs. [Threshold](evidence.md#threshold) says how the percentage is computed. `--proof-only` ignores it. |
 | `[openspec]` | table | none | The [OpenSpec](../guides/openspec.md) capabilities to compile and verify. |
 | `capabilities` | array of strings or `"all"` | required | Capability paths under `<root>/specs/`, such as `"identity/user-auth"`. |
 | `changes` | array of strings | none | Changes under `<root>/changes/` whose deltas are applied to those capabilities, in this order. |
@@ -167,6 +167,7 @@ All of these exit with 2 and report `Config` as the failed stage.
 | `invalid config <path>: suite "web" cwd must be relative to the config directory` | An absolute `cwd` |
 | ``invalid config <path>: openspec capability "../x" must be a path under specs/, such as "identity/user-auth"`` | A capability that is not a plain path |
 | ``invalid config <path>: inputs: pattern "../x" must stay inside the repository`` | A pattern in `inputs` or `[protect] paths` that cannot be used |
+| `[strength] min_percent cannot be used with a hand-written spec such as Specs.Clamp. ...` | `min_percent` in a run that covers a [hand-written spec](evidence.md#threshold) |
 | `cannot read config <path>: No such file or directory (os error 2)` | `--config` names a missing file |
 | `unknown suite "rust"; configured suites: api, engine, web` | `--suite` names a table that does not exist |
 

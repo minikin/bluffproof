@@ -47,7 +47,8 @@ Strength: 11 of 12 faults noticed
 - Otherwise add the line to the file, or for a hand-written spec, to the inputs of your test.
 - If the change makes no difference that matters, leave it. A lower score fails nothing.
 
-To keep the score from dropping, set `min_percent` in [`.bluffproof.toml`](../reference/config.md).
+To keep the score of your features from dropping, set `min_percent` in
+[`.bluffproof.toml`](../reference/config.md). A feature without a score then fails too.
 [Strength score](../reference/evidence.md#strength-score) explains the faults and the counts.
 
 ## Repeat a run

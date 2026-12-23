@@ -139,8 +139,9 @@ Files and toolchain:
   compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
   names the change and an input that catches it. The JSON report has them in `strength`. The score is
   on by default, adds about 2 seconds on the examples, and fails no run. `[strength]
-  min_percent = 90` makes it a requirement, with the code `BP305` and exit code 13, and `[strength]
-  enabled = false` turns it off.
+  min_percent = 90` makes it a requirement for features, with exit code 13: `BP305` for a lower score
+  and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
+  from run to run. `[strength] enabled = false` turns the score off.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a

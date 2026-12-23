@@ -246,6 +246,8 @@ others are **undecided**, and the score leaves them out:
 With several suites, each has its own score, and a fault is listed when any of them misses it. The
 report lists five missed faults, and the [JSON report](json-report.md#strength-score) all of them.
 
+### Threshold
+
 A lower score is information. To make it a requirement, set a threshold:
 
 ```toml
@@ -253,14 +255,35 @@ A lower score is information. To make it a requirement, set a threshold:
 min_percent = 90
 ```
 
-Each suite then has to reach it for each spec. Half of the generated inputs change from run to run,
-so for the threshold a fault counts as noticed only when an input shows it that every run compares:
-a scenario, a saved input or an input built from the constants of the model. For a hand-written
-spec, `verify` cannot know which inputs come again, so all of them count. When its test draws random
-inputs, the score can change from run to run, so set the threshold below the scores you see. A spec
-without a score does not fail the threshold, and the report names it.
+Each suite then has to reach it for each feature. Half of the generated inputs change from run to
+run, so the percentage uses only what every run finds out:
 
-There is no score:
+- **The inputs that every run compares** are the scenarios, the saved inputs and the inputs built from
+  the constants of the model, or all combinations where `verify` compares all of them.
+- **The faults that every run decides** are those that such an input shows, or that `verify` shows
+  with an input it builds from them.
+
+The percentage is the number of faults that a suite notices with an input that every run compares,
+divided by the number of faults that every run decides, without the fraction. In the JSON report
+it is `noticedEveryRun * 100 / decidedEveryRun`. The two numbers in `11 of 12 faults noticed` are `noticed`
+and `noticed + missed`. They count the inputs of this run too, so they can differ a little.
+
+Undecided faults and those that were not tried are not in the percentage. The report shows how many
+there are. A percentage from a few decided faults says little, so look at these numbers too.
+
+With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
+cause: there is no score, no suite compared the spec, or no fault was decided. The message names the
+spec and the cause.
+
+A hand-written spec cannot have a threshold. Its test chooses its own inputs, and `verify` cannot
+know which of them come again. The same code could pass once and fail once. So `verify` refuses
+`min_percent` with exit code 2 when a hand-written spec is among the selected ones. In a project with
+both kinds, put the threshold in a second configuration file and check the features with it, for
+example `bluffproof verify --config ci/strength.toml --spec Shipping`.
+
+### When there is no score
+
+The run has no score:
 
 - with `--proof-only`, after a failure, and with `enabled = false`
 - for a spec that no suite compared
@@ -268,14 +291,23 @@ There is no score:
 - when the program that computes it crashes or reaches a limit: 30 seconds without a sign of
   progress, 2 minutes for one spec, 3 GiB of memory. The report says which.
 
+Without a threshold, none of this changes the result of the run.
+
+The program runs in up to four processes, one for each core, and in fewer when the computer has less
+than 3 GiB of memory for each. Their number changes no score. On Linux the limit counts the memory of
+the process without the files it maps. macOS tells only both together, and leaves out what it has
+compressed. There `verify` takes off 2 GiB for the files of Lean, so the limit is approximate.
+
 What a full score does not show: that the code is right, that the rules are right, or that other
 faults would be noticed. A fault in your code that resembles no small change in the model, such as
 a special case for one value, is not among them.
 
-On the examples of this repository the score adds 1.5 to 2.5 seconds to a run, and up to 4.5
-seconds when nothing is cached. It takes about 2 seconds for each spec, so a large project notices it:
-the 36 specs in `specs/`, each compared by three suites, take one to one and a half minutes more, about
-twice as long as without it. Turn it off with `[strength] enabled = false` where that is too long.
+### What it costs
+
+On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
+about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
+take about 25 seconds more on four cores. Turn it off with `[strength] enabled = false` where that is
+too long.
 
 ## Saved failing inputs
 

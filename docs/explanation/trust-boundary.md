@@ -109,7 +109,8 @@ A bug that appears only at a value unrelated to any constant in the model can pa
 and what to look for in review.
 
 The [strength score](../reference/evidence.md#strength-score) shows how sharp the inputs were: how
-many small faults in the model they would notice. No check depends on it. To compute it, `verify`
+many small faults in the model they would notice. No check depends on it, unless the project sets a
+[threshold](../reference/evidence.md#threshold). To compute it, `verify`
 runs the project's compiled model once more, after all checks have passed, in a process of its own.
 That process refuses compiled modules that could run code while they are loaded, as the audit does.
 It is not a sandbox either.

@@ -1012,7 +1012,7 @@ file is `Not ready:` as well.
 | `10` | Generated files or agent files are out of date, or code you wrote no longer fits the feature |
 | `11` | A Lean file does not build or uses a forbidden construct, or a rule is not proved |
 | `12` | The Lean model or the compiled oracle disagrees with a scenario |
-| `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, `--require-suites` found no suite, or a strength score is below `min_percent` |
+| `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, `--require-suites` found no suite, or `min_percent` is set and a strength score is lower or missing |
 | `14` | `diff --fail-on-weakening` found a possible weakening |
 | `15` | `check-approved` found a protected file that differs |
 
