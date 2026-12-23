@@ -8,6 +8,8 @@ use crate::diagnostics::Counterexample;
 
 /// How a generated adapter names the command that panicked.
 const PANICKED: &str = "panicked: command ";
+/// Why the answer to a sequence depends on the sequences before it.
+pub(crate) const LEAKED: &str = "This sequence agrees with the model at another point of the same run. So state from other sequences is still there. Each sequence has to start with a new object: create everything it changes in the adapter's start, and do not use a global variable, a file or a database that keeps its contents.";
 /// The steps shown before the one that differs.
 const SHOWN: usize = 12;
 

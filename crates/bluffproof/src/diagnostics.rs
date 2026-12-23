@@ -963,6 +963,8 @@ impl<'a> Index<'a> {
                 "The model's result for {} is larger than 9007199254740991, the largest number an output can hold. Change the model so that it limits the result, and the implementation to match.",
                 shown(&witness.input)
             )
+        } else if text.contains(sequence_text::LEAKED) {
+            sequence_text::LEAKED.to_owned()
         } else {
             format!("Fix the implementation so that {place} gives {expected}.")
         };

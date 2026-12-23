@@ -14,6 +14,7 @@ use super::plan::{Case, Expected, Plan};
 use super::wire::{Answer, Connection, Lost, SuiteState};
 use crate::gherkin::machine::sequences;
 use crate::gherkin::sampler::simpler_inputs;
+use crate::sequence_text::LEAKED;
 
 /// How many earlier inputs an adapter gets again, in the opposite order.
 const REPEATED: usize = 50;
@@ -57,7 +58,6 @@ const NOT_SIMPLIFIED: &str =
     "This input is as it was found, because no simpler one can be tried after the process is gone.";
 const NOT_REPEATABLE: &str = "The same input gave the expected output earlier in this run or right after. So evaluate keeps state between calls, or uses something besides its input, such as a map's order, the time or a random number.";
 
-const LEAKED: &str = "This sequence agrees with the model at another point of the same run. So state from other sequences is still there. Each sequence has to start with a new object: create everything it changes in the adapter's start, and do not use a global variable, a file or a database that keeps its contents.";
 /// How many sequences that agreed go to the adapter again when one differs.
 const LEAK_CHECKS: usize = 10;
 

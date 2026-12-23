@@ -228,11 +228,12 @@ fn a_mistake_that_needs_two_commands_is_found_in_every_language() {
     // The constructor hands out what earlier sequences left.
     let (passed, report) = verify(root, "shared", &[]).expect("Lean toolchain");
     assert!(!passed, "{report:#}");
-    for suite in report["suites"].as_array().expect("suites") {
-        let detail = suite["detail"].as_str().expect("detail");
+    for language in LANGUAGES {
+        let found = found(&report, language);
+        let hint = found["hint"].as_str().expect("hint");
         assert!(
-            detail.contains("state from other sequences is still there"),
-            "{suite:#}"
+            hint.contains("state from other sequences is still there"),
+            "{found:#}"
         );
     }
 }
