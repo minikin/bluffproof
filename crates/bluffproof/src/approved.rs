@@ -366,54 +366,16 @@ impl<'a> Scope<'a> {
             Some(_) => Err(format!("{} is not a regular file", shown(path))),
             None => Ok(None),
         })?;
-        for build in &layout.builds {
-            let hides_source = tree
-                .keys()
-                .any(|path| within(path, build) && path.ends_with(b".lean"));
-            if hides_source || layout.lake.contains(build) {
-                return Err(format!(
-                    "the Lake build directory {} holds source files, so its content cannot be left out",
-                    shown(build)
-                ));
-            }
-        }
-        let mut roots = vec![join(package, b".bluffproof.toml"), layout.specs.clone()];
-        roots.extend(layout.lake.iter().cloned());
-        if let (Some(root), Some(openspec)) = (&layout.openspec, &layout.config.openspec) {
-            roots.push(join(root, b"specs"));
-            for change in &openspec.changes {
-                let change = join(&join(root, b"changes"), change.as_bytes());
-                roots.push(join(&change, b"proposal.md"));
-                roots.push(join(&change, b"specs"));
-            }
-        }
+        check_build_dirs(tree, &layout)?;
+        let mut roots = protected_roots(package, &layout);
         let mut suites = SuiteTests::default();
         for (name, suite) in layout.config.suites.iter().flatten() {
             suites.add(tree, package, name, suite);
         }
         roots.extend(suites.files.iter().chain(&suites.dirs).cloned());
         let patterns = layout.config.protect_patterns()?;
-        for pattern in &patterns {
-            if !tree.keys().any(|path| pattern.matches(path)) {
-                return Err(format!(
-                    "[protect] pattern \"{pattern}\" of {} matches no file",
-                    package_text(package)
-                ));
-            }
-        }
-        let is_test = |path: &RepoPath| {
-            suites.files.contains(path)
-                || suites.dirs.iter().any(|dir| within(path, dir))
-                || patterns.iter().any(|pattern| pattern.matches(path))
-                || (is_oracle_test(path) && owner(packages, path) == Some(package))
-        };
-        let mut config_dirs = BTreeSet::new();
-        for path in tree.keys().filter(|path| is_test(path)) {
-            add_with_parents(&mut config_dirs, parent(path));
-        }
-        for dir in suites.cwds.iter().chain([package]) {
-            add_with_parents(&mut config_dirs, dir);
-        }
+        check_patterns_match(tree, package, &patterns)?;
+        let config_dirs = test_config_dirs(tree, packages, package, &suites, &patterns);
         let mut notes = suites.notes;
         let has_test = !suites.files.is_empty()
             || !suites.dirs.is_empty()
@@ -676,40 +638,11 @@ impl<'a> Scope<'a> {
             .iter()
             .filter(|(path, _)| self.protects(path))
             .collect();
-        let oids: Vec<&str> = expected.values().filter_map(|entry| blob(entry)).collect();
-        let mut contents: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
-        let unique: Vec<&str> = oids
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for (oid, content) in unique.iter().zip(self.repository.objects("blob", &unique)?) {
-            contents.insert(oid, content);
-        }
+        let contents = self.approved_contents(&expected)?;
 
         let mut scan = self.scan()?;
-        let mut changes = BTreeSet::new();
-        for (&path, entry) in &expected {
-            let node = scan.found.get(path);
-            if let Some(change) = self.compare_file(path, entry, node, &scan, &contents)? {
-                changes.insert(change.of(self.class_of(path)));
-            }
-        }
-        for (path, node) in &scan.found {
-            if !expected.contains_key(path) {
-                changes.insert(
-                    match node.kind {
-                        NodeKind::Link { .. } => Change::new(path, ChangeKind::Symlink),
-                        NodeKind::Special => Change::new(path, ChangeKind::NotRegular),
-                        _ => Change::new(path, ChangeKind::Added),
-                    }
-                    .of(self.class_of(path)),
-                );
-            }
-        }
-        for path in &scan.new_markers {
-            changes.insert(Change::new(path, ChangeKind::Added).because(NEW_PACKAGE));
-        }
+        let mut changes = self.changed_files(&expected, &scan, &contents)?;
+        changes.extend(self.added_files(&expected, &scan));
         let mut links = BTreeSet::new();
         for (path, to_dir) in &scan.links {
             let reported = expected.keys().any(|file| within(file, path));
@@ -739,6 +672,62 @@ impl<'a> Scope<'a> {
         })
     }
 
+    /// The bytes of every expected blob, by object name.
+    fn approved_contents<'e>(
+        &self,
+        expected: &BTreeMap<&RepoPath, &'e TreeEntry>,
+    ) -> Result<BTreeMap<&'e str, Vec<u8>>, String> {
+        let oids: Vec<&str> = expected.values().filter_map(|entry| blob(entry)).collect();
+        let mut contents: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        let unique: Vec<&str> = oids
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (oid, content) in unique.iter().zip(self.repository.objects("blob", &unique)?) {
+            contents.insert(oid, content);
+        }
+        Ok(contents)
+    }
+
+    /// How the files of the approved commit differ on disk.
+    fn changed_files(
+        &self,
+        expected: &BTreeMap<&RepoPath, &TreeEntry>,
+        scan: &Scan,
+        contents: &BTreeMap<&str, Vec<u8>>,
+    ) -> Result<BTreeSet<Change>, String> {
+        let mut changes = BTreeSet::new();
+        for (&path, entry) in expected {
+            let node = scan.found.get(path);
+            if let Some(change) = self.compare_file(path, entry, node, scan, contents)? {
+                changes.insert(change.of(self.class_of(path)));
+            }
+        }
+        Ok(changes)
+    }
+
+    /// The files and package markers that the approved commit does not have.
+    fn added_files(&self, expected: &BTreeMap<&RepoPath, &TreeEntry>, scan: &Scan) -> Vec<Change> {
+        let mut changes = Vec::new();
+        for (path, node) in &scan.found {
+            if !expected.contains_key(path) {
+                changes.push(
+                    match node.kind {
+                        NodeKind::Link { .. } => Change::new(path, ChangeKind::Symlink),
+                        NodeKind::Special => Change::new(path, ChangeKind::NotRegular),
+                        _ => Change::new(path, ChangeKind::Added),
+                    }
+                    .of(self.class_of(path)),
+                );
+            }
+        }
+        for path in &scan.new_markers {
+            changes.push(Change::new(path, ChangeKind::Added).because(NEW_PACKAGE));
+        }
+        changes
+    }
+
     fn compare_file(
         &self,
         path: &RepoPath,
@@ -754,13 +743,7 @@ impl<'a> Scope<'a> {
                 if self.class(path) == Some(Class::BuildConfig)
                     && self.link_target(path)?.is_some() =>
             {
-                let same = match node.map(|node| node.kind) {
-                    Some(NodeKind::Link { .. }) => {
-                        self.repository.read_link(path)? == self.repository.blob(&entry.oid)?
-                    }
-                    _ => false,
-                };
-                return Ok((!same).then(|| Change::new(path, ChangeKind::Changed)));
+                return self.compare_link(path, entry, node);
             }
             TreeKind::Link => {
                 return Ok(Some(Change::new(path, ChangeKind::Symlink).because(
@@ -774,16 +757,7 @@ impl<'a> Scope<'a> {
             }
         };
         let Some(node) = node else {
-            // A link in place of a directory is reported once, not for every file below it.
-            if scan.found.keys().any(|at| within(path, at)) {
-                return Ok(None);
-            }
-            if let Some(link) = scan.links.keys().find(|link| within(path, link)) {
-                return Ok(Some(Change::new(link, ChangeKind::Symlink).because(
-                    "stands in the place of a directory with protected files",
-                )));
-            }
-            return Ok(Some(Change::new(path, ChangeKind::Deleted)));
+            return Ok(missing_file(path, scan));
         };
         Ok(match node.kind {
             NodeKind::Link { .. } => Some(Change::new(path, ChangeKind::Symlink)),
@@ -795,17 +769,26 @@ impl<'a> Scope<'a> {
                     || self.repository.read(path, node)? != *approved
                 {
                     Some(Change::new(path, ChangeKind::Changed))
-                } else if now != executable {
-                    Some(Change::new(path, ChangeKind::Mode).because(if now {
-                        "is executable, and the approved file is not"
-                    } else {
-                        "is not executable, and the approved file is"
-                    }))
                 } else {
-                    None
+                    mode_change(path, executable, now)
                 }
             }
         })
+    }
+
+    fn compare_link(
+        &self,
+        path: &RepoPath,
+        entry: &TreeEntry,
+        node: Option<&Node>,
+    ) -> Result<Option<Change>, String> {
+        let same = match node.map(|node| node.kind) {
+            Some(NodeKind::Link { .. }) => {
+                self.repository.read_link(path)? == self.repository.blob(&entry.oid)?
+            }
+            _ => false,
+        };
+        Ok((!same).then(|| Change::new(path, ChangeKind::Changed)))
     }
 
     /// A link to a directory outside the protected places: a change when it brings files next to
@@ -865,6 +848,103 @@ fn holds(tree: &TreeFiles, dir: &[u8]) -> bool {
 
 fn blob(entry: &TreeEntry) -> Option<&str> {
     matches!(entry.kind, TreeKind::File { .. }).then_some(entry.oid.as_str())
+}
+
+/// What it means that the file at `path` is not on disk.
+fn missing_file(path: &RepoPath, scan: &Scan) -> Option<Change> {
+    // A link in place of a directory is reported once, not for every file below it.
+    if scan.found.keys().any(|at| within(path, at)) {
+        return None;
+    }
+    if let Some(link) = scan.links.keys().find(|link| within(path, link)) {
+        return Some(
+            Change::new(link, ChangeKind::Symlink)
+                .because("stands in the place of a directory with protected files"),
+        );
+    }
+    Some(Change::new(path, ChangeKind::Deleted))
+}
+
+fn mode_change(path: &RepoPath, approved: bool, now: bool) -> Option<Change> {
+    (now != approved).then(|| {
+        Change::new(path, ChangeKind::Mode).because(if now {
+            "is executable, and the approved file is not"
+        } else {
+            "is not executable, and the approved file is"
+        })
+    })
+}
+
+/// A build directory is left out of the check, so it must hold no source.
+fn check_build_dirs(tree: &TreeFiles, layout: &Layout) -> Result<(), String> {
+    for build in &layout.builds {
+        let hides_source = tree
+            .keys()
+            .any(|path| within(path, build) && path.ends_with(b".lean"));
+        if hides_source || layout.lake.contains(build) {
+            return Err(format!(
+                "the Lake build directory {} holds source files, so its content cannot be left out",
+                shown(build)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The configuration, the specs, the Lake packages and the `OpenSpec` files that count.
+fn protected_roots(package: &RepoPath, layout: &Layout) -> Vec<RepoPath> {
+    let mut roots = vec![join(package, b".bluffproof.toml"), layout.specs.clone()];
+    roots.extend(layout.lake.iter().cloned());
+    if let (Some(root), Some(openspec)) = (&layout.openspec, &layout.config.openspec) {
+        roots.push(join(root, b"specs"));
+        for change in &openspec.changes {
+            let change = join(&join(root, b"changes"), change.as_bytes());
+            roots.push(join(&change, b"proposal.md"));
+            roots.push(join(&change, b"specs"));
+        }
+    }
+    roots
+}
+
+fn check_patterns_match(
+    tree: &TreeFiles,
+    package: &RepoPath,
+    patterns: &[PathPattern],
+) -> Result<(), String> {
+    for pattern in patterns {
+        if !tree.keys().any(|path| pattern.matches(path)) {
+            return Err(format!(
+                "[protect] pattern \"{pattern}\" of {} matches no file",
+                package_text(package)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The directories whose build configuration reaches a test: those above each protected test,
+/// and above where a suite runs.
+fn test_config_dirs(
+    tree: &TreeFiles,
+    packages: &BTreeSet<RepoPath>,
+    package: &RepoPath,
+    suites: &SuiteTests,
+    patterns: &[PathPattern],
+) -> BTreeSet<RepoPath> {
+    let is_test = |path: &RepoPath| {
+        suites.files.contains(path)
+            || suites.dirs.iter().any(|dir| within(path, dir))
+            || patterns.iter().any(|pattern| pattern.matches(path))
+            || (is_oracle_test(path) && owner(packages, path) == Some(package))
+    };
+    let mut config_dirs = BTreeSet::new();
+    for path in tree.keys().filter(|path| is_test(path)) {
+        add_with_parents(&mut config_dirs, parent(path));
+    }
+    for dir in suites.cwds.iter().chain([package]) {
+        add_with_parents(&mut config_dirs, dir);
+    }
+    config_dirs
 }
 
 /// The test files the commands of the configured suites name.
