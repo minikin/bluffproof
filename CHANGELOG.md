@@ -188,6 +188,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   yours, as in `def Cart.insert`. Before, a function with other or optional arguments could
   redefine `true` or `not`. The same holds for local functions and for variables that are
   functions. An instance argument such as `[Add Nat]` and `letI` in a statement are refused.
+- **Breaking:** `verify` finds many more theorems that say nothing about the model. It puts an
+  arbitrary function in the place of `evaluate` and refuses a theorem that still holds: with
+  assumptions in a structure or class that exclude each other, a conclusion that lists every value of
+  an enum, a structure with trivial fields, `a = b → evaluate a = evaluate b`, the model under another
+  name, the rule itself as an assumption, or an `if` whose condition never holds. It also refuses an
+  input that an assumption writes out, and two rules of a feature with the same statement. The
+  message names the empty part and what to state instead. The trust boundary lists
+  [what a reviewer must still find](docs/explanation/trust-boundary.md#empty-theorems-a-reviewer-must-find).
+- A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
+  accepted, as are statements about `inputs.map evaluate`.
 - **Breaking:** every theorem written in a spec is checked for saying something, whatever its name
   is. A theorem named like one that Lean generates, such as `SpecInput.valid` or `eq_1`, was
   not checked before and could stand for a rule that it did not prove.

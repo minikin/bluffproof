@@ -334,22 +334,24 @@ block, for example, fails as an `INSTANCE:` that differs from the derived one. D
 wire format expects.
 
 **`VACUOUS_THM:Specs.Clamp.rule_1_result_within_bounds:<reason>` in the Axiom Audit.**
-The audit inspects every public theorem of a Gherkin feature after Lean elaborates it and
-names one of four reasons.
+The audit inspects every public theorem of a Gherkin feature after Lean elaborates it. The message
+names the part that says nothing and what to state instead.
 
 | Reason | Meaning |
 |---|---|
-| `missing model reference` | No hypothesis and not the conclusion applies `Specs.Clamp.evaluate` itself. A theorem about a decoy definition with the same body does not count. |
-| `missing universal input parameter` | No call to `evaluate` takes a term built from a universally bound, non-`Prop` parameter. Every call takes closed literals, as in `(evaluate { value := 5, low := 2, high := 10 }).result = 5`, so the theorem says nothing about other inputs. |
-| `contradictory hypothesis` | `contradiction`, `trivial`, `omega` or `simp_all` derives `False` from the hypotheses together, after case splits on `Option` values, such as `input.high < 0` for a `Nat`, or `input.low < input.high` next to `input.high < input.low` |
-| `tautological conclusion` | The statement still holds when every model call is replaced by an arbitrary value, as `(evaluate input).result ≤ (evaluate input).result + input.low` does |
+| `missing model reference` | The theorem does not apply `Specs.Clamp.evaluate` itself, or only in an assumption that says nothing, such as `(h : evaluate input = out)` for an `out` that is not used. A theorem about a decoy definition with the same body does not count. |
+| `missing universal input parameter` | Every input of `evaluate` is written out, as in `(evaluate { value := 5, low := 2, high := 10 }).result = 5` or under `(h : input = { value := 5, low := 2, high := 10 })`. The theorem says nothing about other inputs. State conditions on the fields instead. |
+| `contradictory hypothesis` | No input meets the assumptions, such as `input.high < 0` for a `Nat`, `input.low < input.high` next to `input.high < input.low`, or a structure with two such fields. The message names the assumption, or the ones that exclude each other. |
+| `tautological conclusion` | The statement holds for any function in the place of `evaluate`, as `(evaluate input).result ≤ (evaluate input).result + input.low` does. It also holds when it lists every value of an enum, compares the results of equal inputs, or follows from an assumption about `evaluate` for every input. |
+| `same statement as <theorem>` | Two rules of the feature have one statement. One of the rules is not stated. |
 
-The audit keeps `Specs.Clamp.evaluate` and `evalWireJson` opaque, so a proof that unfolds
-`evaluate` does not rescue a vacuous statement. It unfolds the module's non-recursive helper
-definitions, so a `Prop` or `Bool` helper that is always true fails as a
-`tautological conclusion`. State the rule so that it constrains `evaluate` for every input
-the rule is about. Mark a helper lemma `private` to keep it out of this check. Its axioms
-are still audited.
+State which result `evaluate` gives, and for which inputs. "The same input gives the same result"
+holds for every function, so it needs no rule. Do not assume a fact about `evaluate`: prove it in a
+`private theorem` and use that in the proof.
+
+Unfolding `evaluate` in the proof does not rescue a vacuous statement. Definitions and structures of
+your own do not hide one either. Mark a helper lemma `private` to keep it out of this check. Its
+axioms are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**
 You added or renamed a public theorem in the module of a Gherkin feature after the last compile. `bluffproof compile` regenerates

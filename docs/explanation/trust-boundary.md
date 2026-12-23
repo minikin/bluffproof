@@ -40,10 +40,48 @@ A bug in one of these checks could let a false pass through. They are ordinary c
   settings. It rejects `lakefile.lean`, Git dependencies and toolchains that are not official
   Lean releases.
 - **A theorem for each rule**, and generated code that matches the feature.
-- **No empty theorems.** For Gherkin features and OpenSpec capabilities, a theorem fails if it
-  never mentions the model, assumes something impossible, or would hold for any model at all.
-  This finds statements that say nothing. It does not find statements that say too little.
+- **Empty theorems, as far as the check finds them.** For Gherkin features and OpenSpec
+  capabilities, a theorem fails if it never applies the model, speaks only about inputs that are
+  written out, assumes something impossible, would hold for any model at all, or repeats the
+  statement of another rule. [Below](#empty-theorems-a-reviewer-must-find) is what this does not find.
 - **Oracle routing.** The oracle must send each spec name to that spec's own model.
+
+### Empty theorems a reviewer must find
+
+A theorem says nothing about the model when it would hold for any function in the place of
+`evaluate`. No program can decide that for every statement. `verify` refuses a theorem when it finds a
+proof of this kind:
+
+- the project's own proof, when it never uses the definition of `evaluate`
+- a proof that Lean's automation finds within a fixed limit of work. It sees through the project's
+  non-recursive definitions and structures, and tries every value of small enums.
+
+So these forms are refused: assumptions that exclude each other, a conclusion that lists every value
+of an enum, a structure with trivial fields, equal inputs with equal results, the model under another
+name, the rule itself as an assumption, and an `if` whose condition never holds. When the proof uses the
+definition without need and the automation finds no proof of its own, such a theorem passes. That is
+likely for facts about recursive functions and for arithmetic with products of variables.
+
+`verify` does not look for the following, because each does say something about the model. Look for
+them when you read the statements:
+
+- **An assumption that the model never meets**, such as `(h : (evaluate input).outcome = .refused)`
+  next to conditions under which the model accepts. The conclusion can then be anything.
+- **An assumption that no real input meets**, such as a limit above 2^53 - 1, or a value that your
+  system never sends. No scenario of the rule meets such an assumption, so compare the two.
+- **A fixed value for each field** in place of a condition, or inputs from a list that a function
+  computes.
+- **A copy of the model**, such as `evaluate input = compute input` where `evaluate` is defined as
+  `compute`. It holds whatever `compute` does.
+- **A weaker rule**: a result that is `accepted` or `review` where the rule says `accepted`, or a
+  condition that the rule does not have.
+- **A theorem for another rule** than the one it is named after, and two rules that say the same in
+  different words.
+- **A part without content** next to one with content: `0 ≤ total ∧ total ≤ amount` passes for its
+  second part.
+
+In a [hand-written spec](../guides/handwritten-specs.md), `verify` refuses only conclusions that hold
+by their form, such as `x = x`. Everything in this section is up to the reviewer there.
 
 ## Tested on some inputs
 
