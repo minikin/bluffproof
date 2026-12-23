@@ -187,6 +187,8 @@ fn an_unchanged_repository_needs_nothing() {
 #[test]
 fn each_kind_of_file_gets_its_decision() {
     let project = Project::new();
+    // Without letter case, as on macOS, `readme.md` is the file `README.md` that is there.
+    let one_file = project.root().join("readme.md").exists();
     for (path, a, b) in [
         // Proof inputs of one package. `b` lists no inputs, so every other file may be one.
         ("a/formal/Specs/One.lean", PROVE, COMPARE),
@@ -222,7 +224,7 @@ fn each_kind_of_file_gets_its_decision() {
         ("a/README.md", NONE, NONE),
         ("docs/CHANGELOG.md", NONE, NONE),
         ("AGENTS.md", NONE, NONE),
-        ("readme.md", NONE, COMPARE),
+        ("readme.md", NONE, if one_file { NONE } else { COMPARE }),
     ] {
         assert_eq!(project.with(path, "changed\n"), pair(a, b), "{path}");
     }

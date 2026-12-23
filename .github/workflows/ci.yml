@@ -124,6 +124,11 @@ jobs:
 
   macos:
     # Release archives ship for macOS, so the Rust tests and the Action run there too.
+    # Its runners are slow, so two of them share the tests.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [parity, rest]
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
@@ -162,7 +167,7 @@ jobs:
         working-directory: formal
         run: lake build
       - name: Run the Rust tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: ./scripts/test-part.sh "${{ matrix.part }}"
 
   gnu-coreutils:
     # The hook, the oracle shim and the compile transaction call coreutils. ubuntu-latest ships

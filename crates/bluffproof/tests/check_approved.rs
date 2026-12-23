@@ -191,6 +191,8 @@ fn every_protected_file_fails_when_it_is_changed_or_deleted() {
 fn new_files_fail_also_when_git_ignores_them() {
     let project = Project::new();
     write(project.root(), ".git/info/exclude", "*\n");
+    // Without letter case, as on macOS, `Formal` is the directory `formal` that is there.
+    let one_directory = project.root().join("a/Formal").exists();
     for path in [
         "a/formal/Specs/New.lean",
         "a/formal/target/x",
@@ -210,7 +212,11 @@ fn new_files_fail_also_when_git_ignores_them() {
         "a/.BluffProof.toml",
     ] {
         write(project.root(), path, "");
-        assert_eq!(project.changes(), [format!("added {path}")]);
+        let named = match path {
+            "a/Formal/x" if one_directory => "a/formal/x",
+            _ => path,
+        };
+        assert_eq!(project.changes(), [format!("added {named}")]);
         fs::remove_file(project.root().join(path)).expect("delete");
     }
     project.assert_identical();
