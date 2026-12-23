@@ -267,6 +267,10 @@ Files and toolchain:
 - `verify` refuses compiled declarations that `leanchecker` accepts without looking at them, such as
   a constructor that is stored under another name. Lean does not write them, but someone who can
   write to `formal/.lake` could prove anything with one.
+- `verify` refuses an `import` that is a path, such as `import «/data/Order»` or
+  `import Init.«../Order»`. Lean reads any compiled file through one, and `verify` could take it for
+  a module of Lean that needs no check. So a project with a compiled file could pass with a wrong
+  proof, also with `--fresh`, and the file could run code before the first check.
 - No command passes escape sequences from the project to the terminal.
 - The GitHub Action puts `human` and `json` reports into a code block, so text printed by a test
   cannot render as Markdown there. It refuses a toolchain that is not an official Lean release, and

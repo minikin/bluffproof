@@ -3286,6 +3286,54 @@ def main (args : List String) : IO Unit := do
         }
     }
 
+    /// Lets the compiled `Helper` import a module whose name prints as `Low`, which `leanchecker`
+    /// then reads in its place.
+    const PLANT_IMPORT: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [root] := args | throw <| IO.userError "arguments"
+  let (data, _) ← readModuleData s!"{root}/Helper.olean"
+  let planted := { data with imports := data.imports.push { module := .mkSimple "«Low»" } }
+  saveModuleData s!"{root}/Helper.new" `Helper planted
+  IO.FS.rename s!"{root}/Helper.new" s!"{root}/Helper.olean"
+"#;
+
+    #[test]
+    fn a_compiled_import_that_prints_like_another_fails_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let root = project.path();
+        compile_lean_fixture(
+            root,
+            &[
+                ("Low", "theorem low : 0 < 7 := by decide\n"),
+                (
+                    "Helper",
+                    "import Low\ntheorem helper : 0 < 7 := by decide\n",
+                ),
+                (
+                    "Specs.Basic",
+                    "import Helper\ntheorem Shared.sound : 0 < 7 := by decide\n",
+                ),
+            ],
+        );
+        let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+        run_audit(root, &specs).expect("what Lean wrote passes");
+
+        compile_lean_fixture(root, &[("«Low»", "theorem hidden : 0 < 7 := by decide\n")]);
+        let script = root.join("plant.lean");
+        fs::write(&script, PLANT_IMPORT).expect("write script");
+        let mut lean = local_lean();
+        let output = lean.arg("--run").arg(&script).arg(root).output();
+        let output = output.expect("plant an import");
+        assert!(output.status.success(), "{output:?}");
+        let err = run_audit(root, &specs).expect_err("the import is no module name");
+        assert!(err.contains("no module name but a path"), "{err}");
+    }
+
     #[test]
     fn honest_module_files_with_every_kind_of_import_pass_the_audit() {
         if !lean_available() {

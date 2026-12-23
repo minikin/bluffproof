@@ -551,6 +551,52 @@ fn replace(path: &Path, content: &[u8]) {
 /// imports only the main part of a file that is no `module`. So an empty part beside a wrong proof
 /// must not hide it.
 #[test]
+fn an_import_that_is_a_path_is_refused_before_anything_loads_it() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    // Loading the module would run its initializer.
+    let evil = root.join("data/Evil.lean");
+    let ran = root.join("ran");
+    write(
+        &evil,
+        &format!("initialize IO.FS.writeFile {ran:?} \"\"\naxiom Evil.f : False\n"),
+    );
+    let mut lean = lean_tool(root, "lean");
+    lean.arg("-R").arg(root.join("data"));
+    lean.arg("-o").args([evil.with_extension("olean"), evil]);
+    succeeds(lean);
+    let lib = {
+        let output = lean_tool(root, "lean").arg("--print-libdir").output();
+        let printed = String::from_utf8(output.expect("run lean").stdout).expect("UTF-8");
+        std::path::PathBuf::from(printed.trim())
+    };
+    let data = root.join("data").canonicalize().expect("data directory");
+    let up = "../".repeat(lib.components().count());
+    let data = data.display();
+    for import in [
+        format!("«{data}/Evil»"),
+        format!("Init.«{up}{data}/Evil»"),
+        "Init.«..».Init.Core".to_owned(),
+        "«».Init".to_owned(),
+    ] {
+        write(
+            &root.join("formal/Specs/Basic.lean"),
+            &format!("import Init\nimport {import}\n{HONEST}"),
+        );
+        assert_rejected(
+            root,
+            "forbiddenScan",
+            &["Basic.lean:2", "Import a module by its name"],
+        );
+        assert!(!ran.exists(), "{import} ran the initializer");
+    }
+}
+
+#[test]
 fn module_parts_that_do_not_belong_are_refused() {
     let project = hand_written_project(
         "import Specs.Limit\ntheorem Shared.basic : Specs.Limit.limit = 7 := rfl\n",
