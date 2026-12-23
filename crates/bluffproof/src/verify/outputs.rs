@@ -161,19 +161,7 @@ pub(super) fn validate_report_outputs(
     }
     let root =
         fs::canonicalize(root).map_err(|err| format!("resolving {}: {err}", root.display()))?;
-    let inputs = agents::input_paths(&root, opts.suites.config_path.as_deref())?
-        .into_iter()
-        .map(|path| report_destination(&path))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    let config = report_destination(
-        plan.config_path
-            .as_deref()
-            .unwrap_or(&root.join(".bluffproof.toml")),
-    )?;
-    let resolved_formal = report_destination(&root.join("formal"))?;
-    let resolved_lake = report_destination(&root.join("formal/.lake"))?;
-    let binaries = ProtectedBinaries::resolve(&root)?;
-    let suite_programs = report_suite_programs(&root, opts, plan)?;
+    let protected = ProtectedPaths::resolve(&root, opts, plan)?;
     let mut seen = BTreeSet::new();
     let mut aliases = None;
     for (kind, raw_path) in opts.report_outputs() {
@@ -186,42 +174,82 @@ pub(super) fn validate_report_outputs(
         }
         let path = canonical_target(&absolute).unwrap_or_else(|| absolute.clone());
         if !seen.insert(path.clone())
-            || path.starts_with(&resolved_formal)
-            || path.starts_with(&resolved_lake)
-            || binaries.contains(&path, metadata.as_ref())
-            || path == config
-            || suite_programs.contains(&path)
+            || protected.holds(&path, metadata.as_ref())
+            || protected.replaces_input(&path, kind, opts)
         {
             return Err(refuse());
         }
+        let Some(metadata) = metadata else {
+            continue;
+        };
+        let identities = match &aliases {
+            Some(identities) => identities,
+            None => aliases.insert(agents::report_input_aliases(
+                &root,
+                opts.suites.config_path.as_deref(),
+                &is_protected_report_input,
+            )?),
+        };
+        if identities.contains_alias(&path, &metadata) {
+            return Err(refuse());
+        }
+    }
+    Ok(())
+}
+
+/// What a report must not overwrite.
+struct ProtectedPaths {
+    /// Files and directories that decide the result of the project.
+    inputs: BTreeSet<PathBuf>,
+    /// `formal` and `formal/.lake`, which can be links to places outside the project.
+    lean_dirs: [PathBuf; 2],
+    config: PathBuf,
+    binaries: ProtectedBinaries,
+    suite_programs: BTreeSet<PathBuf>,
+}
+
+impl ProtectedPaths {
+    fn resolve(root: &Path, opts: &VerifyOptions, plan: &SuitePlan) -> Result<Self, String> {
+        let config = plan.config_path.as_deref();
+        Ok(Self {
+            inputs: agents::input_paths(root, opts.suites.config_path.as_deref())?
+                .into_iter()
+                .map(|path| report_destination(&path))
+                .collect::<Result<_, _>>()?,
+            config: report_destination(config.unwrap_or(&root.join(".bluffproof.toml")))?,
+            lean_dirs: [
+                report_destination(&root.join("formal"))?,
+                report_destination(&root.join("formal/.lake"))?,
+            ],
+            binaries: ProtectedBinaries::resolve(root)?,
+            suite_programs: report_suite_programs(root, opts, plan)?,
+        })
+    }
+
+    /// Whether `path` is never a place for a report, whatever is there now.
+    fn holds(&self, path: &Path, metadata: Option<&fs::Metadata>) -> bool {
+        self.lean_dirs.iter().any(|dir| path.starts_with(dir))
+            || self.binaries.contains(path, metadata)
+            || path == self.config
+            || self.suite_programs.contains(path)
+    }
+
+    /// Whether a report at `path` would replace an input. Among the inputs, only an earlier report
+    /// may be replaced.
+    fn replaces_input(&self, path: &Path, kind: ReportOutput, opts: &VerifyOptions) -> bool {
         let mut in_inputs = false;
-        for relative in inputs
+        for relative in self
+            .inputs
             .iter()
             .filter_map(|input| path.strip_prefix(input).ok())
         {
             if is_protected_report_input(relative) {
-                return Err(refuse());
+                return true;
             }
             in_inputs |= !agents::ignored_path(relative);
         }
-        if in_inputs && !is_safe_report_file(&path, kind, opts) {
-            return Err(refuse());
-        }
-        if let Some(metadata) = metadata {
-            let identities = match &aliases {
-                Some(identities) => identities,
-                None => aliases.insert(agents::report_input_aliases(
-                    &root,
-                    opts.suites.config_path.as_deref(),
-                    &is_protected_report_input,
-                )?),
-            };
-            if identities.contains_alias(&path, &metadata) {
-                return Err(refuse());
-            }
-        }
+        in_inputs && !is_safe_report_file(path, kind, opts)
     }
-    Ok(())
 }
 
 fn is_protected_report_input(relative: &Path) -> bool {
