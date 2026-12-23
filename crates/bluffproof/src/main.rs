@@ -22,7 +22,6 @@ mod spec_diff;
 mod verify;
 
 use std::env;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -324,15 +323,9 @@ fn parse_guide_args(args: &[&str]) -> Result<ParseOutcome<()>, String> {
     }
 }
 
-/// Prints the guide. A reader that stops early, such as `head`, is not an error.
 fn guide() -> i32 {
-    match std::io::stdout().write_all(AGENT_GUIDE.as_bytes()) {
-        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
-            eprintln!("error: writing the guide: {error}");
-            1
-        }
-        _ => 0,
-    }
+    print!("{AGENT_GUIDE}");
+    0
 }
 
 fn parse_hook_args(
