@@ -85,7 +85,6 @@ fn a_closed_stdout_is_an_error_and_not_a_panic() {
         &["help"][..],
         &["help", "verify"],
         &["--version"],
-        &["guide"],
         &["doctor"],
         &["doctor", "--format", "json"],
         &["verify"],

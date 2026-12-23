@@ -341,8 +341,11 @@
             }
           }
         },
-        "specsOmitted": {
-          "type": "integer"
+        "omitted": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
         },
         "suites": {
           "type": "array",
@@ -505,6 +508,12 @@
             }
           ]
         },
+        "omitted": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
         "command": {
           "enum": [
             "compile"
@@ -631,6 +640,12 @@
             }
           ]
         },
+        "omitted": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
         "command": {
           "enum": [
             "doctor"
@@ -717,6 +732,12 @@
               "type": "null"
             }
           ]
+        },
+        "omitted": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
         },
         "command": {
           "enum": [

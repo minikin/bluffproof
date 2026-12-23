@@ -134,68 +134,91 @@ const CONDITIONS: [&str; 24] = [
 ];
 
 fn likely_intention(key: &str, text: &str) -> String {
-    let first = text.chars().next().unwrap_or(' ');
     if let Some(value) = comment(text) {
         return format!(
             "with a note after it; write `{value}` and put the comment on its own line"
         );
     }
+    markup_meaning(key, text)
+        .or_else(|| expression_meaning(key, text))
+        .unwrap_or_else(|| word_shape(text))
+}
+
+/// What text that starts with or holds markup is likely to mean.
+fn markup_meaning(key: &str, text: &str) -> Option<String> {
+    let first = text.chars().next().unwrap_or(' ');
     if first == '[' || first == '{' {
         let example = if serde_json::from_str::<Value>(text).is_ok() {
             text
         } else {
             "[1, 2]"
         };
-        return format!(
+        return Some(format!(
             "which looks like JSON; put a list or an object in a JSON block under the step, as in `{{\"{key}\": {example}}}`"
-        );
+        ));
     }
     if first == '<' && text.contains('>') {
-        return "which looks like a placeholder; only a `Scenario Outline:` fills in columns, from its `Examples:`".into();
+        return Some("which looks like a placeholder; only a `Scenario Outline:` fills in columns, from its `Examples:`".into());
     }
     if "*`~_".contains(first) || text.contains(['`', '\\']) || text.contains("**") || entity(text) {
-        let plain = text.trim_matches(['*', '`', '~', '_']);
-        return if plain != text && scalar(key, plain, &[]).is_ok() {
-            format!("with formatting that is not read; write `{plain}`")
-        } else {
-            "with formatting or escapes that are not read; write the plain value".into()
-        };
+        return Some(formatting(key, text));
     }
     let quotes = |ch: char| {
         "'\u{2018}\u{2019}\u{201a}\u{201c}\u{201d}\u{201e}\u{ab}\u{bb}\u{2039}\u{203a}".contains(ch)
     };
-    if quotes(first) {
-        return format!(
+    quotes(first).then(|| {
+        format!(
             "with quotes that are not read; use straight double quotes, `{}`",
             json_string(text.trim_matches(quotes).trim())
-        );
+        )
+    })
+}
+
+fn formatting(key: &str, text: &str) -> String {
+    let plain = text.trim_matches(['*', '`', '~', '_']);
+    if plain != text && scalar(key, plain, &[]).is_ok() {
+        format!("with formatting that is not read; write `{plain}`")
+    } else {
+        "with formatting or escapes that are not read; write the plain value".into()
     }
+}
+
+/// What a condition, a known word, several values or a number is likely to mean.
+fn expression_meaning(key: &str, text: &str) -> Option<String> {
     match text {
-        "not true" => return "which is a condition; write `false`".into(),
-        "not false" => return "which is a condition; write `true`".into(),
+        "not true" => return Some("which is a condition; write `false`".into()),
+        "not false" => return Some("which is a condition; write `true`".into()),
         _ => {}
     }
-    let word = text.split_whitespace().next().unwrap_or(text);
-    if "<>=!\u{2264}\u{2265}\u{2260}\u{2248}\u{b1}".contains(first)
-        || (word != text && CONDITIONS.contains(&word.to_lowercase().as_str()))
-    {
-        return format!(
+    if is_condition(text) {
+        return Some(format!(
             "which is a condition; a scenario needs one exact value, as in `{key} is 5`, and the condition belongs in a rule"
-        );
+        ));
     }
     if let Some(meaning) = word_meaning(key, text) {
-        return meaning;
+        return Some(meaning);
     }
     if text.contains(" or ") {
-        return "which names more than one value; write one, and add a scenario for each other one"
-            .into();
+        return Some(
+            "which names more than one value; write one, and add a scenario for each other one"
+                .into(),
+        );
     }
     if text.contains(" is ") || text.contains(" = ") {
-        return "which holds another value; separate values with `,` or ` and `".into();
+        return Some("which holds another value; separate values with `,` or ` and `".into());
     }
-    if let Some(number) = number(key, text) {
-        return number;
-    }
+    number(key, text)
+}
+
+fn is_condition(text: &str) -> bool {
+    let first = text.chars().next().unwrap_or(' ');
+    let word = text.split_whitespace().next().unwrap_or(text);
+    "<>=!\u{2264}\u{2265}\u{2260}\u{2248}\u{b1}".contains(first)
+        || (word != text && CONDITIONS.contains(&word.to_lowercase().as_str()))
+}
+
+/// Why text that means nothing else is not one plain word.
+fn word_shape(text: &str) -> String {
     let plain = text.trim_end_matches(['.', ';', ':', '!', '?']);
     if plain.len() < text.len() && is_word(plain) {
         return format!("with punctuation at its end; write `{plain}`");
@@ -256,7 +279,19 @@ fn number(key: &str, text: &str) -> Option<String> {
     {
         return Some("with digits outside ASCII; write the number with the digits 0 to 9".into());
     }
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    Some(
+        unsigned_digits(sign, body)
+            .or_else(|| date_like(body))
+            .unwrap_or_else(|| amount_with_suffix(key, sign, body)),
+    )
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Digits that only their grouping, sign or leading zeros keep from being an integer.
+fn unsigned_digits(sign: &str, body: &str) -> Option<String> {
     let groups: Vec<_> = body.split(['_', ',', '\'', ' ']).collect();
     if groups.len() > 1
         && groups.iter().all(|group| digits(group))
@@ -267,33 +302,38 @@ fn number(key: &str, text: &str) -> Option<String> {
             groups.concat()
         ));
     }
-    if digits(body) {
+    digits(body).then(|| {
         let short = body.trim_start_matches('0');
-        return Some(format!(
+        format!(
             "which is not a plain integer; write `{sign}{}`",
             if short.is_empty() { "0" } else { short }
-        ));
-    }
+        )
+    })
+}
+
+fn date_like(body: &str) -> Option<String> {
     let parts: Vec<_> = body.split(['-', ':', '/', 'T', '.']).collect();
-    if parts.len() > 2 && digits(parts[0]) && digits(parts[1]) {
-        return Some("which looks like a date, a time or a version; quote it, or use a whole number such as Unix seconds".into());
-    }
+    (parts.len() > 2 && digits(parts[0]) && digits(parts[1])).then(|| {
+        "which looks like a date, a time or a version; quote it, or use a whole number such as Unix seconds".into()
+    })
+}
+
+/// A number with something after it: punctuation, a unit, or more that is not read.
+fn amount_with_suffix(key: &str, sign: &str, body: &str) -> String {
     let amount = &body[..body
         .find(|ch: char| !ch.is_ascii_digit())
         .unwrap_or(body.len())];
     if amount.len() + 1 == body.len() && body.ends_with(['.', ';', ':', '!', '?']) {
-        return Some(format!(
-            "with punctuation at its end; write `{sign}{amount}`"
-        ));
+        return format!("with punctuation at its end; write `{sign}{amount}`");
     }
     let name = body[amount.len()..].trim_start();
     if name
         .chars()
         .all(|ch| ch.is_alphabetic() || "%\u{b0}\u{b2}\u{b3}".contains(ch))
     {
-        return Some(unit(key, amount));
+        return unit(key, amount);
     }
-    Some("which is not a whole number".into())
+    "which is not a whole number".into()
 }
 
 fn unit(key: &str, amount: &str) -> String {

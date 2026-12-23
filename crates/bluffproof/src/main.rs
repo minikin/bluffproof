@@ -23,6 +23,7 @@ mod spec_diff;
 mod verify;
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -87,29 +88,69 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
 
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
-        match flag {
-            "--format" => opts.format = next_value(&mut args, flag)?.parse()?,
-            "--pr-comment" => opts.format = OutputFormat::PrComment,
-            "--output" => opts.output_path = Some(next_value(&mut args, flag)?.into()),
-            "--json-output" => opts.json_output_path = Some(next_value(&mut args, flag)?.into()),
-            "--github-output" => {
-                opts.github_output_path = Some(next_value(&mut args, flag)?.into());
-            }
-            "--comment-marker" => {
-                opts.comment_marker = validate_comment_marker(next_value(&mut args, flag)?)?;
-            }
-            "--spec" => opts.spec_filter = Some(next_value(&mut args, flag)?.into()),
-            "--proof-only" => opts.proof_only = true,
-            "--github-annotations" => opts.github_annotations = true,
-            "--fresh" => opts.fresh = true,
-            "--no-cache" => opts.cache.disabled = true,
-            "--proof-cache" => opts.cache.trusted = Some(next_value(&mut args, flag)?.into()),
-            "--save-proofs" => opts.save_proofs = Some(next_value(&mut args, flag)?.into()),
-            "-h" | "--help" => return Ok(ParseOutcome::Help),
-            _ => parse_suite_flag("verify", &mut opts.suites, flag, &mut args)?,
+        if matches!(flag, "-h" | "--help") {
+            return Ok(ParseOutcome::Help);
+        }
+        if !verify_report_flag(&mut opts, flag, &mut args)?
+            && !verify_proof_flag(&mut opts, flag, &mut args)?
+        {
+            parse_suite_flag("verify", &mut opts.suites, flag, &mut args)?;
         }
     }
+    check_verify_options(&opts)?;
+    Ok(ParseOutcome::Ready(opts))
+}
 
+/// Applies `flag` if it says where the report goes and how it looks.
+fn verify_report_flag(
+    opts: &mut VerifyOptions,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<bool, String> {
+    match flag {
+        "--format" => opts.format = next_value(args, flag)?.parse()?,
+        "--pr-comment" => opts.format = OutputFormat::PrComment,
+        "--output" | "--json-output" | "--github-output" => {
+            *report_path(opts, flag) = Some(next_value(args, flag)?.into());
+        }
+        "--comment-marker" => {
+            opts.comment_marker = validate_comment_marker(next_value(args, flag)?)?;
+        }
+        "--github-annotations" => opts.github_annotations = true,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// The path that `--output`, `--json-output` or `--github-output` sets.
+fn report_path<'o>(opts: &'o mut VerifyOptions, flag: &str) -> &'o mut Option<PathBuf> {
+    match flag {
+        "--output" => &mut opts.output_path,
+        "--json-output" => &mut opts.json_output_path,
+        _ => &mut opts.github_output_path,
+    }
+}
+
+/// Applies `flag` if it says which proofs are checked and how.
+fn verify_proof_flag(
+    opts: &mut VerifyOptions,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<bool, String> {
+    match flag {
+        "--spec" => opts.spec_filter = Some(next_value(args, flag)?.into()),
+        "--proof-only" => opts.proof_only = true,
+        "--fresh" => opts.fresh = true,
+        "--no-cache" => opts.cache.disabled = true,
+        "--proof-cache" => opts.cache.trusted = Some(next_value(args, flag)?.into()),
+        "--save-proofs" => opts.save_proofs = Some(next_value(args, flag)?.into()),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Refuses flags that contradict each other.
+fn check_verify_options(opts: &VerifyOptions) -> Result<(), String> {
     if opts.proof_only && opts.suites.require_suites {
         return Err("--proof-only conflicts with --require-suites".into());
     }
@@ -126,7 +167,7 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
             );
         }
     }
-    Ok(ParseOutcome::Ready(opts))
+    Ok(())
 }
 
 /// `--format` of the commands that print either text or JSON.
@@ -180,26 +221,8 @@ fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<InitOptions<'a>>
     while let Some(arg) = args.next() {
         let name = match arg {
             "--name" => next_value(&mut args, arg)?,
-            "--lang" => {
-                options.compile.language = Some(next_value(&mut args, arg)?.parse()?);
-                continue;
-            }
-            "--bdd" => {
-                options.bdd = true;
-                continue;
-            }
-            "--from" => {
-                if options
-                    .from
-                    .replace(next_value(&mut args, arg)?.into())
-                    .is_some()
-                {
-                    return Err("init accepts one --from path".into());
-                }
-                continue;
-            }
-            "--no-agents" => {
-                options.compile.no_agents = true;
+            "--lang" | "--bdd" | "--from" | "--no-agents" => {
+                init_flag(&mut options, arg, &mut args)?;
                 continue;
             }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
@@ -214,6 +237,30 @@ fn parse_init_args<'a>(args: &[&'a str]) -> Result<ParseOutcome<InitOptions<'a>>
         return Err("init requires a slug, --name <slug>, or --from <feature>".into());
     }
     Ok(ParseOutcome::Ready(options))
+}
+
+/// Applies one of the flags of `init` that do not name the spec.
+fn init_flag(
+    options: &mut InitOptions<'_>,
+    flag: &str,
+    args: &mut Args<'_, '_>,
+) -> Result<(), String> {
+    match flag {
+        "--lang" => options.compile.language = Some(next_value(args, flag)?.parse()?),
+        "--bdd" => options.bdd = true,
+        "--from" => {
+            if options
+                .from
+                .replace(next_value(args, flag)?.into())
+                .is_some()
+            {
+                return Err("init accepts one --from path".into());
+            }
+        }
+        "--no-agents" => options.compile.no_agents = true,
+        other => return Err(help::unknown_argument("init", other)),
+    }
+    Ok(())
 }
 
 fn parse_compile_args(args: &[&str]) -> Result<ParseOutcome<(CompileOptions, bool)>, String> {
@@ -324,9 +371,19 @@ fn parse_guide_args(args: &[&str]) -> Result<ParseOutcome<()>, String> {
     }
 }
 
+/// Prints the guide. A reader that stops early, such as `head`, is not an error.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the guide is text of this program, and a closed pipe is not an error here"
+)]
 fn guide() -> i32 {
-    print!("{AGENT_GUIDE}");
-    0
+    match std::io::stdout().write_all(AGENT_GUIDE.as_bytes()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("error: writing the guide: {error}");
+            1
+        }
+        _ => 0,
+    }
 }
 
 fn parse_hook_args(
@@ -443,22 +500,6 @@ fn run(args: &[&str]) -> i32 {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let repo_root = find_repo_root(&cwd);
     match args {
-        [] => {
-            eprintln!("{}", help::overview());
-            2
-        }
-        ["-h" | "--help" | "help"] | ["help", "-h" | "--help" | "help"] => {
-            println!("{}", help::overview());
-            0
-        }
-        ["help", command] => print_help(command),
-        ["help", _, other, ..] => usage_error(&format!(
-            "help takes one command, and got an extra argument '{other}'"
-        )),
-        ["-V" | "--version"] => {
-            println!("bluffproof {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
         ["doctor", args @ ..] => dispatch("doctor", parse_doctor_args(args), |(opts, json)| {
             run_doctor(&repo_root, &opts, json)
         }),
@@ -490,6 +531,29 @@ fn run(args: &[&str]) -> i32 {
         ["verify", args @ ..] => dispatch("verify", parse_verify_args(args), |opts| {
             run_verify(&repo_root, &opts)
         }),
+        other => run_information(other),
+    }
+}
+
+/// Help, the version, and what to say when there is no such command.
+fn run_information(args: &[&str]) -> i32 {
+    match args {
+        [] => {
+            eprintln!("{}", help::overview());
+            2
+        }
+        ["-h" | "--help" | "help"] | ["help", "-h" | "--help" | "help"] => {
+            println!("{}", help::overview());
+            0
+        }
+        ["help", command] => print_help(command),
+        ["help", _, other, ..] => usage_error(&format!(
+            "help takes one command, and got an extra argument '{other}'"
+        )),
+        ["-V" | "--version"] => {
+            println!("bluffproof {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         [other, ..] => usage_error(&help::unknown_command(other)),
     }
 }

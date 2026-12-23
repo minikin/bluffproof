@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::verify::{is_valid_slug, strip_numeric_prefix, to_pascal_case};
-use markdown::{FenceOrigin, MdItem};
+use markdown::{FenceOrigin, MdItem, is_struck};
 use values::{dropped_value, scalar, split_bindings, visible};
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
@@ -330,6 +330,17 @@ fn title(line: usize, text: &str) -> Result<&str, String> {
     Ok(text)
 }
 
+/// The title of a heading. In Markdown, struck-through text is refused: it looks deleted, and it
+/// would still be compiled.
+fn heading_title(line: usize, text: &str, dialect: Dialect) -> Result<&str, String> {
+    if dialect == Dialect::Markdown && is_struck(text) {
+        return Err(error(line, STRUCK_HEADING));
+    }
+    title(line, text)
+}
+
+const STRUCK_HEADING: &str = "this heading is struck through, but it would still be checked; delete it with everything under it, or restore it by removing the `~` marks";
+
 fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), String> {
     while !text.is_empty() {
         let (kind, body) = text.split_once('(').ok_or_else(|| {
@@ -344,63 +355,81 @@ fn tag<'a>(feature: &mut Feature<'a>, (line, mut text): Line<'a>) -> Result<(), 
         text = remaining.trim();
         match kind {
             "@slug" if feature.slug.is_none() => feature.slug = Some(body.trim()),
-            "@enum" => {
-                let (field, variants) = body
-                    .split_once(':')
-                    .ok_or_else(|| error(line, "expected @enum(field: first, second)"))?;
-                let field = field.trim();
-                let variants: Vec<_> = variants.split(',').map(str::trim).collect();
-                if !key_valid(field)
-                    || variants.iter().any(|v| {
-                        v.is_empty()
-                            || !v
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
-                    })
-                    || variants.iter().copied().collect::<BTreeSet<_>>().len() != variants.len()
-                    || feature.enums.contains_key(field)
-                {
-                    return Err(error(line, "invalid or duplicate enum field or variant"));
-                }
-                if let Some(name) =
-                    (variants.iter()).find(|name| crate::lean_audit::is_reserved_member(name))
-                {
-                    return Err(error(
-                        line,
-                        format!(
-                            "the enum variant {name:?} is a name that Lean declares itself for every type. Choose another name."
-                        ),
-                    ));
-                }
-                feature
-                    .enums
-                    .insert(field, variants.into_iter().map(str::to_owned).collect());
-            }
-            "@int" => {
-                for field in body.split(',').map(str::trim) {
-                    if !key_valid(field) || !feature.ints.insert(field) {
-                        return Err(error(
-                            line,
-                            format!(
-                                "invalid or duplicate @int field {field:?}, expected @int(field) or @int(first, second)"
-                            ),
-                        ));
-                    }
-                }
-            }
-            "@optional" => {
-                for field in body.split(',').map(str::trim) {
-                    if !key_valid(field_name(field)) || !feature.optionals.insert(field) {
-                        return Err(error(
-                            line,
-                            format!(
-                                "invalid or duplicate @optional field {field:?}, expected @optional(field), or @optional(field[]) for the elements of an array"
-                            ),
-                        ));
-                    }
-                }
-            }
+            "@enum" => enum_tag(feature, line, body)?,
+            "@int" => int_tag(feature, line, body)?,
+            "@optional" => optional_tag(feature, line, body)?,
             _ => return Err(error(line, format!("unexpected or duplicate tag {kind}"))),
+        }
+    }
+    Ok(())
+}
+
+fn is_variant_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+}
+
+fn enum_tag<'a>(feature: &mut Feature<'a>, line: usize, body: &'a str) -> Result<(), String> {
+    let (field, variants) = body
+        .split_once(':')
+        .ok_or_else(|| error(line, "expected @enum(field: first, second)"))?;
+    let field = field.trim();
+    let variants: Vec<_> = variants.split(',').map(str::trim).collect();
+    if !key_valid(field)
+        || !variants.iter().all(|name| is_variant_name(name))
+        || variants.iter().copied().collect::<BTreeSet<_>>().len() != variants.len()
+        || feature.enums.contains_key(field)
+    {
+        return Err(error(line, "invalid or duplicate enum field or variant"));
+    }
+    if let Some(name) = (variants.iter()).find(|name| crate::lean_audit::is_reserved_member(name)) {
+        return Err(error(
+            line,
+            format!(
+                "the enum variant {name:?} is a name that Lean declares itself for every type. Choose another name."
+            ),
+        ));
+    }
+    feature
+        .enums
+        .insert(field, variants.into_iter().map(str::to_owned).collect());
+    Ok(())
+}
+
+fn int_tag<'a>(feature: &mut Feature<'a>, line: usize, body: &'a str) -> Result<(), String> {
+    for field in body.split(',').map(str::trim) {
+        let name = field_name(field);
+        if name != field && key_valid(name) {
+            return Err(error(
+                line,
+                format!(
+                    "write `@int({name})`, not `@int({field})`: it already covers the elements of an array"
+                ),
+            ));
+        }
+        if !key_valid(field) || !feature.ints.insert(field) {
+            return Err(error(
+                line,
+                format!(
+                    "invalid or duplicate @int field {field:?}, expected @int(field) or @int(first, second)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn optional_tag<'a>(feature: &mut Feature<'a>, line: usize, body: &'a str) -> Result<(), String> {
+    for field in body.split(',').map(str::trim) {
+        if !key_valid(field_name(field)) || !feature.optionals.insert(field) {
+            return Err(error(
+                line,
+                format!(
+                    "invalid or duplicate @optional field {field:?}, expected @optional(field), or @optional(field[]) for the elements of an array"
+                ),
+            ));
         }
     }
     Ok(())
@@ -632,13 +661,7 @@ fn parse_classic_lines(slug_hint: Option<&str>, source: &str) -> Result<FeatureS
             return Err(error(line, INVISIBLE_KEYWORD));
         }
         if feature.title.is_none() {
-            if let Some(name) = text.strip_prefix("Feature:") {
-                feature.title = Some((line, title(line, name)?));
-            } else if text.starts_with('@') {
-                tag(&mut feature, (line, text))?;
-            } else {
-                return Err(error(line, "expected Feature:"));
-            }
+            parse_classic_header(&mut feature, (line, text))?;
             continue;
         }
         if let Some(next) = start_block(&mut feature, &mut block, (line, text), Dialect::Classic)? {
@@ -653,15 +676,29 @@ fn parse_classic_lines(slug_hint: Option<&str>, source: &str) -> Result<FeatureS
     finish_feature(feature, slug_hint, "expected Feature:")
 }
 
-fn parse_markdown_items<'a>(
+/// A line before the `Feature:` line: a tag or the title.
+fn parse_classic_header<'a>(
+    feature: &mut Feature<'a>,
+    (line, text): Line<'a>,
+) -> Result<(), String> {
+    if let Some(name) = text.strip_prefix("Feature:") {
+        feature.title = Some((line, title(line, name)?));
+    } else if text.starts_with('@') {
+        tag(feature, (line, text))?;
+    } else {
+        return Err(error(line, "expected Feature:"));
+    }
+    Ok(())
+}
+
+fn parse_markdown_items(
     slug_hint: Option<&str>,
-    items: &'a [MdItem],
+    items: &[MdItem],
     scanner_err: Option<String>,
 ) -> Result<FeatureSpec, String> {
     let mut feature = Feature::default();
     let mut block = Block::Description;
     let mut attachment_closed = None;
-    let mut empty = std::iter::empty::<Line<'a>>();
     for item in items {
         match item {
             MdItem::Blank => close_tables_on_blank_line(&mut block, &mut attachment_closed),
@@ -703,24 +740,13 @@ fn parse_markdown_items<'a>(
                         text: text.as_str(),
                     },
                 )? {
-                    if feature.title.is_none() {
-                        let Some(name) = clause.strip_prefix("Feature:") else {
-                            return Err(error(*line, "expected # Feature:"));
-                        };
-                        feature.title = Some((*line, title(*line, name)?));
-                    } else if let Some(next) =
-                        start_block(&mut feature, &mut block, (*line, clause), Dialect::Markdown)?
-                    {
-                        block = next;
-                        attachment_closed = None;
-                    } else {
-                        parse_block_line(
-                            &mut block,
-                            (*line, clause),
-                            &mut attachment_closed,
-                            &mut empty,
-                        )?;
-                    }
+                    let clause = (*line, clause);
+                    parse_markdown_clause(
+                        &mut feature,
+                        &mut block,
+                        &mut attachment_closed,
+                        clause,
+                    )?;
                 }
             }
         }
@@ -731,6 +757,32 @@ fn parse_markdown_items<'a>(
     finish_block(&mut feature, block, Dialect::Markdown)?;
     check_unused_rule_background(&feature)?;
     finish_feature(feature, slug_hint, "expected # Feature:")
+}
+
+/// A heading, step or table row that the Markdown around it was taken off.
+fn parse_markdown_clause<'a>(
+    feature: &mut Feature<'a>,
+    block: &mut Block<'a>,
+    attachment_closed: &mut Option<TableBoundary>,
+    (line, clause): Line<'a>,
+) -> Result<(), String> {
+    if feature.title.is_none() {
+        let Some(name) = clause.strip_prefix("Feature:") else {
+            return Err(error(line, "expected # Feature:"));
+        };
+        feature.title = Some((line, heading_title(line, name, Dialect::Markdown)?));
+    } else if let Some(next) = start_block(feature, block, (line, clause), Dialect::Markdown)? {
+        *block = next;
+        *attachment_closed = None;
+    } else {
+        parse_block_line(
+            block,
+            (line, clause),
+            attachment_closed,
+            &mut std::iter::empty(),
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_markdown_indented(
@@ -835,40 +887,16 @@ fn parse_markdown_line<'a>(
     attachment_closed: &mut Option<TableBoundary>,
     line_item: MdLine<'a>,
 ) -> Result<Option<&'a str>, String> {
+    if matches!(block, Block::Description) && feature.title.is_some() {
+        return markdown_description_line(block, line_item);
+    }
     let MdLine {
         line,
         top_block,
         bullet,
         text,
     } = line_item;
-    if matches!(block, Block::Description) && feature.title.is_some() {
-        if top_block && is_misplaced_markdown_tag(text) {
-            return Err(error(line, "tags must appear before the Feature heading"));
-        }
-        if top_block && is_tag_list(text) {
-            return Err(error(line, UNSUPPORTED_TAG));
-        }
-        if top_block && let Some(heading) = atx_heading(text) {
-            return markdown_heading_clause(block, true, (line, heading));
-        }
-        if hidden_section_heading(text) {
-            return Err(error(line, HIDDEN_SECTION_HEADING));
-        }
-        let emphasized = text.trim_start_matches(['*', '_']);
-        if bare_gherkin_line(text) || (emphasized != text && section_heading(emphasized)) {
-            return Err(error(line, MARKDOWN_SYNTAX));
-        }
-        if let Some(item) = bullet {
-            return markdown_list_clause(block, (line, item));
-        }
-        return Ok(None);
-    }
-    let tag_line = if feature.title.is_some() {
-        top_block && is_misplaced_markdown_tag(text)
-    } else {
-        top_block && markdown_tag_line(text)
-    };
-    if tag_line {
+    if top_block && is_markdown_tag_position(feature, text) {
         if feature.title.is_some() {
             return Err(error(line, "tags must appear before the Feature heading"));
         }
@@ -878,10 +906,81 @@ fn parse_markdown_line<'a>(
     if top_block && let Some(heading) = atx_heading(text) {
         return markdown_heading_clause(block, feature.title.is_some(), (line, heading));
     }
+    check_markdown_body_line(feature.title.is_some(), (line, text))?;
+    if top_block && is_thematic_break(text) && !awaits_table_separator(block) {
+        close_at_thematic_break(block, attachment_closed);
+        return Ok(None);
+    }
+    if let Some(item) = bullet {
+        *attachment_closed = None;
+        return markdown_list_clause(block, (line, item));
+    }
+    markdown_plain_line(block, (line, text))
+}
+
+/// Whether `text` reads as a tag line, which after the heading takes a stricter reading.
+fn is_markdown_tag_position(feature: &Feature<'_>, text: &str) -> bool {
+    if feature.title.is_some() {
+        is_misplaced_markdown_tag(text)
+    } else {
+        markdown_tag_line(text)
+    }
+}
+
+/// A line of a block that is no heading and no list item: a table row, or a mistake.
+fn markdown_plain_line<'a>(
+    block: &Block<'a>,
+    (line, text): Line<'a>,
+) -> Result<Option<&'a str>, String> {
+    if text.starts_with('|') {
+        return Ok(Some(text));
+    }
+    match block {
+        Block::Scenario(case) if !case.examples.is_empty() => {
+            Err(error(line, "expected a pipe-delimited table row"))
+        }
+        _ => Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
+    }
+}
+
+/// A line under the feature heading and before the first block, where prose is allowed.
+fn markdown_description_line<'a>(
+    block: &Block<'a>,
+    MdLine {
+        line,
+        top_block,
+        bullet,
+        text,
+    }: MdLine<'a>,
+) -> Result<Option<&'a str>, String> {
+    if top_block && is_misplaced_markdown_tag(text) {
+        return Err(error(line, "tags must appear before the Feature heading"));
+    }
+    if top_block && is_tag_list(text) {
+        return Err(error(line, UNSUPPORTED_TAG));
+    }
+    if top_block && let Some(heading) = atx_heading(text) {
+        return markdown_heading_clause(block, true, (line, heading));
+    }
+    if hidden_section_heading(text) {
+        return Err(error(line, HIDDEN_SECTION_HEADING));
+    }
+    let emphasized = text.trim_start_matches(['*', '_']);
+    if bare_gherkin_line(text) || (emphasized != text && section_heading(emphasized)) {
+        return Err(error(line, MARKDOWN_SYNTAX));
+    }
+    if let Some(item) = bullet {
+        return markdown_list_clause(block, (line, item));
+    }
+    Ok(None)
+}
+
+/// Refuses the text that is neither a tag nor a heading and may never stand in a feature.
+fn check_markdown_body_line(has_feature: bool, (line, text): Line<'_>) -> Result<(), String> {
     if bare_gherkin_line(text) {
         return Err(error(line, MARKDOWN_SYNTAX));
     }
-    if feature.title.is_none() {
+    if !has_feature {
         return Err(error(line, "expected # Feature:"));
     }
     if hidden_section_heading(text) {
@@ -893,30 +992,21 @@ fn parse_markdown_line<'a>(
             "backticks are not allowed in a backtick fence info string",
         ));
     }
-    if top_block
-        && is_thematic_break(text)
-        && !matches!(block, Block::Scenario(case) if case.examples.last().is_some_and(|rows| rows.len() < 2))
+    Ok(())
+}
+
+/// Whether the last `Examples:` table is still short of its second row, so that `---` is read as
+/// part of it.
+fn awaits_table_separator(block: &Block<'_>) -> bool {
+    matches!(block, Block::Scenario(case) if case.examples.last().is_some_and(|rows| rows.len() < 2))
+}
+
+fn close_at_thematic_break(block: &mut Block<'_>, attachment_closed: &mut Option<TableBoundary>) {
+    *attachment_closed = Some(TableBoundary::ThematicBreak);
+    if let Block::Scenario(case) = block
+        && !case.examples.is_empty()
     {
-        *attachment_closed = Some(TableBoundary::ThematicBreak);
-        if let Block::Scenario(case) = block
-            && !case.examples.is_empty()
-        {
-            case.examples_closed = Some(TableBoundary::ThematicBreak);
-        }
-        return Ok(None);
-    }
-    if let Some(item) = bullet {
-        *attachment_closed = None;
-        return markdown_list_clause(block, (line, item));
-    }
-    if text.starts_with('|') {
-        return Ok(Some(text));
-    }
-    match block {
-        Block::Scenario(case) if !case.examples.is_empty() => {
-            Err(error(line, "expected a pipe-delimited table row"))
-        }
-        _ => Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
+        case.examples_closed = Some(TableBoundary::ThematicBreak);
     }
 }
 
@@ -1270,17 +1360,38 @@ fn markdown_heading_clause<'a>(
     (line, heading): Line<'a>,
 ) -> Result<Option<&'a str>, String> {
     if section_heading(heading) {
-        if has_feature && heading.starts_with("Feature:") {
-            return Err(error(line, "duplicate Feature heading"));
-        }
-        if has_feature
-            && !matches!(block, Block::Scenario(_))
-            && (heading.starts_with("Examples:") || heading.starts_with("Scenarios:"))
-        {
-            return Err(error(line, "Examples require a Scenario Outline"));
-        }
-        return Ok(Some(heading));
+        return section_heading_clause(block, has_feature, (line, heading));
     }
+    check_heading_keyword(line, heading)?;
+    if !has_feature {
+        return Err(error(line, "expected # Feature:"));
+    }
+    check_section_spelling(line, heading)?;
+    match block {
+        Block::Description => Ok(None),
+        _ => Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
+    }
+}
+
+fn section_heading_clause<'a>(
+    block: &Block<'a>,
+    has_feature: bool,
+    (line, heading): Line<'a>,
+) -> Result<Option<&'a str>, String> {
+    if has_feature && heading.starts_with("Feature:") {
+        return Err(error(line, "duplicate Feature heading"));
+    }
+    if has_feature
+        && !matches!(block, Block::Scenario(_))
+        && (heading.starts_with("Examples:") || heading.starts_with("Scenarios:"))
+    {
+        return Err(error(line, "Examples require a Scenario Outline"));
+    }
+    Ok(Some(heading))
+}
+
+/// Refuses a heading that reads as a section heading but is not spelled as one.
+fn check_heading_keyword(line: usize, heading: &str) -> Result<(), String> {
     if split_keyword(heading, &SECTION_KEYWORDS) {
         return Err(error(line, INVISIBLE_KEYWORD));
     }
@@ -1300,14 +1411,7 @@ fn markdown_heading_clause<'a>(
     if heading_keyword(&without_invisible(heading)).is_some() {
         return Err(error(line, INVISIBLE_KEYWORD));
     }
-    if !has_feature {
-        return Err(error(line, "expected # Feature:"));
-    }
-    check_section_spelling(line, heading)?;
-    match block {
-        Block::Description => Ok(None),
-        _ => Err(error(line, EXPECTED_MARKDOWN_CLAUSE)),
-    }
+    Ok(())
 }
 
 fn markdown_list_clause<'a>(
@@ -1371,7 +1475,9 @@ fn start_block<'a>(
             dialect,
         )?;
         check_unused_rule_background(feature)?;
-        feature.rules.push(title(line, name)?.to_owned());
+        feature
+            .rules
+            .push(heading_title(line, name, dialect)?.to_owned());
         feature.rule_lines.push(line);
         feature.rule_background.clear();
         feature.rule_background_line = None;
@@ -1410,7 +1516,7 @@ fn start_block<'a>(
             )?;
             feature.rule_has_case = true;
             return Ok(Some(Block::Scenario(Case {
-                title: title(line, name)?,
+                title: heading_title(line, name, dialect)?,
                 line,
                 outline,
                 steps: Vec::new(),
@@ -1457,82 +1563,21 @@ fn parse_block_line<'a>(
     let steps = match block {
         Block::Scenario(case) => {
             if text.starts_with("Examples:") || text.starts_with("Scenarios:") {
-                if !case.outline {
-                    return Err(error(line, "Examples require a Scenario Outline"));
-                }
-                case.examples.push(Vec::new());
-                case.examples_closed = None;
-                *attachment_closed = None;
-                return Ok(());
+                return start_examples(case, line, attachment_closed);
             }
-            if let Some(rows) = case.examples.last_mut() {
-                if let Some(boundary) = case.examples_closed {
-                    return Err(error(
-                        line,
-                        format!("{}, start another Examples: section", boundary.detail()),
-                    ));
-                }
-                rows.push(parse_row((line, text))?);
-                return Ok(());
+            if !case.examples.is_empty() {
+                return examples_row(case, (line, text));
             }
             &mut case.steps
         }
         Block::Background(_, steps) => steps,
-        Block::Description => {
-            if text.starts_with("Feature:")
-                || text.starts_with('@')
-                || step_keyword(text).is_some()
-                || text.starts_with('|')
-                || text.starts_with("Examples:")
-                || text.starts_with("Scenarios:")
-            {
-                let message = if is_tag_list(text) {
-                    UNSUPPORTED_TAG
-                } else {
-                    "unexpected Gherkin clause; steps and tables belong under `Scenario:`, `Scenario Outline:` or `Background:`"
-                };
-                return Err(error(line, message));
-            }
-            // Every other keyword without its colon is caught by the steps that follow it.
-            if text.split_whitespace().next() == Some("Rule") && !text.contains(':') {
-                return Err(error(
-                    line,
-                    "write a rule as `Rule: <title>`, or reword the line if it is prose",
-                ));
-            }
-            return check_section_spelling(line, text);
-        }
+        Block::Description => return description_line((line, text)),
     };
-    if let Some((keyword, body)) = step_keyword(text) {
-        let clause = match keyword {
-            "Given" => Clause::Given,
-            "When" => Clause::When,
-            "Then" => Clause::Then,
-            _ => steps
-                .last()
-                .map(|step| step.clause)
-                .ok_or_else(|| error(line, "step has no preceding Given, When, or Then"))?,
-        };
-        steps.push(Step {
-            clause,
-            text: (line, body),
-            attachment: Attachment::None,
-        });
+    if let Some(keyword) = step_keyword(text) {
+        push_step(steps, line, keyword)?;
         *attachment_closed = None;
     } else if text.starts_with('|') {
-        if let Some(boundary) = *attachment_closed {
-            return Err(error(line, boundary.detail()));
-        }
-        let step = steps
-            .last_mut()
-            .ok_or_else(|| error(line, "DataTable has no step"))?;
-        if matches!(step.attachment, Attachment::None) {
-            step.attachment = Attachment::Table(Vec::new());
-        }
-        let Attachment::Table(rows) = &mut step.attachment else {
-            return Err(error(line, "step already has a JSON DocString"));
-        };
-        rows.push(parse_row((line, text))?);
+        step_table_row(steps, (line, text), *attachment_closed)?;
     } else if matches!(text, "\"\"\"" | "\"\"\"json") {
         let step = steps
             .last_mut()
@@ -1541,6 +1586,103 @@ fn parse_block_line<'a>(
     } else {
         return Err(unexpected_text(line, text));
     }
+    Ok(())
+}
+
+fn start_examples(
+    case: &mut Case<'_>,
+    line: usize,
+    attachment_closed: &mut Option<TableBoundary>,
+) -> Result<(), String> {
+    if !case.outline {
+        return Err(error(line, "Examples require a Scenario Outline"));
+    }
+    case.examples.push(Vec::new());
+    case.examples_closed = None;
+    *attachment_closed = None;
+    Ok(())
+}
+
+/// A line under `Examples:`, which only its table may hold.
+fn examples_row<'a>(case: &mut Case<'a>, (line, text): Line<'a>) -> Result<(), String> {
+    if let Some(boundary) = case.examples_closed {
+        return Err(error(
+            line,
+            format!("{}, start another Examples: section", boundary.detail()),
+        ));
+    }
+    if let Some(rows) = case.examples.last_mut() {
+        rows.push(parse_row((line, text))?);
+    }
+    Ok(())
+}
+
+/// A line that no block has claimed: prose, unless it reads as Gherkin.
+fn description_line((line, text): Line<'_>) -> Result<(), String> {
+    if text.starts_with("Feature:")
+        || text.starts_with('@')
+        || step_keyword(text).is_some()
+        || text.starts_with('|')
+        || text.starts_with("Examples:")
+        || text.starts_with("Scenarios:")
+    {
+        let message = if is_tag_list(text) {
+            UNSUPPORTED_TAG
+        } else {
+            "unexpected Gherkin clause; steps and tables belong under `Scenario:`, `Scenario Outline:` or `Background:`"
+        };
+        return Err(error(line, message));
+    }
+    // Every other keyword without its colon is caught by the steps that follow it.
+    if text.split_whitespace().next() == Some("Rule") && !text.contains(':') {
+        return Err(error(
+            line,
+            "write a rule as `Rule: <title>`, or reword the line if it is prose",
+        ));
+    }
+    check_section_spelling(line, text)
+}
+
+fn push_step<'a>(
+    steps: &mut Vec<Step<'a>>,
+    line: usize,
+    (keyword, body): (&str, &'a str),
+) -> Result<(), String> {
+    let clause = match keyword {
+        "Given" => Clause::Given,
+        "When" => Clause::When,
+        "Then" => Clause::Then,
+        _ => steps
+            .last()
+            .map(|step| step.clause)
+            .ok_or_else(|| error(line, "step has no preceding Given, When, or Then"))?,
+    };
+    steps.push(Step {
+        clause,
+        text: (line, body),
+        attachment: Attachment::None,
+    });
+    Ok(())
+}
+
+fn step_table_row<'a>(
+    steps: &mut [Step<'a>],
+    (line, text): Line<'a>,
+    attachment_closed: Option<TableBoundary>,
+) -> Result<(), String> {
+    if let Some(boundary) = attachment_closed {
+        return Err(error(line, boundary.detail()));
+    }
+    let step = steps
+        .last_mut()
+        .ok_or_else(|| error(line, "DataTable has no step"))?;
+    if matches!(step.attachment, Attachment::None) {
+        step.attachment = Attachment::Table(Vec::new());
+    }
+    let Attachment::Table(rows) = &mut step.attachment else {
+        return Err(error(line, "step already has a JSON DocString"));
+    };
+    rows.push(parse_row((line, text))?);
     Ok(())
 }
 
@@ -1673,47 +1815,65 @@ fn finish_block<'a>(
     dialect: Dialect,
 ) -> Result<(), String> {
     match block {
-        Block::Description => {}
-        Block::Background(line, mut steps) => {
-            if steps.is_empty() {
-                return Err(error(line, "Background requires a step"));
-            }
-            if dialect == Dialect::Markdown {
-                remove_data_table_separators(&mut steps)?;
-            }
-            check_step_order(&steps)?;
-            for step in &steps {
-                if step.clause == Clause::When && !matches!(step.attachment, Attachment::None) {
-                    return Err(error(
-                        step.text.0,
-                        "When steps do not take DataTable or JSON attachments",
-                    ));
-                }
-            }
-            if feature.rules.is_empty() {
-                feature.background = steps;
-            } else {
-                feature.rule_background = steps;
-                feature.rule_background_line = Some(line);
-            }
+        Block::Description => Ok(()),
+        Block::Background(line, steps) => finish_background(feature, line, steps, dialect),
+        Block::Scenario(case) => finish_scenario(feature, case, dialect),
+    }
+}
+
+fn finish_background<'a>(
+    feature: &mut Feature<'a>,
+    line: usize,
+    mut steps: Vec<Step<'a>>,
+    dialect: Dialect,
+) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err(error(line, "Background requires a step"));
+    }
+    if dialect == Dialect::Markdown {
+        remove_data_table_separators(&mut steps)?;
+    }
+    check_step_order(&steps)?;
+    for step in &steps {
+        if step.clause == Clause::When && !matches!(step.attachment, Attachment::None) {
+            return Err(error(
+                step.text.0,
+                "When steps do not take DataTable or JSON attachments",
+            ));
         }
-        Block::Scenario(mut case) => {
-            if dialect == Dialect::Markdown {
-                remove_data_table_separators(&mut case.steps)?;
-                for rows in &mut case.examples {
-                    if let Some(line) = rows.first().map(|(line, _)| *line) {
-                        if markdown_table_separator(rows).is_none() {
-                            return Err(error(
-                                line,
-                                "Markdown Examples table requires a '| --- |' separator row",
-                            ));
-                        }
-                        rows.remove(1);
-                    }
-                }
+    }
+    if feature.rules.is_empty() {
+        feature.background = steps;
+    } else {
+        feature.rule_background = steps;
+        feature.rule_background_line = Some(line);
+    }
+    Ok(())
+}
+
+fn finish_scenario(
+    feature: &mut Feature<'_>,
+    mut case: Case<'_>,
+    dialect: Dialect,
+) -> Result<(), String> {
+    if dialect == Dialect::Markdown {
+        remove_data_table_separators(&mut case.steps)?;
+        remove_examples_separators(&mut case.examples)?;
+    }
+    check_step_order(&case.steps)?;
+    expand_case(feature, &case, dialect)
+}
+
+fn remove_examples_separators(examples: &mut [Vec<Row<'_>>]) -> Result<(), String> {
+    for rows in examples {
+        if let Some(line) = rows.first().map(|(line, _)| *line) {
+            if markdown_table_separator(rows).is_none() {
+                return Err(error(
+                    line,
+                    "Markdown Examples table requires a '| --- |' separator row",
+                ));
             }
-            check_step_order(&case.steps)?;
-            expand_case(feature, &case, dialect)?;
+            rows.remove(1);
         }
     }
     Ok(())
@@ -1860,39 +2020,19 @@ fn substitute<'a>(
     };
     let mut rest = text;
     let mut out = String::new();
-    let mut in_string = false;
-    let mut escaped = false;
+    let mut quotes = Quotes::default();
     while let Some((prefix, after)) = rest.split_once('<') {
         out.push_str(prefix);
         if site != Site::Title {
-            for ch in prefix.chars() {
-                if escaped {
-                    escaped = false;
-                } else if in_string && ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_string = !in_string;
-                }
-            }
+            quotes.scan(prefix);
         }
-        escaped = false;
-        let Some((name, suffix)) = after.split_once('>') else {
-            out.push('<');
-            rest = after;
-            continue;
-        };
-        let Some(value) = values.get(name) else {
-            if is_placeholder(name) {
-                return Err(error(line, format!("unknown Examples column <{name}>")));
-            }
-            if values.contains_key(name.trim()) {
-                return Err(error(
-                    line,
-                    format!(
-                        "write `<{}>` without spaces inside the brackets",
-                        name.trim()
-                    ),
-                ));
+        quotes.escaped = false;
+        let placeholder = after
+            .split_once('>')
+            .and_then(|(name, suffix)| values.get(name).map(|value| (name, value, suffix)));
+        let Some((name, value, suffix)) = placeholder else {
+            if let Some((name, _)) = after.split_once('>') {
+                check_unknown_placeholder(name, values, line)?;
             }
             out.push('<');
             rest = after;
@@ -1907,31 +2047,81 @@ fn substitute<'a>(
             out.pop();
             rest = &suffix[1..];
         }
-        if in_string {
-            if value.starts_with('"') {
-                return Err(error(
-                    line,
-                    format!(
-                        "`<{name}>` is inside quotes and its cell `{value}` is quoted too; remove one pair"
-                    ),
-                ));
-            }
-            let quoted = Value::String(value.clone()).to_string();
-            out.push_str(&quoted[1..quoted.len() - 1]);
-        } else {
-            if site == Site::Json && serde_json::from_str::<UniqueJson>(value).is_err() {
-                return Err(error(
-                    line,
-                    format!(
-                        "the cell `{value}` for `<{name}>` is not a JSON value; write `\"<{name}>\"` in the JSON if it is text"
-                    ),
-                ));
-            }
-            out.push_str(value);
-        }
+        push_cell(&mut out, (name, value), quotes.in_string, site, line)?;
     }
     out.push_str(rest);
     Ok(Cow::Owned(out))
+}
+
+/// Where a scan of a step stands among its quoted texts.
+#[derive(Default)]
+struct Quotes {
+    in_string: bool,
+    escaped: bool,
+}
+
+impl Quotes {
+    fn scan(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.escaped {
+                self.escaped = false;
+            } else if self.in_string && ch == '\\' {
+                self.escaped = true;
+            } else if ch == '"' {
+                self.in_string = !self.in_string;
+            }
+        }
+    }
+}
+
+/// `<name>` names no column: refused if it was meant as a placeholder, and kept as text if not.
+fn check_unknown_placeholder(name: &str, values: &Columns, line: usize) -> Result<(), String> {
+    if is_placeholder(name) {
+        return Err(error(line, format!("unknown Examples column <{name}>")));
+    }
+    if values.contains_key(name.trim()) {
+        return Err(error(
+            line,
+            format!(
+                "write `<{}>` without spaces inside the brackets",
+                name.trim()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Writes the cell of column `name` where its placeholder stood.
+fn push_cell(
+    out: &mut String,
+    (name, value): (&str, &String),
+    in_string: bool,
+    site: Site,
+    line: usize,
+) -> Result<(), String> {
+    if in_string {
+        if value.starts_with('"') {
+            return Err(error(
+                line,
+                format!(
+                    "`<{name}>` is inside quotes and its cell `{value}` is quoted too; remove one pair"
+                ),
+            ));
+        }
+        let quoted = Value::String(value.clone()).to_string();
+        out.push_str(&quoted[1..quoted.len() - 1]);
+        return Ok(());
+    }
+    if site == Site::Json && serde_json::from_str::<UniqueJson>(value).is_err() {
+        return Err(error(
+            line,
+            format!(
+                "the cell `{value}` for `<{name}>` is not a JSON value; write `\"<{name}>\"` in the JSON if it is text"
+            ),
+        ));
+    }
+    out.push_str(value);
+    Ok(())
 }
 
 fn scenario<'a>(
@@ -2034,81 +2224,119 @@ fn read_bindings(
             ),
         ));
     }
+    let mut reader = StepReader {
+        line,
+        values,
+        dest,
+        enums,
+        words,
+        dialect,
+    };
     match &step.attachment {
-        Attachment::None => {
-            let bindings = split_bindings(&text);
-            if let Some(values) = values {
-                let one_word = values.keys().map(|key| (key.clone(), "x".into())).collect();
-                let plain = substitute(source, Some(&one_word), line, Site::Text, dialect)?;
-                if split_bindings(&plain).len() != bindings.len() {
-                    return Err(error(
-                        line,
-                        format!(
-                            "a cell with `,` or ` and ` splits this step into other values, as `{text}`; quote the text in the cell"
-                        ),
-                    ));
-                }
-            }
-            for binding in bindings {
-                let not_a_binding = || {
-                    error(
-                        line,
-                        format!("expected a key is value binding, got {binding:?}"),
-                    )
-                };
-                let end = binding
-                    .find(|c: char| c.is_whitespace() || c == '=')
-                    .ok_or_else(not_a_binding)?;
-                let key = &binding[..end];
-                let operation = binding[end..].trim_start();
-                let value = operation
-                    .strip_prefix('=')
-                    .or_else(|| operation.strip_prefix("is "))
-                    .ok_or_else(not_a_binding)?;
-                let value = read_value(key, value.trim(), line, enums, words)?;
-                insert(dest, key, value, line)?;
-            }
-        }
-        Attachment::Table(rows) => {
-            check_table_header(rows)?;
-            for (line, cells) in &rows[1..] {
-                let [key, value] = cells.as_slice() else {
-                    return Err(error(*line, "DataTable requires exactly two columns"));
-                };
-                let read = |text: String| {
-                    substitute(&text, values, *line, Site::Text, dialect).map(Cow::into_owned)
-                };
-                let key = read(cell(key))?;
-                let value = read(cell_value(value))?;
-                let value = read_value(&key, &value, *line, enums, words)?;
-                insert(dest, &key, value, *line)?;
-            }
-        }
-        Attachment::Json(body) => {
-            let source = body
-                .iter()
-                .map(|(line, s)| {
-                    visible(s).map_err(|message| error(*line, message))?;
-                    substitute(s, values, *line, Site::Json, dialect)
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .join("\n");
-            let UniqueJson(Value::Object(object)) =
-                serde_json::from_str(&source).map_err(|err: serde_json::Error| {
-                    error(
-                        body.first().map_or(line, |first| first.0) + err.line().saturating_sub(1),
-                        err,
-                    )
-                })?
-            else {
-                return Err(error(line, "JSON DocString must be an object of bindings"));
-            };
-            for (key, value) in object {
-                insert(dest, &key, value, line)?;
-            }
-        }
+        Attachment::None => reader.read_text(source, &text),
+        Attachment::Table(rows) => reader.read_table(rows),
+        Attachment::Json(body) => reader.read_json(body),
     }
-    Ok(())
+}
+
+/// Where the values of one step are read from, and where they go.
+struct StepReader<'r, 'e> {
+    line: usize,
+    values: Option<&'r Columns>,
+    dest: &'r mut Bindings,
+    enums: &'r BTreeMap<&'e str, Vec<String>>,
+    words: &'r mut Vec<(usize, String, String)>,
+    dialect: Dialect,
+}
+
+impl StepReader<'_, '_> {
+    /// The `key is value` bindings written in the step itself.
+    fn read_text(&mut self, source: &str, text: &str) -> Result<(), String> {
+        let line = self.line;
+        let bindings = split_bindings(text);
+        self.check_split(source, text, bindings.len())?;
+        for binding in bindings {
+            let not_a_binding = || {
+                error(
+                    line,
+                    format!("expected a key is value binding, got {binding:?}"),
+                )
+            };
+            let end = binding
+                .find(|c: char| c.is_whitespace() || c == '=')
+                .ok_or_else(not_a_binding)?;
+            let key = &binding[..end];
+            let operation = binding[end..].trim_start();
+            let value = operation
+                .strip_prefix('=')
+                .or_else(|| operation.strip_prefix("is "))
+                .ok_or_else(not_a_binding)?;
+            let value = read_value(key, value.trim(), line, self.enums, self.words)?;
+            insert(self.dest, key, value, line)?;
+        }
+        Ok(())
+    }
+
+    /// A cell must not change how many bindings its step holds.
+    fn check_split(&self, source: &str, text: &str, count: usize) -> Result<(), String> {
+        let Some(values) = self.values else {
+            return Ok(());
+        };
+        let one_word = values.keys().map(|key| (key.clone(), "x".into())).collect();
+        let plain = substitute(source, Some(&one_word), self.line, Site::Text, self.dialect)?;
+        if split_bindings(&plain).len() != count {
+            return Err(error(
+                self.line,
+                format!(
+                    "a cell with `,` or ` and ` splits this step into other values, as `{text}`; quote the text in the cell"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_table(&mut self, rows: &[Row<'_>]) -> Result<(), String> {
+        check_table_header(rows)?;
+        for (line, cells) in &rows[1..] {
+            let [key, value] = cells.as_slice() else {
+                return Err(error(*line, "DataTable requires exactly two columns"));
+            };
+            let read = |text: String| {
+                substitute(&text, self.values, *line, Site::Text, self.dialect).map(Cow::into_owned)
+            };
+            let key = read(cell(key))?;
+            let value = read(cell_value(value))?;
+            let value = read_value(&key, &value, *line, self.enums, self.words)?;
+            insert(self.dest, &key, value, *line)?;
+        }
+        Ok(())
+    }
+
+    fn read_json(&mut self, body: &[Line<'_>]) -> Result<(), String> {
+        let line = self.line;
+        let source = body
+            .iter()
+            .map(|(line, s)| {
+                visible(s).map_err(|message| error(*line, message))?;
+                substitute(s, self.values, *line, Site::Json, self.dialect)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        let UniqueJson(Value::Object(object)) =
+            serde_json::from_str(&source).map_err(|err: serde_json::Error| {
+                error(
+                    body.first().map_or(line, |first| first.0) + err.line().saturating_sub(1),
+                    err,
+                )
+            })?
+        else {
+            return Err(error(line, "JSON DocString must be an object of bindings"));
+        };
+        for (key, value) in object {
+            insert(self.dest, &key, value, line)?;
+        }
+        Ok(())
+    }
 }
 
 fn is_table_header(cells: &[&str]) -> bool {
@@ -2326,30 +2554,10 @@ fn infer_present(
     let key = field_name(path);
     let tagged = !value.is_array() && !value.is_null();
     if tagged && let Some(variants) = feature.enums.get(key) {
-        if !value
-            .as_str()
-            .is_some_and(|s| variants.iter().any(|v| v == s))
-        {
-            return Err(format!("{key:?} must be one of {variants:?}, not {value}"));
-        }
-        seen.enums.insert(key.to_owned());
-        return Ok(WireType::Enum {
-            name: format!("{name}_Enum"),
-            variants: variants.clone(),
-        });
+        return infer_enum(value, key, name, variants, seen);
     }
     if tagged && feature.ints.contains(key) {
-        let Value::Number(number) = value else {
-            return Err(format!(
-                "{key:?} is declared @int, so {value} must be an integer"
-            ));
-        };
-        seen.ints.insert(key.to_owned());
-        return if is_safe_int(number) {
-            Ok(WireType::Int)
-        } else {
-            Err(number_error(key, number))
-        };
+        return infer_int(value, key, seen);
     }
 
     match value {
@@ -2361,23 +2569,67 @@ fn infer_present(
             "{key:?} is null, which only an optional value can be; declare it with `@optional({path})`, or give it a value"
         )),
         Value::Object(object) => infer_object(object, name, feature, seen),
-        Value::Array(values) => {
-            let mut element = WireType::Unknown;
-            for (index, value) in values.iter().enumerate() {
-                let inferred = infer_value(
-                    value,
-                    &format!("{path}[]"),
-                    &format!("{name}_Item"),
-                    feature,
-                    seen,
-                )?;
-                merge(&mut element, inferred, key).map_err(|message| {
-                    format!("{message}, {value} after {}", Value::from(&values[..index]))
-                })?;
-            }
-            Ok(WireType::Array(Box::new(element)))
-        }
+        Value::Array(values) => infer_array(values, path, name, feature, seen),
     }
+}
+
+/// The type of a value of an `@enum` field.
+fn infer_enum(
+    value: &Value,
+    key: &str,
+    name: &str,
+    variants: &[String],
+    seen: &mut SeenTags,
+) -> Result<WireType, String> {
+    if !value
+        .as_str()
+        .is_some_and(|s| variants.iter().any(|v| v == s))
+    {
+        return Err(format!("{key:?} must be one of {variants:?}, not {value}"));
+    }
+    seen.enums.insert(key.to_owned());
+    Ok(WireType::Enum {
+        name: format!("{name}_Enum"),
+        variants: variants.to_vec(),
+    })
+}
+
+/// The type of a value of an `@int` field.
+fn infer_int(value: &Value, key: &str, seen: &mut SeenTags) -> Result<WireType, String> {
+    let Value::Number(number) = value else {
+        return Err(format!(
+            "{key:?} is declared @int, so {value} must be an integer"
+        ));
+    };
+    seen.ints.insert(key.to_owned());
+    if is_safe_int(number) {
+        Ok(WireType::Int)
+    } else {
+        Err(number_error(key, number))
+    }
+}
+
+fn infer_array(
+    values: &[Value],
+    path: &str,
+    name: &str,
+    feature: &Feature<'_>,
+    seen: &mut SeenTags,
+) -> Result<WireType, String> {
+    let mut element = WireType::Unknown;
+    for (index, value) in values.iter().enumerate() {
+        let inferred = infer_value(
+            value,
+            &format!("{path}[]"),
+            &format!("{name}_Item"),
+            feature,
+            seen,
+        )?;
+        merge(&mut element, inferred, field_name(path)).map_err(|message| {
+            format!("{message}, {value} after {}", Value::from(&values[..index]))
+        })?;
+    }
+    Ok(WireType::Array(Box::new(element)))
 }
 
 /// Whether JavaScript represents `number` exactly. Excludes `-0`, which no integer type has.
@@ -2493,6 +2745,9 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
 
 struct JsonVisitor;
 
+/// The only key of the map that stands for a number.
+const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
 impl<'de> serde::de::Visitor<'de> for JsonVisitor {
     type Value = Value;
 
@@ -2503,6 +2758,14 @@ impl<'de> serde::de::Visitor<'de> for JsonVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut object = Bindings::new();
         while let Some((key, UniqueJson(value))) = map.next_entry::<String, UniqueJson>()? {
+            // serde_json hands over a number that keeps its digits, such as `1.5`, as a map.
+            if key == NUMBER_TOKEN {
+                return value
+                    .as_str()
+                    .and_then(|digits| digits.parse().ok())
+                    .map(Value::Number)
+                    .ok_or_else(|| serde::de::Error::custom("invalid number"));
+            }
             if object.contains_key(&key) {
                 return Err(serde::de::Error::custom(format!(
                     "duplicate JSON key {key:?}"
@@ -2955,7 +3218,7 @@ Feature: Types
             (
                 "@int(value[])",
                 "value is 1",
-                "invalid or duplicate @int field",
+                "write `@int(value)`, not `@int(value[])`",
             ),
             (
                 "@int(value) @enum(value: a, b)",
@@ -4518,6 +4781,65 @@ second line lazily continues
             let feature = parse(&prose).expect("prose with an invisible character stays prose");
             assert_eq!(feature.rules, [format!("Na{invisible}med")]);
             assert_eq!(scenario_titles(&feature), ["Real"]);
+        }
+    }
+
+    #[test]
+    fn outlines_and_types_that_cannot_hold_name_the_reason() {
+        let outline = "Feature: F\n Scenario Outline: <c>\n Given a is <a>\n Then ok is true\n";
+        let plain = "Feature: F\n Scenario: S\n";
+        for (source, reason) in [
+            (outline.to_owned(), "requires Examples"),
+            (
+                format!("{outline} Examples:\n"),
+                "a header and at least one row",
+            ),
+            (format!("{outline} Examples:\n | a |\n"), "distinct columns"),
+            (
+                format!("{outline} Examples:\n | a | a |\n | 1 | 2 |\n"),
+                "distinct columns",
+            ),
+            (
+                format!("{outline} Examples:\n | c | a |\n | x |\n"),
+                "different number of columns",
+            ),
+            (
+                format!("{outline} Examples:\n | c | a |\n | c | a |\n"),
+                "repeats the header",
+            ),
+            (
+                format!("{outline} Examples:\n | c | a |\n | x\\ny | 1 |\n"),
+                "title must fit on one line",
+            ),
+            (
+                format!("{plain} Given a is 1\n Then error is bad\n"),
+                "reserved for wire rejections",
+            ),
+            (
+                format!("@enum(e: x)\n{plain} Given a is 1\n Then r is 1\n"),
+                "@enum field \"e\" has no binding",
+            ),
+            (
+                format!("@optional(o)\n{plain} Given a is 1\n Then r is 1\n"),
+                "@optional field \"o\" has no binding",
+            ),
+            (
+                format!("@enum(a: x) @int(a)\n{plain} Given a is x\n Then r is 1\n"),
+                "declared both @int and @enum",
+            ),
+            (
+                format!("{plain} Given x\n \"\"\"\n {{\"a\": []}}\n \"\"\"\n Then r is 1\n"),
+                "always-empty array",
+            ),
+            (
+                format!(
+                    "@optional(a)\n{plain} Given x\n \"\"\"\n {{\"a\": null}}\n \"\"\"\n Then r is 1\n"
+                ),
+                "null in every scenario",
+            ),
+        ] {
+            let message = parse_feature(Some("01-f"), &source).expect_err(&source);
+            assert!(message.contains(reason), "{source}: {message}");
         }
     }
 }
