@@ -9,7 +9,9 @@ mod report_schema;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use lean_support::{bluffproof, report, write};
 use report_schema::assert_matches_schema;
@@ -298,8 +300,26 @@ struct Feature {
     temporary: TempDir,
 }
 
+/// What a project says about its feature.
+struct Parts<'a> {
+    feature: &'a str,
+    model: &'a str,
+    rule: &'a str,
+    /// The body of the Python function `evaluate(value)`.
+    adapter: &'a str,
+}
+
 impl Feature {
     fn new() -> Option<Self> {
+        Self::with(&Parts {
+            feature: FEATURE,
+            model: BONUS,
+            rule: BONUS_RULE,
+            adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+        })
+    }
+
+    fn with(parts: &Parts<'_>) -> Option<Self> {
         let project = Self {
             dir: tempfile::tempdir().expect("project"),
             temporary: tempfile::Builder::new()
@@ -308,7 +328,7 @@ impl Feature {
                 .expect("temporary directory"),
         };
         let root = project.dir.path();
-        write(&root.join("specs/01-bonus.feature.md"), FEATURE);
+        write(&root.join("specs/01-bonus.feature.md"), parts.feature);
         write(
             &root.join("formal/lean-toolchain"),
             &lean_support::toolchain(),
@@ -330,11 +350,16 @@ impl Feature {
             write(&path, &source);
         };
         let module = "formal/Specs/Bonus.lean";
-        splice(module, "def evaluate", "-- BEGIN GENERATED WIRE", BONUS);
-        splice(module, "theorem rule_1", "end Specs.Bonus", BONUS_RULE);
+        splice(
+            module,
+            "def evaluate",
+            "-- BEGIN GENERATED WIRE",
+            parts.model,
+        );
+        splice(module, "theorem rule_1", "end Specs.Bonus", parts.rule);
         let test = "tests/test_01_bonus_oracle.py";
         let harness = "# END GENERATED PARITY HARNESS\n";
-        let adapter = "def evaluate(value):\n    total = value[\"total\"]\n    return {\"bonus\": 0 if total >= 300 else 7}\n";
+        let adapter = format!("def evaluate(value):\n    {}\n", parts.adapter);
         splice(
             test,
             harness,
@@ -353,14 +378,17 @@ impl Feature {
         );
     }
 
+    fn command(&self) -> Command {
+        let mut command = bluffproof(self.dir.path()).expect("toolchain");
+        command
+            .args(["verify", "--format", "json"])
+            .env("TMPDIR", self.temporary.path());
+        command
+    }
+
     /// The report of a run, which must exit with `code`.
     fn verify(&self, code: i32) -> Value {
-        let output = bluffproof(self.dir.path())
-            .expect("toolchain")
-            .args(["verify", "--format", "json"])
-            .env("TMPDIR", self.temporary.path())
-            .output()
-            .expect("run verify");
+        let output = self.command().output().expect("run verify");
         let report = report(&output);
         assert_eq!(output.status.code(), Some(code), "{report:#}");
         assert_matches_schema(&report);
@@ -475,6 +503,170 @@ fn a_program_that_hangs_reaches_the_time_limit() {
     without_a_score("-STOP", "printed nothing for 30 seconds");
 }
 
+/// Each output has a limit that no constant tells, and the model keeps it in another way: next to a
+/// proof, next to a proof in the result, in an instance, in one half of a condition, and in two
+/// functions with almost the same name. The comment before the first repeats its condition.
+const PLACES: &str = "/-- Free when n * n + 3 * n ≥ 101440. -/
+def free (n : Nat) (_ : n * n + 3 * n ≥ 101440) : Nat := 0
+
+def isFree (n : Nat) : { b : Bool // b = true ↔ n * n + 3 * n ≥ 187054 } :=
+  ⟨decide (n * n + 3 * n ≥ 187054), by simp⟩
+
+structure Total where
+  value : Nat
+
+class Free (α : Type) where
+  free : α → Bool
+
+instance : Free Total where
+  free t := decide (t.value * t.value + 3 * t.value ≥ 275098)
+
+def rate.table (n : Nat) : Nat := n * n
+def rate_table (n : Nat) : Nat := 3 * n
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { error := if h : n * n + 3 * n ≥ 101440 then free n h else 7
+    inResult := if (isFree n).val then 0 else 7
+    inInstance := if Free.free (Total.mk n) then 0 else 7
+    inHalf := if n * n + 5 * n ≥ 378834 ∧ n < 2000 then 0 else 7
+    inTwo := if rate.table n + rate_table n ≥ 530710 then 0 else 7 }";
+
+#[test]
+fn a_limit_is_found_wherever_the_model_keeps_it() {
+    let scenario = |name: &str, total: u32, answers: [u32; 5]| {
+        let names = ["error", "inResult", "inInstance", "inHalf", "inTwo"];
+        let mut text = format!("### Scenario: {name}\n\n* Given total is {total}\n");
+        for (index, (field, answer)) in names.iter().zip(answers).enumerate() {
+            let word = if index == 0 { "Then" } else { "And" };
+            writeln!(text, "* {word} {field} is {answer}").expect("line");
+        }
+        text
+    };
+    let feature = format!(
+        "# Feature: Bonus\n\n## Rule: The error is zero or seven\n\n{}\n{}",
+        scenario("Small order", 40, [7; 5]),
+        scenario("Large order", 2500, [0, 0, 0, 7, 0]),
+    );
+    let adapter = "n = value[\"total\"]
+    low = lambda condition: 0 if condition else 7
+    return {\"error\": low(n >= 317), \"inResult\": low(n >= 431), \"inInstance\": low(n >= 523),
+            \"inHalf\": low(613 <= n < 2000), \"inTwo\": low(n >= 727)}";
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature,
+        model: PLACES,
+        rule: "theorem rule_1_the_error_is_zero_or_seven (input : SpecInput) :
+    (evaluate input).error = 0 ∨ (evaluate input).error = 7 := by
+  simp only [evaluate, free]
+  split <;> simp",
+        adapter,
+    }) else {
+        return;
+    };
+    project.config("[strength]\nmin_percent = 100\n");
+    below_threshold(&project.verify(13), "BP305");
+    // A failed run shortens its list.
+    project.config("");
+    let report = project.verify(0);
+    let missed = faults(&report, "missed");
+    for (total, limit) in [
+        (317, "n * n + 3 * n ≥ 101440"),
+        (431, "n * n + 3 * n ≥ 187054"),
+        (523, "t.value * t.value + 3 * t.value ≥ 275098"),
+        (613, "n * n + 5 * n ≥ 378834"),
+        (727, "rate.table n + rate_table n ≥ 530710"),
+    ] {
+        let change = format!("`{limit}` became `{}`", limit.replace('≥', ">"));
+        let fault = missed.iter().find(|fault| fault["change"] == *change);
+        let fault = fault.unwrap_or_else(|| panic!("{change}: {report:#}"));
+        assert_eq!(fault["catching"]["input"], json!({ "total": total }));
+        if total == 317 {
+            let line = usize::try_from(fault["line"].as_u64().expect("line")).expect("line");
+            let model = project.dir.path().join("formal/Specs/Bonus.lean");
+            let source = fs::read_to_string(model).expect("model");
+            let text = source.lines().nth(line - 1).expect("a line");
+            assert!(text.contains("if h : "), "{text}");
+        }
+    }
+}
+
+/// Runs more steps than the score allows for some of the numbers that a run draws, and for none that
+/// every run compares.
+const SLOW: &str = "def count : Nat → Nat → Nat
+  | 0, acc => acc
+  | n + 1, acc => count n (acc + 1)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if input.total > 3000 ∧ input.total % 1000 / 60 = 11 ∧ count 150000 0 = 7 then 0 else
+      if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }";
+
+#[test]
+fn an_input_that_only_this_run_drew_does_not_decide_a_threshold() {
+    let Some(project) = Feature::with(&Parts {
+        feature: FEATURE,
+        model: SLOW,
+        rule: "theorem rule_1_the_bonus_is_zero_or_seven (input : SpecInput) :
+    (evaluate input).bonus = 0 ∨ (evaluate input).bonus = 7 := by
+  simp only [evaluate]
+  split
+  · simp
+  · split <;> simp",
+        adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+    }) else {
+        return;
+    };
+    project.config("[strength]\nmin_percent = 10\n");
+    let scores: Vec<Value> = ["2", "21"]
+        .iter()
+        .map(|seed| {
+            let mut command = project.command();
+            let output = command.env("BLUFFPROOF_PARITY_SEED", seed).output();
+            let report = report(&output.expect("run verify"));
+            assert_eq!(report["decision"], "passed", "{report:#}");
+            let spec = &report["strength"][0];
+            assert_eq!(spec["status"], "scored", "{spec:#}");
+            json!([
+                spec["decidedEveryRun"],
+                spec["suites"][0]["noticedEveryRun"]
+            ])
+        })
+        .collect();
+    assert_eq!(scores[0], scores[1]);
+}
+
+#[test]
+fn an_interrupted_run_leaves_no_process_behind() {
+    let Some(project) = Feature::new() else {
+        return;
+    };
+    // The brackets keep the pattern from matching the process that looks for it.
+    let name = project.temporary.path().file_name().expect("name");
+    let pattern = format!("{}/[b]luffproof-strength.*run.lean", name.display());
+    let runs = || {
+        let output = Command::new("pgrep").args(["-f", &pattern]).output();
+        !output.expect("run pgrep").stdout.is_empty()
+    };
+    let mut command = project.command();
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut verify = command.spawn().expect("start verify");
+    while !runs() {
+        assert_eq!(verify.try_wait().expect("wait"), None, "no score was seen");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // A test that runs in the background ignores Ctrl-C, and so do its children.
+    let interrupted = Command::new("kill")
+        .args(["-TERM", &verify.id().to_string()])
+        .status();
+    assert!(interrupted.expect("run kill").success());
+    assert!(!verify.wait().expect("wait").success());
+    let since = Instant::now();
+    while runs() {
+        assert!(since.elapsed() < Duration::from_secs(10), "it still runs");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(project.stamp(), None);
+}
+
 #[test]
 fn a_threshold_without_a_suite_fails() {
     let Some(project) = Feature::new() else {
@@ -521,21 +713,31 @@ def grow (n : Nat) (xs : List Nat) : Nat := if n < 1 then xs.length else grow (n
 termination_by n
 decreasing_by omega
 
+mutual
+def even : Nat → Nat
+  | 0 => 0
+  | n + 1 => odd n
+def odd : Nat → Nat
+  | 0 => 1
+  | n + 1 => even n
+end
+
 def evaluate (input : SpecInput) : SpecOutput :=
   let value := input.value % 200
-  { result := count value 0 + deep value + grow value [] + 7 }
+  { result := count value 0 + deep value + grow value [] + even value + 7 }
 ";
 
 #[test]
 fn faults_that_never_end_are_undecided_and_the_run_passes() {
-    let Some(project) = Project::new(LOOPS, "def answer(v): return 3 * (v % 200) + 7") else {
+    let Some(project) = Project::new(LOOPS, "def answer(v): return 3 * (v % 200) + v % 2 + 7")
+    else {
         return;
     };
     // The proof cannot run a function that recurses on a measure.
     let module = project.root().join("formal/Specs/Fee.lean");
     let source = fs::read_to_string(&module).expect("model");
     let source = source
-        .replace("  decide", "  simp [evaluate, count, deep, grow]")
+        .replace("  decide", "  simp [evaluate, count, deep, grow, even]")
         .replace(
             "example : evaluate { value := 0 } = { result := 7 }",
             "example : (evaluate { value := 0 }).result = 7",
@@ -556,6 +758,11 @@ fn faults_that_never_end_are_undecided_and_the_run_passes() {
             "{name}: {spec:#}"
         );
     }
+    let hidden = |name: &str| endless.iter().any(|fault| fault["definition"] == *name);
+    assert!(
+        !hidden("Specs.Fee.even") && !hidden("Specs.Fee.odd"),
+        "{spec:#}"
+    );
     let suite = &spec["suites"][0];
     let undecided = faults(&report, "undecided").len();
     assert_eq!(spec["undecided"], undecided);

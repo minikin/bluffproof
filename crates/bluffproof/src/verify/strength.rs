@@ -23,6 +23,7 @@ use super::{ParityFeatures, TempDirGuard, lake_name, route_module, run_in_order}
 use crate::digest::{Algorithm, Digest};
 use crate::gherkin::harness::exhaustive_inputs;
 use crate::gherkin::inputs::corpus_file;
+use crate::lean_audit::strip_lean_comments;
 use crate::proof_cache::Store;
 use crate::report::VerifyReport;
 use crate::strength::{
@@ -48,6 +49,8 @@ const LIMITS: Limits = Limits {
 const MAX_WORKERS: usize = 4;
 /// Faults of one spec that may end the process.
 const MAX_CRASHES: usize = 10;
+/// Ends of the process because of inputs that only this run compared, before it goes on without them.
+const MAX_DRAWN_ENDINGS: usize = 3;
 /// One bit per suite.
 const MAX_SUITES: usize = 63;
 const MAX_CHANGE: usize = 160;
@@ -194,6 +197,12 @@ impl Job {
         }
     }
 
+    /// Whether `verify` knows which inputs every run compares. The test of a hand-written spec draws
+    /// them in its own way.
+    fn knows_fixed(&self) -> bool {
+        self.complete || self.fixed.is_some()
+    }
+
     fn add(&mut self, suite: &str, inputs: BTreeMap<String, String>) {
         let index = self.suites.iter().position(|known| known == suite);
         let index = index.unwrap_or_else(|| {
@@ -270,7 +279,11 @@ struct Run {
     crashes: usize,
     step: Step,
     /// What every run finds out about the current fault, when the program got that far.
-    partly: Option<Box<FoundRecord>>,
+    partly: Option<Verdict>,
+    /// Whether the program still gets the inputs that only this run compared.
+    uses_drawn: bool,
+    /// How often one of those inputs ended the process.
+    drawn_endings: usize,
     found: usize,
     kept: usize,
     faults: Vec<(FaultRecord, Verdict)>,
@@ -281,6 +294,8 @@ struct Run {
 enum Step {
     Waiting,
     Preparing,
+    /// Runs the model on the inputs that only this run compared.
+    Drawn,
     Limit,
     Fault(Box<FaultRecord>),
 }
@@ -330,6 +345,8 @@ impl Run {
             crashes: 0,
             step: Step::Waiting,
             partly: None,
+            uses_drawn: job.inputs.values().any(|compared| !compared.every_run),
+            drawn_endings: 0,
             found: 0,
             kept: 0,
             faults: Vec::new(),
@@ -340,13 +357,13 @@ impl Run {
     /// Notes one record of the program. A record that does not fit is an error in the program.
     fn note(&mut self, kind: &str, record: Value) -> Result<(), String> {
         match kind {
-            "start" | "limit" | "spec" => self.prepare(kind, &record)?,
+            "start" | "drawn" | "limit" | "spec" => self.prepare(kind, &record)?,
             "fault" => {
                 self.partly = None;
                 self.step = Step::Fault(Box::new(parse(record)?));
             }
-            "partly" => self.partly = Some(Box::new(parse(record)?)),
-            "result" => self.verdict(record)?,
+            "partly" => self.partly = verdict(record)?,
+            "result" => self.result(record)?,
             _ => self.outcome = outcome(kind, &record),
         }
         Ok(())
@@ -354,6 +371,7 @@ impl Run {
 
     fn prepare(&mut self, kind: &str, record: &Value) -> Result<(), String> {
         match kind {
+            "drawn" => self.step = Step::Drawn,
             "limit" => {
                 self.next_limit = number(record, "index")?;
                 self.step = Step::Limit;
@@ -361,31 +379,32 @@ impl Run {
             "spec" => {
                 self.found = number(record, "found")?;
                 self.kept = number(record, "kept")?;
+                self.step = Step::Preparing;
             }
             _ => self.step = Step::Preparing,
         }
         Ok(())
     }
 
-    fn verdict(&mut self, record: Value) -> Result<(), String> {
+    fn result(&mut self, record: Value) -> Result<(), String> {
         let Step::Fault(fault) = std::mem::replace(&mut self.step, Step::Preparing) else {
             return Err("the program sent a result without a fault".into());
         };
         self.next_fault = fault.index + 1;
-        let verdict = match record["status"].as_str() {
-            Some("found") => Verdict::Found(Box::new(parse(record)?)),
-            Some("undecided") => Verdict::Undecided(parse(record["reason"].clone())?),
-            // The kernel refused the fault, or every input there is has the same answer.
-            _ => return Ok(()),
-        };
-        self.faults.push((*fault, verdict));
+        let verdict = verdict(record)?;
+        self.faults.extend(verdict.map(|verdict| (*fault, verdict)));
         Ok(())
     }
 
     /// Decides where to go on after the process ended without finishing this job. `started_at` is
     /// the first fault of that process, which cannot have failed because of an earlier one.
     fn interrupted(&mut self, ending: &Ending, errors: &str, started_at: Option<usize>) {
-        if matches!(ending, Ending::UnitTooLong) {
+        let step = std::mem::replace(&mut self.step, Step::Waiting);
+        let too_long = matches!(ending, Ending::UnitTooLong);
+        let Some(step) = self.without_drawn(step, too_long) else {
+            return;
+        };
+        if too_long {
             let limit = LIMITS.unit.as_secs();
             self.outcome = Some(Err(format!("it took more than {limit} seconds")));
             return;
@@ -395,8 +414,8 @@ impl Run {
             self.outcome = Some(Err("too many faults ended the program".into()));
             return;
         }
-        match std::mem::replace(&mut self.step, Step::Waiting) {
-            Step::Waiting | Step::Preparing => {
+        match step {
+            Step::Waiting | Step::Preparing | Step::Drawn => {
                 self.outcome = Some(Err(describe_ending(ending, errors)));
             }
             Step::Limit => self.next_limit += 1,
@@ -406,17 +425,48 @@ impl Run {
                     Ending::Silent => Undecided::DidNotFinish,
                     _ => Undecided::Crashed,
                 };
-                // It stopped at an input of this run only, which the other runs do not have.
-                let verdict = self
-                    .partly
-                    .take()
-                    .map_or(Verdict::Undecided(reason), Verdict::Found);
-                self.faults.push((*fault, verdict));
+                self.faults.push((*fault, Verdict::Undecided(reason)));
             }
             // What earlier faults left in memory may be the cause, so it gets a process of its own.
             Step::Fault(fault) => self.next_fault = fault.index,
         }
     }
+
+    /// Goes on when an input that only this run compared may be the cause of the end. The result of
+    /// each fault then stays as every run finds it. Returns the step when such an input is not the
+    /// cause.
+    fn without_drawn(&mut self, step: Step, too_long: bool) -> Option<Step> {
+        if !self.uses_drawn {
+            return Some(step);
+        }
+        match (step, self.partly.take()) {
+            (Step::Fault(fault), Some(verdict)) => {
+                self.next_fault = fault.index + 1;
+                self.faults.push((*fault, verdict));
+                self.drawn_endings += 1;
+                self.uses_drawn = !too_long && self.drawn_endings < MAX_DRAWN_ENDINGS;
+            }
+            (Step::Drawn, _) => self.uses_drawn = false,
+            (step, _) if too_long => {
+                if let Step::Fault(fault) = step {
+                    self.next_fault = fault.index;
+                }
+                self.uses_drawn = false;
+            }
+            (step, _) => return Some(step),
+        }
+        None
+    }
+}
+
+/// `None` for a change that is no fault, because every input there is has the same answer.
+fn verdict(record: Value) -> Result<Option<Verdict>, String> {
+    Ok(match record["status"].as_str() {
+        Some("found") => Some(Verdict::Found(Box::new(parse(record)?))),
+        Some("undecided") => Some(Verdict::Undecided(parse(record["reason"].clone())?)),
+        Some("harmless") => None,
+        _ => return Err("the program sent a result without a known status".into()),
+    })
 }
 
 /// What the last record of a job says.
@@ -548,15 +598,20 @@ fn write_input(
 fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()> {
     write!(
         file,
-        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"nextFault\":{},\"nextLimit\":{},\"compared\":[",
+        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"compared\":[",
         run.id,
         json!(job.module),
         job.suites.len(),
         job.complete,
+        job.knows_fixed(),
         run.next_fault,
         run.next_limit,
     )?;
-    let mut inputs: Vec<_> = job.inputs.iter().collect();
+    let mut inputs: Vec<_> = job
+        .inputs
+        .iter()
+        .filter(|(_, compared)| compared.every_run || run.uses_drawn)
+        .collect();
     inputs.sort_by_key(|(input, _)| (input.len(), *input));
     for (index, (input, compared)) in inputs.into_iter().enumerate() {
         let comma = if index > 0 { "," } else { "" };
@@ -580,8 +635,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
     });
     confirm(context, &job.route, inputs)?;
 
-    // The test of a hand-written spec draws its inputs in a way that `verify` does not know.
-    let known = job.complete || job.fixed.is_some();
+    let known = job.knows_fixed();
     let mut suites: Vec<SuiteStrength> = job
         .suites
         .iter()
@@ -594,6 +648,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         .collect();
     let mut faults = Vec::new();
     let mut undecided = 0;
+    let mut not_run = 0;
     let mut repeatable = 0;
     let decided = run
         .faults
@@ -609,6 +664,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         match verdict {
             Verdict::Undecided(reason) => {
                 undecided += 1;
+                not_run += usize::from(reason.is_not_run());
                 report.reason = Some(reason);
                 faults.push(report);
             }
@@ -636,6 +692,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         suites,
         decided_every_run: known.then_some(repeatable),
         undecided,
+        not_run,
         untried: run.found - run.kept.min(run.found),
         faults,
     })
@@ -745,6 +802,8 @@ fn place(context: &Context<'_>, fault: &FaultRecord) -> Option<(String, Option<u
 
 /// Lean prints the changed term with other spaces and line breaks than the source.
 fn changed_line(text: &str, first: usize, last: usize, before: &str) -> Option<usize> {
+    let code = strip_lean_comments(text);
+    let text = code.as_deref().unwrap_or(text);
     let mut packed = String::new();
     let mut starts = Vec::new();
     let lines = text.lines().enumerate().take(last);
@@ -791,6 +850,11 @@ mod tests {
         run
     }
 
+    fn drawing(mut run: Run) -> Run {
+        run.uses_drawn = true;
+        run
+    }
+
     #[test]
     fn a_fault_is_blamed_for_the_end_of_a_process_only_when_it_came_first() {
         let mut run = run_at(4);
@@ -815,15 +879,51 @@ mod tests {
 
     #[test]
     fn a_fault_that_ends_the_process_late_keeps_what_every_run_finds() {
-        let mut run = run_at(0);
-        let found = json!({"noticed": 0, "everyRun": 0, "repeatable": true,
+        let mut run = drawing(run_at(0));
+        let found = json!({"status": "found", "noticed": 0, "everyRun": 0, "repeatable": true,
             "input": {}, "model": 1, "fault": 2});
         run.note("partly", found).expect("partly");
         run.interrupted(&Ending::TooMuchMemory, "", Some(0));
         assert!(matches!(&run.faults[0].1, Verdict::Found(found) if found.repeatable));
+
+        // The limit of time leaves only the inputs that every run compares.
         run.note("fault", record(1)).expect("fault");
-        run.interrupted(&Ending::TooMuchMemory, "", Some(1));
-        assert!(matches!(run.faults[1].1, Verdict::Undecided(_)));
+        let undecided = json!({"status": "undecided", "reason": "noInput"});
+        run.note("partly", undecided).expect("partly");
+        run.interrupted(&Ending::UnitTooLong, "", None);
+        assert!(matches!(
+            run.faults[1].1,
+            Verdict::Undecided(Undecided::NoInput)
+        ));
+        assert!(!run.uses_drawn && run.outcome.is_none());
+        assert_eq!((run.next_fault, run.crashes), (2, 0));
+    }
+
+    #[test]
+    fn an_input_of_this_run_only_costs_no_score() {
+        let mut run = drawing(run_at(3));
+        run.note("drawn", json!({})).expect("drawn");
+        run.interrupted(&Ending::Silent, "", None);
+        assert!(!run.uses_drawn && run.outcome.is_none());
+
+        let mut slow = drawing(run_at(3));
+        slow.interrupted(&Ending::UnitTooLong, "", None);
+        assert!(!slow.uses_drawn && slow.outcome.is_none());
+        assert_eq!((slow.next_fault, slow.faults.len()), (3, 0));
+        slow.note("fault", record(3)).expect("fault");
+        slow.interrupted(&Ending::UnitTooLong, "", None);
+        assert!(matches!(slow.outcome, Some(Err(_))));
+
+        let mut often = drawing(run_at(0));
+        for fault in 0..MAX_DRAWN_ENDINGS {
+            assert!(often.uses_drawn);
+            often.note("fault", record(fault)).expect("fault");
+            let undecided = json!({"status": "undecided", "reason": "noInput"});
+            often.note("partly", undecided).expect("partly");
+            often.interrupted(&Ending::TooMuchMemory, "", None);
+        }
+        assert!(!often.uses_drawn);
+        assert_eq!(often.faults.len(), MAX_DRAWN_ENDINGS);
     }
 
     #[test]
@@ -887,9 +987,11 @@ mod tests {
                 .is_err()
         );
         let mut run = run_at(0);
+        assert!(run.note("result", json!({"status": "new"})).is_err());
+        let mut run = run_at(0);
         run.note("result", json!({"status": "harmless"}))
             .expect("harmless");
-        assert!(run.faults.is_empty());
+        assert_eq!(run.faults.len(), 0);
         assert_eq!(run.next_fault, 1);
     }
 
@@ -930,6 +1032,8 @@ mod tests {
         assert_eq!(changed_line(text, 1, 3, "1"), None);
         assert_eq!(changed_line(text, 4, 4, "3"), Some(4));
         assert_eq!(changed_line(text, 1, 3, ""), None);
+        let quoted = "/-- Free when a ≤ 3,\n/- or -/ so. -/\ndef f := -- a ≤ 3\n  a≤3\n";
+        assert_eq!(changed_line(quoted, 1, 4, "a ≤ 3"), Some(4));
         assert_eq!(changed_line(text, 0, 3, "3"), None);
     }
 }

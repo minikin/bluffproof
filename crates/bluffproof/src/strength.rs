@@ -28,8 +28,11 @@ pub(crate) struct SpecStrength {
     /// hand-written spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) decided_every_run: Option<usize>,
-    /// The faults that no tried input tells from the model.
+    /// The faults that no tried input tells from the model, or that `verify` could not run.
     pub(crate) undecided: usize,
+    /// Those of them that `verify` could not run. An input may well show them, so they count as not
+    /// noticed for `min_percent`.
+    pub(crate) not_run: usize,
     /// The faults that were not tried because there are so many.
     pub(crate) untried: usize,
     /// The faults that a suite missed or that are undecided.
@@ -92,6 +95,9 @@ pub(crate) enum Undecided {
     NoInput,
     /// The model with the fault takes too many steps.
     DidNotFinish,
+    /// The model with the fault needs a proof that no longer holds, and it is not safe to run it
+    /// without that proof.
+    Rejected,
     /// Lean cannot compile the model with the fault.
     NotBuilt,
     /// The model with the fault crashed, or ran out of memory.
@@ -99,10 +105,17 @@ pub(crate) enum Undecided {
 }
 
 impl Undecided {
+    /// Whether the fault never ran to an end, for a reason that lies in `verify` and not in the
+    /// fault. A fault that takes too many steps is mostly an endless loop, which would stop a suite.
+    pub(crate) const fn is_not_run(self) -> bool {
+        matches!(self, Self::Rejected | Self::NotBuilt | Self::Crashed)
+    }
+
     const fn text(self) -> &'static str {
         match self {
             Self::NoInput => "without an input that shows a difference",
             Self::DidNotFinish => "did not finish",
+            Self::Rejected => "rejected by Lean",
             Self::NotBuilt => "could not be compiled",
             Self::Crashed => "crashed or ran out of memory",
         }
@@ -132,6 +145,7 @@ impl SpecStrength {
             suites: Vec::new(),
             decided_every_run: None,
             undecided: 0,
+            not_run: 0,
             untried: 0,
             faults: Vec::new(),
         }
@@ -219,6 +233,7 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
     if let Some(summary) = summary(specs) {
         lines.push(format!("Strength: {summary}"));
         missed_lines(specs, &mut lines);
+        not_run_lines(specs, &mut lines);
         lines.extend(undecided_line(specs));
     } else if specs
         .iter()
@@ -283,20 +298,31 @@ fn missed_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
     lines.extend(more(missed.len(), "faults that were not noticed", "  "));
 }
 
+/// The faults that `verify` could not run. Nobody knows whether an input would show them.
+fn not_run_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
+    let faults = specs.iter().flat_map(|spec| &spec.faults);
+    let not_run: Vec<_> = faults
+        .filter_map(|fault| Some((fault, fault.reason.filter(|reason| reason.is_not_run())?)))
+        .collect();
+    for (fault, reason) in not_run.iter().take(LISTED) {
+        let change = clip_line(&fault.change, 2 * VALUE);
+        lines.push(format!("  Not tested, {}: {change}", reason.text()));
+        lines.push(format!("    in {}", clip_line(&fault.place(), VALUE)));
+    }
+    lines.extend(more(not_run.len(), "faults that were not tested", "  "));
+}
+
 fn undecided_line(specs: &[SpecStrength]) -> Option<String> {
     let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
-    for reason in specs
-        .iter()
-        .flat_map(|spec| &spec.faults)
-        .filter_map(|fault| fault.reason)
-    {
+    let faults = specs.iter().flat_map(|spec| &spec.faults);
+    for reason in faults.filter_map(|fault| fault.reason.filter(|reason| !reason.is_not_run())) {
         *reasons.entry(reason.text()).or_default() += 1;
     }
     let parts: Vec<_> = reasons
         .iter()
         .map(|(reason, count)| format!("{} {reason}", group_digits(*count)))
         .collect();
-    (!parts.is_empty()).then(|| format!("  Undecided: {}", parts.join(", ")))
+    (!parts.is_empty()).then(|| format!("  Undecided and left out: {}", parts.join(", ")))
 }
 
 /// Why the scores do not reach `min_percent`, one line for each spec or suite.
@@ -327,7 +353,8 @@ pub(crate) fn shortfall(
     found
 }
 
-/// The number of faults that the percentages of `spec` are computed from.
+/// The number of faults that the percentages of `spec` are computed from. A fault that did not run
+/// counts, because nothing says that it would be noticed.
 fn basis(spec: &SpecStrength) -> Result<(&SpecStrength, usize), &str> {
     let reason = spec.reason.as_deref();
     match (spec.status, spec.decided_every_run) {
@@ -338,17 +365,21 @@ fn basis(spec: &SpecStrength) -> Result<(&SpecStrength, usize), &str> {
             Err(reason
                 .unwrap_or("only inputs that change from run to run tell a fault from the model"))
         }
-        (StrengthStatus::Scored, Some(decided)) => Ok((spec, decided)),
+        (StrengthStatus::Scored, Some(decided)) => Ok((spec, decided + spec.not_run)),
     }
 }
 
-fn below(spec: &SpecStrength, decided: usize, min_percent: u8) -> Vec<String> {
+fn below(spec: &SpecStrength, all: usize, min_percent: u8) -> Vec<String> {
+    let not_run = match spec.not_run {
+        0 => String::new(),
+        count => format!(", {count} of which could not be tested"),
+    };
     let suites = spec.suites.iter().filter_map(|suite| {
         let noticed = suite.noticed_every_run.unwrap_or(0);
-        let percent = noticed * 100 / decided;
+        let percent = noticed * 100 / all;
         (percent < usize::from(min_percent)).then(|| {
             format!(
-                "The inputs that suite {:?} compares in every run notice {noticed} of {decided} faults in {} ({percent}%), below `min_percent = {min_percent}`",
+                "The inputs that suite {:?} compares in every run notice {noticed} of {all} faults in {}{not_run} ({percent}%), below `min_percent = {min_percent}`",
                 suite.suite, spec.module_name
             )
         })
@@ -400,6 +431,7 @@ mod tests {
                 .max(),
             suites,
             undecided: 0,
+            not_run: 0,
             untried: 0,
             faults,
         }
@@ -453,6 +485,36 @@ mod tests {
         assert_eq!(last, "  and 3 more faults that were not noticed");
     }
 
+    #[test]
+    fn a_fault_that_did_not_run_is_named() {
+        let undecided = |reason| FaultReport {
+            status: FaultStatus::Undecided,
+            reason: Some(reason),
+            ..fault(&[])
+        };
+        let mut faults = vec![
+            undecided(Undecided::Rejected),
+            undecided(Undecided::NoInput),
+        ];
+        faults.extend(vec![undecided(Undecided::Crashed); LISTED]);
+        let text = lines(&[scored(vec![suite("Rust", 3, 0, 3)], faults)]);
+        assert_eq!(
+            text[1],
+            "  Not tested, rejected by Lean: `a ≤ 3` became `a < 3`"
+        );
+        assert_eq!(
+            text[2],
+            "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12"
+        );
+        assert_eq!(
+            text[text.len() - 2..],
+            [
+                "  and 1 more faults that were not tested",
+                "  Undecided and left out: 1 without an input that shows a difference"
+            ]
+        );
+    }
+
     fn check(mut spec: SpecStrength, min_percent: u8) -> Shortfall {
         let modules = BTreeSet::from(["Specs.Fee".to_owned()]);
         spec.untried = 7;
@@ -474,7 +536,18 @@ mod tests {
             below.contains("\"Rust\"") && below.contains("1 of 3"),
             "{below}"
         );
-        assert_eq!(check(spec, 33), Shortfall::default());
+        assert_eq!(check(spec.clone(), 33), Shortfall::default());
+
+        // Nobody knows whether an input notices a fault that did not run.
+        let hidden = SpecStrength {
+            not_run: 1,
+            undecided: 1,
+            ..spec
+        };
+        let found = check(hidden, 33);
+        assert_eq!(found.below.len(), 1);
+        assert!(found.below[0].contains("1 of 4"), "{found:?}");
+        assert!(found.below[0].contains("1 of which"), "{found:?}");
     }
 
     #[test]

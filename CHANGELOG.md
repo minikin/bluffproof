@@ -141,7 +141,8 @@ Files and toolchain:
   on by default, adds about 2 seconds on the examples, and fails no run. `[strength]
   min_percent = 90` makes it a requirement for features, with exit code 13: `BP305` for a lower score
   and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
-  from run to run. `[strength] enabled = false` turns the score off.
+  from run to run. A fault that could not be tested is listed and counts as not noticed for the
+  threshold. `[strength] enabled = false` turns the score off.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a

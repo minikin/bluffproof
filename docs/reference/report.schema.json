@@ -466,6 +466,7 @@
               "status",
               "suites",
               "undecided",
+              "notRun",
               "untried",
               "faults"
             ],
@@ -512,6 +513,9 @@
               "decidedEveryRun": {
                 "type": "integer"
               },
+              "notRun": {
+                "type": "integer"
+              },
               "undecided": {
                 "type": "integer"
               },
@@ -545,6 +549,7 @@
                       "enum": [
                         "noInput",
                         "didNotFinish",
+                        "rejected",
                         "notBuilt",
                         "crashed"
                       ]

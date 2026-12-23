@@ -229,22 +229,39 @@ These are the faults:
 | `{ s with field := value }` | The field keeps its old value |
 | A case of a `match` | The result of another case |
 
-Every definition of the project that `evaluate` uses is changed, not those of Lean. Up to 100
-faults are tried for each spec, spread evenly over the model.
+Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
+not what a `deriving` clause writes. Up to 100 faults are tried for each spec, spread evenly over
+the model.
+
+A change can break a proof next to it, as in `if h : n < 5 then ...`. `verify` runs such a copy
+without its proofs, so the fault is tried like any other.
 
 A fault counts as **noticed** when the changed model gives another answer than the model on an
 input that the suite compared, and as **missed** when only another input shows the difference. All
-others are **undecided**, and the score leaves them out:
+others are **undecided**, and `11 of 12 faults noticed` leaves them out:
 
 | `reason` | Meaning |
 |---|---|
-| `noInput` | No tried input shows a difference. Often there is none, because the change means the same. |
-| `didNotFinish` | The changed model did not end within the limit of steps, for example in a loop |
+| `noInput` | No tried input shows a difference. The change may mean the same, or `verify` did not find the input that shows it. |
+| `didNotFinish` | The changed model took more than 20 times the steps of the model on an input, mostly in a loop, and no other input shows a difference |
+| `rejected` | The changed model breaks a proof, and it is not safe to run it without that proof |
 | `crashed` | The changed model crashed or needed too much memory |
 | `notBuilt` | Lean could not compile the changed model |
 
+`verify` could not test the last three. The report names them, because an input may well show them:
+
+```text
+  Not tested, rejected by Lean: `i < rates.size` became `i ≤ rates.size`
+    in Specs.Freight.evaluate, formal/Specs/Freight.lean:22
+  Undecided and left out: 2 without an input that shows a difference
+```
+
+To find an input that shows a fault, `verify` changes the compared inputs, and looks for the limit of
+each condition between two inputs where the condition differs. It can overlook a limit when all
+inputs it tried lie on one side of it.
+
 With several suites, each has its own score, and a fault is listed when any of them misses it. The
-report lists five missed faults, and the [JSON report](json-report.md#strength-score) all of them.
+report lists five faults of each kind, and the [JSON report](json-report.md#strength-score) all of them.
 
 ### Threshold
 
@@ -264,12 +281,15 @@ run, so the percentage uses only what every run finds out:
   with an input it builds from them.
 
 The percentage is the number of faults that a suite notices with an input that every run compares,
-divided by the number of faults that every run decides, without the fraction. In the JSON report
-it is `noticedEveryRun * 100 / decidedEveryRun`. The two numbers in `11 of 12 faults noticed` are `noticed`
+divided by the number of faults that every run decides and of those that `verify` could not test,
+without the fraction. In the JSON report it is `noticedEveryRun * 100 / (decidedEveryRun + notRun)`. The two numbers in `11 of 12 faults noticed` are `noticed`
 and `noticed + missed`. They count the inputs of this run too, so they can differ a little.
 
-Undecided faults and those that were not tried are not in the percentage. The report shows how many
-there are. A percentage from a few decided faults says little, so look at these numbers too.
+A fault that `verify` could not test counts as not noticed: nothing says that the suite would notice it. The
+other undecided faults are not in the percentage. Many of them change nothing that an input could
+show, so with them even a perfect suite could miss the threshold. Faults that were not tried because
+the model has more than 100 are not in it either. So 100 percent does not mean that every
+fault is noticed. The report shows how many were left out.
 
 With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
 cause: there is no score, no suite compared the spec, or no fault was decided. The message names the
@@ -288,8 +308,12 @@ The run has no score:
 - with `--proof-only`, after a failure, and with `enabled = false`
 - for a spec that no suite compared
 - when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a program other than the oracle of this run
+- when the model takes more than 100,000 steps for an input that every run compares
 - when the program that computes it crashes or reaches a limit: 30 seconds without a sign of
   progress, 2 minutes for one spec, 3 GiB of memory. The report says which.
+
+An input that only this run compared costs no score. When the model takes too long for it, the
+score goes on without it.
 
 Without a threshold, none of this changes the result of the run.
 
@@ -306,7 +330,7 @@ a special case for one value, is not among them.
 
 On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
 about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
-take about 25 seconds more on four cores. Turn it off with `[strength] enabled = false` where that is
+take about 30 seconds more on four cores. Turn it off with `[strength] enabled = false` where that is
 too long.
 
 ## Saved failing inputs

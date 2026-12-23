@@ -173,6 +173,7 @@ compared. It is left out when the score is off or the run failed before it.
   "status": "scored",
   "suites": [{ "suite": "Python", "noticed": 11, "missed": 1 }],
   "undecided": 0,
+  "notRun": 0,
   "untried": 0,
   "faults": [
     {
@@ -196,8 +197,9 @@ compared. It is left out when the score is off or the run failed before it.
 |---|---|
 | `status` | `scored`, `noFaults` when no small fault changes the model, or `unavailable` with the cause in `reason` |
 | `suites` | The faults each suite noticed and missed. `noticedEveryRun` counts those that an input of every run notices. It is left out for a hand-written spec, where `verify` does not know which inputs come again. |
-| `decidedEveryRun` | How many faults every run decides, whichever inputs it draws. Left out for a hand-written spec. `min_percent` is compared with `noticedEveryRun * 100 / decidedEveryRun` of each suite, without the fraction. |
-| `undecided` | How many faults no tried input tells from the model. They are in no other number and not in the percentage. |
+| `decidedEveryRun` | How many faults every run decides, whichever inputs it draws. Left out for a hand-written spec. `min_percent` is compared with `noticedEveryRun * 100 / (decidedEveryRun + notRun)` of each suite, without the fraction. |
+| `undecided` | How many faults no tried input tells from the model, or that `verify` could not test. `noticed` and `missed` leave them out. |
+| `notRun` | How many of the undecided faults `verify` could not test: `rejected`, `notBuilt` and `crashed`. They count as not noticed for `min_percent`. The other undecided faults are not in the percentage. |
 | `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |
 | `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |
 | `file`, `line` | Where the changed text stands. `line` is left out when the text is there more than once. |
