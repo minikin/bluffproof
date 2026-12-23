@@ -1,6 +1,6 @@
 # GitHub Action
 
-Two steps check the proofs and run the parity suites on every push and pull request:
+Two steps, a checkout and the Action, check the proofs and run the parity suites on every push and pull request:
 
 ```yaml
 # .github/workflows/bluffproof.yml
@@ -56,7 +56,7 @@ its report to the job summary.
 5. Restores `formal/.lake` from the Actions cache, or builds the proofs and saves it.
 6. Runs `bluffproof verify` with `--format`, `--output`, `--comment-marker`,
    `--github-output` and `--github-annotations`, plus `--proof-only` or `--require-suites`, `--config`, `--spec` and
-   one `--suite` per name, from the inputs below.
+   one `--suite` per name, from its [inputs](../reference/github-action.md#inputs).
 7. Appends the spec diff, and the report whenever `verify` produced one, to the job summary.
    A `human` or `json` report goes into a code block, there and in the comment.
 8. On `pull_request` events, posts or updates a sticky comment according to `comment`. By
@@ -105,8 +105,8 @@ and how to fix it. A CLI from before this option, chosen with `version`, adds no
 `verify` checks the code against the specs in the pull request, so it passes when the pull
 request deletes a rule and compiles the model again. On `pull_request` events the Action
 also runs [`bluffproof diff`](../reference/cli.md#diff) on the commit under review, and
-puts the result at the top of the job summary and the comment: removed or changed rules,
-scenarios, theorem statements, suites, settings, toolchain and lakefile.
+puts the result at the top of the job summary and the comment.
+[Review spec changes](review-spec-changes.md) shows how to read it.
 
 The spec diff compares text and flags changes for a human. It does not judge what they
 mean, and it does not fail the run. To require a clean diff, set `fail-on-weakening`:
@@ -128,33 +128,6 @@ in place of the diff, and `fail-on-weakening` fails it. Set `fetch-depth: 0` on
 
 The diff cannot protect the workflow file, which a pull request can edit too.
 
-## Inputs
-
-| Input | Default | Effect |
-|---|---|---|
-| `require-suites` | `"true"` | Pass `--require-suites`, so a run in which no suite is selected fails. Set `"false"` to omit the flag (if `.bluffproof.toml` sets `require_suites = true`, suites are still required, so use `proof-only: "true"` to skip them). |
-| `proof-only` | `"false"` | Pass `--proof-only` instead of `--require-suites` to run Lean stages only and skip suites (still reads `.bluffproof.toml` and validates `--suite`). |
-| `lake-cache` | `"true"` | Restore and save `formal/.lake`. `"false"` builds the proofs from scratch. |
-| `config` | `""` | Pass `--config` with this path. |
-| `suite` | `""` | Suite names, separated by commas or newlines. Each becomes one `--suite`. |
-| `spec` | `""` | Pass `--spec` with this module-name filter. |
-| `version` | `""` | Release to install, such as `0.1.0` or `v0.1.0`. Empty means the version in the Action checkout. |
-| `binary` | `""` | Use this executable instead of installing one. Relative to `working-directory`, or absolute. |
-| `working-directory` | `.` | Directory that contains `formal/`. |
-| `format` | `"pr-comment"` | `human`, `json`, `markdown` or `pr-comment`. Applies to the job summary and the comment. |
-| `report-file` | `""` | Also keep the report at this path, relative to `working-directory`, or absolute. Empty means a temporary file. |
-| `fail-on-weakening` | `"false"` | On `pull_request` events, fail when the [spec diff](#spec-diff) lists a possible weakening or could not be made. No effect on other events. |
-| `comment` | `"on-failure"` | Case-insensitive: `"on-failure"` (or `""`) posts on failure or a possible weakening and updates an existing comment when fixed, `"always"` (or `"true"`) posts on every run, `"never"` (or `"false"`) skips PR comments. |
-| `comment-marker` | `<!-- bluffproof-report -->` | First line of the comment, used to find it again. |
-| `github-token` | `${{ github.token }}` | Token used for the comment. |
-
-`require-suites`, `proof-only`, `lake-cache` and `fail-on-weakening` accept only `"true"`
-or `"false"`. Anything else fails the step with exit 2.
-
-`require-suites` is `"true"` in `@v1` so that a workflow whose test suites are missing or
-misdetected fails instead of passing on proofs alone. Every suite that does run must call
-the oracle regardless of this input.
-
 ## Caching
 
 The Action saves each cache as soon as it is built and before `bluffproof verify` runs, so
@@ -170,8 +143,9 @@ hide an error: Lake hashes each module's inputs, rebuilds what changed and repla
 warnings of what it keeps, so `lake build --wfail` still fails on them.
 
 A tampered cache can hide one. Lake does not check that an output it keeps, including the
-compiled oracle, was built from the inputs recorded beside it, and `leanchecker` trusts the
-modules that a spec imports. So a cache is only as trustworthy as everything that can write
+compiled oracle, was built from the inputs recorded beside it. `leanchecker` rejects an invalid
+proof in any module of the project, but it cannot tell that a valid proof belongs to other
+sources, and it does not look at the oracle. So a cache is only as trustworthy as everything that can write
 it. The Action saves before the parity suites run, so code under test cannot reach the
 saved copy through them. Lean code run while the proofs build, earlier steps of the job and
 other workflows that write caches for the same branch still can, and a later commit on
@@ -181,45 +155,6 @@ request's caches.
 Where that matters, for example on the branch you release from or on pull requests from
 people you do not trust, set `lake-cache: "false"`. This repository's release workflow
 does. The toolchain cache has no switch, and the same applies to it.
-
-The [proof cache](../reference/cli.md#proof-cache) of `verify` is off here, because GitHub sets `CI`.
-
-## Outputs
-
-| Output | Value |
-|---|---|
-| `status` | `passed` or `failed` |
-| `exit-code` | [Exit code](../reference/cli.md#exit-codes) of `bluffproof verify` |
-| `failed-stage` | `Config`, `Toolchain`, `Forbidden Scan`, `Spec Discovery`, `Lake Build`, `Kernel Check`, `Axiom Audit`, `Corpus`, `Oracle Parity`, `Output` or `Stamp`. Empty on success. |
-| `decision` | `passed`, `failed`, `not_checked` or `error`. See [Decision](../reference/json-report.md#decision). Empty when `verify` could not start or an older release ran. |
-| `comparisons` | Times a passing suite compared the implementation with the oracle |
-| `specs` | Spec modules that passed |
-| `theorems` | Public theorems audited |
-| `axiom-free` | Spec modules whose public and private theorems use no axioms |
-| `oracle-suites` | Suites that ran |
-| `failed-suites` | Suites that failed |
-| `spec-diff` | `clean`, `weakening` or `unavailable`. Empty when the event is not `pull_request` |
-| `report-path` | Path of the rendered report |
-| `specs-verified`, `theorems-verified`, `report` | Older names for `specs`, `theorems` and `report-path` |
-
-Read them from a later step with `if: always()`, because the Bluffproof step fails when
-verification does. Every output except `spec-diff` comes from the `bluffproof verify` run. When the Action fails
-before it, on an invalid input or while installing the CLI or Lean, every output is empty, so
-check the step's `outcome` before reading an empty `failed-stage` as success:
-
-```yaml
-      - uses: minikin/bluffproof@v1
-        id: bluffproof
-      - if: always()
-        env:
-          OUTCOME: ${{ steps.bluffproof.outcome }}
-          STATUS: ${{ steps.bluffproof.outputs.status }}
-          STAGE: ${{ steps.bluffproof.outputs.failed-stage }}
-        run: |
-          echo "step outcome: $OUTCOME"
-          echo "verify status: ${STATUS:-none, verify did not run}"
-          echo "failed stage: ${STAGE:-none}"
-```
 
 ## Recipes
 
@@ -247,10 +182,15 @@ hands it to the Action from the same checkout, so every pull request tests both 
 ```yaml
       - run: cargo build --locked -p bluffproof --bin bluffproof
       - uses: ./
+The [proof cache](../reference/cli.md#proof-cache) of `verify` is off here, because GitHub sets `CI`.
+
         with:
           binary: target/debug/bluffproof
           require-suites: "true"
 ```
+
+[Inputs and outputs](../reference/github-action.md) lists every setting, and shows how a later step
+reads the result.
 
 ## Pull requests from forks
 

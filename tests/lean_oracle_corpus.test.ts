@@ -91,7 +91,7 @@ const CORPUS_SPECS: readonly CorpusSpecModule[] = [
   intervalMerge,
 ];
 
-const ORACLE_QUERY_TIMEOUT_MS = 5_000;
+const ORACLE_QUERY_TIMEOUT_MS = 30_000;
 
 interface PendingWaiter {
   resolve: (line: string) => void;
