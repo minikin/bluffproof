@@ -136,10 +136,7 @@ impl ParityInputs {
             .iter()
             .filter(|feature| exhaustive_inputs(feature).is_none())
             .collect();
-        let mut planned = Self {
-            failed_seeds: failed_seeds(root),
-            ..Self::default()
-        };
+        let mut planned = Self::default();
         if sampled.is_empty() {
             return Ok(planned);
         }
@@ -178,6 +175,16 @@ impl ParityInputs {
     /// The canonical JSON of each input a suite for `slug` must compare.
     pub(crate) fn required(&self, slug: &str) -> &[String] {
         self.required.get(slug).map_or(&[], Vec::as_slice)
+    }
+
+    /// Repeats the random inputs of the last run for each feature that failed in it.
+    pub(crate) fn repeat_failed(mut self, root: &Path) -> Self {
+        self.failed_seeds = failed_seeds(root);
+        // An adapter gets every input of the other features anyway.
+        let sampled = &self.required;
+        self.failed_seeds
+            .retain(|slug, _| sampled.contains_key(slug));
+        self
     }
 
     /// The seed of the last run, if an adapter of the feature failed in it.
@@ -395,7 +402,10 @@ const FAILED_SEEDS: &str = "formal/.lake/bluffproof/failed-seeds.json";
 fn failed_seeds(root: &Path) -> BTreeMap<String, u32> {
     // Without a readable file, the next inputs are as random as those of any other run.
     let text = fs::read(root.join(FAILED_SEEDS)).unwrap_or_default();
-    serde_json::from_slice(&text).unwrap_or_default()
+    let kept: BTreeMap<String, Value> = serde_json::from_slice(&text).unwrap_or_default();
+    kept.into_iter()
+        .filter_map(|(slug, seed)| Some((slug, u32::try_from(seed.as_u64()?).ok()?)))
+        .collect()
 }
 
 /// Notes the seed of each feature that failed, and forgets the one of a feature that passed with it.
@@ -507,6 +517,10 @@ Feature: Rate limit
         assert_eq!(note("a", 6, true), failed);
         assert_eq!(note("b", 5, true), failed);
         assert_eq!(note("a", 5, true), BTreeMap::new());
+        // An invalid entry costs only itself.
+        let mixed = r#"{"a": 5, "b": "7", "c": 4294967296, "d": -1, "e": null}"#;
+        fs::write(root.join(FAILED_SEEDS), mixed).expect("entries");
+        assert_eq!(failed_seeds(root), failed);
         fs::write(root.join(FAILED_SEEDS), "[").expect("damage");
         assert_eq!(failed_seeds(root), BTreeMap::new());
     }

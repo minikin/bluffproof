@@ -257,7 +257,8 @@ answer it sends simpler inputs, for at most 20 seconds, and reports the simplest
 
 After a failure `verify` saves the reported input to `specs/corpus/`. When the code keeps state or its
 process ended, it also reports and saves the input before it. The next run on the same computer
-sends the same inputs again, until the feature passes. Their seed is in `formal/.lake/bluffproof/`.
+sends the same inputs again, until the feature passes, and names their seed in a warning. The seed is
+in `formal/.lake/bluffproof/failed-seeds.json`. Runs with `--fresh` or with `CI` set ignore it.
 
 ## Versions
 

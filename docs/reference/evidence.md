@@ -193,7 +193,8 @@ Hypothesis when the project depends on it. Numbers are drawn by size first, so s
 medium and large ones are equally likely, or taken from the constants and from other fields
 of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
 A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run. When an
-[adapter](#adapters) failed, the next run on the same computer uses the seed again.
+[adapter](#adapters) failed, the next run on the same computer uses the seed again and says so in a
+warning, but not with `--fresh` or when `CI` is set.
 
 ## Mistakes parity can miss
 

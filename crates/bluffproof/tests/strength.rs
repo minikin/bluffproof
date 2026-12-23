@@ -479,6 +479,37 @@ fn a_go_suite_has_a_score_and_can_have_a_threshold() {
     assert!(suite["noticed"].as_u64() > Some(0), "{second:#}");
 }
 
+/// A seed that a checkout holds must not decide the inputs of every run in it.
+#[test]
+fn a_kept_seed_is_repeated_and_named_but_not_in_ci_or_a_fresh_run() {
+    let Some(project) = Feature::with_go() else {
+        return;
+    };
+    let kept = project
+        .dir
+        .path()
+        .join("formal/.lake/bluffproof/failed-seeds.json");
+    let run = |ci: &str, more: &[&str]| {
+        write(&kept, "{\"00-bad\":\"x\",\"01-bonus\":5}");
+        let mut command = project.command();
+        command.args(more).env("CI", ci);
+        let output = command.env_remove("BLUFFPROOF_PARITY_SEED").output();
+        let report = report(&output.expect("run verify"));
+        assert_eq!(report["decision"], "passed", "{report:#}");
+        assert_matches_schema(&report);
+        let warnings = report["warnings"].to_string();
+        let used = warnings.contains("01-bonus: the random inputs use the seed 5 again");
+        assert_eq!(used, warnings.contains("seed"), "{warnings}");
+        // Only a run that repeated the seed can say that it passes now.
+        let left = fs::read_to_string(&kept).expect("kept seeds");
+        assert_eq!(left.contains("01-bonus"), !used, "{left}");
+        used
+    };
+    assert!(run("", &[]));
+    assert!(!run("true", &[]));
+    assert!(!run("", &["--fresh"]));
+}
+
 /// Returns the report of the run that reaches the threshold.
 fn check_threshold(project: &Feature) -> Value {
     let first = project.verify(0);

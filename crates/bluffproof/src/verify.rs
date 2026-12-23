@@ -1486,7 +1486,9 @@ fn verify_project(
         return 0;
     }
     let inputs = match plan_parity_inputs(repo_root, plan, &gates) {
-        Ok(inputs) => inputs,
+        // A seed in a checkout would give every such run the same inputs.
+        Ok(inputs) if opts.fresh || proof_cache::in_ci() => inputs,
+        Ok(inputs) => inputs.repeat_failed(repo_root),
         Err(err) => return parity_failed(report, err),
     };
     let parity_specs = ParityFeatures {
@@ -1964,6 +1966,7 @@ fn record_suites(
     report: &mut VerifyReport,
 ) -> BTreeSet<(String, String)> {
     let mut tested = BTreeSet::new();
+    report.warnings.extend(repeated_seeds(specs, &runs));
     let seeds = runs.iter().flat_map(|(_, observed)| &observed.seeds);
     if let Err(err) = inputs::remember_seeds(root, seeds) {
         eprintln!("warning: the next run cannot repeat the inputs of this one: {err}");
@@ -1990,6 +1993,20 @@ fn record_suites(
         report.suites.push(entry);
     }
     tested
+}
+
+/// Says which features got the random inputs of the last failed run again.
+fn repeated_seeds(
+    specs: ParityFeatures<'_>,
+    runs: &[(SuiteReportEntry, SuiteObservations)],
+) -> BTreeSet<String> {
+    let seeds = runs.iter().flat_map(|(_, observed)| &observed.seeds);
+    seeds
+        .filter(|(slug, (seed, _))| specs.inputs.failed_seed(slug) == Some(*seed))
+        .map(|(slug, (seed, _))| {
+            format!("{slug}: the random inputs use the seed {seed} again, because the last run failed with it. They change again after a run that passes.")
+        })
+        .collect()
 }
 
 /// The output of every suite that failed.
