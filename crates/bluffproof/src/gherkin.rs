@@ -862,12 +862,7 @@ fn parse_markdown_line<'a>(
         bullet,
         text,
     } = line_item;
-    let tag_line = if feature.title.is_some() {
-        top_block && is_misplaced_markdown_tag(text)
-    } else {
-        top_block && markdown_tag_line(text)
-    };
-    if tag_line {
+    if top_block && is_markdown_tag_position(feature, text) {
         if feature.title.is_some() {
             return Err(error(line, "tags must appear before the Feature heading"));
         }
@@ -886,6 +881,23 @@ fn parse_markdown_line<'a>(
         *attachment_closed = None;
         return markdown_list_clause(block, (line, item));
     }
+    markdown_plain_line(block, (line, text))
+}
+
+/// Whether `text` reads as a tag line, which after the heading takes a stricter reading.
+fn is_markdown_tag_position(feature: &Feature<'_>, text: &str) -> bool {
+    if feature.title.is_some() {
+        is_misplaced_markdown_tag(text)
+    } else {
+        markdown_tag_line(text)
+    }
+}
+
+/// A line of a block that is no heading and no list item: a table row, or a mistake.
+fn markdown_plain_line<'a>(
+    block: &Block<'a>,
+    (line, text): Line<'a>,
+) -> Result<Option<&'a str>, String> {
     if text.starts_with('|') {
         return Ok(Some(text));
     }

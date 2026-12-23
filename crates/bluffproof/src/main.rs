@@ -109,9 +109,9 @@ fn verify_report_flag(
     match flag {
         "--format" => opts.format = next_value(args, flag)?.parse()?,
         "--pr-comment" => opts.format = OutputFormat::PrComment,
-        "--output" => opts.output_path = Some(next_value(args, flag)?.into()),
-        "--json-output" => opts.json_output_path = Some(next_value(args, flag)?.into()),
-        "--github-output" => opts.github_output_path = Some(next_value(args, flag)?.into()),
+        "--output" | "--json-output" | "--github-output" => {
+            *report_path(opts, flag) = Some(next_value(args, flag)?.into());
+        }
         "--comment-marker" => {
             opts.comment_marker = validate_comment_marker(next_value(args, flag)?)?;
         }
@@ -119,6 +119,15 @@ fn verify_report_flag(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// The path that `--output`, `--json-output` or `--github-output` sets.
+fn report_path<'o>(opts: &'o mut VerifyOptions, flag: &str) -> &'o mut Option<PathBuf> {
+    match flag {
+        "--output" => &mut opts.output_path,
+        "--json-output" => &mut opts.json_output_path,
+        _ => &mut opts.github_output_path,
+    }
 }
 
 /// Applies `flag` if it says which proofs are checked and how.
@@ -362,6 +371,10 @@ fn parse_guide_args(args: &[&str]) -> Result<ParseOutcome<()>, String> {
 }
 
 /// Prints the guide. A reader that stops early, such as `head`, is not an error.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the guide is text of this program, and a closed pipe is not an error here"
+)]
 fn guide() -> i32 {
     match std::io::stdout().write_all(AGENT_GUIDE.as_bytes()) {
         Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {

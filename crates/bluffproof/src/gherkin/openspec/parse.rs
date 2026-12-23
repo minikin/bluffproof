@@ -702,10 +702,7 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
     for (header, name, body) in sections {
         let seen = match name.to_ascii_lowercase().as_str() {
             "purpose" => {
-                for line in body {
-                    tag_or_prose(line, &mut spec.tags)?;
-                }
-                context.extend(body.iter().filter(|line| !is_tag(line)));
+                read_purpose(body, &mut spec.tags, &mut context)?;
                 &mut purpose
             }
             "requirements" => {
@@ -721,24 +718,48 @@ fn read_main(source: &str, base: usize) -> Result<Spec, String> {
                 continue;
             }
         };
-        if let Some(first) = seen.replace(header.at) {
-            return Err(error(
-                header.at,
-                format!(
-                    "a second `## {name}` section after the one on line {}; OpenSpec reads only the first",
-                    first % FILE_LINES
-                ),
-            ));
-        }
+        check_first(seen.replace(header.at), header, name)?;
     }
     spec.context = visible(context);
-    for (name, found) in [("Purpose", purpose), ("Requirements", requirements)] {
+    check_present(base, [("Purpose", purpose), ("Requirements", requirements)])?;
+    check_unique_names(&spec.requirements)?;
+    Ok(spec)
+}
+
+/// The Purpose holds tags and prose, and the prose is part of the context.
+fn read_purpose<'a>(
+    body: &'a [Line],
+    tags: &mut Vec<Line>,
+    context: &mut Vec<&'a Line>,
+) -> Result<(), String> {
+    for line in body {
+        tag_or_prose(line, tags)?;
+    }
+    context.extend(body.iter().filter(|line| !is_tag(line)));
+    Ok(())
+}
+
+/// `earlier` is the line of the same section seen before, which there must not be.
+fn check_first(earlier: Option<usize>, header: &Line, name: &str) -> Result<(), String> {
+    earlier.map_or(Ok(()), |first| {
+        Err(error(
+            header.at,
+            format!(
+                "a second `## {name}` section after the one on line {}; OpenSpec reads only the first",
+                first % FILE_LINES
+            ),
+        ))
+    })
+}
+
+/// Each section has the line it was found on.
+fn check_present(base: usize, sections: [(&str, Option<usize>); 2]) -> Result<(), String> {
+    for (name, found) in sections {
         if found.is_none() {
             return Err(error(base + 1, format!("missing `## {name}` section")));
         }
     }
-    check_unique_names(&spec.requirements)?;
-    Ok(spec)
+    Ok(())
 }
 
 fn check_unique_names(requirements: &[Requirement]) -> Result<(), String> {
@@ -784,26 +805,32 @@ fn read_delta(source: &str, base: usize) -> Result<Delta, String> {
 
 fn read_delta_section(delta: &mut Delta, (header, name, body): Section<'_>) -> Result<(), String> {
     match name.to_lowercase().as_str() {
-        "purpose" => {
-            delta.purpose_dropped |= body.iter().any(|line| line.hidden || line.mixed);
-            for line in body {
-                tag_or_prose(line, &mut delta.tags)?;
-            }
-        }
+        "purpose" => read_delta_purpose(delta, body)?,
         "added requirements" => delta.added.extend(blocks(body, check_prose)?),
         "modified requirements" => delta.modified.extend(blocks(body, check_prose)?),
         "removed requirements" => read_removed(body, &mut delta.removed)?,
         "renamed requirements" => read_renamed(body, &mut delta.renamed)?,
-        other if fold(other).ends_with("requirements") || fold(other).ends_with("requirement") => {
-            return Err(error(
-                header.at,
-                "not a delta section, so nothing under it would be applied; use `## ADDED Requirements`, `## MODIFIED Requirements`, `## REMOVED Requirements` or `## RENAMED Requirements`",
-            ));
-        }
-        _ => {
-            check_prose(header)?;
-            body.iter().try_for_each(check_prose)?;
-        }
+        other => read_other_section(header, other, body)?,
+    }
+    Ok(())
+}
+
+/// A section that no operation reads, which must not look like one that does.
+fn read_other_section(header: &Line, name: &str, body: &[Line]) -> Result<(), String> {
+    if fold(name).ends_with("requirements") || fold(name).ends_with("requirement") {
+        return Err(error(
+            header.at,
+            "not a delta section, so nothing under it would be applied; use `## ADDED Requirements`, `## MODIFIED Requirements`, `## REMOVED Requirements` or `## RENAMED Requirements`",
+        ));
+    }
+    check_prose(header)?;
+    body.iter().try_for_each(check_prose)
+}
+
+fn read_delta_purpose(delta: &mut Delta, body: &[Line]) -> Result<(), String> {
+    delta.purpose_dropped |= body.iter().any(|line| line.hidden || line.mixed);
+    for line in body {
+        tag_or_prose(line, &mut delta.tags)?;
     }
     Ok(())
 }
