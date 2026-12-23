@@ -82,8 +82,9 @@ them when you read the statements:
   next to conditions under which the model accepts. The conclusion can then be anything.
 - **An assumption that no real input meets**, such as a limit above 2^53 - 1, or a value that your
   system never sends. No scenario of the rule meets such an assumption, so compare the two.
-- **An assumption that no reachable state meets**, in a `@stateful` feature: a count above the limit
-  that the commands never pass, or a holder that no command sets.
+- **An assumption that no reachable state meets**, in a `@stateful` feature. `verify` does not notice a
+  rule whose condition no reachable state meets, such as `state.count > setup.limit` when the count
+  never passes the limit. To check a rule, add a scenario that meets its condition.
 - **A fixed value for each field** in place of a condition, or inputs from a list that a function
   computes.
 - **A copy of the model**, such as `evaluate input = compute input` where `evaluate` is defined as

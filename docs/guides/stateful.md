@@ -122,8 +122,9 @@ A rule may assume things about `rest` and `n`, but nothing that limits how long 
 and a condition of a form that `verify` does not know are refused, and so is every use of `Reachable`
 other than to assume it.
 
-`verify` does not find an assumption about `state` that no reachable state meets, such as a count
-above the limit. Compare each assumption with a scenario when you review the rule.
+`verify` does not notice a rule whose condition no reachable state meets. For example, a rule that
+assumes `state.count > setup.limit` says nothing when the count never passes the limit. To check a
+rule, add a scenario that meets its condition: if you cannot write one, the rule is probably empty.
 
 ## 4. Connect your code
 
