@@ -17,6 +17,7 @@ use self::tokens::Token;
 use super::super::harness::{adapter_source, existing_active_languages, path};
 use super::super::{FeatureSpec, MAX_SAFE_INT};
 use super::Constants;
+use super::guided::{Planted, fits};
 
 /// The most constants of one feature. Those closest to the adapter come first.
 const MAX_NUMBERS: usize = 100;
@@ -33,10 +34,16 @@ pub(crate) struct CodeConstants {
     /// Constants that are in an input, without those that the feature or the model has too.
     pub(crate) numbers: usize,
     pub(crate) texts: usize,
-    /// Constants that are in no input, because of a limit or because no field can hold them.
+    /// Constants that are in no input because of a limit.
     pub(crate) left_out: usize,
-    /// Constants that the limit on inputs kept from some of the fields that can hold them.
+    /// Constants that a limit kept from some fields or scenarios.
     pub(crate) partly_tried: usize,
+    /// Constants for which a limit did the same to a number next to them.
+    pub(crate) near_partly_tried: usize,
+    /// Constants that no field can hold, such as the names of the fields in the adapter.
+    pub(crate) fit_no_field: usize,
+    /// Texts that are too long to count as a constant, when a field can hold a text.
+    pub(crate) long_texts: usize,
     /// Files read, the adapters among them.
     pub(crate) files: usize,
     /// Files that were not read, such as links and those past a limit.
@@ -64,8 +71,12 @@ impl CodeReader {
             spec: feature.module.clone(),
             ..CodeConstants::default()
         };
-        let mut numbers = Nearest::new(known.nats.clone(), MAX_NUMBERS);
-        let mut texts = Nearest::new(known.strings.clone(), MAX_TEXTS);
+        let mut numbers = Nearest::new(known.nats.clone(), MAX_NUMBERS, |nat| {
+            fits(&feature.input, Planted::Number(*nat))
+        });
+        let mut texts = Nearest::new(known.strings.clone(), MAX_TEXTS, |text: &String| {
+            fits(&feature.input, Planted::Text(text))
+        });
         for language in existing_active_languages(root, feature) {
             let test = path(root, feature, language);
             let test = test.strip_prefix(root).unwrap_or(&test);
@@ -81,6 +92,8 @@ impl CodeReader {
             report.skipped_files += reached.skipped;
         }
         report.left_out = numbers.left_out + texts.left_out;
+        report.fit_no_field = numbers.unfit + texts.unfit;
+        report.long_texts = texts.long;
         let found = Constants {
             nats: numbers.kept,
             strings: texts.kept,
@@ -89,29 +102,39 @@ impl CodeReader {
     }
 }
 
-/// The first values up to a limit, without the known ones.
-struct Nearest<T> {
+/// The first values up to a limit that a field can hold, without the known ones.
+struct Nearest<T, F> {
     seen: BTreeSet<T>,
     kept: BTreeSet<T>,
     limit: usize,
+    fits: F,
     left_out: usize,
+    unfit: usize,
+    long: usize,
 }
 
-impl<T: Ord + Clone> Nearest<T> {
-    fn new(known: BTreeSet<T>, limit: usize) -> Self {
+impl<T: Ord + Clone, F: Fn(&T) -> bool> Nearest<T, F> {
+    fn new(known: BTreeSet<T>, limit: usize, fits: F) -> Self {
         Self {
             seen: known,
             kept: BTreeSet::new(),
             limit,
+            fits,
             left_out: 0,
+            unfit: 0,
+            long: 0,
         }
     }
 
-    fn add(&mut self, value: T) {
+    fn add(&mut self, value: T, long: bool) {
         if !self.seen.insert(value.clone()) {
             return;
         }
-        if self.kept.len() < self.limit {
+        if !(self.fits)(&value) {
+            self.unfit += 1;
+        } else if long {
+            self.long += 1;
+        } else if self.kept.len() < self.limit {
             self.kept.insert(value);
         } else {
             self.left_out += 1;
@@ -120,7 +143,11 @@ impl<T: Ord + Clone> Nearest<T> {
 }
 
 /// Adds the literals in `tokens`, and the products of numbers such as `24 * 60 * 60`.
-fn collect(tokens: &[Token], numbers: &mut Nearest<u64>, texts: &mut Nearest<String>) {
+fn collect(
+    tokens: &[Token],
+    numbers: &mut Nearest<u64, impl Fn(&u64) -> bool>,
+    texts: &mut Nearest<String, impl Fn(&String) -> bool>,
+) {
     // The product so far, and whether a `*` after it asks for the next factor.
     let mut product: Option<(u64, bool)> = None;
     for token in tokens {
@@ -137,12 +164,12 @@ fn collect(tokens: &[Token], numbers: &mut Nearest<u64>, texts: &mut Nearest<Str
         };
         match token {
             Token::Number(number) => {
-                numbers.add(*number);
+                numbers.add(*number, false);
                 if let Some((value, _)) = product {
-                    numbers.add(value);
+                    numbers.add(value, false);
                 }
             }
-            Token::Text(text) if text.chars().nth(MAX_TEXT).is_none() => texts.add(text.clone()),
+            Token::Text(text) => texts.add(text.clone(), text.chars().nth(MAX_TEXT).is_some()),
             _ => {}
         }
     }
@@ -359,6 +386,26 @@ mod tests {
         // Files that no limit let through are counted.
         assert!(report.files < 10 && report.skipped_files > 90, "{report:?}");
         assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn constants_that_no_field_can_hold_take_no_place_and_are_counted_apart() {
+        let long = "x".repeat(65);
+        let keys: Vec<_> = (0..60).map(|key| format!("'key{key}'")).collect();
+        let source = format!("K = [{}, '{long}']\nX = 777\n", keys.join(", "));
+        let dir = project(&[("tests/test_01_fee_oracle.py", &source)]);
+        let count = |feature: &str| {
+            let feature = parse_feature(Some("01-fee"), feature).expect("feature");
+            let read =
+                CodeReader::new(dir.path()).read(dir.path(), &feature, &Constants::default());
+            let report = read.1;
+            (report.left_out, report.fit_no_field, report.long_texts)
+        };
+        let numbers = "Feature: Fee\n  Scenario: One\n    Given total is 1\n    Then fee is 0\n";
+        assert_eq!(count(numbers), (0, 61, 0));
+        assert_eq!(count(&numbers.replace("is 1", "is a")), (10, 1, 1));
+        let small = format!("@range(total, 0..9)\n{numbers}");
+        assert_eq!(count(&small), (0, 62, 0));
     }
 
     #[test]

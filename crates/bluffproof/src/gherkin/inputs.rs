@@ -677,7 +677,15 @@ Feature: Code
             assert!((80..=95).contains(&tried), "{name}: {tried}");
         }
         assert_eq!((report.numbers, report.texts), (100, 0));
-        assert_eq!((report.left_out, report.partly_tried), (1, 100));
+        assert_eq!((report.left_out, report.partly_tried), (0, 100));
+        assert_eq!((report.near_partly_tried, report.fit_no_field), (100, 1));
+
+        // Thirty of the fields leave room for the constants and none for the numbers beside them.
+        let thirty = feature(&source(&numbers[..30].join(", ")));
+        let mut report = CodeConstants::default();
+        let added = guided::code_inputs(&thirty, &code, &[], &mut report);
+        assert_eq!(added.len(), 3_000);
+        assert_eq!((report.partly_tried, report.near_partly_tried), (0, 100));
 
         // No field can hold these.
         let narrow = feature(&source("\"on\": true"));
@@ -685,8 +693,8 @@ Feature: Code
         let added = guided::code_inputs(&narrow, &code, &[], &mut report);
         assert_eq!(added, Vec::<Value>::new());
         assert_eq!(
-            (report.numbers, report.left_out, report.partly_tried),
-            (0, 101, 0)
+            (report.numbers, report.left_out, report.fit_no_field),
+            (0, 0, 101)
         );
     }
 

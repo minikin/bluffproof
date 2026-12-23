@@ -173,9 +173,10 @@ each of them, and the numbers next to it, into every field of the right type, on
 - These inputs come on top of the others and replace none of them.
 
 The code is read in each run, so a changed constant needs no `compile`. A file that cannot be read
-is skipped and never fails a run. The report says how many constants and inputs there were, how
-many constants are in no input, because of a limit or because no field can hold them, and how many
-were not tried in every field. `codeConstants` in the JSON report has the numbers for each spec.
+is skipped and never fails a run. The report says how many constants and inputs there were, and
+what a limit left out: files, constants that are in no input, and constants that were not tried in
+every field, or without the numbers next to them. `codeConstants` in the JSON report has the numbers
+for each spec, and also counts the constants that no field can hold and the longer strings.
 **Combinations are not tried:** a
 branch on two constants of the code at once, such as `minutes == 777 && unit == "x"`, is found only
 by chance.

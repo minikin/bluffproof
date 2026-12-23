@@ -2,7 +2,7 @@
 //! its own budget and stops there, so the inputs are the same in each run and their number stays
 //! bounded.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
@@ -169,7 +169,7 @@ pub(super) fn guided_inputs(feature: &FeatureSpec, model: &Constants) -> Vec<Val
 
 /// A constant of the production code.
 #[derive(Clone, Copy)]
-enum Planted<'a> {
+pub(super) enum Planted<'a> {
     Number(u64),
     Text(&'a str),
 }
@@ -193,39 +193,117 @@ pub(super) fn code_inputs(
     let numbers = code.nats.iter().copied().map(Planted::Number);
     let texts = code.strings.iter().map(|text| Planted::Text(text));
     let exact: Vec<_> = numbers.chain(texts).collect();
-    for (at, base) in bases.iter().enumerate() {
-        let turns = inputs.in_turn(&feature.input, base, &exact);
-        // The first scenario has every field, so it says what was tried.
-        if at == 0 {
-            for (constant, (tried, all)) in exact.iter().zip(turns) {
-                match constant {
-                    _ if tried == 0 => report.left_out += 1,
-                    Planted::Number(_) => report.numbers += 1,
-                    Planted::Text(_) => report.texts += 1,
-                }
-                report.partly_tried += usize::from(0 < tried && tried < all);
-            }
-        }
-    }
-    let near: Vec<_> = code.boundaries().into_iter().map(Planted::Number).collect();
+    let mut turns = vec![Turns::default(); exact.len()];
     for base in &bases {
-        inputs.in_turn(&feature.input, base, &near);
+        inputs.in_turn(&feature.input, base, &exact, &mut turns);
+    }
+    let beside = code.boundaries();
+    let near: Vec<_> = beside.iter().copied().map(Planted::Number).collect();
+    let mut near_turns = vec![Turns::default(); near.len()];
+    for base in &bases {
+        inputs.in_turn(&feature.input, base, &near, &mut near_turns);
+    }
+    let near_turns: BTreeMap<u64, Turns> = beside.into_iter().zip(near_turns).collect();
+    for (constant, own) in exact.iter().zip(turns) {
+        report.add_turns(*constant, own, constant.beside(&near_turns));
     }
     report.inputs = inputs.found.len();
     inputs.found
 }
 
+/// How many of the inputs with a constant are compared, and how many there are.
+#[derive(Clone, Copy, Default)]
+struct Turns {
+    tried: usize,
+    all: usize,
+}
+
+impl Turns {
+    fn is_cut(self) -> bool {
+        self.tried < self.all
+    }
+}
+
+impl Planted<'_> {
+    /// What `turns` says of the two numbers next to this one.
+    fn beside(self, turns: &BTreeMap<u64, Turns>) -> Turns {
+        let Self::Number(nat) = self else {
+            return Turns::default();
+        };
+        let beside = [nat.checked_sub(1), nat.checked_add(1)];
+        let found = beside.iter().flatten().filter_map(|nat| turns.get(nat));
+        found.fold(Turns::default(), |sum, turns| Turns {
+            tried: sum.tried + turns.tried,
+            all: sum.all + turns.all,
+        })
+    }
+}
+
+impl CodeConstants {
+    /// Counts a constant by its own inputs and those with the numbers next to it.
+    fn add_turns(&mut self, constant: Planted<'_>, own: Turns, near: Turns) {
+        if own.all + near.all == 0 {
+            self.fit_no_field += 1;
+            return;
+        }
+        if own.tried + near.tried == 0 {
+            self.left_out += 1;
+            return;
+        }
+        match constant {
+            Planted::Number(_) => self.numbers += 1,
+            Planted::Text(_) => self.texts += 1,
+        }
+        self.partly_tried += usize::from(own.is_cut());
+        self.near_partly_tried += usize::from(near.is_cut());
+    }
+}
+
+/// Whether a field can hold `constant`, or a number next to it.
+pub(super) fn fits(fields: &Fields, constant: Planted<'_>) -> bool {
+    let near = match constant {
+        Planted::Number(nat) => [nat.checked_sub(1), nat.checked_add(1)],
+        Planted::Text(_) => [None, None],
+    };
+    let near = near.into_iter().flatten().map(Planted::Number);
+    std::iter::once(constant)
+        .chain(near)
+        .any(|constant| fields.values().any(|ty| holds(ty, constant)))
+}
+
+/// Whether [`planted`] gives any value.
+fn holds(ty: &KnownWireType, constant: Planted<'_>) -> bool {
+    match (ty, constant) {
+        (KnownWireType::Option(inner), _) => holds(inner, constant),
+        (KnownWireType::Object { fields, .. }, _) => fields.values().any(|ty| holds(ty, constant)),
+        (KnownWireType::Array(element), _) => {
+            matches!(constant, Planted::Number(length) if length <= SHORT_ARRAY_LENGTH)
+                || holds(element, constant)
+        }
+        (KnownWireType::String, Planted::Text(_)) => true,
+        (KnownWireType::String, Planted::Number(length)) => length <= 64,
+        (_, Planted::Number(nat)) => NumberRange::of(ty).is_some_and(|range| {
+            signed_values(range, &[nat]).any(|value| number(range, value).is_some())
+        }),
+        _ => false,
+    }
+}
+
 impl Inputs {
-    /// Adds `base` with one field at one of `constants`, and returns for each constant how many of
-    /// its inputs are compared, and how many it has.
+    /// Adds `base` with one field at one of `constants`, and counts the inputs of each in `turns`.
     fn in_turn(
         &mut self,
         fields: &Fields,
         base: &Value,
         constants: &[Planted<'_>],
-    ) -> Vec<(usize, usize)> {
-        if self.found.len() >= CODE {
-            return constants.iter().map(|_| (0, 0)).collect();
+        turns: &mut [Turns],
+    ) {
+        // Every scenario has the same fields, so an earlier one says which constants fit.
+        if self.found.len() >= CODE && turns.iter().any(|turns| turns.all > 0) {
+            for turns in turns.iter_mut().filter(|turns| turns.all > 0) {
+                turns.all += 1;
+            }
+            return;
         }
         let places: Vec<Vec<(&String, Value)>> = (constants.iter().enumerate())
             .map(|(at, constant)| {
@@ -236,18 +314,19 @@ impl Inputs {
                 places
             })
             .collect();
-        let mut turns: Vec<_> = places.iter().map(|places| (0, places.len())).collect();
+        for (places, turns) in places.iter().zip(turns.iter_mut()) {
+            turns.all += places.len();
+        }
         let most = places.iter().map(Vec::len).max().unwrap_or(0);
         for turn in 0..most {
-            for (places, (tried, _)) in places.iter().zip(&mut turns) {
+            for (places, turns) in places.iter().zip(turns.iter_mut()) {
                 if let Some((key, new)) = places.get(turn) {
                     let mut input = base.clone();
                     input[*key] = new.clone();
-                    *tried += usize::from(self.compares(input));
+                    turns.tried += usize::from(self.compares(input));
                 }
             }
         }
-        turns
     }
 
     /// Adds an input from the code unless a limit is reached, and returns whether it is one of the
