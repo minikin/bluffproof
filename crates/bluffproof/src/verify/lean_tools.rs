@@ -39,6 +39,7 @@ const SOURCE_PROGRAM: &str = concat!(
 const MEANING_PROGRAM: &str = concat!(
     include_str!("../lean_audit/common.lean"),
     include_str!("../lean_audit/source.lean"),
+    include_str!("../lean_audit/vacuity.lean"),
     include_str!("../lean_audit/meaning.lean")
 );
 

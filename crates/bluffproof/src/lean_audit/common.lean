@@ -16,6 +16,8 @@ structure Blocks where
   types : LineRange
   wire : LineRange
   examples : LineRange
+  /-- The theorem of each rule, in the order of the feature. -/
+  rules : Array Name
 
 structure AuditSpec where
   module : Name
@@ -47,7 +49,8 @@ private def readSpec (json : Json) : Except String AuditSpec := do
     | blocks => pure (some {
         types := ← readRange blocks "types"
         wire := ← readRange blocks "wire"
-        examples := ← readRange blocks "examples" })
+        examples := ← readRange blocks "examples"
+        rules := ← (← (← blocks.getObjVal? "rules").getArr?).mapM readName })
   return { module := ← readName (← json.getObjVal? "module"), blocks? }
 
 def readInput (path : System.FilePath) : IO AuditInput := do

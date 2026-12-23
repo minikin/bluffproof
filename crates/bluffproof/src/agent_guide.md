@@ -314,7 +314,7 @@ Tell the human, in plain words and without Lean:
 | `NAME:`, `INSTANCE:` or `is not allowed in a project's Lean file` | Do what the message says |
 | ``missing `#print axioms`` | Run `bluffproof compile`, or mark a helper `private` |
 | `missing a distinct public theorem for Rule` | Restore the theorem's name or the `-- Rule <n>: <title>` comment above it |
-| `has a tautological conclusion`, `VACUOUS_THM` | State what the rule promises about `evaluate input` |
+| `has a tautological conclusion`, `VACUOUS_THM` | Restate the empty part that the message names |
 | `unused variable` or another Lean warning | Remove what it names |
 | `omega could not prove the goal` | Split the `if` first, or the statement is false. It does not multiply two variables |
 | `Lean cannot compute scenario` | Put `attribute [simp] f` above the examples for recursive `f` |
