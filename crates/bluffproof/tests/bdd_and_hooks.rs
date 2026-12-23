@@ -1952,7 +1952,7 @@ for line in sys.stdin:
 if os.environ.get("FIXTURE_ORACLE_MODE") == "nonzero":
     sys.exit(7)
 if os.environ.get("FIXTURE_ORACLE_MODE") == "timeout":
-    time.sleep(20)
+    time.sleep(45)
 os.makedirs("target", exist_ok=True)
 with open("target/oracle-eof", "a", encoding="utf-8") as marker:
     marker.write("EOF\n")
@@ -2018,7 +2018,7 @@ fn verify_reports_expected_then_actual_in_all_languages_and_requires_clean_oracl
 
     for (mode, expected) in [
         ("nonzero", "oracle exited unsuccessfully"),
-        ("timeout", "within 5 seconds"),
+        ("timeout", "within 30 seconds"),
     ] {
         lean.env("FIXTURE_ORACLE_MODE", mode);
         let failed = lean.output().expect("verify unsuccessful shutdown");
