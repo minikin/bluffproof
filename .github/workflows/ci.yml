@@ -124,11 +124,12 @@ jobs:
 
   macos:
     # Release archives ship for macOS, so the Rust tests and the Action run there too.
-    # Its runners are slow, so two of them share the tests.
+    # Its machines are slow and scarce. A pull request runs what depends on the operating
+    # system, and `main`, which every release needs green, runs everything on two machines.
     strategy:
       fail-fast: false
       matrix:
-        part: [parity, rest]
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["system"]' || '["parity", "rest"]') }}
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
