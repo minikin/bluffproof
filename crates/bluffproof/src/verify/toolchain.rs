@@ -18,7 +18,7 @@ use super::{
     resolve_command_in_path, shared_elan_home,
 };
 use crate::diagnostics::Code;
-use crate::lake_policy;
+use crate::lake_policy::{self, LakePackage};
 use crate::project_fs::{Entry, ProjectRoot};
 use crate::repository::{Repository, within_any_case};
 use crate::spec_diff::{git_failure, records};
@@ -138,7 +138,7 @@ fn tool_runs(program: &Path) -> Result<(), String> {
 /// Refuses a program or an elan home in the project when Git tracks it, a file in it, or a link on
 /// the way to it: then whoever wrote the commit chose what it does.
 pub(super) fn refuse_tracked(repo_root: &Path, path: &Path) -> Result<(), String> {
-    let Some(tracked) = tracked_at(repo_root, path)? else {
+    let Some(tracked) = tracked_at(repo_root, &[path])? else {
         return Ok(());
     };
     Err(format!(
@@ -148,17 +148,45 @@ pub(super) fn refuse_tracked(repo_root: &Path, path: &Path) -> Result<(), String
     ))
 }
 
-/// The first path in Git's index that is `path`, below it, or a link or submodule on the way to
-/// it. Names are compared without regard to case, as macOS and Windows open them.
-fn tracked_at(repo_root: &Path, path: &Path) -> Result<Option<String>, String> {
+/// Refuses build output of the project when Git tracks it. Lake uses a compiled file again when the
+/// record beside it fits, and a commit can bring both: a proof of something else, or code that runs
+/// during the build.
+pub(super) fn refuse_tracked_builds(
+    packages: &[LakePackage],
+    lakefile: &toml::Table,
+) -> Result<(), String> {
+    let custom = lakefile.get("buildDir").and_then(toml::Value::as_str);
+    for (index, package) in packages.iter().enumerate() {
+        let mut places = vec![package.dir.join(".lake")];
+        // Only the root package can have a `buildDir`.
+        places.extend(
+            custom
+                .filter(|_| index == 0)
+                .map(|dir| package.dir.join(dir)),
+        );
+        let places: Vec<&Path> = places.iter().map(PathBuf::as_path).collect();
+        // A dependency can be a submodule, which has an index of its own.
+        if let Some(tracked) = tracked_at(&package.dir, &places)? {
+            return Err(format!(
+                "Git tracks {tracked}, which is in a build directory of Lake. Compiled files that come with the repository can hold a proof of something else, so nothing is proved. Remove the directory with `git rm -r --cached`, delete it, and add it to `.gitignore`. `bluffproof verify --fresh` does not use it."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The first path in Git's index that is one of `paths`, below it, or a link or submodule on the way
+/// to it. Names are compared without regard to case, as macOS and Windows open them.
+fn tracked_at(repo_root: &Path, paths: &[&Path]) -> Result<Option<String>, String> {
     let Some(repository) = repository(repo_root) else {
         return Ok(None);
     };
-    let absolute = repo_root.join(path);
-    let resolved = absolute.canonicalize().ok();
-    let places: Vec<&[u8]> = [Some(&absolute), resolved.as_ref()]
-        .into_iter()
-        .flatten()
+    let absolute: Vec<PathBuf> = paths.iter().map(|path| repo_root.join(path)).collect();
+    let resolved = absolute.iter().filter_map(|path| path.canonicalize().ok());
+    let resolved: Vec<PathBuf> = resolved.collect();
+    let places: Vec<&[u8]> = absolute
+        .iter()
+        .chain(&resolved)
         .filter_map(|path| below(path, &repository.top))
         .map(|path| path.as_os_str().as_bytes())
         .collect();
@@ -169,7 +197,9 @@ fn tracked_at(repo_root: &Path, path: &Path) -> Result<Option<String>, String> {
         .git()
         .args(["ls-files", "-z", "--cached"])
         .output()
-        .map_err(|err| format!("cannot run git to see whether it tracks the toolchain: {err}"))?;
+        .map_err(|err| {
+            format!("cannot run git to see whether it tracks the toolchain or build output: {err}")
+        })?;
     if !output.status.success() {
         return Err(git_failure("ls-files", &output));
     }

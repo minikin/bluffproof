@@ -3331,7 +3331,7 @@ def main (args : List String) : IO Unit := do
         let output = output.expect("plant an import");
         assert!(output.status.success(), "{output:?}");
         let err = run_audit(root, &specs).expect_err("the import is no module name");
-        assert!(err.contains("no module name but a path"), "{err}");
+        assert!(err.contains("can stand for another file"), "{err}");
     }
 
     #[test]
