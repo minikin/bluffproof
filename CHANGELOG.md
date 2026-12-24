@@ -286,6 +286,19 @@ Files and toolchain:
   commit could bring both. Then a wrong proof passed, or the file ran code during the build. If you
   commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`. The
   code is `BP208`.
+- The GitHub Action no longer builds files that nobody checked. With `lake-cache`, which is on by
+  default, it ran `lake build` before `verify`. A Lean file could run code there and replace itself
+  with an honest one, so that `verify` passed. If your own workflow runs `lake build` before
+  `bluffproof verify`, use the new `bluffproof verify --build-only` instead.
+  The Action also saves only proofs that this command built. It kept build output that `verify` had
+  refused, and the next commit could use it from the cache. Old caches are not used again.
+- `verify` deletes the compiled file of a module that Lake no longer builds, because its source is
+  gone or no target holds it any more. Lean still found that file, so a proof could pass with what
+  an older source said.
+- A shortened failure report always names the input that failed. It could leave out that line and
+  keep the seed.
+- The Stop hook ignores a verification stamp that Git tracks. A commit could bring one for sources
+  that were never verified.
 - `verify` refuses a module of the project that shares its first name with one of Lean, such as
   `Lake.Version`, before the build instead of after it, also when only the letter case differs.
 - No command passes escape sequences from the project to the terminal.
@@ -318,7 +331,6 @@ Files and toolchain:
   longer blames the implementation. A wrong output key is named, a module that Node cannot
   find is the headline of the failure, and a number a feature cannot hold is reported at the
   line of its step.
-
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

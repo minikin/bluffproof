@@ -36,7 +36,7 @@ use proof_cache::CacheOptions;
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use spec_diff::{DiffOptions, run_diff};
 use verify::{
-    InitLanguage, InstallScope, SuiteOptions, VerifyOptions, find_init_root, find_repo_root,
+    InitLanguage, InstallScope, SuiteOptions, Until, VerifyOptions, find_init_root, find_repo_root,
     run_doctor, run_init, run_toolchain, run_verify,
 };
 
@@ -80,6 +80,7 @@ fn parse_verify_args(args: &[&str]) -> Result<ParseOutcome<VerifyOptions>, Strin
         comment_marker: DEFAULT_MARKER.into(),
         spec_filter: None,
         proof_only: false,
+        until: Until::End,
         github_annotations: false,
         fresh: false,
         cache: CacheOptions::default(),
@@ -141,6 +142,7 @@ fn verify_proof_flag(
     match flag {
         "--spec" => opts.spec_filter = Some(next_value(args, flag)?.into()),
         "--proof-only" => opts.proof_only = true,
+        "--build-only" => (opts.until, opts.proof_only) = (Until::Build, true),
         "--fresh" => opts.fresh = true,
         "--no-cache" => opts.cache.disabled = true,
         "--proof-cache" => opts.cache.trusted = Some(next_value(args, flag)?.into()),
@@ -152,6 +154,11 @@ fn verify_proof_flag(
 
 /// Refuses flags that contradict each other.
 fn check_verify_options(opts: &VerifyOptions) -> Result<(), String> {
+    if opts.until == Until::Build
+        && (opts.fresh || opts.suites.require_suites || opts.wants_report())
+    {
+        return Err("--build-only verifies nothing and writes no report. Remove --fresh, --require-suites and the options for the report".into());
+    }
     if opts.proof_only && opts.suites.require_suites {
         return Err("--proof-only conflicts with --require-suites".into());
     }

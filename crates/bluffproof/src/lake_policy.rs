@@ -77,7 +77,7 @@ const TOOLCHAIN_ROOTS: &[&str] = &[
 const CONVERT: &str = "Lake runs lakefile.lean as a program, so `verify` cannot check what it configures. Convert it with `cd formal && lake translate-config toml` and delete lakefile.lean.";
 
 /// A Lake package that takes part in the build.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LakePackage {
     /// The canonical package directory.
     pub(crate) dir: PathBuf,
@@ -85,6 +85,8 @@ pub(crate) struct LakePackage {
     pub(crate) lib_dir: PathBuf,
     /// Where Lake writes the package's C code and object files.
     pub(crate) ir_dir: PathBuf,
+    /// Its `lakefile.toml`.
+    pub(crate) config: toml::Table,
 }
 
 /// Reads `formal/lakefile.toml` and checks it, the Lake manifest and every dependency's
@@ -128,6 +130,7 @@ fn resolve_packages(root: &Path, lakefile: &toml::Table) -> Result<Vec<LakePacka
         lib_dir: output_dir(&formal, lakefile, "leanLibDir", "lib/lean"),
         ir_dir: output_dir(&formal, lakefile, "irDir", "ir"),
         dir: formal,
+        config: lakefile.clone(),
     }];
     let mut configs = vec![(String::from("formal/lakefile.toml"), lakefile.clone())];
     let mut next = 0;
@@ -147,6 +150,7 @@ fn resolve_packages(root: &Path, lakefile: &toml::Table) -> Result<Vec<LakePacka
                 lib_dir: output_dir(&dir, &config, "leanLibDir", "lib/lean"),
                 ir_dir: output_dir(&dir, &config, "irDir", "ir"),
                 dir,
+                config: config.clone(),
             });
             configs.push((config_label, config));
         }

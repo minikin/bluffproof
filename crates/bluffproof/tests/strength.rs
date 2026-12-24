@@ -113,6 +113,7 @@ impl Project {
         bluffproof(self.root())
             .expect("toolchain")
             .args(["verify", "--require-suites", "--format", format])
+            .env("BLUFFPROOF_PARITY_SEED", SEED)
             .output()
             .expect("run verify")
     }
@@ -127,6 +128,9 @@ impl Project {
         report
     }
 }
+
+/// Every run draws the same inputs. Others can notice a fault that a test expects to be missed.
+const SEED: &str = "1";
 
 fn faults<'a>(report: &'a Value, status: &str) -> Vec<&'a Value> {
     let faults = report["strength"][0]["faults"].as_array();
@@ -385,6 +389,7 @@ impl Feature {
         let mut command = bluffproof(self.dir.path()).expect("toolchain");
         command
             .args(["verify", "--format", "json"])
+            .env("BLUFFPROOF_PARITY_SEED", SEED)
             .env("TMPDIR", self.temporary.path());
         command
     }

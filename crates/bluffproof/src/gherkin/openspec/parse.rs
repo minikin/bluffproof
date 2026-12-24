@@ -1863,7 +1863,7 @@ WHEN an order is light the system SHALL say so.
                 5,
                 "on its own line",
             ),
-            (purpose("`@range(weightGrams, 0..499)`"), 16, "500"),
+            (purpose("`@range(weightGrams, 0..499)`"), 18, "500"),
             (purpose("`@range(weightGrams, 9..1)`"), 5, "9..1"),
             (
                 edited(

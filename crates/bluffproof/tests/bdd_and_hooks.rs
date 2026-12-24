@@ -1633,6 +1633,12 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
     stamp["mode"] = json!("require_suites");
     fs::write(file, stamp.to_string()).expect("write parity stamp");
     assert_eq!(stop(), json!({}));
+    // A commit can bring a stamp for sources that were never verified.
+    git(
+        root,
+        &["add", "-f", "formal/.lake/bluffproof-verified.json"],
+    );
+    assert_eq!(stop()["decision"], "block");
 }
 
 fn workspace_root() -> &'static Path {
