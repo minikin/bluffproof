@@ -468,9 +468,10 @@ that no input reached:
     in Specs.Quota.onHit, formal/Specs/Quota.lean:52
 ```
 
-With a threshold this is a `BP306` too. Add a scenario or a saved input that gets there, or make the
-limit a value of the input or the setup, so that a scenario can choose a small one. A condition that
-no input can meet at all does not belong in the model.
+With a threshold this is a `BP306` too. Add a [saved input](#saved-failing-inputs) or a scenario that
+gets there, or make the limit a value of the input or the setup, so that a scenario can choose a small
+one. For a list of more than about 100 items, save the input: Lean cannot check such a scenario unless
+you raise `maxRecDepth`. If no input can get there, remove the condition.
 
 This counts for a comparison with a number that does not depend on the input. The number is above 1, and
 the comparison is in a stateful model, or in `evaluate` and not about the result of another definition.

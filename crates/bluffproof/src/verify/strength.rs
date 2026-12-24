@@ -1045,7 +1045,25 @@ fn change(fault: &FaultRecord) -> String {
             )
         }
         "" => "a change that Lean cannot print".into(),
-        _ => format!("{before} became {after}"),
+        _ => {
+            let equal = equal_values(&fault.before, &fault.after);
+            format!("{before} became {after}{equal}")
+        }
+    }
+}
+
+/// What a comparison says about equal values after a change that adds `.then Ordering.lt` or `.gt`.
+fn equal_values(before: &str, after: &str) -> &'static str {
+    let adds = |end: &str| {
+        let count = |text: &str| one_line(text).matches(end).count();
+        count(after) > count(before)
+    };
+    if adds(").then Ordering.lt") {
+        ", so equal values count as less"
+    } else if adds(").then Ordering.gt") {
+        ", so equal values count as greater"
+    } else {
+        ""
     }
 }
 
@@ -1315,6 +1333,21 @@ mod tests {
         ] {
             assert_eq!(change(&fault(kind)), text);
         }
+    }
+
+    #[test]
+    fn a_changed_comparison_says_what_happens_to_equal_values() {
+        let text = |order: &str| {
+            equal_values(
+                "compare a b",
+                &format!("(compare a b).then\n  Ordering.{order}"),
+            )
+        };
+        assert_eq!(text("lt"), ", so equal values count as less");
+        assert_eq!(text("gt"), ", so equal values count as greater");
+        let own = "(compare a b).then Ordering.lt";
+        assert_eq!(equal_values(own, "compare a b"), "");
+        assert_eq!(equal_values(own, &format!("{own} == x")), "");
     }
 
     #[test]
