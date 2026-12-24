@@ -192,7 +192,9 @@ pub(super) fn report(context: &Context<'_>, job: &Job, run: &super::Run) -> Opti
         contradicted,
         accepted,
         unclear,
-        untried: run.found.saturating_sub(contradicted + accepted + unclear),
+        untried: run
+            .found
+            .saturating_sub(run.harmless + contradicted + accepted + unclear),
         out_of_time: count(Judgement::OutOfTime),
         gaps: grouped(gaps.collect()),
         unread: statements.unread,

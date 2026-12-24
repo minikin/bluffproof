@@ -1,0 +1,25 @@
+@range(total, 0..1000)
+# Feature: Ranged
+
+## Rule: Large orders are free and others cost seven
+
+### Scenario: Case 1
+
+* Given total is 40
+* Then fee is 7
+
+### Scenario: Case 2
+
+* Given total is 900
+* Then fee is 0
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }
+=== rules
+-- Rule 1: Large orders are free and others cost seven
+theorem rule_1_large_orders_are_free_and_others_cost_seven (input : SpecInput) :
+    (evaluate input).fee = if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 := rfl
+=== code
+def evaluate(v):
+    assert 0 <= v['total'] <= 1000
+    return {'fee': 0 if v['total'] >= 300 else 7}

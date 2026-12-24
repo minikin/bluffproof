@@ -20,6 +20,7 @@ use crate::config::{Capabilities, Config, OpenSpecConfig};
 use crate::diagnostics::Code;
 use crate::digest::{Algorithm, object_id};
 use crate::gherkin::openspec::{self, Capability, Tree};
+use crate::gherkin::ranges::{DeclaredRange, NumberRange};
 use crate::gherkin::{self, FeatureSpec};
 use crate::lean_audit::{self, LeanText};
 use crate::repository::{
@@ -1230,13 +1231,7 @@ fn diff_openspec(
             for id in ids {
                 let (old, new) = (old.get(id), new.get(id));
                 let main = within(&format!("specs/{id}/spec.md"));
-                let items =
-                    |side: Option<&Capability>| side.map(openspec_items).unwrap_or_default();
-                let (mut before, mut after) = (items(old), items(new));
-                if old.is_some() && new.is_some() {
-                    pair_types(&mut before, &mut after);
-                }
-                let listed = diff_items(&path_text(&main), before, after, out);
+                let listed = diff_capability(&path_text(&main), old, new, out);
                 let (Some(old), Some(new)) = (old, new) else {
                     continue;
                 };
@@ -1266,6 +1261,27 @@ fn diff_openspec(
     change.error = Some(err);
     out.push(change);
     covered
+}
+
+/// Lists what differs in one capability, and returns whether something does.
+fn diff_capability(
+    path: &str,
+    old: Option<&Capability>,
+    new: Option<&Capability>,
+    out: &mut Vec<Change>,
+) -> bool {
+    let items = |side: Option<&Capability>| side.map(openspec_items).unwrap_or_default();
+    let ranges = |side: Option<&Capability>| {
+        side.map(|side| side.feature.ranges.clone())
+            .unwrap_or_default()
+    };
+    let (mut before, mut after) = (items(old), items(new));
+    let both = old.is_some() && new.is_some();
+    if both {
+        pair_types(&mut before, &mut after);
+    }
+    let listed = diff_items(path, before, after, out);
+    diff_ranges(path, both, &ranges(old), &ranges(new), out) || listed
 }
 
 /// Requirements with their text, scenarios with their values, `@enum` variants, and the fields
@@ -1377,6 +1393,81 @@ fn pair_types(before: &mut Items, after: &mut Items) {
     }
 }
 
+type Ranges = BTreeMap<String, DeclaredRange>;
+
+/// Lists each `@range` that differs, and returns whether one does. `both` says that the feature is
+/// in both versions, so that a range in one of them changes what is compared.
+fn diff_ranges(
+    path: &str,
+    both: bool,
+    before: &Ranges,
+    after: &Ranges,
+    out: &mut Vec<Change>,
+) -> bool {
+    let start = out.len();
+    let fields: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for field in fields {
+        let (old, new) = (before.get(field), after.get(field));
+        if old == new {
+            continue;
+        }
+        let text = |side: Option<&DeclaredRange>| match side {
+            Some(range) => Some(format!("{} for the {}", range.range, range.place())),
+            None => both.then(|| "no range".to_owned()),
+        };
+        let change = action(both || old.is_some(), both || new.is_some());
+        let (class, detail) = if both {
+            range_class(old, new)
+        } else {
+            (default_class(change), None)
+        };
+        let mut change = Change::file(class, change, "range", path)
+            .named(field)
+            .texts(text(old).as_deref(), text(new).as_deref());
+        change.detail = detail.map(str::to_owned);
+        out.push(change);
+    }
+    out.len() > start
+}
+
+/// Every range that leaves out a number compared before is a possible weakening. A range on the
+/// output also checks the result of the model, so losing that is one too.
+fn range_class(
+    old: Option<&DeclaredRange>,
+    new: Option<&DeclaredRange>,
+) -> (Class, Option<&'static str>) {
+    let input =
+        |side: Option<&DeclaredRange>| side.filter(|side| side.input).map(|side| side.range);
+    let output =
+        |side: Option<&DeclaredRange>| side.filter(|side| side.output).map(|side| side.range);
+    // Whether `range` leaves out a number that `other` holds. Without a range all numbers are held.
+    let leaves_out = |range: Option<NumberRange>, other: Option<NumberRange>| {
+        range.is_some_and(|range| !other.is_some_and(|other| range.covers(other)))
+    };
+    if leaves_out(input(new), input(old)) {
+        let detail = "numbers outside the range are not compared";
+        return (Class::Weakening, Some(detail));
+    }
+    if leaves_out(output(old), output(new)) {
+        let detail = if new.is_some_and(|new| !new.output) {
+            "the output no longer has the field, so its range is not checked"
+        } else {
+            "the model can return numbers that were refused"
+        };
+        return (Class::Weakening, Some(detail));
+    }
+    if leaves_out(output(new), output(old)) {
+        let detail = "the model must stay inside the range";
+        return (Class::Weakening, Some(detail));
+    }
+    let detail = if new.is_some_and(|new| !new.input) {
+        "the input no longer has the field"
+    } else {
+        "more numbers are compared"
+    };
+    (Class::Other, Some(detail))
+}
+
 fn diff_items(path: &str, mut before: Items, mut after: Items, out: &mut Vec<Change>) -> bool {
     let start = out.len();
     let keys: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
@@ -1459,6 +1550,7 @@ fn parse_sides<T: Default>(
 #[derive(Default)]
 struct ParsedFeature {
     items: Items,
+    ranges: Ranges,
     header: String,
 }
 
@@ -1483,11 +1575,13 @@ fn diff_feature(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, out: &mut Ve
             path,
         ));
         diff_items(path, before.items, after.items, out);
+        diff_ranges(path, false, &before.ranges, &after.ranges, out);
         return;
     }
     pair_types(&mut before.items, &mut after.items);
     let header_changed = before.header != after.header;
     let listed = diff_items(path, before.items, after.items, out);
+    let listed = diff_ranges(path, true, &before.ranges, &after.ranges, out) || listed;
     if header_changed || !listed {
         out.push(
             file_change(Kind::Feature, Class::Other, true, true, path)
@@ -1541,6 +1635,7 @@ fn feature_items(source: &str, feature: &FeatureSpec) -> ParsedFeature {
             add("enum", field.trim(), variants.join(", "));
         }
     }
+    parsed.ranges.clone_from(&feature.ranges);
     parsed.header = sections
         .iter()
         .filter(|(heading, _)| heading.is_empty() || heading.starts_with("Feature:"))

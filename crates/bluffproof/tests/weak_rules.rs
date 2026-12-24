@@ -605,7 +605,7 @@ enum Expected {
 }
 
 /// The specs in `tests/weak_rules`.
-const SPECS: [(&str, Expected); 36] = [
+const SPECS: [(&str, Expected); 41] = [
     // Rules about the fields, in one variable each.
     ("curry", Expected::Complete),
     ("curry2", Expected::Complete),
@@ -636,6 +636,11 @@ const SPECS: [(&str, Expected); 36] = [
     // For one fault, only a value that was not tried would do.
     ("succ", Expected::Unclear),
     ("twoin", Expected::Complete),
+    // The model and the rules hold for every number, but only those of the range are compared.
+    ("ranged", Expected::Complete),
+    ("rangedperiodic", Expected::Complete),
+    // A type repeats the condition, so a fault changes several places.
+    ("repeated", Expected::Complete),
     // Statements that Lean cannot evaluate, or not for all values.
     ("exi", Expected::Unclear),
     ("inst", Expected::Unclear),
@@ -646,6 +651,8 @@ const SPECS: [(&str, Expected); 36] = [
     // Only private theorems say what a definition in the rule does.
     ("viahelper", Expected::Unclear),
     ("weak", Expected::Weak),
+    ("rangedweak", Expected::Weak),
+    ("repeatedweak", Expected::Weak),
     // Only a private theorem says all of it.
     ("priv", Expected::Weak),
     ("smaller", Expected::FewFaults(1)),
@@ -731,6 +738,26 @@ fn only_a_rule_that_surely_says_too_little_is_a_warning() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let gaps = |name: &str| {
+        let module = format!("Specs.{}", module_of(name));
+        let spec = specs.iter().find(|spec| spec["moduleName"] == module);
+        let gaps = spec.expect("spec")["rules"]["gaps"].as_array();
+        gaps.expect("gaps").clone()
+    };
+    for gap in gaps("rangedweak") {
+        assert!(count(&gap["input"], "total") <= 1000, "{gap:#}");
+    }
+    // The rule says something about totals below 100 and above 5000 only.
+    for gap in gaps("priv") {
+        assert_eq!(gap["theorems"], json!([]), "{gap:#}");
+    }
+    for name in ["weak", "rangedweak", "repeatedweak"] {
+        for gap in gaps(name) {
+            let theorems = gap["theorems"].as_array().expect("theorems");
+            assert_eq!(theorems.len(), 1, "{gap:#}");
+        }
+    }
 
     let text = project.text();
     for line in [

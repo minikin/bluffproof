@@ -15,6 +15,11 @@ Each entry starts with the text `bluffproof` prints. In `human` output it follow
 
 ## Toolchain
 
+**`no Bluffproof project here: <dir> has no formal/ directory.`** (`BP017`, exit 2) `verify`
+and `doctor` ran outside a project. Change to the project, run `bluffproof compile` when
+the project already has features or OpenSpec capabilities, or start one with `bluffproof init <slug> --bdd`. In such a
+directory `compile` writes nothing and says that there is no feature.
+
 **``'lake' not found. Install Lean 4 (leanprover/lean4:v4.36.0) with `bluffproof toolchain --local`.``**
 `verify` checks `$BLUFFPROOF_ELAN_HOME/bin` when set. Otherwise it looks in `.elan/bin`
 at the repository root, then `$ELAN_HOME/bin`,
@@ -75,7 +80,8 @@ module with no public theorems, a check module that only imports it is enough. O
 move the helpers into the spec module that uses them.
 
 **``missing `#print axioms Specs.Foo.bar` ``.** Add that line to `formal/Specs/FooCheck.lean`.
-If `bar` is a helper rather than a contract theorem, mark it `private`. The Axiom Audit
+When the message also says which name the check module still holds, a theorem was probably
+renamed: restore its name. If `bar` is a helper rather than a contract theorem, mark it `private`. The Axiom Audit
 still checks the axioms of a private theorem.
 
 **`no matching spec modules discovered under formal/Specs`.** `formal/Specs/` holds no spec
@@ -87,11 +93,30 @@ name (`Specs.TokenBucket`) or the file stem (`TokenBucket`), not of the slug
 fail the build too: an unused variable or a deprecated name is enough. A failing `example`
 shows the unsolved goal at its line.
 
+**`rule "<title>" is proved, but Lean warns about its theorem: ...`.** The proof is accepted
+and the warning is not. For a variable that is not referenced, remove that hypothesis from the
+theorem, or use it.
+
 **`leanchecker failed:`.** The output names the module and carries the checker's stderr. Read
 that first: the same heading covers a checker that fails to start, runs out of time, or exits
 nonzero for another reason.
 Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
+
+**`... does not belong to the compiled module Specs.Foo, ...`** A file such as
+`Foo.olean.private` is beside a compiled module that is no `module`, or the parts of a `module`
+do not fit together. `leanchecker` would read another proof there than Lean does. Lean and Lake do
+not write such files, so find out what did. Then run `lake clean` in `formal/`, or
+`bluffproof verify --fresh`.
+
+**`the compiled module Specs.Foo holds a declaration that the kernel check would not read: ...`**
+Something other than Lean changed the compiled module. Find out what did, then run `lake clean` in
+`formal/`, or `bluffproof verify --fresh`.
+
+**`Git tracks formal/.lake/<file>, which is in a build directory of Lake`** (`BP208`, exit 11)
+Someone committed compiled files. Lake uses them again without a look at your sources, so whoever
+wrote the commit could have put another proof there. Run `git rm -r --cached formal/.lake`, or name
+the `buildDir` in the message instead, delete the directory, and add it to `.gitignore`.
 
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,
 `Classical.choice` and `Quot.sound` are allowed. `Lean.ofReduceBool` is the axiom behind
@@ -269,7 +294,7 @@ messages.
 
 | Message | Fix |
 |---|---|
-| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int` or `@optional` tags may come before `Feature:` or `# Feature:` |
+| `expected Feature:`, or `expected # Feature:` in a `.feature.md` file | Only comments and `@slug`, `@enum`, `@int`, `@optional` or `@range` tags may come before `Feature:` or `# Feature:` |
 | `has the value` followed by text and `If you mean that exact text, quote it` | The text has no quotes and could be misread. Write the value the message suggests, or put it in double quotes. [Text without quotes](reference/gherkin.md#text-without-quotes) has the rules. |
 | `no step uses the Examples column "ok"` or `appears only in text that is not checked` | Use `<ok>` in a `Given` or `Then` value, put it in the scenario title if it is a note, or delete the column |
 | `reads as a value, but When text is not checked` | Move the value to a `Given` step. If it is not a value, reword it: `When the checkout is submitted` is fine. In OpenSpec the message says `WHEN`. |
@@ -278,7 +303,7 @@ messages.
 | `reads as the value of the field "limit"` | Write the value itself. A scenario cannot refer to another field. |
 | `a Given or When after a Then starts a second action` | Split the scenario in two, or move the step above the first `Then` |
 | `which a reader cannot see or takes for a space` | Delete the invisible character. If it belongs in the text, write its `\u` escape in quotes. |
-| `tags on a rule, scenario or table have no effect` | Delete the tag. Only `@slug`, `@enum`, `@int` and `@optional` above the feature heading are read. |
+| `tags on a rule, scenario or table have no effect` | Delete the tag. Only `@slug`, `@enum`, `@int`, `@optional` and `@range` above the feature heading are read. |
 | `Examples require a Scenario Outline` | Change the `Scenario:` above the table to `Scenario Outline:` |
 | `When steps do not take DataTable or JSON attachments` | Move the table or JSON block onto a `Given` or `Then` step |
 | `step has no preceding Given, When, or Then` | Start each scenario and background with `Given`, `When` or `Then`, not `And`, `But` or `*` |
@@ -359,7 +384,8 @@ axioms are still audited.
 
 **``formal/Specs/ClampCheck.lean: missing `#print axioms Specs.Clamp.result_within_bounds` ``.**
 You added or renamed a public theorem in the module of a Gherkin feature after the last compile. `bluffproof compile` regenerates
-`formal/Specs/ClampCheck.lean` from the theorems in the module.
+`formal/Specs/ClampCheck.lean` from the theorems in the module. If the message says that the
+check module still names another theorem and you did not mean to rename it, restore that name.
 
 **``formal/Specs/Clamp.lean is out of sync. Run `bluffproof compile`.`` from `compile` itself.**
 `compile` needs the six marker lines in their original order: `-- BEGIN GENERATED TYPES`
@@ -726,10 +752,27 @@ Related failures from the same check:
 **``tests/01_clamp.oracle.test.ts uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.``**
 The code outside the two generated blocks of the parity test still names `SCENARIOS`,
 usually because the scaffolded `evaluate` adapter was never connected to your code.
-`verify` checks this before it starts any suite, whenever it runs suites for a Gherkin
-feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
+`verify` checks this before it builds the proofs, and again before it starts any suite, whenever
+it runs suites for a Gherkin feature. `compile --check` and `verify --proof-only` do not. Replace the adapter with a
 call to your implementation, as in
 the [tutorial](getting-started.md#5-connect-your-code).
+
+**``suite "Rust" runs `cargo test` with --locked, and there is no Cargo.lock in <dir> or above it.``**
+Run `cargo generate-lockfile` there and commit `Cargo.lock`. `verify` checks this before it
+builds the proofs. Where an option, a variable or a Cargo configuration can put the lock file
+elsewhere, Cargo decides when the suite runs.
+
+**``the Python suite compared input {...}, for which the model's own result "result" has a magnitude above 9007199254740991 ...``**
+(`BP307`) JSON carries whole numbers exactly up to that limit, so the oracle cannot send the
+result and the code is not to blame. Say in the feature what happens for large inputs, such as
+a cap, with a rule and a scenario, and follow it in `evaluate` and in your code.
+
+**``the Python suite: the output for {...} has other keys than the model's: missing ["fee"], not in the model ["free"]``.**
+The adapter in the parity test returns other names than the feature's output fields.
+
+**``the TypeScript suite failed: Error [ERR_MODULE_NOT_FOUND]: Cannot find module '<path>' ...``.**
+Under `node --test`, an import of a file needs its full name, as in `'../src/name.ts'`. The hint
+names the files beside `<path>` that the import can mean, or says that there is no such file.
 
 **``tests/01_clamp.oracle.test.ts uses the oracle outside the generated blocks, so evaluate could return the model's own answer. …``**
 Your part of the file names `Oracle` or `ORACLE_BIN`. Call only the production implementation

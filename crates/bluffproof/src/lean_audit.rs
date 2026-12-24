@@ -1121,19 +1121,55 @@ fn unprinted_theorems(
     let missing = theorems
         .iter()
         .filter(|theorem| !printed.contains(*theorem));
+    let missing: Vec<_> = missing.collect();
+    // A name the check module prints and the module no longer declares is likely the old one.
+    let gone: Vec<_> = (printed.iter())
+        .filter(|name| !theorems.contains(name) && !name.ends_with(".evalWireJson"))
+        .map(|name| format!("`{name}`"))
+        .collect();
+    let renamed = if gone.is_empty() || missing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "It still names {}, which the module does not declare as a public theorem: if you renamed a theorem, restore its name. ",
+            gone.join(", ")
+        )
+    };
     let fix = if content.contains("-- BEGIN GENERATED TYPES") {
-        "Run `bluffproof compile`, or write `private theorem` if it is only a helper lemma."
+        "For a helper lemma, write `private theorem` instead. Run `bluffproof compile`."
     } else {
         "Add that line, or write `private theorem` if it is only a helper lemma."
     };
     Ok(missing
+        .into_iter()
         .map(|theorem| {
             format!(
-                "{}: missing `#print axioms {theorem}`. {fix}",
+                "{}: missing `#print axioms {theorem}`. {renamed}{fix}",
                 check_path.display()
             )
         })
         .collect())
+}
+
+/// Why no spec is left: the name given to `--spec` matches none, or there is none at all.
+fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
+    match filter {
+        Some(name) if !stems.is_empty() => format!(
+            "no spec is called `{name}`. `--spec` takes one of these names, or a part of it: {}.",
+            listed_names(stems)
+        ),
+        _ => "no matching spec modules discovered under formal/Specs".into(),
+    }
+}
+
+/// The first names of a list, and how many follow.
+pub(crate) fn listed_names(names: &[String]) -> String {
+    const LISTED: usize = 10;
+    let mut shown = names[..names.len().min(LISTED)].join(", ");
+    if names.len() > LISTED {
+        shown = format!("{shown} and {} more", names.len() - LISTED);
+    }
+    shown
 }
 
 /// Specs and their paired checks under `specs_root`, the `Specs` directory of the source root
@@ -1154,6 +1190,7 @@ pub(crate) fn discover_specs(
 
     let mut discovered = Vec::new();
     let mut check_gaps = Vec::new();
+    let stems: Vec<String> = spec_files.iter().map(|(stem, _)| stem.clone()).collect();
 
     for (stem, path) in spec_files {
         let module_name = format_spec_module_name(&stem);
@@ -1173,9 +1210,14 @@ pub(crate) fn discover_specs(
             .map(|decl| decl.name)
             .collect();
         let Some(check_path) = check_files.get(&stem) else {
+            // Beside the spec, wherever the lakefile's `srcDir` puts it.
+            let missing = path.with_file_name(format!("{stem}Check.lean"));
+            let missing =
+                Path::new("formal").join(missing.strip_prefix(formal_dir).unwrap_or(&missing));
             check_gaps.push(format!(
-                "{}: missing paired check module formal/Specs/{stem}Check.lean",
-                path.display()
+                "{}: missing paired check module {}. Add it, with an `import` of the module and a `#print axioms` line for each public theorem.",
+                path.display(),
+                missing.display()
             ));
             continue;
         };
@@ -1199,9 +1241,7 @@ pub(crate) fn discover_specs(
         return Err(check_gaps.join("\n"));
     }
     if discovered.is_empty() {
-        return Err(String::from(
-            "no matching spec modules discovered under formal/Specs",
-        ));
+        return Err(nothing_discovered(filter, &stems));
     }
 
     Ok(discovered)
@@ -2362,6 +2402,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_check_module_is_named_where_the_source_directory_puts_it() {
+        let dir = tempfile::tempdir().expect("project");
+        let formal = dir.path().join("formal");
+        let specs = formal.join("lean").join("Specs");
+        fs::create_dir_all(&specs).expect("specs");
+        fs::write(
+            specs.join("Extra.lean"),
+            "namespace Specs.Extra\nend Specs.Extra\n",
+        )
+        .expect("spec");
+        let err = discover_specs(&formal, &specs, None).expect_err("no check module");
+        assert!(
+            err.contains("missing paired check module formal/lean/Specs/ExtraCheck.lean."),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn root_qualified_theorems_drop_the_enclosing_namespace() {
         let scopes = vec![Scope::Namespace(vec!["Specs".into(), "Basic".into()])];
         assert_eq!(qualify_name(&scopes, "_root_.sound"), "sound");
@@ -3135,6 +3193,230 @@ macro_rules | `($a + $_) => `($a)
             let err = audit_basic(&[], basic).expect_err(basic);
             assert!(err.contains("a name the Lean compiler reserves"), "{err}");
         }
+    }
+
+    /// Writes the parts of the compiled module `Helper` again: `decoy` puts empty parts beside a
+    /// file that is no `module`, and `imports` leaves an import out of the private part.
+    const PLANT_PARTS: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [how, name] := args | throw <| IO.userError "arguments"
+  let file : System.FilePath := name
+  let (data, _) ← readModuleData file
+  let copy := file.addExtension "new"
+  let parts := if how == "decoy" then
+    let nothing := { data with constNames := #[], constants := #[] }
+    #[(copy, data), (copy.addExtension "server", nothing), (copy.addExtension "private", nothing)]
+  else
+    let main := { data with isModule := true }
+    let hidden := { main with imports := main.imports.filter (·.module != `Low) }
+    #[(copy, main), (copy.addExtension "server", main), (copy.addExtension "private", hidden)]
+  saveModuleDataParts `Helper parts
+  for suffix in ["", ".server", ".private"] do
+    IO.FS.rename s!"{copy}{suffix}" s!"{file}{suffix}"
+"#;
+
+    #[test]
+    fn module_parts_that_do_not_belong_fail_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        for (plant, expected) in [
+            (Some("decoy"), "Helper.olean.server"),
+            (Some("imports"), "different imports"),
+            (None, ""),
+        ] {
+            let project = tempfile::tempdir().expect("create formal fixture");
+            let root = project.path();
+            compile_lean_fixture(
+                root,
+                &[
+                    ("Low", "def low : Nat := 7\n"),
+                    ("Helper", "import Low\ntheorem helper : 7 = 7 := rfl\n"),
+                    (
+                        "Specs.Basic",
+                        "import Low\nimport Helper\ntheorem Shared.sound : low = 7 := rfl\n",
+                    ),
+                ],
+            );
+            if let Some(how) = plant {
+                let script = root.join("plant.lean");
+                fs::write(&script, PLANT_PARTS).expect("write script");
+                let mut lean = local_lean();
+                lean.arg("--run").arg(&script).arg(how);
+                let output = lean.arg(root.join("Helper.olean")).output();
+                let output = output.expect("plant module parts");
+                assert!(output.status.success(), "{output:?}");
+            }
+            let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+            let result = run_audit(root, &specs);
+            if plant.is_none() {
+                result.expect("the honest modules pass");
+                continue;
+            }
+            let err = result.expect_err("a part that does not belong");
+            assert!(
+                err.contains(expected) && err.contains("lake clean"),
+                "{err}"
+            );
+        }
+    }
+
+    /// Writes the compiled module `Helper` again with one declaration that `leanchecker` accepts
+    /// although Lean would not have written it.
+    const PLANT_DECLARATION: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [how, file] := args | throw <| IO.userError "arguments"
+  let (data, _) ← readModuleData file
+  let falsehood := mkConst ``False
+  let add (name : Name) (info : ConstantInfo) := { data with
+    constNames := data.constNames.push name, constants := data.constants.push info }
+  let change (type : Name) (how : InductiveVal → InductiveVal) := { data with
+    constants := data.constants.map fun
+      | .inductInfo info => .inductInfo (if info.name == type then how info else info)
+      | info => info }
+  let some (.ctorInfo constructor) := data.constants.find? (·.name == `Box.mk)
+    | throw <| IO.userError "no constructor"
+  let planted := match how with
+    | "name" => add `bad (.ctorInfo { constructor with type := falsehood })
+    | "quotient" => add `bad (.quotInfo { name := `bad, levelParams := [], type := falsehood, kind := .type })
+    | "indices" => change `Flag ({ · with numIndices := 0 })
+    | "recursive" => change `Chain ({ · with isRec := false })
+    | "together" => change `Box ({ · with all := [`Box, `Flag] })
+    | _ => data
+  saveModuleData s!"{file}.new" `Helper planted
+  IO.FS.rename s!"{file}.new" file
+"#;
+
+    #[test]
+    fn declarations_that_the_kernel_check_does_not_compare_fail_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let root = project.path();
+        compile_lean_fixture(
+            root,
+            &[
+                (
+                    "Helper",
+                    "structure Box where\n  n : Nat\ninductive Flag : Bool → Type where\n  | on : Flag true\ninductive Chain where\n  | more (rest : Nat → Chain) (n : Nat)\nmutual\ninductive Even where\n  | zero\n  | next (n : Odd)\ninductive Odd where\n  | next (n : Even)\nend\ninductive Tree where\n  | node (children : List Tree)\n",
+                ),
+                (
+                    "Specs.Basic",
+                    "import Helper\ntheorem Shared.sound : 0 < 7 := by decide\n",
+                ),
+            ],
+        );
+        let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+        run_audit(root, &specs).expect("what Lean wrote passes");
+
+        let script = root.join("plant.lean");
+        fs::write(&script, PLANT_DECLARATION).expect("write script");
+        let helper = root.join("Helper.olean");
+        let honest = fs::read(&helper).expect("compiled module");
+        for (how, expected) in [
+            ("name", "bad stands for Box.mk"),
+            ("quotient", "bad is a quotient"),
+            ("indices", "Flag has other indices than its recursor"),
+            ("recursive", "Chain is recursive and does not say so"),
+            ("together", "Box is defined together with"),
+        ] {
+            fs::remove_file(&helper).expect("remove the last module");
+            fs::write(&helper, &honest).expect("restore the module");
+            let mut lean = local_lean();
+            let output = lean
+                .arg("--run")
+                .arg(&script)
+                .arg(how)
+                .arg(&helper)
+                .output();
+            let output = output.expect("plant a declaration");
+            assert!(output.status.success(), "{output:?}");
+            let err = run_audit(root, &specs).expect_err(how);
+            assert!(
+                err.contains(expected) && err.contains("lake clean"),
+                "{how}: {err}"
+            );
+        }
+    }
+
+    /// Lets the compiled `Helper` import a module whose name prints as `Low`, which `leanchecker`
+    /// then reads in its place.
+    const PLANT_IMPORT: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [root] := args | throw <| IO.userError "arguments"
+  let (data, _) ← readModuleData s!"{root}/Helper.olean"
+  let planted := { data with imports := data.imports.push { module := .mkSimple "«Low»" } }
+  saveModuleData s!"{root}/Helper.new" `Helper planted
+  IO.FS.rename s!"{root}/Helper.new" s!"{root}/Helper.olean"
+"#;
+
+    #[test]
+    fn a_compiled_import_that_prints_like_another_fails_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let root = project.path();
+        compile_lean_fixture(
+            root,
+            &[
+                ("Low", "theorem low : 0 < 7 := by decide\n"),
+                (
+                    "Helper",
+                    "import Low\ntheorem helper : 0 < 7 := by decide\n",
+                ),
+                (
+                    "Specs.Basic",
+                    "import Helper\ntheorem Shared.sound : 0 < 7 := by decide\n",
+                ),
+            ],
+        );
+        let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+        run_audit(root, &specs).expect("what Lean wrote passes");
+
+        compile_lean_fixture(root, &[("«Low»", "theorem hidden : 0 < 7 := by decide\n")]);
+        let script = root.join("plant.lean");
+        fs::write(&script, PLANT_IMPORT).expect("write script");
+        let mut lean = local_lean();
+        let output = lean.arg("--run").arg(&script).arg(root).output();
+        let output = output.expect("plant an import");
+        assert!(output.status.success(), "{output:?}");
+        let err = run_audit(root, &specs).expect_err("the import is no module name");
+        assert!(err.contains("can stand for another file"), "{err}");
+    }
+
+    #[test]
+    fn honest_module_files_with_every_kind_of_import_pass_the_audit() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        compile_lean_fixture(
+            project.path(),
+            &[
+                (
+                    "Low",
+                    "module\n\npublic def low : Nat := 7\ndef hidden : Nat := 8\n",
+                ),
+                (
+                    "Middle",
+                    "module\n\npublic import Low\nimport all Low\ntheorem own : hidden = 8 := rfl\npublic theorem middle : 0 < low := by simp [low]\n",
+                ),
+                (
+                    "Specs.Basic",
+                    "module\n\npublic import Low\nimport all Low\nimport Middle\npublic theorem Shared.sound : 0 < low := middle\n",
+                ),
+            ],
+        );
+        let specs = [module_spec("Specs.Basic", &["Shared.sound"])];
+        run_audit(project.path(), &specs).expect("honest modules pass");
     }
 
     #[test]

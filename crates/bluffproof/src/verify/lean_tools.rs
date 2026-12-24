@@ -273,12 +273,14 @@ impl LeanTools {
     }
 
     /// Lean picks the first search directory that holds the first part of a module name, so each
-    /// may exist in one directory only.
+    /// may exist in one directory only. On a file system that ignores letter case, `std` is `Std`.
     pub(super) fn check_module_roots(&self) -> Result<(), String> {
         let mut owners: BTreeMap<String, PathBuf> = BTreeMap::new();
         for dir in std::iter::once(self.toolchain_lib()).chain(self.project_libs.iter().cloned()) {
             for root in module_roots(&dir)? {
-                if let Some(owner) = owners.insert(root.clone(), dir.clone()) {
+                // Lowercase alone leaves `ſ` apart from `s`.
+                let folded = root.to_lowercase().to_uppercase();
+                if let Some(owner) = owners.insert(folded, dir.clone()) {
                     return Err(format!(
                         "module root `{root}` is built in both {} and {}, so Lean cannot tell them apart. Rename one, and delete stale build output with `lake clean`.",
                         owner.display(),
@@ -570,6 +572,27 @@ pub(crate) fn audit_fixture(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_roots_that_differ_only_in_letter_case_are_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        for path in ["toolchain/lib/lean/Std", "project/Specs"] {
+            fs::create_dir_all(dir.path().join(path)).expect("create directory");
+        }
+        let tools = LeanTools {
+            sysroot: dir.path().join("toolchain"),
+            project_libs: vec![project.clone()],
+        };
+        tools.check_module_roots().expect("different names");
+        for name in ["std", "Std", "\u{17f}td"] {
+            let clash = project.join(name);
+            fs::create_dir(&clash).expect("create directory");
+            let err = tools.check_module_roots().expect_err(name);
+            assert!(err.contains(&format!("module root `{name}`")), "{err}");
+            fs::remove_dir(&clash).expect("remove directory");
+        }
+    }
 
     fn failure_of(script: &str) -> String {
         let output = Command::new("sh")

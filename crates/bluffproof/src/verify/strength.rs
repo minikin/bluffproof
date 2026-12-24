@@ -30,6 +30,7 @@ use crate::proof_cache::Store;
 use crate::report::VerifyReport;
 use crate::strength::{
     Catching, FaultReport, FaultStatus, SpecStrength, StrengthStatus, SuiteStrength, Undecided,
+    UntestedCondition,
 };
 
 pub(super) const PROGRAM: &str = concat!(
@@ -298,6 +299,10 @@ struct Run {
     skip: Vec<usize>,
     found: usize,
     kept: usize,
+    /// The faults that change no answer.
+    harmless: usize,
+    harmless_conditions: Vec<usize>,
+    conditions: Conditions,
     faults: Vec<(FaultRecord, Verdict)>,
     outcome: Option<Result<(), String>>,
     /// What the check of the rules said, which starts after the score has its outcome.
@@ -314,13 +319,20 @@ enum Step {
     Fault(Box<FaultRecord>),
 }
 
+/// Where a definition is.
 #[derive(Deserialize)]
-struct FaultRecord {
-    index: usize,
+struct Site {
     module: String,
     definition: String,
     /// The first and the last line of the definition, with its comment, and the line of its name.
     lines: Option<(usize, usize, usize)>,
+}
+
+#[derive(Deserialize)]
+struct FaultRecord {
+    index: usize,
+    #[serde(flatten)]
+    site: Site,
     #[serde(default)]
     change: String,
     #[serde(default)]
@@ -331,6 +343,36 @@ struct FaultRecord {
     subject: String,
     case: Option<usize>,
     cases: Option<usize>,
+    /// The conditions around the change, by position in the list of the spec.
+    #[serde(default)]
+    conditions: Vec<usize>,
+}
+
+/// The conditions of a model, and which of its faults hold them.
+#[derive(Default, Deserialize)]
+struct Conditions {
+    #[serde(default, rename = "conditions")]
+    all: Vec<Condition>,
+    /// Where faults do not fit the types around them.
+    #[serde(default)]
+    unfit: Vec<Unfit>,
+    /// The conditions of faults that were left out because there are so many.
+    #[serde(default)]
+    untried: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct Condition {
+    text: String,
+    /// The conditions that say the same, here or in another definition.
+    same: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct Unfit {
+    conditions: Vec<usize>,
+    #[serde(flatten)]
+    site: Site,
 }
 
 #[derive(Deserialize)]
@@ -366,6 +408,9 @@ impl Run {
             skip: Vec::new(),
             found: 0,
             kept: 0,
+            harmless: 0,
+            harmless_conditions: Vec::new(),
+            conditions: Conditions::default(),
             faults: Vec::new(),
             outcome: too_many.then(|| Err(format!("more than {MAX_SUITES} suites compare it"))),
             rules: rules::Run::default(),
@@ -386,7 +431,7 @@ impl Run {
         }
         match kind {
             "searched" => {}
-            "search" | "start" | "drawn" | "limit" | "spec" => self.prepare(kind, &record)?,
+            "search" | "start" | "drawn" | "limit" | "spec" => self.prepare(kind, record)?,
             "fault" => {
                 self.partly = None;
                 self.step = Step::Fault(Box::new(parse(record)?));
@@ -398,17 +443,18 @@ impl Run {
         Ok(())
     }
 
-    fn prepare(&mut self, kind: &str, record: &Value) -> Result<(), String> {
+    fn prepare(&mut self, kind: &str, record: Value) -> Result<(), String> {
         match kind {
-            "search" => self.searching = Some(number(record, "condition")?),
+            "search" => self.searching = Some(number(&record, "condition")?),
             "drawn" => self.step = Step::Drawn,
             "limit" => {
-                self.next_limit = number(record, "index")?;
+                self.next_limit = number(&record, "index")?;
                 self.step = Step::Limit;
             }
             "spec" => {
-                self.found = number(record, "found")?;
-                self.kept = number(record, "kept")?;
+                self.found = number(&record, "found")?;
+                self.kept = number(&record, "kept")?;
+                self.conditions = parse(record)?;
                 self.step = Step::Preparing;
             }
             _ => self.step = Step::Preparing,
@@ -422,6 +468,10 @@ impl Run {
         };
         self.next_fault = fault.index + 1;
         let verdict = verdict(record)?;
+        if verdict.is_none() {
+            self.harmless += 1;
+            self.harmless_conditions.extend(&fault.conditions);
+        }
         self.faults.extend(verdict.map(|verdict| (*fault, verdict)));
         Ok(())
     }
@@ -701,6 +751,7 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job, source: &str) -> std:
 
 /// Turns the records of a job into its score.
 fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, String> {
+    let untested_conditions = untested(context, &run);
     run.outcome.clone().unwrap_or(Ok(()))?;
     let rules = rules::report(context, job, &run);
     let all = (1_u64 << job.suites.len()) - 1;
@@ -725,6 +776,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
     let mut faults = Vec::new();
     let mut undecided = 0;
     let mut not_run = 0;
+    let mut left_out = 0;
     let mut repeatable = 0;
     let given_up = if run.crashes > MAX_CRASHES {
         run.kept.saturating_sub(run.next_fault)
@@ -746,6 +798,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
             Verdict::Undecided(reason) => {
                 undecided += 1;
                 not_run += usize::from(reason.is_not_run());
+                left_out += usize::from(reason == Undecided::DoesNotFit);
                 report.reason = Some(reason);
                 faults.push(report);
             }
@@ -765,20 +818,69 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
             }
         }
     }
-    Ok(SpecStrength {
+    SpecStrength {
         module_name: job.module.clone(),
         status,
         reason: (status == StrengthStatus::Scored && !decided)
             .then(|| "no tried input tells a fault from the model".to_owned()),
         suites,
         decided_every_run: known.then_some(repeatable),
+        candidates: run.found,
         undecided: undecided + given_up,
+        left_out,
+        harmless: run.harmless,
         not_run: not_run + given_up,
         untried: run.found - run.kept.min(run.found),
         min_percent: None,
+        untested_conditions,
         faults,
         rules,
-    })
+    }
+    .counted()
+}
+
+/// The conditions with a fault that `verify` could not run, and with none that it ran, neither
+/// there nor where another definition says the same.
+fn untested(context: &Context<'_>, run: &Run) -> Vec<UntestedCondition> {
+    let list = &run.conditions;
+    let mut tried: BTreeSet<usize> = list.untried.iter().copied().collect();
+    tried.extend(&run.harmless_conditions);
+    let unfit = list.unfit.iter();
+    let mut open: Vec<_> = unfit
+        .map(|unfit| (&unfit.conditions, &unfit.site))
+        .collect();
+    for (fault, verdict) in &run.faults {
+        match verdict {
+            Verdict::Undecided(Undecided::DoesNotFit) => {}
+            Verdict::Undecided(reason) if reason.is_not_run() => {
+                open.push((&fault.conditions, &fault.site));
+            }
+            _ => tried.extend(&fault.conditions),
+        }
+    }
+    let is_tried = |index: &usize| {
+        let condition = list.all.get(*index);
+        condition.is_some_and(|condition| condition.same.iter().any(|same| tried.contains(same)))
+    };
+    let mut named = BTreeSet::new();
+    let mut found = Vec::new();
+    for (conditions, site) in open {
+        let Some(&first) = conditions.first() else {
+            continue;
+        };
+        if conditions.iter().any(is_tried) || !named.insert(first) {
+            continue;
+        }
+        let text = list.all.get(first).map_or("", |known| known.text.as_str());
+        let (file, line) = place(context, site, text).unzip();
+        found.push(UntestedCondition {
+            condition: text.to_owned(),
+            definition: site.definition.clone(),
+            file,
+            line: line.flatten(),
+        });
+    }
+    found
 }
 
 /// Adds a fault to the score of each suite and returns those that miss it.
@@ -826,13 +928,13 @@ fn confirm<'a>(
 }
 
 fn describe(context: &Context<'_>, fault: &FaultRecord) -> FaultReport {
-    let (file, line) = place(context, fault).unzip();
+    let (file, line) = place(context, &fault.site, &fault.before).unzip();
     FaultReport {
         status: FaultStatus::Undecided,
         missed_by: Vec::new(),
         reason: None,
         change: change(fault),
-        definition: fault.definition.clone(),
+        definition: fault.site.definition.clone(),
         file,
         line: line.flatten(),
         catching: None,
@@ -889,11 +991,11 @@ fn change(fault: &FaultRecord) -> String {
 /// The file of the changed definition and the line of the change. Lean keeps the place of a
 /// definition, but not of the terms in it. So the line is that of the name when the changed text is
 /// not in the code exactly once.
-fn place(context: &Context<'_>, fault: &FaultRecord) -> Option<(String, Option<usize>)> {
-    let (file, text) = source(context, &fault.module)?;
-    let line = fault
+fn place(context: &Context<'_>, site: &Site, before: &str) -> Option<(String, Option<usize>)> {
+    let (file, text) = source(context, &site.module)?;
+    let line = site
         .lines
-        .map(|(first, last, name)| changed_line(&text, first, last, &fault.before).unwrap_or(name));
+        .map(|(first, last, name)| changed_line(&text, first, last, before).unwrap_or(name));
     Some((file, line))
 }
 
@@ -1117,6 +1219,7 @@ mod tests {
         run.note("result", json!({"status": "harmless"}))
             .expect("harmless");
         assert_eq!(run.faults.len(), 0);
+        assert_eq!(run.harmless, 1);
         assert_eq!(run.next_fault, 1);
     }
 
@@ -1124,9 +1227,12 @@ mod tests {
     fn a_change_reads_as_a_sentence() {
         let fault = |change: &str| FaultRecord {
             index: 0,
-            module: "Specs.Fee".into(),
-            definition: "Specs.Fee.evaluate".into(),
-            lines: None,
+            site: Site {
+                module: "Specs.Fee".into(),
+                definition: "Specs.Fee.evaluate".into(),
+                lines: None,
+            },
+            conditions: Vec::new(),
             change: change.into(),
             before: "a\n  ≤ b".into(),
             after: "c".into(),

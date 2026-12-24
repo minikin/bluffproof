@@ -20,6 +20,15 @@ function arbitrary(shape: Shape, guide: InputGuide): fc.Arbitrary<Json> {
   if (Array.isArray(shape)) {
     return fc.array(arbitrary(shape[0], guide), { maxLength: 15, size: 'max' });
   }
+@range@  if (isRange(shape)) {
+@range@    const [min, max] = shape.$range;
+@range@    const fit = (value: Json) => fitRange(shape.$range, value as number);
+@range@    return fc.oneof(
+@range@      fc.integer({ min, max }),
+@range@      fc.constantFrom(min, max),
+@range@      arbitrary(shape.$of, guide).map(fit),
+@range@    );
+@range@  }
 @option@  if ('$option' in shape) {
 @option@    return fc.option(arbitrary(shape.$option as Shape, guide), { nil: null, freq: 3 });
 @option@  }
@@ -45,6 +54,14 @@ function inputLeaves(shape: Shape, value: Json): InputLeaf[] {
 @option@    const optional = typeof declared === 'object' && '$option' in declared;
 @option@    if (optional && fields[key] === null) return [];
 @option@    const field = optional ? declared.$option as Shape : declared;
+@range@    if (isRange(field)) {
+@range@      return [{
+@range@        kind: 'number' as const,
+@range@@int@        signed: field.$of === 'Int',
+@range@        get: () => fields[key]!,
+@range@        set: (next: Json) => { fields[key] = fitRange(field.$range, next as number); },
+@range@      }];
+@range@    }
 @int@    if (field === 'Int') {
 @int@      return [{
 @int@        kind: 'number' as const, signed: true,

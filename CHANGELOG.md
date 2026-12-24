@@ -135,6 +135,16 @@ Files and toolchain:
 
 ### Added
 
+- `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
+  can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
+  refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
+  `verify` lists each range in its reports (`ranges` in JSON), and `diff` lists a new or narrower
+  one as a possible weakening. See [Number ranges](docs/reference/gherkin.md#number-ranges).
+- `verify` reads the numbers and short strings in the Rust, TypeScript, JavaScript and Python code
+  behind each parity adapter and compares the implementation at each of them, so a branch such as
+  `if minutes == 777` is found. The report says how many there were, and how many could not be tried
+  or not in every field (`codeConstants` in JSON). See
+  [Constants from the code](docs/reference/evidence.md#constants-from-the-code).
 - After a pass, `verify` makes small faults in copies of the model and reports how many of them the
   compared inputs would notice, such as `Strength: 11 of 12 faults noticed`. For each missed fault it
   names the change and an input that catches it. The JSON report has them in `strength`. The score is
@@ -143,7 +153,10 @@ Files and toolchain:
   and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
   from run to run. A fault that could not be tested is listed and counts as not noticed for the
   threshold. The report also names up to five undecided faults, and says how many there are when a
-  run reaches the threshold. `[strength] enabled = false` turns the score off.
+  run reaches the threshold. A condition that the types around it repeat is changed in all places
+  together. If a condition has faults and none could be tried, a run with a threshold fails and says
+  how to write it. The JSON report has a count for every fault of the model.
+  `[strength] enabled = false` turns the score off.
 - After a pass, `verify` also warns when the theorems and scenarios say less than a rule: it names a
   small fault in the model that none of them excludes, an input with both answers, and the rules that
   allow both. It warns only when it is certain that all public theorems together allow both. One line
@@ -268,6 +281,40 @@ Files and toolchain:
   directory with Lake's record of it, and takes nothing from Lake's shared artifact cache. It
   fails when it cannot read a directory of Lean sources, and when `Cargo.toml` keeps Cargo from
   running a generated parity test.
+- `verify` refuses compiled parts that do not belong to a module, such as an empty
+  `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
+  that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
+  `formal/.lake` came from a cache.
+- `verify` refuses compiled declarations that `leanchecker` accepts without looking at them, such as
+  a constructor that is stored under another name. Lean does not write them, but someone who can
+  write to `formal/.lake` could prove anything with one.
+- `verify` refuses an `import` that is a path, such as `import «/data/Order»` or
+  `import Init.«../Order»`. Lean reads any compiled file through one, and `verify` could take it for
+  a module of Lean that needs no check. So a project with a compiled file could pass with a wrong
+  proof, also with `--fresh`, and the file could run code before the first check.
+- `verify` refuses build output that Git tracks, in `.lake` or in the `buildDir` of
+  `formal/lakefile.toml`. Lake uses a compiled file again when the record beside it fits, and a
+  commit could bring both. Then a wrong proof passed, or the file ran code during the build. If you
+  commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`. The
+  code is `BP208`.
+- The GitHub Action no longer builds files that nobody checked. With `lake-cache`, which is on by
+  default, it ran `lake build` before `verify`. A Lean file could run code there and replace itself
+  with an honest one, so that `verify` passed. If your own workflow runs `lake build` before
+  `bluffproof verify`, use the new `bluffproof verify --build-only` instead.
+  The Action also saves only proofs that this command built. It kept build output that `verify` had
+  refused, and the next commit could use it from the cache. Old caches are not used again.
+- `verify` deletes the compiled file of a module that Lake no longer builds, because its source is
+  gone or no target holds it any more. Lean still found that file, so a proof could pass with what
+  an older source said.
+- `verify` refuses an imported module that no library holds, or that more than one does. Lake does
+  not build an import from the root of an executable, so Lean could take an older compiled file. If
+  the message names a module of yours, add it to a `[[lean_lib]]`.
+- A shortened failure report always names the input that failed. It could leave out that line and
+  keep the seed.
+- The Stop hook ignores a verification stamp that Git tracks. A commit could bring one for sources
+  that were never verified.
+- `verify` refuses a module of the project that shares its first name with one of Lean, such as
+  `Lake.Version`, before the build instead of after it, also when only the letter case differs.
 - No command passes escape sequences from the project to the terminal.
 - The GitHub Action puts `human` and `json` reports into a code block, so text printed by a test
   cannot render as Markdown there. It refuses a toolchain that is not an official Lean release, and
@@ -280,6 +327,24 @@ Files and toolchain:
 
 ### Fixed
 
+- Error messages name the cause and the next step. Outside a project, `verify` and `doctor` say
+  that there is none (new code `BP017`, exit 2) instead of failing to read `formal/`, and
+  `compile` installs nothing there.
+- A renamed theorem is reported as `BP102` or `BP103` (exit 10) with the old name, not as a
+  faulty feature. A proved theorem with a warning, such as an unused hypothesis, is still
+  refused, as `BP202` instead of "not proved".
+- An unconnected adapter and a missing `Cargo.lock` are reported before Lean builds. Where
+  Cargo can keep the lock file elsewhere, Cargo still decides.
+- A `--spec` name that matches no spec is `BP011` (exit 2) and lists the names there are, not
+  a faulty feature. A long list of names for `--suite` is cut.
+- A hand-written Lean spec without its `Check.lean` module is `BP103` (exit 10), as the other
+  missing checks are; it was `BP101` (exit 2).
+- A hand-written model that computes its result, such as `{ result := 2 * input.value :
+  SpecOutput }`, is no longer taken for a placeholder that `compile` wrote.
+- A model result with a magnitude above 9007199254740991 has its own code, `BP307`, and no
+  longer blames the implementation. A wrong output key is named, a module that Node cannot
+  find is the headline of the failure, and a number a feature cannot hold is reported at the
+  line of its step.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

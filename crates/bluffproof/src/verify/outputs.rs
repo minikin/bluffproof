@@ -29,6 +29,11 @@ pub(super) enum ReportOutput {
 }
 
 impl VerifyOptions {
+    /// Whether an option asks for more than the text on the terminal.
+    pub(crate) fn wants_report(&self) -> bool {
+        self.format != OutputFormat::Human || self.report_outputs().next().is_some()
+    }
+
     pub(super) fn report_outputs(&self) -> impl Iterator<Item = (ReportOutput, &Path)> {
         [
             (ReportOutput::Main, self.output_path.as_deref()),
@@ -525,6 +530,7 @@ mod tests {
                 comment_marker: String::new(),
                 spec_filter: None,
                 proof_only: false,
+                until: super::super::Until::End,
                 github_annotations: false,
                 fresh: false,
                 cache: proof_cache::CacheOptions::default(),

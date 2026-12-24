@@ -296,6 +296,96 @@
             }
           }
         },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "spec",
+              "field",
+              "min",
+              "max",
+              "input",
+              "output"
+            ],
+            "properties": {
+              "spec": {
+                "type": "string"
+              },
+              "field": {
+                "type": "string"
+              },
+              "min": {
+                "type": "integer"
+              },
+              "max": {
+                "type": "integer"
+              },
+              "input": {
+                "type": "boolean"
+              },
+              "output": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "codeConstants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "spec",
+              "numbers",
+              "texts",
+              "leftOut",
+              "partlyTried",
+              "nearPartlyTried",
+              "fitNoField",
+              "longTexts",
+              "files",
+              "skippedFiles",
+              "inputs"
+            ],
+            "properties": {
+              "spec": {
+                "type": "string"
+              },
+              "numbers": {
+                "type": "integer"
+              },
+              "texts": {
+                "type": "integer"
+              },
+              "leftOut": {
+                "type": "integer"
+              },
+              "partlyTried": {
+                "type": "integer"
+              },
+              "nearPartlyTried": {
+                "type": "integer"
+              },
+              "fitNoField": {
+                "type": "integer"
+              },
+              "longTexts": {
+                "type": "integer"
+              },
+              "files": {
+                "type": "integer"
+              },
+              "skippedFiles": {
+                "type": "integer"
+              },
+              "inputs": {
+                "type": "integer"
+              }
+            }
+          }
+        },
         "failureExcerpt": {
           "anyOf": [
             {
@@ -465,7 +555,10 @@
               "moduleName",
               "status",
               "suites",
+              "candidates",
               "undecided",
+              "leftOut",
+              "harmless",
               "notRun",
               "untried",
               "faults"
@@ -513,8 +606,39 @@
               "decidedEveryRun": {
                 "type": "integer"
               },
+              "candidates": {
+                "type": "integer"
+              },
+              "leftOut": {
+                "type": "integer"
+              },
+              "harmless": {
+                "type": "integer"
+              },
               "minPercent": {
                 "type": "integer"
+              },
+              "untestedConditions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["condition", "definition"],
+                  "properties": {
+                    "condition": {
+                      "type": "string"
+                    },
+                    "definition": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  }
+                }
               },
               "notRun": {
                 "type": "integer"
@@ -552,6 +676,7 @@
                       "enum": [
                         "noInput",
                         "didNotFinish",
+                        "doesNotFit",
                         "rejected",
                         "notBuilt",
                         "crashed"

@@ -1,0 +1,25 @@
+# Feature: Repeatedweak
+
+## Rule: Large orders are free and others cost seven
+
+### Scenario: Case 1
+
+* Given total is 40
+* Then fee is 7
+
+### Scenario: Case 2
+
+* Given total is 900
+* Then fee is 0
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := (Fin.last (if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7)).val }
+=== rules
+-- Rule 1: Large orders are free and others cost seven
+theorem rule_1_large_orders_are_free_and_others_cost_seven (input : SpecInput) :
+    (evaluate input).fee ≤ 7 := by
+  show (if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7) ≤ 7
+  split <;> decide
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['total'] >= 300 else 7}

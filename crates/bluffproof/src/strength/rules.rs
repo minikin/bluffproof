@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{SpecStrength, VALUE, fault_place};
+use super::{SpecStrength, VALUE, place};
 use crate::report::{clip_line, group_digits};
 
 /// How many gaps the text shows, for one spec and for all.
@@ -218,7 +218,7 @@ fn gaps_lines(specs: &[SpecStrength]) -> Vec<String> {
 
 fn gap_lines(gap: &RuleGap, lines: &mut Vec<String>) {
     lines.push(format!("    {}", clip_line(&gap.change, 2 * VALUE)));
-    let place = fault_place(&gap.definition, gap.file.as_deref(), gap.line);
+    let place = place(&gap.definition, gap.file.as_deref(), gap.line);
     lines.push(format!("      in {}", clip_line(&place, VALUE)));
     let shown = |value: &Value| clip_line(&value.to_string(), VALUE);
     lines.push(format!(

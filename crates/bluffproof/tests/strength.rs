@@ -113,6 +113,7 @@ impl Project {
         bluffproof(self.root())
             .expect("toolchain")
             .args(["verify", "--require-suites", "--format", format])
+            .env("BLUFFPROOF_PARITY_SEED", SEED)
             .output()
             .expect("run verify")
     }
@@ -124,9 +125,13 @@ impl Project {
         assert!(output.status.success(), "{report:#}");
         assert_eq!(report["decision"], "passed", "{report:#}");
         assert_matches_schema(&report);
+        assert_no_fault_is_lost(&report);
         report
     }
 }
+
+/// Every run draws the same inputs. Others can notice a fault that a test expects to be missed.
+const SEED: &str = "1";
 
 fn faults<'a>(report: &'a Value, status: &str) -> Vec<&'a Value> {
     let faults = report["strength"][0]["faults"].as_array();
@@ -135,6 +140,31 @@ fn faults<'a>(report: &'a Value, status: &str) -> Vec<&'a Value> {
         .iter()
         .filter(|fault| fault["status"] == status)
         .collect()
+}
+
+/// Every fault that the program found in a model is in one of the counts, and each undecided one is in
+/// the list.
+fn assert_no_fault_is_lost(report: &Value) {
+    for spec in report["strength"].as_array().into_iter().flatten() {
+        let count = |value: &Value| value.as_u64().unwrap_or_else(|| panic!("{spec:#}"));
+        let others = ["undecided", "harmless", "untried"].map(|field| count(&spec[field]));
+        for suite in spec["suites"].as_array().expect("suites") {
+            let compared = count(&suite["noticed"]) + count(&suite["missed"]);
+            let all = compared + others.iter().sum::<u64>();
+            assert_eq!(count(&spec["candidates"]), all, "{spec:#}");
+        }
+        let listed = |reason: Option<&str>| {
+            let faults = spec["faults"].as_array().expect("faults").iter();
+            let undecided = faults.filter(|fault| fault["status"] == "undecided");
+            let found = undecided.filter(|fault| reason.is_none_or(|name| fault["reason"] == name));
+            u64::try_from(found.count()).expect("count")
+        };
+        // A failed run shortens its list.
+        if report["passed"] == true {
+            assert_eq!(listed(None), count(&spec["undecided"]), "{spec:#}");
+            assert_eq!(listed(Some("doesNotFit")), count(&spec["leftOut"]));
+        }
+    }
 }
 
 const LIMIT_FAULT: &str = "`input.value * 3 ≥ 90000` became `input.value * 3 > 90000`";
@@ -263,9 +293,12 @@ const FEATURE: &str = "# Feature: Bonus
 * Then bonus is 0
 ";
 
-/// True from 300 on, which no constant of the model tells.
+/// True from 300 on, which no constant of the model tells. `verify` compares the constants of the code
+/// too, so the adapters of these tests compute their limits in the same way.
 const BONUS: &str = "def evaluate (input : SpecInput) : SpecOutput :=
   { bonus := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }";
+const BONUS_ADAPTER: &str = "n = value[\"total\"]
+    return {\"bonus\": 0 if n * n + 3 * n >= 90900 else 7}";
 const BONUS_RULE: &str = "theorem rule_1_the_bonus_is_zero_or_seven (input : SpecInput) :
     (evaluate input).bonus = 0 ∨ (evaluate input).bonus = 7 := by
   simp only [evaluate]
@@ -315,7 +348,7 @@ impl Feature {
             feature: FEATURE,
             model: BONUS,
             rule: BONUS_RULE,
-            adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+            adapter: BONUS_ADAPTER,
         })
     }
 
@@ -382,8 +415,7 @@ impl Feature {
         let mut command = bluffproof(self.dir.path()).expect("toolchain");
         command
             .args(["verify", "--format", "json"])
-            // Another seed could draw a number that a test expects to be missed.
-            .env("BLUFFPROOF_PARITY_SEED", "2")
+            .env("BLUFFPROOF_PARITY_SEED", SEED)
             .env("TMPDIR", self.temporary.path());
         command
     }
@@ -394,6 +426,7 @@ impl Feature {
         let report = report(&output);
         assert_eq!(output.status.code(), Some(code), "{report:#}");
         assert_matches_schema(&report);
+        assert_no_fault_is_lost(&report);
         report
     }
 
@@ -437,7 +470,7 @@ fn a_threshold_fails_until_the_advised_input_is_saved() {
     assert!(noticed.as_u64().expect("count") < decided, "{spec:#}");
 
     let stamp = project.stamp().expect("the stamp of a passing run");
-    project.config("[strength]\nmin_percent = 100\n");
+    project.config(ALL);
     let failed = project.verify(13);
     let message = below_threshold(&failed, "BP305");
     assert!(
@@ -552,8 +585,8 @@ fn a_limit_is_found_wherever_the_model_keeps_it() {
     );
     let adapter = "n = value[\"total\"]
     low = lambda condition: 0 if condition else 7
-    return {\"error\": low(n >= 317), \"inResult\": low(n >= 431), \"inInstance\": low(n >= 523),
-            \"inHalf\": low(613 <= n < 2000), \"inTwo\": low(n >= 727)}";
+    return {\"error\": low(n * n + 3 * n >= 101440), \"inResult\": low(n * n + 3 * n >= 187054), \"inInstance\": low(n * n + 3 * n >= 275098),
+            \"inHalf\": low(n * n + 5 * n >= 378834 and n < 2000), \"inTwo\": low(n * n + 3 * n >= 530710)}";
     let Some(project) = Feature::with(&Parts {
         feature: &feature,
         model: PLACES,
@@ -565,7 +598,7 @@ fn a_limit_is_found_wherever_the_model_keeps_it() {
     }) else {
         return;
     };
-    project.config("[strength]\nmin_percent = 100\n");
+    project.config(ALL);
     below_threshold(&project.verify(13), "BP305");
     // A failed run shortens its list.
     project.config("");
@@ -638,7 +671,8 @@ fn a_function_named_like_a_derived_one_is_changed() {
   simp only [evaluate]
   split <;> simp",
         adapter: "n = value[\"total\"]
-    return {\"bonus\": 0 if n >= 300 else 7, \"exact\": 0 if n == 431 else 7,
+    return {\"bonus\": 0 if n * n + 3 * n >= 90900 else 7,
+            \"exact\": 0 if n * n + 3 * n == 187054 else 7,
             \"kind\": 1 if n < 50 else 2}",
     }) else {
         return;
@@ -694,7 +728,7 @@ fn a_number_in_a_type_is_no_fault() {
     }) else {
         return;
     };
-    project.config("[strength]\nmin_percent = 100\n");
+    project.config(ALL);
     let report = project.verify(0);
     let spec = &report["strength"][0];
     assert_eq!(spec["notRun"], 0, "{spec:#}");
@@ -754,6 +788,307 @@ fn an_index_out_of_bounds_is_a_difference_and_no_crash() {
     );
 }
 
+/// Conditions that the types around them repeat: those of the cases, of a result, of a decision that
+/// a `match` takes apart, and of a value that an equation moves to another type.
+const IN_TYPES: &str = "def free (n : Nat) : Nat :=
+  match _h : decide (n * n + 3 * n ≥ 90900) with
+  | true => 0
+  | false => 7
+
+private theorem turn (n : Nat) : (if n * n + 3 * n ≥ 360598 then 0 else 7) + 1 =
+    1 + (if n * n + 3 * n ≥ 360598 then 0 else 7) := Nat.add_comm _ _
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := free n
+    last := (Fin.last (if n * n + 3 * n ≥ 187054 then 0 else 7)).val
+    taken := match (inferInstance : Decidable (n * n + 3 * n ≥ 275098)) with
+      | .isTrue _ => 0
+      | .isFalse _ => 7
+    turned := (turn n ▸ Fin.last (if n * n + 3 * n ≥ 360598 then 0 else 7) :
+      Fin (1 + (if n * n + 3 * n ≥ 360598 then 0 else 7))).val }";
+
+const ALL: &str = "[strength]\nmin_percent = 100\n";
+
+#[test]
+fn a_condition_that_types_repeat_is_changed_in_all_places_at_once() {
+    let answers = |answer| ["bonus", "last", "taken", "turned"].map(|field| (field, answer));
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[(40, &answers(7)), (2500, &answers(0))]),
+        model: IN_TYPES,
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  show free input.total < 10
+  unfold free
+  split <;> decide",
+        adapter: "n = value[\"total\"]
+    low = lambda limit: 0 if n * n + 3 * n >= limit else 7
+    return {\"bonus\": low(90900), \"last\": low(187054), \"taken\": low(275098),
+            \"turned\": low(360598)}",
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    assert_eq!(report["strength"][0]["leftOut"], 0, "{report:#}");
+    let missed = faults(&report, "missed");
+    for (total, limit, field) in [
+        (300, 90900, "bonus"),
+        (431, 187_054, "last"),
+        (523, 275_098, "taken"),
+        (599, 360_598, "turned"),
+    ] {
+        let end = format!(" ≥ {limit}` became ");
+        let fault: Vec<_> = missed
+            .iter()
+            .filter(|fault| {
+                let change = fault["change"].as_str().expect("change");
+                change.contains(&end) && change.ends_with(&format!(" > {limit}`"))
+            })
+            .collect();
+        let [fault] = fault.as_slice() else {
+            panic!("{limit}: {report:#}");
+        };
+        let catching = &fault["catching"];
+        assert_eq!(catching["input"], json!({"total": total}));
+        assert_eq!(catching["model"][field], 0);
+        assert_eq!(catching["fault"][field], 7);
+    }
+
+    project.config(ALL);
+    below_threshold(&project.verify(13), "BP305");
+}
+
+/// The type of `top` holds its condition, so a change needs another type at every call.
+const IN_A_SIGNATURE: &str =
+    "def top (n : Nat) : Fin ((if n * n + 3 * n ≥ 90900 then 0 else 7) + 1) :=
+  Fin.last (if n * n + 3 * n ≥ 90900 then 0 else 7)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := (top input.total).val }";
+
+#[test]
+fn a_condition_without_a_tried_fault_reaches_no_threshold() {
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[(40, &[("bonus", 7)]), (2500, &[("bonus", 0)])]),
+        model: IN_A_SIGNATURE,
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  simp only [evaluate, top, Fin.val_last]
+  split <;> simp",
+        adapter: BONUS_ADAPTER,
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    let spec = &report["strength"][0];
+    let condition = "n * n + 3 * n ≥ 90900";
+    let untested = spec["untestedConditions"].as_array().expect("conditions");
+    assert_eq!(untested.len(), 1, "{spec:#}");
+    assert_eq!(untested[0]["condition"], condition);
+    assert_eq!(untested[0]["definition"], "Specs.Bonus.top");
+    // The call in `evaluate` repeats the type of `top`, which is no fault of its own.
+    let mut changes: Vec<_> = faults(&report, "undecided")
+        .iter()
+        .map(|fault| {
+            assert_eq!(fault["definition"], "Specs.Bonus.top", "{fault:#}");
+            fault["change"].as_str().expect("change").to_owned()
+        })
+        .collect();
+    changes.sort();
+    let all = changes.len();
+    changes.dedup();
+    assert_eq!(changes.len(), all, "{changes:#?}");
+
+    project.config(ALL);
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
+    assert!(
+        message.contains(&format!("No fault in the condition `{condition}`"))
+            && message.contains("returns `Bool`"),
+        "{message}"
+    );
+
+    // What the message advises.
+    let module = project.dir.path().join("formal/Specs/Bonus.lean");
+    let source = fs::read_to_string(&module).expect("model");
+    let advised = source
+        .replace(&format!("if {condition} then"), "if isFree n then")
+        .replace(
+            "def top",
+            &format!("def isFree (n : Nat) : Bool := decide ({condition})\n\ndef top"),
+        );
+    write(&module, &advised);
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP305");
+    assert!(message.contains(" faults in Specs.Bonus"), "{message}");
+}
+
+/// Both changes of the instances fit nowhere, and `evaluate` tries the same conditions.
+const TRIED_ELSEWHERE: &str = "@[irreducible] def Good (n : Nat) : Prop := n * n + 3 * n ≥ 90900
+
+instance (n : Nat) : Decidable (Good n) := by unfold Good; infer_instance
+
+def Some' (n : Nat) : Prop := ∃ k, k = n ∧ k * k + 3 * k ≥ 187054
+
+instance (n : Nat) : Decidable (Some' n) :=
+  decidable_of_iff (n * n + 3 * n ≥ 187054) ⟨fun h => ⟨n, rfl, h⟩, fun ⟨_, e, h⟩ => e ▸ h⟩
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if Good input.total then 0 else 7
+    other := if Some' input.total then 0 else 7 }";
+
+#[test]
+fn a_condition_that_is_tried_elsewhere_does_not_fail_a_threshold() {
+    let answers = |answer| ["bonus", "other"].map(|field| (field, answer));
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[(40, &answers(7)), (2500, &answers(0))]),
+        model: TRIED_ELSEWHERE,
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  simp only [evaluate]
+  split <;> simp",
+        adapter: "n = value[\"total\"]
+    low = lambda limit: 0 if n * n + 3 * n >= limit else 7
+    return {\"bonus\": low(90900), \"other\": low(187054)}",
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    let spec = &report["strength"][0];
+    assert_ne!(spec["leftOut"], 0, "{spec:#}");
+    assert_eq!(spec["untestedConditions"], Value::Null, "{spec:#}");
+    project.config("[strength]\nmin_percent = 1\n");
+    project.verify(0);
+}
+
+/// Conditions that a definition, an argument, a `∀` or an instance holds, and a case whose result needs
+/// a variable that no other case has.
+const ELSEWHERE: &str = "def Good (n : Nat) : Prop := n * n + 3 * n ≥ 90900
+
+instance (n : Nat) : Decidable (Good n) := by unfold Good; infer_instance
+
+def low (condition : Prop) [Decidable condition] : Nat := if condition then 0 else 7
+
+def high (n : Nat) : Bool := decide (n * n + 3 * n ≥ 275098)
+
+def first (values : List Nat) : Nat := match values with
+  | [] => 3
+  | value :: rest => value + rest.length
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := if Good n then 0 else 7
+    asked := low (n * n + 3 * n ≥ 187054)
+    hidden := if high n then 0 else 7
+    each := if ∀ k, k < n % 9 → k * k < 25 then 0 else 7
+    size := first (List.replicate (n % 3) 2)
+    chosen := match (inferInstance : Decidable (n * n + 3 * n ≥ 360598)) with
+      | .isTrue _ => 0
+      | .isFalse _ => 7 }";
+
+#[test]
+fn a_condition_is_changed_wherever_it_is_written() {
+    let answers = |answer, each, size| {
+        [
+            ("bonus", answer),
+            ("asked", answer),
+            ("hidden", answer),
+            ("each", each),
+            ("size", size),
+            ("chosen", answer),
+        ]
+    };
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[(40, &answers(7, 0, 2)), (2500, &answers(0, 7, 2))]),
+        model: ELSEWHERE,
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  simp only [evaluate]
+  split <;> simp",
+        adapter: "n = value[\"total\"]
+    low = lambda limit: 0 if n * n + 3 * n >= limit else 7
+    return {\"bonus\": low(90900), \"asked\": low(187054), \"hidden\": low(275098),
+            \"each\": 0 if n % 9 <= 5 else 7, \"size\": [3, 2, 3][n % 3], \"chosen\": low(360598)}",
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    let missed = faults(&report, "missed");
+    for (total, limit) in [(300, 90900), (431, 187_054), (523, 275_098), (599, 360_598)] {
+        let change = format!("`n * n + 3 * n ≥ {limit}` became `n * n + 3 * n > {limit}`");
+        let fault = missed.iter().find(|fault| fault["change"] == *change);
+        let fault = fault.unwrap_or_else(|| panic!("{change}: {report:#}"));
+        assert_eq!(fault["catching"]["input"], json!({ "total": total }));
+    }
+    let undecided = faults(&report, "undecided");
+    let case = "case 1 of 2 of the `match` on `values` became `value + rest.length` instead of `3`";
+    let fault = undecided.iter().find(|fault| fault["change"] == case);
+    let fault = fault.unwrap_or_else(|| panic!("{report:#}"));
+    assert_eq!(fault["reason"], "doesNotFit");
+}
+
+/// The first condition changes at -123456, which no constant tells. The second one changes only at
+/// numbers outside the range.
+const RANGED: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.delta * input.delta + 3 * input.delta ≥ 15241013568 then 0 else
+      if input.delta ≤ -9000000 then 1 else 7 }";
+
+#[test]
+fn the_input_that_catches_a_fault_lies_in_the_range() {
+    let feature = "`@int(delta)` `@range(delta, -8000000..-10)`
+
+# Feature: Bonus
+
+## Rule: The fee is at most seven
+
+### Scenario: Small
+
+* Given delta is -40
+* Then fee is 7
+
+### Scenario: Large
+
+* Given delta is -700000
+* Then fee is 0
+";
+    let Some(project) = Feature::with(&Parts {
+        feature,
+        model: RANGED,
+        rule: "theorem rule_1_the_fee_is_at_most_seven (input : SpecInput) :
+    (evaluate input).fee ≤ 7 := by
+  simp only [evaluate]
+  split
+  · simp
+  · split <;> simp",
+        adapter: "n = value[\"delta\"]
+    return {\"fee\": 0 if n * n + 3 * n >= 15241013568 else 7}",
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    assert_eq!(report["strength"][0]["status"], "scored", "{report:#}");
+    let missed = faults(&report, "missed");
+    let limit = missed
+        .iter()
+        .find(|fault| fault["catching"]["input"] == json!({ "delta": -123_456 }));
+    assert!(limit.is_some(), "{report:#}");
+    for fault in &missed {
+        let delta = fault["catching"]["input"]["delta"].as_i64();
+        assert!(
+            delta.is_some_and(|delta| (-8_000_000..=-10).contains(&delta)),
+            "{fault:#}"
+        );
+    }
+    // Only numbers outside the range tell this one, and nobody can pass them.
+    let outside = faults(&report, "undecided");
+    let outside = outside.iter().filter(|fault| {
+        let change = fault["change"].as_str().expect("change");
+        change.starts_with("`input.delta ≤ -9000000` became `input.delta < -9000000`")
+    });
+    let reasons: Vec<_> = outside.map(|fault| &fault["reason"]).collect();
+    assert_eq!(reasons, ["noInput"], "{report:#}");
+}
+
 /// Runs more steps than the score allows for some of the numbers that a run draws, and for none that
 /// every run compares.
 const SLOW: &str = "def count : Nat → Nat → Nat
@@ -775,7 +1110,7 @@ fn an_input_that_only_this_run_drew_does_not_decide_a_threshold() {
   split
   · simp
   · split <;> simp",
-        adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+        adapter: BONUS_ADAPTER,
     }) else {
         return;
     };
