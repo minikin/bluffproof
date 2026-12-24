@@ -14,8 +14,12 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::gherkin::{self, FeatureSpec, Scenario};
 use crate::lean_audit::bdd_rules;
+use crate::proof_cache::BUILD_CHANGED;
 use crate::report::{self, SuiteReportEntry, VerifyReport, clip_line, is_shell_safe, strip_ansi};
 use crate::verify::{STOPPED, UNREADABLE, strip_numeric_prefix};
+
+/// What the Axiom Audit says about each compiled file that Lean would not have written.
+pub(crate) const FOREIGN_BUILD: &str = "so nothing is proved. Run `lake clean` in formal/";
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
@@ -131,6 +135,9 @@ codes! {
     TrackedBuild "BP208" exit 11:
         "Git tracks a file in a build directory of Lake, which could hold another proof",
         "Run `git rm -r --cached` on the directory, delete it and add it to `.gitignore`";
+    ForeignBuild "BP209" exit 11:
+        "The build directory holds a compiled file that Lean would not have written",
+        "Find out what wrote the file, and run `lake clean` in `formal/`";
     Scenario "BP211" exit 12:
         "The model gives a different result than a scenario",
         "Correct `evaluate` in the Lean model";
@@ -1373,18 +1380,8 @@ fn stage_diagnostics(
         }
         return found;
     }
-    // Lean had no chance to judge the project.
-    let stopped = body
-        .lines()
-        .find(|line| line.starts_with(STOPPED) || line.starts_with(UNREADABLE))
-        .filter(|_| {
-            matches!(
-                stage,
-                Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
-            )
-        });
-    if let Some(line) = stopped {
-        return Failure::at(stage, Code::Internal)(line).diagnostics(root);
+    if let Some((code, message)) = not_judged(stage, body) {
+        return Failure::at(stage, code)(message).diagnostics(root);
     }
     match stage {
         Stage::ForbiddenScan => index().forbidden(body),
@@ -1398,6 +1395,28 @@ fn stage_diagnostics(
         Stage::OracleParity => suite_diagnostics(&index(), report),
         _ => Vec::new(),
     }
+}
+
+/// The failures where Lean had no chance to judge the project, with the line that says why.
+fn not_judged(stage: Stage, body: &str) -> Option<(Code, &str)> {
+    if !matches!(
+        stage,
+        Stage::LakeBuild | Stage::KernelCheck | Stage::AxiomAudit
+    ) {
+        return None;
+    }
+    body.lines().find_map(|line| {
+        if line.starts_with(STOPPED) || line.starts_with(UNREADABLE) {
+            Some((Code::Internal, line))
+        } else if line.starts_with(BUILD_CHANGED) {
+            Some((Code::Stamp, line))
+        } else if line.contains(FOREIGN_BUILD) {
+            let message = line.strip_prefix("uncaught exception: ").unwrap_or(line);
+            Some((Code::ForeignBuild, message))
+        } else {
+            None
+        }
+    })
 }
 
 fn suite_diagnostics(index: &Index<'_>, report: &VerifyReport) -> Vec<Diagnostic> {
@@ -1853,7 +1872,7 @@ end Specs.Shipping
     }
 
     #[test]
-    fn a_killed_lean_process_is_an_error_and_not_a_bad_proof() {
+    fn a_run_that_could_not_judge_the_proofs_does_not_call_them_bad() {
         for (text, code, decision) in [
             (
                 "partial\nThe process ended with signal: 9 (SIGKILL). Memory ran out.",
@@ -1864,6 +1883,16 @@ end Specs.Shipping
                 "Lean could not read the compiled modules, so nothing is proved.\nStack overflow",
                 Code::Internal,
                 Decision::Error,
+            ),
+            (
+                "the build output changed during the run, so nothing is proved.",
+                Code::Stamp,
+                Decision::Error,
+            ),
+            (
+                "uncaught exception: a compiled module imports «../Low», a name that can stand for another file, so nothing is proved. Run `lake clean` in formal/, or `bluffproof verify --fresh`.",
+                Code::ForeignBuild,
+                Decision::Failed,
             ),
             (
                 "Specs.Shipping proves nothing: it needs at least one theorem about its model",

@@ -15,10 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
 use super::lean_tools::run_open_lake_build;
+use super::native::Programs;
 use super::{
     LeanCheck, LeanTools, TempDirGuard, build_output, lean_environment, missing_project,
     preflight_specs_dir, prepare_build, read_toolchain, resolve_oracle_target, source_check,
@@ -37,11 +39,18 @@ use crate::lean_audit::{
     strip_lean_comments_and_literals, trivial_theorems,
 };
 use crate::project_fs::ProjectRoot;
+use crate::proof_cache::CacheOptions;
 use crate::report::VerifyReport;
 use program::{Found, Record};
 use progress::Progress;
 use report::Outcome;
 use write::is_new;
+
+/// `prove` neither reads nor writes what `verify` keeps for later runs.
+pub(super) const NO_CACHE: CacheOptions = CacheOptions {
+    disabled: true,
+    trusted: None,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct ProveOptions {
@@ -275,29 +284,27 @@ fn check_project(root: &Path, opts: &ProveOptions) -> Result<Project, Failure> {
         |oracle| root.join(oracle.entry),
     );
     let forbidden = Failure::at::<String>(Stage::ForbiddenScan, Code::Forbidden);
-    let tools = LeanTools::resolve(root, &packages, &path_env, elan_home.as_deref())
+    let check = LeanCheck {
+        repo_root: root,
+        packages: &packages,
+        specs: &[],
+        blocks: &checked.blocks,
+        features: &checked.features,
+        feature_modules: &checked.all_modules,
+        entry: None,
+        entry_path: &entry,
+        lakefile: &lakefile,
+        filtered: false,
+        programs: Arc::new(Programs::new(&NO_CACHE, false, root)),
+    };
+    let tools = LeanTools::resolve(&check, &packages, &path_env, elan_home.as_deref())
         .map_err(&no_toolchain)?;
     // `prepare_build` asks again. Here the refusal gets the stage and the code that it has in `verify`.
     toolchain::refuse_tracked_builds(&packages, &lakefile).map_err(Failure::at::<String>(
         Stage::ForbiddenScan,
         Code::TrackedBuild,
     ))?;
-    let sources = check_sources(
-        &LeanCheck {
-            repo_root: root,
-            packages: &packages,
-            specs: &[],
-            blocks: &checked.blocks,
-            features: &checked.features,
-            feature_modules: &checked.all_modules,
-            entry: None,
-            entry_path: &entry,
-            lakefile: &lakefile,
-            filtered: false,
-        },
-        (&path_env, elan_home.as_deref()),
-    )
-    .map_err(&forbidden)?;
+    let sources = check_sources(&check, (&path_env, elan_home.as_deref())).map_err(&forbidden)?;
     Ok(Project {
         packages,
         lakefile,
@@ -344,6 +351,7 @@ fn check_sources(
     let copied = LeanCheck {
         packages: &packages,
         entry_path: &entry_path,
+        programs: Arc::clone(&check.programs),
         ..*check
     };
     scan(&copied, path_env, elan_home).map_err(|err| {
@@ -425,9 +433,8 @@ fn targets(
         let blocks = checked.blocks.get(&module).cloned();
         found.push(target(root, project, (module, path), Some(feature), blocks).map_err(&failed)?);
     }
-    let classic = classic_spec_stems(&project.specs_root, &checked.all_modules);
-    for stem in &classic {
-        let module = format_spec_module_name(stem);
+    for stem in classic_spec_stems(&project.specs_root, &checked.all_modules) {
+        let module = format_spec_module_name(&stem);
         let selected =
             (needle.as_ref()).is_none_or(|needle| module.to_lowercase().contains(needle));
         if selected {
@@ -436,7 +443,7 @@ fn targets(
         }
     }
     if found.is_empty() {
-        let names: Vec<String> = checked.all_modules.into_iter().chain(classic).collect();
+        let names = classic_spec_stems(&project.specs_root, &BTreeSet::new());
         let message = if names.is_empty() {
             "there is no spec to prove. Run `bluffproof init <slug> --bdd` to start one.".into()
         } else {

@@ -203,6 +203,10 @@ it names, and CI does not use it. Every program that runs as you can still write
 an unconfined coding agent is such a program. `--fresh` and `--no-cache` ignore it.
 [How the cache works](how-it-works.md#proof-cache) has the details.
 
+The results for single modules and Bluffproof's own [compiled checks](how-it-works.md#compiled-checks)
+are kept next to it, under the same conditions: whoever can write as you can replace them together with
+their hash, and CI, `--fresh` and `--no-cache` do not use them.
+
 ## Check it yourself
 
 1. Read each rule and the statement of its theorem in `formal/Specs/`. You can skip the proofs.

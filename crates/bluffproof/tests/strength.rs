@@ -294,7 +294,7 @@ while os.path.exists("suite.py") and time.time() < end:
     time.sleep(0.02)
 """
     # The brackets keep the pattern from matching the process that looks for it.
-    target = os.path.join(os.path.basename(os.environ["TMPDIR"]), "[b]luffproof-strength.*run.lean")
+    target = os.path.join(os.path.basename(os.environ["TMPDIR"]), "[b]luffproof-strength.*input.json")
     quiet = subprocess.DEVNULL
     subprocess.Popen([sys.executable, "-c", code, signal, target], start_new_session=True,
                      stdin=quiet, stdout=quiet, stderr=quiet)
@@ -711,7 +711,7 @@ fn an_interrupted_run_leaves_no_process_behind() {
     };
     // The brackets keep the pattern from matching the process that looks for it.
     let name = project.temporary.path().file_name().expect("name");
-    let pattern = format!("{}/[b]luffproof-strength.*run.lean", name.display());
+    let pattern = format!("{}/[b]luffproof-strength.*input.json", name.display());
     let runs = || {
         let output = Command::new("pgrep").args(["-f", &pattern]).output();
         !output.expect("run pgrep").stdout.is_empty()

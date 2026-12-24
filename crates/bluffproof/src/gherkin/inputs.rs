@@ -20,8 +20,6 @@ use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
 pub(crate) use search::{Samples, samples};
 
-pub(crate) const EXTRACTOR: &str = include_str!("model_constants.lean");
-
 const MAX_SAFE_NAT: u64 = 9_007_199_254_740_991;
 
 /// Number and String literals that decide what a model does.
@@ -187,8 +185,8 @@ impl ParityInputs {
     }
 }
 
-/// Reads the constants of the compiled modules of `features`. `extract` runs `EXTRACTOR` on the
-/// module names. Any failure is an error, because parity without the model's constants would miss
+/// Reads the constants of the compiled modules of `features`. `extract` runs `model_constants.lean`
+/// on the module names. Any failure is an error, because parity without the model's constants would miss
 /// the bugs next to them.
 pub(crate) fn model_constants(
     features: &[&FeatureSpec],

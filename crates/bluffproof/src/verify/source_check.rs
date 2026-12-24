@@ -82,7 +82,7 @@ pub(super) fn run(
     let files = source_files(check)?;
     let mut refused = refuse_misleading_text(&files, check.feature_modules)?;
     let options = lake_policy::lean_options(check.lakefile);
-    let tools = match LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home) {
+    let tools = match LeanTools::resolve(check, check.packages, path_env, elan_home) {
         Ok(tools) => tools,
         Err(err) if refused.is_empty() => {
             return Ok(CheckedSources {
@@ -552,6 +552,7 @@ mod tests {
                 name: module.to_owned(),
                 proves,
                 declarations: 1,
+                imports: Vec::new(),
             };
             let parts = lake_name(&module.name).expect("a name");
             let checked = one_library_each(&[module], &packages, Some("Main"));

@@ -1116,7 +1116,7 @@ fn a_compiled_module_without_a_target_proves_nothing() {
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         assert!(!compiled.exists(), "{text}");
-        assert!(!output.status.success() && text.contains(&path), "{text}");
+        assert!(!output.status.success() && text.contains(module), "{text}");
         assert!(!text.contains("provable"), "{text}");
         write(&root.join(SPEC), &source);
     };
@@ -1235,7 +1235,8 @@ fn a_path_that_a_compiled_module_imports_is_not_loaded() {
         "skip": [], "limited": [], "known": []
     });
     let job = json!({
-        "toolchainLib": lib.trim(), "projectLibs": [root], "options": {}, "specs": [spec]
+        "toolchainLib": lib.trim(), "projectLibs": [root], "libraryModules": [["Helper"]],
+        "options": {}, "specs": [spec]
     });
     write(&input, &job.to_string());
     lean(root, &[Path::new("--run"), &program, &input, &records]);

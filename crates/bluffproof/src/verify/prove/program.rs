@@ -179,6 +179,7 @@ impl Record {
             name: import,
             proves: true,
             declarations: 0,
+            imports: Vec::new(),
         };
         let refused = one_library_each(std::slice::from_ref(&stray), packages, None);
         let text = refused.err().unwrap_or_else(|| {

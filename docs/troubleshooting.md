@@ -103,13 +103,14 @@ nonzero for another reason.
 Only when the checker reports a rejected declaration did the kernel reject a proof that the
 elaborator accepted, which is worth reporting to the Lean project with that module.
 
-**`... does not belong to the compiled module Specs.Foo, ...`** A file such as
+**`... does not belong to the compiled module Specs.Foo, ...`** (`BP209`, exit 11) A file such as
 `Foo.olean.private` is beside a compiled module that is no `module`, or the parts of a `module`
 do not fit together. `leanchecker` would read another proof there than Lean does. Lean and Lake do
 not write such files, so find out what did. Then run `lake clean` in `formal/`, or
 `bluffproof verify --fresh`.
 
-**`the compiled module Specs.Foo holds a declaration that the kernel check would not read: ...`**
+**`the compiled module Specs.Foo holds a declaration that the kernel check would not read: ...`** (`BP209`,
+exit 11)
 Something other than Lean changed the compiled module. Find out what did, then run `lake clean` in
 `formal/`, or `bluffproof verify --fresh`.
 
@@ -233,6 +234,10 @@ If the project needs more time, set `BLUFFPROOF_LEAN_TIMEOUT` to a number of sec
 **`The process ended with signal: 9 (SIGKILL). The system may have stopped it because memory ran out.`**
 The operating system stopped Lean, so `verify` exits 1 and says nothing about the proofs. Close other programs, avoid running several `verify` commands at
 the same time, or use a machine with more memory. Then run the command again.
+
+**`the build output changed during the run, so nothing is proved. ...`** (`BP003`, exit 1) Something wrote to
+`formal/.lake/build` while the checks read it, for example an editor that builds the project after
+you save a file. Run `verify` again when it is done.
 
 **`Lean could not read the compiled modules, so nothing is proved. ...`** A file in
 `formal/.lake/build` is damaged. Run `lake clean` in `formal/`, or `bluffproof verify --fresh`.
@@ -958,6 +963,11 @@ stored, and the proofs were checked as usual. `another build of bluffproof made 
 an update. `other users can write to <path>` needs `chmod go-w`. `the oracle in the build directory
 is not the one that was built with the cached proofs` means that something other than this project's
 last passing run wrote `formal/.lake`: if you do not know what, run `verify --fresh`.
+
+**`note: Bluffproof's checks could not be compiled, so Lean interprets them. ...`** The result is the
+same, but each run takes some seconds longer. The end of the line has the reason. On macOS, install
+the command line tools with `xcode-select --install`. When programs cannot start from the temporary
+directory, set `TMPDIR` to another one. `BLUFFPROOF_COMPILE_CHECKS=0` skips the attempt.
 
 **`--save-proofs saved nothing: <reason>`.** The directory is inside the project or cannot be
 written, the proofs have no key, or a file changed during the run. Commit

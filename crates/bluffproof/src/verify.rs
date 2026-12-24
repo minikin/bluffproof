@@ -4,9 +4,11 @@ mod fresh;
 mod lake_outputs;
 mod lean_tools;
 mod model_values;
+mod native;
 mod outputs;
 mod parity;
 mod prove;
+mod results;
 mod source_check;
 mod strength;
 mod suite_process;
@@ -22,8 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,6 +64,7 @@ use lake_outputs::{
 pub(crate) use lean_tools::audit_fixture;
 use lean_tools::{LeanTools, run_lake_build};
 pub(crate) use lean_tools::{STOPPED, UNREADABLE};
+use native::{Preparation, Programs};
 use outputs::{finalize_verify, reject_report_outputs, validate_report_outputs};
 pub(crate) use parity::canonical_json;
 #[cfg(test)]
@@ -1577,7 +1582,6 @@ fn verify_project(
         sources: spec_sources(repo_root, lakefile),
         tools: &gates.tools,
         oracle: strength_oracle(repo_root, oracle_path, report),
-        programs: proof_cache::Store::programs(&opts.cache, opts.fresh, repo_root),
     };
     let jobs = strength::jobs(parity_specs, report);
     report.strength = strength::score(&context, &jobs);
@@ -1678,7 +1682,8 @@ fn check_proofs(root: &Path, config_path: Option<&Path>) -> (i32, VerifyReport) 
         until: Until::End,
         github_annotations: false,
         fresh: false,
-        cache: proof_cache::CacheOptions::default(),
+        // Only a run of `verify` decides what the cache holds.
+        cache: prove::NO_CACHE,
         save_proofs: None,
         suites: SuiteOptions {
             config_path: config_path.map(Path::to_path_buf),
@@ -1716,9 +1721,13 @@ fn plan_parity_inputs(
         &gates.checked.all_slugs,
         |sampled| {
             inputs::model_constants(sampled, |modules| {
-                gates
-                    .tools
-                    .run_lean(inputs::EXTRACTOR, modules, "the model constant extractor")
+                let tools = &gates.tools;
+                let extract =
+                    || tools.run_lean(&native::CONSTANTS, modules, "the model constant extractor");
+                match &gates.cache {
+                    Some(cache) => cache.constants(tools, modules, extract),
+                    None => extract(),
+                }
             })
         },
     )
@@ -2739,10 +2748,6 @@ fn run_lean_gates(
         }
     };
     let (specs_root, specs) = find_specs(&formal_dir, lakefile, spec_filter, report)?;
-    report.specs_total = specs.len();
-    if spec_filter.is_some() {
-        report.not_run.specs = specs_left_out(&formal_dir, &specs_root, &specs);
-    }
 
     if let Err(err) = preflight_suites(repo_root, plan, &checked) {
         parity_failed(report, err);
@@ -2761,11 +2766,12 @@ fn run_lean_gates(
         entry_path: &main_path,
         lakefile,
         filtered: spec_filter.is_some(),
+        programs: Arc::new(Programs::new(&opts.cache, opts.fresh, repo_root)),
     };
     let tool_env = (path_env, elan_home);
     let proofs = reuse_or_check_proofs(&check, opts, tool_env, &mut oracle, cache, report)?;
 
-    replay_scenarios(&formal_dir, &oracle, &checked.features, report)?;
+    replay_checked_build(&formal_dir, &oracle, &checked.features, cache, report)?;
     if let Err(err) = cache.keep(&check, opts, &proofs.0, &proofs.1) {
         return save_proofs_failed(report, &err);
     }
@@ -2781,7 +2787,7 @@ fn run_lean_gates(
     ))
 }
 
-/// The `Specs` directory and the spec modules in it.
+/// The directory of the specs and those that this run checks. Notes the others in the report.
 fn find_specs(
     formal_dir: &Path,
     lakefile: &toml::Table,
@@ -2791,12 +2797,36 @@ fn find_specs(
     let discovered = specs_source_dir(formal_dir, lakefile).and_then(|specs_root| {
         discover_specs(formal_dir, &specs_root, spec_filter).map(|specs| (specs_root, specs))
     });
-    discovered
-        .map_err(|err| {
+    let (specs_root, specs) = match discovered {
+        Ok(found) => found,
+        Err(err) => {
             report.failure = discovery_failure(&err);
             report.failure_excerpt = Some(format!("Spec discovery failed:\n{err}"));
-        })
-        .ok()
+            return None;
+        }
+    };
+    report.specs_total = specs.len();
+    if spec_filter.is_some() {
+        report.not_run.specs = specs_left_out(formal_dir, &specs_root, &specs);
+    }
+    Some((specs_root, specs))
+}
+
+/// Replays the scenarios, and fails when the modules are not those that were checked.
+fn replay_checked_build(
+    formal_dir: &Path,
+    oracle: &Result<OracleTarget, String>,
+    features: &[FeatureSpec],
+    cache: &ProofCache,
+    report: &mut VerifyReport,
+) -> Option<()> {
+    replay_scenarios(formal_dir, oracle, features, report)?;
+    if let Err(err) = cache.build_unchanged() {
+        report.lake_build = GateStatus::Failed;
+        report.failure_excerpt = Some(err);
+        return None;
+    }
+    Some(())
 }
 
 /// Scans the project and its dependencies for forbidden Lean, and records the result.
@@ -2900,9 +2930,12 @@ fn reuse_or_check_proofs(
             return None;
         }
     };
+    // The checks after the build need these, and compiling them can use the time that Lake takes.
+    let preparation = Preparation::start(&check.programs, &needed_programs(check, opts));
     let binary = oracle.as_ref().ok().map(|target| target.binary.as_path());
     let built = build_modules(check, binary, path_env, elan_home);
     if let Err(err) = built {
+        drop(preparation);
         report.lake_build = GateStatus::Failed;
         report.model_values = model_values::read(check, &err, path_env, elan_home);
         report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
@@ -2913,7 +2946,20 @@ fn reuse_or_check_proofs(
         return None;
     }
     cache.built(check.packages, oracle);
-    run_proof_checks(check, &sources, path_env, elan_home, report)
+    let proofs = run_proof_checks(check, &sources, path_env, elan_home, cache, report)?;
+    preparation.finish();
+    Some(proofs)
+}
+
+fn needed_programs(check: &LeanCheck<'_>, opts: &VerifyOptions) -> Vec<&'static native::Program> {
+    if opts.until == Until::Build {
+        return Vec::new();
+    }
+    let mut needed = vec![&native::MEANING, &native::AUDIT];
+    if !opts.proof_only && !check.features.is_empty() {
+        needed.push(&native::CONSTANTS);
+    }
+    needed
 }
 
 /// Refuses compiled files that a build must not load. Each command that starts a build of the project
@@ -2947,7 +2993,7 @@ fn build_modules(
         push_unique_target(&mut targets, &format!("+{}", spec.check_module()));
     }
     // The checks after the build report a toolchain that cannot be used.
-    let tools = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home).ok();
+    let tools = LeanTools::resolve(check, check.packages, path_env, elan_home).ok();
     let project = (check.packages, check.lakefile);
     let discarded = prepare_build(&formal_dir, project, oracle, tools.as_ref())?;
     if discarded > 0 {
@@ -3018,6 +3064,7 @@ struct LeanCheck<'a> {
     lakefile: &'a toml::Table,
     /// Whether `--spec` limits the run.
     filtered: bool,
+    programs: Arc<Programs>,
 }
 
 /// Audits the built modules and replays them through the kernel. The audit runs first because it
@@ -3027,14 +3074,15 @@ fn run_proof_checks(
     sources: &source_check::CheckedSources,
     path_env: &OsStr,
     elan_home: Option<&Path>,
+    cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<(SpecAxioms, LeanTools)> {
     let audit_failed = |report: &mut VerifyReport, message: String| {
         report.axiom_audit = GateStatus::Failed;
         report.failure_excerpt = Some(message);
     };
-    let audited = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home)
-        .and_then(|tools| {
+    let audited =
+        LeanTools::resolve(check, check.packages, path_env, elan_home).and_then(|tools| {
             tools.check_module_roots()?;
             let output = tools.audit(check.specs, check.entry)?;
             let records = parse_audit(&output, check.specs.len())?;
@@ -3053,7 +3101,7 @@ fn run_proof_checks(
             return None;
         }
     };
-    if let Err(err) = tools.check_kernel(&records.modules, check.filtered) {
+    if let Err(err) = cache.check_kernel(&records.modules, check.filtered, &tools) {
         report.kernel_check = GateStatus::Failed;
         report.failure_excerpt = Some(format!("leanchecker failed:\n{err}"));
         return None;

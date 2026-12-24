@@ -1,10 +1,8 @@
-import Lean
-
 /-!
 Prints the number and String constants that decide what each model does. An Int constant is
 printed as its magnitude.
 
-Usage: `lean --run model_constants.lean <module>...`, with the project's build directories in
+It follows `lean_audit/common.lean` and gets the names of the modules, with the project's build directories in
 `LEAN_PATH`.
 
 For each module it reads the elaborated `<module>.evaluate`, every project definition that
@@ -188,6 +186,7 @@ def main (args : List String) : IO UInt32 := do
   let names := args.toArray.map String.toName
   let env ← importModules (names.map fun name => { module := name }) {} (loadExts := false)
   let project ← env.header.moduleNames.mapM fun name => do
+    requireModuleName name
     let file ← IO.FS.realPath (← findOLean name)
     return !isUnder sysroot file
   let search : Search := { env, project }
