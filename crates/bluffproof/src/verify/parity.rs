@@ -1598,6 +1598,8 @@ import select
 import signal
 import subprocess
 
+# Under nohup, this program and those that it starts would ignore this signal.
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
     child = subprocess.Popen([os.environ["BLUFFPROOF_ORACLE_BIN"]],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -1780,6 +1782,8 @@ assert shim.count(wait) == 1
 with open("late-shim", "w") as late:
     late.write(shim.replace(wait, "\n  sleep 0.5" + wait))
 os.chmod("late-shim", 0o755)
+# Under nohup, this program and those that it starts would ignore this signal.
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     child = subprocess.Popen(["./late-shim"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     child.stdin.write('{"spec":"example","input":{}}\n')
