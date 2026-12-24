@@ -312,6 +312,17 @@ func evaluate(input Input) Output {
         "{report}"
     );
     assert_eq!(report["codeConstants"], Value::Null, "{report}");
+    // Only the proofs are built, so a mistake in the Go code does not show.
+    let built = bluffproof(root)
+        .expect("Lean toolchain")
+        .args(["verify", "--build-only"])
+        .env("BUGS", "all")
+        .output()
+        .expect("run bluffproof");
+    assert!(built.status.success(), "{built:?}");
+    let text = String::from_utf8_lossy(&built.stdout);
+    assert!(text.contains("Nothing is verified yet"), "{text}");
+    assert!(!root.join("specs/corpus").exists());
     // Both ends are always tried, and a simpler input never leaves the range.
     for (bug, field, number) in [
         ("end", "minutes", 525_600),
