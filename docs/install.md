@@ -13,7 +13,7 @@ bluffproof toolchain --local                # elan and the pinned Lean, into .el
 bluffproof doctor                           # last line is Ready. or Not ready: <reason>
 ```
 
-Use `--lang python` or `--lang rust` for those projects. The [tutorial](getting-started.md) goes
+Use `--lang python`, `--lang rust` or `--lang go` for those projects. The [tutorial](getting-started.md) goes
 through the whole workflow.
 
 ## The CLI
@@ -148,12 +148,12 @@ Install the toolchain before starting parallel worktrees. Each project uses its 
 ## Test runners
 
 `verify` runs your tests with the tools you already use. Without a `.bluffproof.toml`, it runs one
-suite for each `Cargo.toml`, `package.json` and `pyproject.toml` at the project root.
+suite for each `Cargo.toml`, `package.json`, `pyproject.toml` and `go.mod` at the project root.
 [Automatic detection](reference/config.md#automatic-detection) lists the commands.
 
 The parity tests that `bluffproof compile` generates need no extra packages: Rust needs `cargo`,
-TypeScript needs a Node.js release that runs TypeScript files directly (22.18 or later), and Python
-needs `python3`. When `proptest`, `fast-check`, `hypothesis` or vitest is a dependency, the test uses
+TypeScript needs a Node.js release that runs TypeScript files directly (22.18 or later), Python
+needs `python3`, and Go needs Go 1.21 or later. When `proptest`, `fast-check`, `hypothesis` or vitest is a dependency, the test uses
 it.
 
 The parity test of a hand-written spec uses the usual runners. Install them as you normally would.

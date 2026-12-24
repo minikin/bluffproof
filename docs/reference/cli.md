@@ -3,6 +3,7 @@
 | Command | Purpose |
 |---|---|
 | `bluffproof guide` | Print the guide for coding agents, for this version |
+| `bluffproof prove` | Find proofs for the rules, or an input on which a rule is false |
 | `bluffproof verify` | Run the Lean stages and the oracle parity suites |
 | `bluffproof init` | Create a spec with its Lean modules and a parity test: a Gherkin feature with `--bdd` or `--from`, otherwise a hand-written spec |
 | `bluffproof compile` | Generate Lean types, examples, rule stubs and parity tests from `specs/*.feature.md`, `specs/*.feature` and the listed [OpenSpec capabilities](../guides/openspec.md) |
@@ -46,7 +47,7 @@ It prints [agent_guide.md](../../crates/bluffproof/src/agent_guide.md) as Markdo
 
 ## Project root
 
-`verify`, `toolchain`, `doctor` and `diff` work on the nearest directory, starting from the current
+`verify`, `prove`, `toolchain`, `doctor` and `diff` work on the nearest directory, starting from the current
 one and walking up, that contains `formal/lakefile.toml`, a regular `specs/` directory
 with at least one regular `.feature` or `.feature.md` file, a `.bluffproof.toml` with an
 `[openspec]` table, or `.git`.
@@ -184,14 +185,20 @@ object, and it also gives the reason when an entry was ignored.
 
 `--save-proofs` keeps the oracle and the compiled modules with the result, about 125 MB for a small
 project, so that `--proof-cache` works where nothing was built. It fails when it cannot save. A run
-with `--spec` can use a cached result, but never stores one. No cache directory may be inside the
-project's repository.
+with `--spec` can use the result for all specs. What it stores itself counts only for the same specs
+again. No cache directory may be inside the project's repository.
+
+After a change on your computer, the Kernel Check skips each module that passed before when neither it
+nor anything it imports changed. These results are in `$XDG_CACHE_HOME/bluffproof/results`, 4096 at
+most, and the runs without a cache in the table do not use them.
+[After a change](../explanation/how-it-works.md#after-a-change) says why this is enough.
 
 A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
-The compiled program for the [strength score](evidence.md#strength-score) is kept next to it, in
-`bluffproof/programs`, about 5 MB for each toolchain. In CI, with `--fresh` and with `--no-cache` it is
-compiled again, which takes about 2 seconds.
+`$XDG_CACHE_HOME/bluffproof/programs` keeps the last 24 of Bluffproof's own
+[compiled checks](../explanation/how-it-works.md#compiled-checks), the one for the
+[strength score](evidence.md#strength-score) included, less than 1 MB each. The runs that use no proof
+cache do not use it either. `BLUFFPROOF_COMPILE_CHECKS=0` lets Lean interpret the checks.
 
 ### Output
 
@@ -318,13 +325,13 @@ says how the counterexample is found.
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
 | `ranges` | array | Each `@range` of the checked features: `spec`, `field`, `min`, `max`, and `input` and `output`, which say where the feature has the field. Nothing outside is compared. Omitted when there is none. |
 | `codeConstants` | array | For each sampled spec the [constants from the code](evidence.md#constants-from-the-code): `spec`, `numbers` and `texts` that are in an input, `leftOut`, which a limit kept from every input, `partlyTried`, which it kept from some fields or scenarios, `nearPartlyTried`, for which it did so to a number next to them, `fitNoField`, which no field can hold, `longTexts`, strings of more than 64 characters, `files` read, `skippedFiles`, and the `inputs` they added. Omitted when no suite ran. |
-| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
+| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, `modulesReused` counts the modules the kernel did not check again, and `note` says why the cache was not used or not written. |
 | `strength` | array | The [strength score](json-report.md#strength-score) of each spec that a suite compared. Omitted when it is off or the run failed before it. |
 | `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites`, `warnings`, `ranges`, `codeConstants` or `strength` to stay short, such as `{"specs": 30}`. Omitted when none. |
-| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
+| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`. It is `runner` when `verify` sent every input to an [adapter](adapter-protocol.md) itself, and `suite_reported` otherwise. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
 
@@ -353,6 +360,113 @@ Values from the suite's `env` table are applied first, then `spec` sets `BLUFFPR
 A generated parity test also reads `BLUFFPROOF_PARITY_SEED`, a whole number below 2^32 that
 `verify` passes on when it is set. A failing test prints the seed that repeats its run.
 
+## prove
+
+<!-- output: bluffproof prove --help -->
+```text
+Help with the proofs: say which rules hold, look for an input on which a rule is false, and
+write simple proofs in place of `sorry`.
+
+USAGE
+  bluffproof prove [options]
+
+OPTIONS
+  --spec <filter>    Match Lean module names by substring (default: every spec)
+  --check            Write nothing, and only report
+  --config <path>    Load a config file (default: .bluffproof.toml at repo root)
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+Only a `sorry` that is the whole proof of a theorem is replaced, and only by a proof that Lean
+accepts. Statements, models, features and other proofs stay as they are. This is not a
+verification: finish with `bluffproof verify --require-suites`.
+
+EXIT CODES
+  0   Every theorem is proved, the model matches every scenario, and the proof stages of
+      `verify` pass
+  1   Unexpected error, such as a file that changed meanwhile or cannot be written
+  2   Invalid arguments, config or feature, or missing Lean tools
+  10  Generated files are out of date
+  11  A theorem is false, not proved or says nothing, `verify` lacks something else, or a Lean
+      file does not build
+  12  The model disagrees with a scenario
+```
+
+`prove` is the step between a `sorry` and a proof. It looks at every theorem of the selected specs,
+also while others still hold a `sorry`, in compiled features and in hand-written specs:
+
+| It prints | Meaning |
+|---|---|
+| `scenarios` | Whether the model gives the expected output of each scenario, and what it gives instead |
+| `proved` | The file holds a proof |
+| `provable` | `prove` found the proof that it shows. The end of the report says which files got their proofs |
+| `FALSE` | An input on which the rule is false, what the model gives for it, and which part of the statement fails. Fix the model, or ask the person who owns the rule. |
+| `unproved` | Neither a proof nor an input was found, and why |
+| `empty` | The theorem holds, but `verify` refuses it because it says nothing about the model: its conditions can never hold, or it would hold for any model. It gets no proof. |
+| `unstated` | The theorem is still the stub from `compile`, or says nothing |
+| `skipped` | Lean stopped before it came to the theorem |
+| `missing` | What `verify` asks for besides the proofs, such as a `#print axioms` line for a public helper |
+
+```text
+Specs.Parking (formal/Specs/Parking.lean)
+  scenarios  the model matches all 3
+  provable   rule_1_the_first_ten_minutes_are_free (line 53) by `grind [evaluate]`
+  FALSE      rule_2_a_fee_is_never_above_20 (line 58)
+    Input:  {"minutes":501}
+    Model:  {"fee":21}
+    Rule:   (evaluate input).fee ≤ 20
+            left side: 21, right side: 20
+```
+
+**What it writes.** Only a `sorry` that is the whole proof of a theorem is replaced, and only when
+Lean accepts the proof without a warning in the complete file. One that Lean refuses there is left
+out, and the others are kept. The proof is one line of standard
+tactics: `simp`, `grind`, `simp_all`, a case split, or an induction. `prove` never changes a
+statement, a model, a feature, a generated block or a proof that is there. For a proof that fails it
+only shows a line that would work. It replaces a file as `compile` does: complete or not at all, not
+through a link, and not when the file changed meanwhile.
+
+**How it searches.** It evaluates the statement for the scenarios, the
+[saved failing inputs](../guides/failing-inputs.md), inputs at the constants of the model, and
+inputs mixed from those at random, the same ones in each run. It makes the input it finds smaller,
+and then has the Lean kernel confirm that the statement is false for it. JSON has `evaluation` in
+place of `kernel` in `confirmedBy` when the kernel could not. When no input is found, that is not
+evidence that the rule holds. Every input stays inside each
+[`@range`](gherkin.md#number-ranges). A proof still has to hold for every number, so a rule that is
+false only outside stays `unproved` until its theorem has the range as a condition. In a
+hand-written spec, the search needs variables that Lean can read
+from JSON and values to try, which it has for numbers, booleans and strings. Otherwise the report
+says why it did not search.
+
+A proof does not show that a rule matters. For a proved rule with conditions, `prove` therefore
+looks for an input that meets them. When none of the inputs tried does, it says so below the rule,
+and the next step asks you to check the conditions. `verify` accepts such a rule. A rule that ends in
+`False` says itself that nothing meets its conditions, so it gets no such note.
+
+**Limits.** A tactic gets 10 seconds, a theorem 30, a search 3, and one evaluation of the model 5.
+On Linux, Lean also stops at 3 GB of memory. When a rule does not finish, `prove` starts
+again and gives that rule smaller inputs. `BLUFFPROOF_LEAN_TIMEOUT` limits each Lean process as in
+`verify`. At that limit, `prove` keeps the proofs found so far and lists the other theorems as
+`skipped`.
+
+A spec may import one that still holds a `sorry`. A theorem that uses the open one counts as not
+proved. In a terminal, a line on stderr shows what `prove` does now. A pipe or a file does not get
+it.
+
+**What stands in the way of `verify`.** When every theorem of the selected specs has a proof in its
+file, `prove` runs the proof stages of `verify` on the whole project, as
+`verify --proof-only` does. It exits 0 only when they pass. Otherwise it shows what they found and
+the next step, which can be about another spec. `prove` neither reads nor writes the
+[proof cache](#proof-cache), so the next `verify` checks the proofs itself. With `--check`, proofs
+that no file holds yet are not looked at in this way.
+
+**It is not a verification.** It writes no stamp and runs no test suite, and `verify` checks a proof
+that `prove` wrote like any other. Because `prove` runs the project's Lean code, it first checks the
+toolchain and scans the sources as `verify` does, and builds nothing through a symbolic link. A
+proof shows only what the theorem says, so read
+each statement against its rule. The JSON report is described in
+[JSON reports](json-report.md#prove).
+
 ## init
 
 <!-- output: bluffproof init --help -->
@@ -367,7 +481,8 @@ OPTIONS
   --name <slug>     Name the spec, like the <slug> argument
   --bdd             Start from a Gherkin feature in specs/<slug>.feature.md
   --from <feature>  Copy an existing Gherkin feature into specs/ and compile it
-  --lang <lang>     Write the parity test in rust, ts, or python (default: rust)
+  --lang <lang>     Write the parity test in rust, ts, python, or go (default: rust).
+                    go needs --bdd or --from
   --no-agents       Skip the agent rules, skills, and hooks
   -h, --help        Print help
 
@@ -380,7 +495,7 @@ EXAMPLES
 |---|---|
 | `--bdd` | Start from a Gherkin feature: write a one-scenario Cucumber Markdown `specs/<slug>.feature.md` and run `compile` on it |
 | `--from <feature>` | Copy an existing feature to `specs/<slug>.feature.md` or `specs/<slug>.feature`, by its extension, and run `compile` on it. See [Slug of a copied feature](#slug-of-a-copied-feature). |
-| `--lang <lang>` | `rust`, `ts` or `python`. Picks the parity test, and the manifest to create when the project root has none. |
+| `--lang <lang>` | `rust`, `ts`, `python` or `go`. Picks the parity test, and the manifest to create when the project root has none. `go` needs `--bdd` or `--from`, and creates `go.mod` even next to another manifest. |
 | `--no-agents` | Skip the agent files that `init` otherwise installs, as `bluffproof agents` would |
 
 ### Gherkin scaffold
@@ -473,7 +588,7 @@ ARGUMENTS
 
 OPTIONS
   --check            Write nothing and exit 10 when a generated file is out of date
-  --lang <lang>      Also write a parity test in rust, ts, or python
+  --lang <lang>      Also write a parity test in rust, ts, python, or go
   --force-tests      Replace whole parity tests, including the evaluate you connected
   --no-agents        Skip the agent rules, skills, and hooks
   --format <format>  Render human or json (default: human)
@@ -574,8 +689,14 @@ one is missing or commented out, `compile` and `compile --check` stop with
 `--force-tests` replaces the whole file, `evaluate` included, with a fresh copy from the
 template. A hand-written harness under another name is never read or changed.
 
+A Go test has two files instead of two blocks, in a directory for each feature.
+`tests/01_clamp_oracle/bluffproof_test.go` is generated as a whole, and `compile --check` fails
+when anything in it differs. `adapter_test.go` next to it holds `evaluate`. `compile` writes it once
+and moves it when the feature gets a new slug. `--force-tests` replaces both.
+
 `compile` writes one test per manifest at the project root, Rust for `Cargo.toml`,
-TypeScript for `package.json` and Python for `pyproject.toml`, and one for `--lang`. A
+TypeScript for `package.json`, Python for `pyproject.toml` and Go for `go.mod`, and one for
+`--lang`. A
 `[suites]` table in `.bluffproof.toml` turns off the per-manifest tests. `compile` then writes the
 test for `--lang`, or else for the languages that already have a parity test, or else for the first
 of those manifests.
@@ -585,6 +706,7 @@ of those manifests.
 | Rust | `tests/01_clamp_oracle.rs` | `proptest` when it is a dependency, else a built-in sampler |
 | TypeScript | `tests/01_clamp.oracle.test.ts`, for vitest when it is declared and `node:test` otherwise | `fast-check` when it is a dependency, else a built-in sampler |
 | Python | `tests/test_01_clamp_oracle.py`, a `unittest` case that pytest also runs | Hypothesis when the project depends on it, else a built-in sampler |
+| Go | `tests/01_clamp_oracle/bluffproof_test.go` and `adapter_test.go` | `verify`, over the [adapter protocol](adapter-protocol.md) |
 
 ### Checks
 
@@ -598,7 +720,7 @@ of those manifests.
   `import Specs.<Module>` lines
 - `formal/Main.lean` lacks the module's dispatch arm, or differs from the generated layout
   by an extra definition, statement or route
-- a generated block of a parity test in any of the three languages differs from the
+- a generated block of a parity test, or a generated Go file, differs from the
   feature, or the test for a root manifest is missing while `.bluffproof.toml` has no
   `[suites]` table
 - a `Rule:` has no distinct public theorem, as described in
@@ -1012,10 +1134,10 @@ file is `Not ready:` as well.
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | Unexpected error: a file could not be read or written, or the project changed while `verify` ran |
+| `1` | Unexpected error: a file could not be read or written, or the project changed while `verify` or `prove` ran |
 | `2` | Invalid arguments, config or feature, a `diff`, `check-approved` or `plan` that could not be made, a report path that is a verification input, `doctor` found a problem, or `lake` not found |
 | `10` | Generated files or agent files are out of date, or code you wrote no longer fits the feature |
-| `11` | A Lean file does not build or uses a forbidden construct, or a rule is not proved |
+| `11` | A Lean file does not build or uses a forbidden construct, or a rule is false or not proved |
 | `12` | The Lean model or the compiled oracle disagrees with a scenario |
 | `13` | Oracle Parity failed: an implementation differs from the model, a suite failed or compared too little, `--require-suites` found no suite, or `min_percent` is set and a strength score is lower or missing |
 | `14` | `diff --fail-on-weakening` found a possible weakening |

@@ -18,7 +18,7 @@
 | **Parity** | Your code and the oracle give the same output for the same input |
 | **Suite** | One test command that `verify` runs, such as `cargo test` or `pytest` |
 | **Parity test** | The test in a suite that compares your code with the oracle |
-| **Adapter** | The function in the parity test that calls your code, `evaluate(input)`. You write it, so Bluffproof trusts it. |
+| **Adapter** | The function in the parity test that calls your code, `evaluate(input)`. You write it, so Bluffproof trusts it. A test that gets its inputs from `verify` over the [adapter protocol](adapter-protocol.md) is called an adapter too. |
 | **Counterexample** | An input for which your code and the oracle give different outputs |
 | **Shrinking** | Making a counterexample as simple as possible before it is reported |
 | **Guided input** | An input that `verify` builds from the constants of the model, such as 99, 100 and 101 for a limit of 100 |

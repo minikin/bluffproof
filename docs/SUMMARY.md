@@ -10,6 +10,7 @@
 
 - [Install](install.md)
 - [Write a spec](guides/writing-a-spec.md)
+- [Go](guides/go.md)
 - [Hand-written specs](guides/handwritten-specs.md)
   - [TypeScript](guides/typescript.md)
   - [Python](guides/python.md)
@@ -31,6 +32,7 @@
 - [Verification stages](reference/stages.md)
 - [Parity evidence](reference/evidence.md)
 - [Wire protocol](reference/wire-protocol.md)
+- [Adapter protocol](reference/adapter-protocol.md)
 - [Agent hooks](reference/hooks.md)
 - [GitHub Action inputs and outputs](reference/github-action.md)
 - [Glossary](reference/glossary.md)

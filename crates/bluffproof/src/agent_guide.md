@@ -1,6 +1,6 @@
 # Bluffproof: guide for coding agents
 
-Read this once, to the end, before you run anything.
+Read this to the end before you run anything.
 `bluffproof guide` prints the version that fits the installed binary.
 
 ## What it does
@@ -20,7 +20,7 @@ Say so and stop when:
   that in as a value and get the result back as a value
 - the inputs or outputs are decimals. Money in cents and percentages as whole numbers are fine
 - the rules cannot be stated more simply than the code, or nobody can approve them
-- the code is not Rust, TypeScript, JavaScript or Python, or runs on Windows without WSL2
+- the code is not Rust, TypeScript, JavaScript, Python or Go, or runs on Windows without WSL2
 
 Often a pure core can be split out: keep the clock outside and pass the value in.
 
@@ -138,7 +138,7 @@ step 3 on, a hook asks the human about every change to it.
 ## Step 3: generate the project
 
 ```bash
-bluffproof init 01-withdrawal --bdd --lang python   # or ts, or rust
+bluffproof init 01-withdrawal --bdd --lang python   # or ts, rust, or go
 bluffproof toolchain --local                        # slow the first time: allow 15 minutes
 bluffproof doctor
 printf '.elan/\nformal/.lake/\n' >> .gitignore
@@ -193,34 +193,35 @@ theorem rule_3_an_open_account_refuses_more_than_its_balance (input : SpecInput)
 The conditions of the rule become hypotheses, and its promise becomes the conclusion. State the
 whole promise, for every output it names. Ask: could a wrong model still satisfy this?
 
-Proofs that usually work, in this order. List your helper definitions next to `evaluate`:
+Leave each proof as `sorry` and run `bluffproof prove --spec Withdrawal` first. It writes the
+proofs it finds, or shows an input when a rule is false. Then fix the model or ask the human about
+the rule. Never change the theorem to fit. Finding none is no evidence. `prove` verifies nothing.
+
+For the rest, try these, with your helpers next to `evaluate`:
 
 | Try | For |
 |---|---|
 | `simp [evaluate, h]` | A hypothesis `h` that decides the branch. Leave out unused names: warnings fail the build |
-| `grind [evaluate]` | Most of the rest: several branches, enums, options, comparisons, sums |
-| `simp only [evaluate]`, then `split <;> omega` | Sums, differences, comparisons, and `/` or `%` by a fixed number |
 | `cases h : input.tier <;> simp [evaluate, h]` | One case per enum value |
 | `induction` on a list, in a `private theorem` | Recursive helpers |
 
 `sorry`, `axiom`, `admit`, `partial`, `unsafe`, `native_decide`, `set_option`, macros, `#eval` and
 Mathlib are rejected. So is almost every command but plain `def`, `theorem`, `structure` and
 `inductive`: no `notation`, `variable` or `local`. Do not reuse a Lean name such as `min` or `max`,
-and keep the type `SpecInput → SpecOutput` of `evaluate`. If a proof fails, check whether the
-statement is true before you try harder.
+and keep the type `SpecInput → SpecOutput` of `evaluate`.
 
 ```bash
 bluffproof verify --proof-only --spec Withdrawal
 ```
 
-It worked when it prints `PASSED`. Always check through `bluffproof`, never with `lake`.
+It worked when it prints `PASSED`. Never check with `lake`.
 
 ## Step 6: connect the real code
 
 The generated test has an `evaluate` function between its two generated blocks, the **adapter**.
 Replace it with a call to the production function, and put the import right above it, not at the top
 of the file. Convert the values, call, convert back, and nothing more. No rule, default or `try`
-belongs here: nothing checks it. Tell the human about anything else you added.
+belongs here: nothing checks it. Tell the human what else you added.
 
 Python, in `tests/test_01_withdrawal_oracle.py`. The project root and `src/` are importable:
 
@@ -245,7 +246,7 @@ function evaluate(input: Json): Json {
 }
 ```
 
-Rust, in `tests/01_withdrawal_oracle.rs`. The function must be public in the library crate:
+Rust, in `tests/01_withdrawal_oracle.rs`. The function must be public:
 
 ```rust
 fn evaluate(input: &Json) -> Json {
@@ -262,6 +263,8 @@ fn evaluate(input: &Json) -> Json {
     ]))
 }
 ```
+
+Go, in `tests/01_withdrawal_oracle/adapter_test.go`: return `Output{Paid: paid, Left: left}`.
 
 ## Step 7: compare
 
@@ -288,8 +291,7 @@ Counterexample (Python suite)
 - The model breaks a rule: fix the model. A theorem was too weak, so strengthen it too.
 - The rules do not settle it: ask the human.
 
-Then run the command again. A failing input that no scenario has is
-saved in `specs/corpus/`. Keep it.
+Then run the command again. Keep the inputs it saved in `specs/corpus/`.
 
 ## Step 8: check yourself and report
 

@@ -68,6 +68,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
         .collect::<BTreeSet<_>>();
     for command in [
         "guide",
+        "prove",
         "verify",
         "doctor",
         "toolchain",
@@ -88,6 +89,7 @@ fn cli_reference_uses_real_flags_and_subcommands() {
     let full_help = [
         primary_help,
         help(&["guide"]),
+        help(&["prove"]),
         help(&["verify"]),
         help(&["doctor"]),
         help(&["init"]),

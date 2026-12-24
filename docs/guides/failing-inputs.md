@@ -60,6 +60,10 @@ that run, set it:
 BLUFFPROOF_PARITY_SEED=3695454625 bluffproof verify --require-suites
 ```
 
+For Go and other [adapters](../reference/adapter-protocol.md), the next run on the same computer
+repeats the seed by itself, until the feature passes, except with `--fresh` or when `CI` is set. Set
+it only to repeat a failure from another computer, for example from CI.
+
 ## Ask the oracle directly
 
 Every `verify` run of a Gherkin feature builds the oracle, with `--proof-only` too. It reads one

@@ -127,6 +127,7 @@ one suite for each it finds, in this order:
 | `package.json` | `node --test tests/<name>.oracle.test.ts` for every generated TypeScript test | vitest is neither installed nor declared, and at least one `tests/*.oracle.test.ts` file exists |
 | `pyproject.toml` | `pytest`, from `.venv/bin` or `PATH` | `.venv/bin/pytest` exists, or the fallback below does not apply |
 | `pyproject.toml` | `python3 -m unittest discover -s tests -p test_*_oracle.py` | `.venv/bin/pytest` is absent, `specs/` holds a `.feature.md` or `.feature` file, and at least one `tests/*_oracle.py` file exists |
+| `go.mod` | `go test -count=1 ./tests/...` | `specs/` holds a `.feature.md` or `.feature` file, or a generated Go test exists |
 
 When vitest is declared in `package.json` but `npm ci` has not run, `verify` and `doctor`
 report `./node_modules/.bin/vitest` as missing and tell you to run `npm ci`. When vitest is not declared and no generated test exists
@@ -137,7 +138,7 @@ default. The generated Rust test needs only `cargo`. When `proptest`, `fast-chec
 `hypothesis` or vitest becomes a dependency, the next `bluffproof compile` switches the
 generated test to it.
 
-The suites are named `Rust`, `TypeScript` and `Python` in the report.
+The suites are named `Rust`, `TypeScript`, `Python` and `Go` in the report.
 
 Every suite runs in the project root. Manifests in subdirectories are not detected. A
 monorepo whose tests live below the root needs `[suites]` tables with `cwd`. The

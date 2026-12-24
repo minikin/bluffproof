@@ -54,6 +54,13 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
+      - name: Setup Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.27"
+          # The Go code here has no dependencies.
+          cache: false
+
       - name: Setup uv and Python test environment
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
@@ -115,6 +122,11 @@ jobs:
           cache: "npm"
       - name: Install Node dependencies
         run: npm ci
+      - name: Setup Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.27"
+          cache: false
       - name: Setup uv and Python test environment
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
@@ -224,6 +236,11 @@ jobs:
           node-version: "22"
       - name: Install Node dependencies
         run: npm ci
+      - name: Setup Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.27"
+          cache: false
       - name: Setup uv and Python test environment
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:

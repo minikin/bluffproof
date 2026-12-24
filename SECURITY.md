@@ -42,6 +42,7 @@ like tools.
 | `doctor` | Safe. It runs `elan`, `lean` and `lake` from outside the project, and only looks at those inside it. It looks for the programs of the suites and does not run them. |
 | `toolchain` | Safe. It refuses an elan directory in the project that Git tracks or that is a link, so every elan it runs passed the checksum or was yours before. |
 | `hook` | Safe. It runs `git` like `plan`, keeps its records in `formal/.lake/` and never follows a link to write or delete there. It reads a limited number of files. |
+| `prove` | **Runs the project's code** with your permissions, as `verify` does: it builds Lean modules and evaluates the model. It runs no test suite. |
 | `verify` | **Runs the project's code** with your permissions: it builds the Lean project and runs the test suites. Use a container or a CI runner without secrets for code you do not trust. |
 
 Two things to know:

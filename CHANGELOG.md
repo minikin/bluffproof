@@ -102,6 +102,9 @@ Lean code and Lake settings:
 
 Parity:
 
+- **Breaking:** a project with a `go.mod` at its root and Gherkin features needs a Go parity test, and
+  `verify` runs `go test` for it. Run `bluffproof compile` and connect the test. If the project tests
+  the feature in another language only, name its commands in `[suites]`.
 - **Breaking:** run `bluffproof compile` once to update the generated parity tests. A sampled
   feature needs one comparison for each scenario, each guided or saved input and each of the 1,000
   generated inputs, and at least 200 distinct inputs instead of 16.
@@ -135,6 +138,22 @@ Files and toolchain:
 
 ### Added
 
+- `bluffproof prove` helps with the proofs. For each rule it says whether it is proved, and
+  otherwise writes a simple proof in place of the `sorry` or shows an input on which the rule is
+  false. It also names the scenarios that the model gets wrong, the rules that `verify` refuses
+  because they say nothing about the model, and what else `verify` needs. When no proof is
+  missing, it runs the proof stages of `verify` and exits 0 only when they pass. `--check` writes
+  no proof. It is not a verification. See [prove](docs/reference/cli.md#prove).
+- `verify` checks Go code. `bluffproof init <slug> --bdd --lang go` and `compile --lang go` write a
+  test that uses only the standard library, with Go types for the inputs and outputs of the feature.
+  The [Go guide](docs/guides/go.md) and [examples/go-rate-limit](examples/go-rate-limit) show it.
+- The [adapter protocol](docs/reference/adapter-protocol.md) connects a test in any language. The test
+  answers inputs that `verify` sends over a local socket. `verify` picks the inputs, compares the
+  outputs and finds the simplest failing input. Each suite gets a token that the test has to
+  repeat. After a failure, the next run on the same computer sends the same inputs again. In JSON
+  reports these suites have the `comparisonMode` `runner`.
+- When no suite is selected, `verify` names a manifest in a subfolder and the `[suites]` table that
+  it needs.
 - `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
   can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
   refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
@@ -155,7 +174,8 @@ Files and toolchain:
   threshold. The report also names up to five undecided faults, and says how many there are when a
   run reaches the threshold. An expression that a type repeats, as in `Fin (size n)`, is changed in all
   places together. If a part of the model has a fault that does not fit and none that was compared, a
-  run with a threshold fails with `BP306`, names the part and says how to write it. The JSON report has a count for every fault of the model. `[strength] enabled = false` turns the score off.
+  run with a threshold fails with `BP306`, names the part and says how to write it. The JSON
+  report has a count for every fault of the model. `[strength] enabled = false` turns the score off.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
@@ -179,6 +199,15 @@ Files and toolchain:
   `--fresh` and with `--no-cache`. `verify --fresh --save-proofs <dir>` saves proofs, and
   `--proof-cache <dir>` or `BLUFFPROOF_PROOF_CACHE` accepts them from a trusted directory, also in
   CI. See [Proof cache](docs/explanation/how-it-works.md#proof-cache).
+- `verify` compiles its own Lean checks once for each toolchain and keeps them next to the proof
+  cache, instead of having Lean interpret them in every run. In CI, with `--fresh` and with
+  `--no-cache` Lean still interprets them. Where compiling does not work, `verify` says so once and Lean
+  interprets them, with the same result. `BLUFFPROOF_COMPILE_CHECKS=0` turns it off. See
+  [Compiled checks](docs/explanation/how-it-works.md#compiled-checks).
+- After a change, `verify` checks only the modules again with the kernel that changed or import
+  something that did, and a repeated `verify --spec` uses its own earlier result. `modulesReused` in
+  the JSON report counts the others. The Axiom Audit still reads all modules. See
+  [After a change](docs/explanation/how-it-works.md#after-a-change).
 - `verify` names the Lean installation it used (`toolchainPath` in JSON) and warns when it is
   inside the repository (`toolchainInProject`).
 - OpenSpec projects can compile and verify their capabilities in place. List them under
@@ -277,9 +306,12 @@ Files and toolchain:
   `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
   that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
   `formal/.lake` came from a cache.
+- `verify` fails when a compiled module changes, appears or goes away while the checks run. It
+  passes no variable that starts with `LD_` or `DYLD_` to Lean's tools, so a library in `LD_PRELOAD`
+  cannot make `leanchecker` accept a proof.
 - `verify` refuses compiled declarations that `leanchecker` accepts without looking at them, such as
   a constructor that is stored under another name. Lean does not write them, but someone who can
-  write to `formal/.lake` could prove anything with one.
+  write to `formal/.lake` could prove anything with one. The code for such a file is `BP209`.
 - `verify` refuses an `import` that is a path, such as `import «/data/Order»` or
   `import Init.«../Order»`. Lean reads any compiled file through one, and `verify` could take it for
   a module of Lean that needs no check. So a project with a compiled file could pass with a wrong
@@ -319,6 +351,7 @@ Files and toolchain:
 
 ### Fixed
 
+- Ctrl-C and SIGTERM remove the temporary directories of `verify`.
 - Error messages name the cause and the next step. Outside a project, `verify` and `doctor` say
   that there is none (new code `BP017`, exit 2) instead of failing to read `formal/`, and
   `compile` installs nothing there.
@@ -337,6 +370,8 @@ Files and toolchain:
   longer blames the implementation. A wrong output key is named, a module that Node cannot
   find is the headline of the failure, and a number a feature cannot hold is reported at the
   line of its step.
+- A suite whose program or working directory is missing is `BP304`, not a failed test (`BP302`).
+  Where Go cannot compile the test or find an import, the report names the line and what to do.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default
