@@ -219,9 +219,10 @@ fn each_kind_of_file_gets_its_decision() {
         ("rust-toolchain.toml", COMPARE, COMPARE),
         ("lean-toolchain", PROVE, PROVE),
         (".gitignore", COMPARE, COMPARE),
-        // Prose.
+        // Prose, which the code of a package may read, whatever its language.
+        ("a/CHANGELOG.md", COMPARE, NONE),
         ("README.md", NONE, NONE),
-        ("a/README.md", NONE, NONE),
+        ("a/README.md", COMPARE, NONE),
         ("docs/CHANGELOG.md", NONE, NONE),
         ("AGENTS.md", NONE, NONE),
         ("readme.md", NONE, if one_file { NONE } else { COMPARE }),
@@ -782,6 +783,17 @@ fn proofs_without_a_key_need_a_proof() {
     let report = project.plan();
     assert_eq!(package(&report, "a")["proofKey"], Value::Null);
     assert_eq!(package(&report, "a")["decision"], PROVE);
+}
+
+#[test]
+fn a_readme_that_links_to_another_one_counts_as_that_one() {
+    let project = Project::new();
+    let link = project.root().join("a/README.md");
+    fs::remove_file(&link).expect("remove");
+    symlink("../README.md", &link).expect("link");
+    project.rebase();
+    assert_eq!(project.decisions(), pair(NONE, NONE));
+    assert_eq!(project.with("README.md", "changed\n"), pair(COMPARE, NONE));
 }
 
 /// `verify` refuses the file, and Git often ignores the directory it is in.

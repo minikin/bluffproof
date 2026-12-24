@@ -39,10 +39,10 @@ const NOTES: [&str; 3] = [
 
 const BASE_MOVED: &str = "HEAD does not contain the base commit, so the base's own later changes count as changes too. To see only the changes of a branch, give the commit it started from, if that one was verified.";
 
-/// Files that people read and no build or test does, by exact name. Each is prose that a project
-/// has by convention. The verification stamp leaves most of them out for the same reason. Other
-/// Markdown is not on the list, because programs embed prompts and templates in it. Code that
-/// embeds one of these files is noticed before this list applies.
+/// Files outside every package that people read and seldom a build or test does, by exact name.
+/// Inside a package they count like any other file, because code can read them at run time and
+/// nothing here would notice that. Other Markdown is not on the list, because programs embed
+/// prompts and templates in it. Rust code that embeds one is noticed before this list applies.
 const PROSE: [&str; 9] = [
     "README.md",
     "CHANGELOG.md",
@@ -769,15 +769,14 @@ impl Subject {
         if name == b".gitignore" {
             return (NeedsComparison, "decides which files are compared");
         }
-        let prose = PROSE.iter().any(|prose| name == prose.as_bytes());
-        if within(path, &self.package) && !prose {
+        if within(path, &self.package) {
             return (NeedsComparison, "the implementation or its tests");
         }
         if references.iter().any(|reference| within(path, reference)) {
             return (NeedsComparison, "the package's code refers to it");
         }
-        if prose {
-            return (NotNeeded, "prose");
+        if PROSE.iter().any(|prose| name == prose.as_bytes()) {
+            return (NotNeeded, "prose outside the package");
         }
         if self.is_build_file_above(path) {
             return (
