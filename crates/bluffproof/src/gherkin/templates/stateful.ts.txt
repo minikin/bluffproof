@@ -24,6 +24,12 @@ type Message = {
   message: string;
 };
 
+/** The value as it is now, because a later command can change the object. */
+function kept(value: unknown): unknown {
+  const text = JSON.stringify(value) as string | undefined;
+  return text === undefined ? undefined : JSON.parse(text);
+}
+
 /** Runs one sequence of commands on a new adapter. `place` names the step that runs. */
 async function runSequence(input: Message['input'], place: { step: string }): Promise<unknown> {
   const adapter = @start@;
