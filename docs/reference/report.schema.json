@@ -345,6 +345,9 @@
               "texts",
               "leftOut",
               "partlyTried",
+              "nearPartlyTried",
+              "fitNoField",
+              "longTexts",
               "files",
               "skippedFiles",
               "inputs"
@@ -363,6 +366,15 @@
                 "type": "integer"
               },
               "partlyTried": {
+                "type": "integer"
+              },
+              "nearPartlyTried": {
+                "type": "integer"
+              },
+              "fitNoField": {
+                "type": "integer"
+              },
+              "longTexts": {
                 "type": "integer"
               },
               "files": {

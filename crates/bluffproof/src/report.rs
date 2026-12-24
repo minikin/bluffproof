@@ -418,13 +418,20 @@ fn code_summary(specs: &[CodeConstants]) -> Option<String> {
             let _ = write!(out, "; {} left out", counted(count, label));
         }
     }
-    let partly = sum(|spec| spec.partly_tried);
-    if partly > 0 {
-        let _ = write!(
-            out,
-            "; {} not tried in every field",
-            counted(partly, "constant")
-        );
+    for (count, what) in [
+        (sum(|spec| spec.partly_tried), "not tried"),
+        (
+            sum(|spec| spec.near_partly_tried),
+            "without the numbers next to them",
+        ),
+    ] {
+        if count > 0 {
+            let _ = write!(
+                out,
+                "; {} {what} in every field",
+                counted(count, "constant")
+            );
+        }
     }
     (!specs.is_empty()).then_some(out)
 }
@@ -3073,10 +3080,11 @@ mod tests {
             numbers: 91,
             left_out: 3,
             partly_tried: 90,
+            near_partly_tried: 91,
             inputs: 3_000,
             ..CodeConstants::default()
         }];
-        let line = "Constants from the code: 91 numbers and 0 texts gave 3,000 more inputs; 3 constants left out; 90 constants not tried in every field";
+        let line = "Constants from the code: 91 numbers and 0 texts gave 3,000 more inputs; 3 constants left out; 90 constants not tried in every field; 91 constants without the numbers next to them in every field";
         assert!(render_human(&report).contains(line));
         let comment = render_pr_comment(&report, MARKER);
         assert!(comment.contains(line), "{comment}");
