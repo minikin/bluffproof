@@ -1011,6 +1011,17 @@ fn build(root: &Path, module: &str, source: &str) {
     }
 }
 
+/// Builds `module` in a library that the project no longer has, as Lake did when it had one.
+fn build_without_a_target(root: &Path, module: &str, source: &str) {
+    let lakefile = root.join("formal/lakefile.toml");
+    let settings = fs::read_to_string(&lakefile).expect("lakefile");
+    let library = module.split('.').next().expect("a name");
+    let with_library = format!("{settings}\n[[lean_lib]]\nname = \"{library}\"\n");
+    write(&lakefile, &with_library);
+    build(root, module, source);
+    write(&lakefile, &settings);
+}
+
 /// The message of a run that ends before anything is examined.
 fn refused(root: &Path) -> String {
     let output = prove(root, &["--check", "--format", "json"]).expect("Lean was there");
@@ -1066,15 +1077,8 @@ fn a_compiled_module_in_place_of_one_of_lean_does_not_run() {
         return;
     }
     let ran = root.join("ran");
-    let lakefile = root.join("formal/lakefile.toml");
-    let settings = fs::read_to_string(&lakefile).expect("lakefile");
-    write(
-        &lakefile,
-        &format!("{settings}\n[[lean_lib]]\nname = \"Lake\"\n"),
-    );
     let evil = format!("initialize IO.FS.writeFile {ran:?} \"\"\n");
-    build(root, "Lake.Version", &evil);
-    write(&lakefile, &settings);
+    build_without_a_target(root, "Lake.Version", &evil);
     fs::remove_dir(root.join("formal/Lake")).expect("no source is left");
     let _ = fs::remove_file(&ran);
     let planted = root.join("formal/.lake/build/lib/lean/Lake/Version.olean");
@@ -1085,6 +1089,40 @@ fn a_compiled_module_in_place_of_one_of_lean_does_not_run() {
     let message = refused(root);
     assert!(!ran.exists(), "the initializer ran\n{message}");
     assert!(message.contains("module root `Lake`"), "{message}");
+}
+
+/// Lean finds a compiled module also when its source is gone or no target holds it any more.
+#[test]
+fn a_compiled_module_without_a_target_proves_nothing() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    if bluffproof(root).is_none() {
+        return;
+    }
+    let source = read(root);
+    let proves_nothing = |module: &str| {
+        let path = module.replace('.', "/");
+        let compiled = root.join(format!("formal/.lake/build/lib/lean/{path}.olean"));
+        assert!(compiled.is_file(), "Lake moved its output");
+        write(&root.join(SPEC), &format!("import {module}\n{source}"));
+        let output = prove(root, &["--check"]).expect("Lean was there");
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(!compiled.exists(), "{text}");
+        assert!(!output.status.success() && text.contains(&path), "{text}");
+        assert!(!text.contains("provable"), "{text}");
+        write(&root.join(SPEC), &source);
+    };
+    build_without_a_target(root, "Old", "def Old.limit : Nat := 7\n");
+    proves_nothing("Old");
+
+    // An executable holds its root and nothing below it, so not this module with a source.
+    write(
+        &root.join("formal/Main/Old.lean"),
+        "def Old.limit : Nat := 8\n",
+    );
+    build_without_a_target(root, "Main.Old", "def Old.limit : Nat := 7\n");
+    proves_nothing("Main.Old");
 }
 
 /// Lets the spec import a helper with this text.
