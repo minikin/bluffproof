@@ -4073,14 +4073,15 @@ command = ["broken"]
         fs::remove_dir_all(root).expect("remove test directory");
     }
 
+    /// Another process writes the script. A child that another test starts would inherit a file open
+    /// for writing here, and Linux does not run such a file.
     pub(super) fn write_script(path: &Path, body: &str) {
-        fs::write(path, body).expect("write test script");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(path, perms).unwrap();
-        }
+        let written = Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status();
+        assert!(written.expect("write test script").success());
     }
 
     #[test]
