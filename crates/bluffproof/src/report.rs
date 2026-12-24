@@ -812,9 +812,23 @@ pub(crate) fn excerpt(text: &str, max_bytes: usize) -> String {
                 || line.contains("BLUFFPROOF_PARITY_SEED=")
         })
         .collect();
-    let (mut kept, _) = take_within(key_lines.iter().rev(), KEPT, max_bytes / 5);
-    kept.retain(|line| !short.body.contains(line.as_str()));
-    kept.reverse();
+    // The failing input matters most, then the lines after it.
+    let input = key_lines
+        .iter()
+        .rposition(|line| line.contains("counterexample input:"));
+    let first = input.unwrap_or(key_lines.len().saturating_sub(KEPT));
+    let mut room = (max_bytes / 4).saturating_sub(" omitted, among them]".len());
+    let mut kept: Vec<String> = key_lines[first..]
+        .iter()
+        .map(|line| clean_log_line(line))
+        .filter(|line| !short.body.contains(line.as_str()))
+        .filter(|line| {
+            let left = room.checked_sub(line.len() + 1);
+            room = left.unwrap_or(room);
+            left.is_some()
+        })
+        .take(KEPT)
+        .collect();
     if kept.is_empty() {
         return short.body;
     }
@@ -3634,6 +3648,24 @@ mod tests {
 
         let wide = clip_log(&"x".repeat(5_000), 1_000, 40);
         assert!(wide.body.len() <= 1_000);
+    }
+
+    #[test]
+    fn a_short_excerpt_names_the_failing_input_before_the_rest() {
+        let filler = "a line of the test runner that says nothing\n".repeat(40);
+        let important = "counterexample input: {\"balance\":0,\"change\":-1,\"limit\":null}\nexpected: {\"accepted\":true,\"balance\":-1,\"owed\":1}\nactual: {\"accepted\":false,\"balance\":0,\"owed\":null}\n";
+        let seed = "seed: 3734035561 (set BLUFFPROOF_PARITY_SEED=3734035561 to repeat this run)\n";
+        let log = format!("{filler}{important}{seed}{filler}last line");
+        let all: Vec<_> = important.lines().chain([seed.trim_end()]).collect();
+        for (bytes, kept) in [(4_000, 4), (1_000, 3), (700, 2), (400, 1)] {
+            let text = excerpt(&log, bytes);
+            assert!(text.len() <= bytes, "{}: {text}", text.len());
+            let found: Vec<_> = text.lines().filter(|line| all.contains(line)).collect();
+            assert_eq!(found, all[..kept], "{bytes}: {text}");
+        }
+        // An input that is too long itself does not push out the other lines.
+        let oversized = log.replace(":null}", &format!(":{}}}", "1".repeat(300)));
+        assert!(excerpt(&oversized, 1_000).contains("expected: "));
     }
 
     #[test]

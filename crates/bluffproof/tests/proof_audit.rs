@@ -615,7 +615,6 @@ fn build_output_that_a_commit_brought_is_not_used() {
 
     git(&["add", "-f", "formal/.lake/build/lib/lean/Specs/Basic.olean"]);
     let expected = ["Git tracks formal/.lake/build/", "git rm -r --cached"];
-    // The proof cache holds a result for these files.
     assert_rejected(root, "forbiddenScan", &expected);
     let mut fresh = bluffproof(root).expect("a toolchain");
     let fresh = fresh.args(["verify", "--proof-only", "--fresh", "--format", "json"]);
@@ -635,6 +634,79 @@ fn build_output_that_a_commit_brought_is_not_used() {
     write(&build.join("Version.olean"), "");
     git(&["add", "-f", "formal/out"]);
     assert_rejected(root, "forbiddenScan", &["Git tracks formal/out/"]);
+}
+
+/// Lean finds the compiled file of a module that Lake no longer builds.
+#[test]
+fn a_module_that_lost_its_target_is_not_read_from_an_older_build() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let lakefile = root.join("formal/lakefile.toml");
+    let limit = |value: u8| {
+        write(
+            &root.join("formal/Low/Def.lean"),
+            &format!("def Low.limit : Nat := {value}\n"),
+        );
+    };
+    let library = "\n[[lean_lib]]\nname = \"Low\"\nglobs = [\"Low.+\"]\n";
+    write(&lakefile, &format!("{LAKEFILE}{library}"));
+    limit(7);
+    write(
+        &root.join("formal/Specs/Basic.lean"),
+        "import Low.Def\n\ntheorem Shared.basic : Low.limit = 7 := rfl\n",
+    );
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+
+    write(&lakefile, LAKEFILE);
+    limit(8);
+    let build = root.join("formal/.lake");
+    let kept = root.join("formal/kept");
+    std::fs::rename(&build, &kept).expect("keep the build output");
+    // An executable holds its root and nothing below it.
+    let executable = "\n[[lean_exe]]\nname = \"low\"\nroot = \"Low\"\n";
+    write(
+        &root.join("formal/Low.lean"),
+        "def main : IO Unit := pure ()\n",
+    );
+    for target in ["", executable] {
+        if build.exists() {
+            std::fs::remove_dir_all(&build).expect("remove the build output");
+        }
+        succeeds({
+            let mut copy = Command::new("cp");
+            copy.arg("-R").arg(&kept).arg(&build);
+            copy
+        });
+        write(&lakefile, &format!("{LAKEFILE}{target}"));
+        assert_rejected(root, "lakeBuild", &["Low"]);
+    }
+}
+
+#[test]
+fn build_only_runs_no_code_and_verifies_nothing() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let build = || {
+        let output = bluffproof(root)?.args(["verify", "--build-only"]).output();
+        let output = output.expect("run verify --build-only");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Some((output.status.success(), text))
+    };
+    let Some((ok, text)) = build() else { return };
+    assert!(ok && text.contains("Nothing is verified yet"), "{text}");
+    let olean = root.join("formal/.lake/build/lib/lean/Specs/Basic.olean");
+    assert!(olean.is_file());
+    assert!(!root.join("formal/.lake/bluffproof-verified.json").exists());
+
+    // Lean would run this while it builds, and it could hide itself before the scan reads it.
+    let evil = format!("{HONEST}\n#eval IO.FS.writeFile \"RAN\" \"\"\n");
+    write(&root.join("formal/Specs/Basic.lean"), &evil);
+    let (ok, text) = build().expect("a toolchain");
+    assert!(!ok && text.contains("#eval"), "{text}");
+    assert!(!root.join("formal/RAN").exists(), "the project's code ran");
 }
 
 #[test]

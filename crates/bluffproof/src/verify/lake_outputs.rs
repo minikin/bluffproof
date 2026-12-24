@@ -249,7 +249,16 @@ impl LibraryModules {
         })
     }
 
-    fn holds(&self, module: &[String]) -> bool {
+    /// The module of an executable. Lake looks for imports only in libraries, so an executable
+    /// holds nothing below its root.
+    pub(super) fn of_executable(root: &str) -> Option<Self> {
+        Some(Self {
+            roots: Vec::new(),
+            globs: vec![(lake_name(root)?, ModuleGlob::One)],
+        })
+    }
+
+    pub(super) fn holds(&self, module: &[String]) -> bool {
         let matched = |module: &[String]| {
             self.globs.iter().any(|(name, kind)| match kind {
                 ModuleGlob::One => module == name.as_slice(),
