@@ -100,7 +100,8 @@ inputs = ["backend/crates/**", "backend/Cargo.lock", "services/quota/tests/share
 paths = ["services/quota/tests/shared.rs"]
 ```
 
-Without `inputs`, or with an empty list, `plan` counts every change outside the package. A list
+Without `inputs`, or with an empty list, `plan` counts every change outside the package, except for
+[files such as `README.md`](cli.md#plan). A list
 that is too short makes `plan` answer `not_needed` for a change that matters, so prefer whole
 directories.
 
