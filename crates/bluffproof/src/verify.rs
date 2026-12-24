@@ -1969,7 +1969,7 @@ fn moves_the_lock_file(options: &[&str], suite: &Suite) -> bool {
             .any(|flag| arg.starts_with(flag))
     });
     let moves = |name: &str| {
-        ["CARGO_RESOLVER_", "CARGO_UNSTABLE_", "__CARGO_"]
+        ["CARGO_RESOLVER_", "CARGO_UNSTABLE_", "__CARGO_TEST_"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
     };
