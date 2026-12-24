@@ -153,7 +153,7 @@ codes! {
         "The inputs that a suite compares notice fewer faults than `min_percent` asks for",
         "Add the inputs that the report names, as scenarios or in specs/corpus";
     Unscored "BP306" exit 13:
-        "`min_percent` is set, but a spec has no strength score, or a condition that no fault could be tried in",
+        "`min_percent` is set, but a spec has no strength score, or a part of the model without a fault that was compared",
         "Fix the cause in the message, or take `min_percent` out of the configuration";
     Range "BP307" exit 13:
         "The model's result for a compared input is too large for the interface to carry",

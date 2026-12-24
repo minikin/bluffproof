@@ -266,7 +266,7 @@ These are the faults:
 | A number | One more, one less |
 | A text, a character, an enum value, `some` | Another text, character or value, `none` |
 | `{ s with field := value }` | The field keeps its old value |
-| A case of a `match` | The result of another case |
+| A case of a `match` | The result of another case, with simple values for variables that only that case has |
 
 Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
 not what a `deriving` clause writes. A number that is part of a type, such as the 3 in `Vector Nat 3`,
@@ -282,8 +282,9 @@ changed model has no answer, and the fault shows as
 fault that breaks a bound counts as noticed even if the rest of the model does not use that value.
 
 A type can repeat a condition of the model: in `Fin.last (if a ≤ 3 then 0 else 7)` it is also a part
-of the type of the result. `verify` then changes all copies in the definition together. It cannot do
-so when the type of the definition itself holds the condition.
+of the type of the result. The same goes for any other expression, such as the size in `Fin (size n)`.
+`verify` then changes all copies in the definition together, also those in its own type and in the
+types that the calls of the definition repeat.
 
 A fault counts as **noticed** when the changed model gives another answer than the model on an
 input that the suite compared, and as **missed** when only another input shows the difference. All
@@ -355,16 +356,26 @@ Strength: 6 of 6 faults noticed, 2 undecided; 13 more could not be tried and do 
   Every run notices at least 100% of the faults that count (`min_percent = 90`)
 ```
 
-A threshold also fails with the code `BP306` when a condition has faults that do not fit or are
-rejected, and no fault of that condition was tried, there or in another definition with the same
-condition. No score says anything about a mistake in it. The message names the condition. Put it in
-a definition of its own that returns `Bool`, and call that instead:
+A threshold also fails with the code `BP306` when a part of the model has faults that do not fit or
+that could not be tested, and no fault of the same part was compared. No score says anything about
+a mistake there. A part is any expression that faults change: a condition, arithmetic, a case of a
+`match` or a constant. These rules say what counts:
+
+- A fault was compared when an input showed it, noticed or missed, or when it ran on all inputs there
+  are. An undecided fault does not count: it can be in code that changes nothing.
+- A fault inside an expression is one of that expression, too.
+- A fault in a function such as `isFree` is also one of the condition `isFree (n + 1)`, but not of its
+  argument `n + 1`.
+- Two parts that say the same, here or in another definition, count as one.
+
+The message names the part. Put it in a definition of its own, and call that instead. For a
+condition, that is one that returns `Bool`:
 
 ```lean
 def isFree (total : Nat) : Bool := decide (total ≥ 300)
 ```
 
-Without a threshold, the JSON report names such conditions in `untestedConditions`.
+Without a threshold, the JSON report names such parts in `untestedParts`.
 
 With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
 cause: there is no score, no suite compared the spec, or no fault was decided. The message names the

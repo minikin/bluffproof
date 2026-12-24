@@ -618,14 +618,14 @@
               "minPercent": {
                 "type": "integer"
               },
-              "untestedConditions": {
+              "untestedParts": {
                 "type": "array",
                 "items": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["condition", "definition"],
+                  "required": ["part", "definition"],
                   "properties": {
-                    "condition": {
+                    "part": {
                       "type": "string"
                     },
                     "definition": {

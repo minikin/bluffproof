@@ -28,7 +28,7 @@ use crate::proof_cache::Store;
 use crate::report::VerifyReport;
 use crate::strength::{
     Catching, FaultReport, FaultStatus, SpecStrength, StrengthStatus, SuiteStrength, Undecided,
-    UntestedCondition,
+    UntestedPart,
 };
 
 pub(super) const PROGRAM: &str = concat!(
@@ -294,8 +294,8 @@ struct Run {
     kept: usize,
     /// The faults that change no answer.
     harmless: usize,
-    harmless_conditions: Vec<usize>,
-    conditions: Conditions,
+    harmless_parts: Vec<usize>,
+    parts: Parts,
     faults: Vec<(FaultRecord, Verdict)>,
     outcome: Option<Result<(), String>>,
 }
@@ -334,34 +334,31 @@ struct FaultRecord {
     subject: String,
     case: Option<usize>,
     cases: Option<usize>,
-    /// The conditions around the change, by position in the list of the spec.
+    /// The parts of the model that the change is in, by position in the list of the spec, its own
+    /// first.
     #[serde(default)]
-    conditions: Vec<usize>,
+    parts: Vec<usize>,
 }
 
-/// The conditions of a model, and which of its faults hold them.
+/// The expressions of a model that faults change, and where faults do not fit the types around them.
 #[derive(Default, Deserialize)]
-struct Conditions {
-    #[serde(default, rename = "conditions")]
-    all: Vec<Condition>,
-    /// Where faults do not fit the types around them.
+struct Parts {
+    #[serde(default, rename = "parts")]
+    all: Vec<Part>,
     #[serde(default)]
     unfit: Vec<Unfit>,
-    /// The conditions of faults that were left out because there are so many.
-    #[serde(default)]
-    untried: Vec<usize>,
 }
 
 #[derive(Deserialize)]
-struct Condition {
+struct Part {
     text: String,
-    /// The conditions that say the same, here or in another definition.
+    /// The parts that say the same, here or in another definition.
     same: Vec<usize>,
 }
 
 #[derive(Deserialize)]
 struct Unfit {
-    conditions: Vec<usize>,
+    parts: Vec<usize>,
     #[serde(flatten)]
     site: Site,
 }
@@ -400,8 +397,8 @@ impl Run {
             found: 0,
             kept: 0,
             harmless: 0,
-            harmless_conditions: Vec::new(),
-            conditions: Conditions::default(),
+            harmless_parts: Vec::new(),
+            parts: Parts::default(),
             faults: Vec::new(),
             outcome: too_many.then(|| Err(format!("more than {MAX_SUITES} suites compare it"))),
         }
@@ -435,7 +432,7 @@ impl Run {
             "spec" => {
                 self.found = number(&record, "found")?;
                 self.kept = number(&record, "kept")?;
-                self.conditions = parse(record)?;
+                self.parts = parse(record)?;
                 self.step = Step::Preparing;
             }
             _ => self.step = Step::Preparing,
@@ -451,7 +448,7 @@ impl Run {
         let verdict = verdict(record)?;
         if verdict.is_none() {
             self.harmless += 1;
-            self.harmless_conditions.extend(&fault.conditions);
+            self.harmless_parts.extend(&fault.parts);
         }
         self.faults.extend(verdict.map(|verdict| (*fault, verdict)));
         Ok(())
@@ -712,7 +709,7 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()
 
 /// Turns the records of a job into its score.
 fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, String> {
-    let untested_conditions = untested(context, &run);
+    let untested_parts = untested(context, &run);
     run.outcome.unwrap_or(Ok(()))?;
     let all = (1_u64 << job.suites.len()) - 1;
     let missed = |found: &FoundRecord| found.noticed & all != all;
@@ -792,54 +789,53 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         not_run: not_run + given_up,
         untried: run.found - run.kept.min(run.found),
         min_percent: None,
-        untested_conditions,
+        untested_parts,
         faults,
     }
     .counted()
 }
 
-/// The conditions with a fault that `verify` could not run, and with none that it ran, neither
-/// there nor where another definition says the same.
-fn untested(context: &Context<'_>, run: &Run) -> Vec<UntestedCondition> {
-    let list = &run.conditions;
-    let mut tried: BTreeSet<usize> = list.untried.iter().copied().collect();
-    tried.extend(&run.harmless_conditions);
-    let unfit = list.unfit.iter();
-    let mut open: Vec<_> = unfit
-        .map(|unfit| (&unfit.conditions, &unfit.site))
-        .collect();
-    for (fault, verdict) in &run.faults {
-        match verdict {
-            Verdict::Undecided(Undecided::DoesNotFit) => {}
-            Verdict::Undecided(reason) if reason.is_not_run() => {
-                open.push((&fault.conditions, &fault.site));
-            }
-            _ => tried.extend(&fault.conditions),
-        }
-    }
-    let is_tried = |index: &usize| {
-        let condition = list.all.get(*index);
-        condition.is_some_and(|condition| condition.same.iter().any(|same| tried.contains(same)))
-    };
+/// The parts of the model with a fault that `verify` could not run, and with none that it compared.
+fn untested(context: &Context<'_>, run: &Run) -> Vec<UntestedPart> {
     let mut named = BTreeSet::new();
     let mut found = Vec::new();
-    for (conditions, site) in open {
-        let Some(&first) = conditions.first() else {
-            continue;
-        };
-        if conditions.iter().any(is_tried) || !named.insert(first) {
+    for (part, site) in open_parts(run) {
+        if !named.insert((&site.definition, &part.text)) {
             continue;
         }
-        let text = list.all.get(first).map_or("", |known| known.text.as_str());
-        let (file, line) = place(context, site, text).unzip();
-        found.push(UntestedCondition {
-            condition: text.to_owned(),
+        let (file, line) = place(context, site, &part.text).unzip();
+        found.push(UntestedPart {
+            part: part.text.clone(),
             definition: site.definition.clone(),
             file,
             line: line.flatten(),
         });
     }
     found
+}
+
+/// The part of each fault that did not run, unless another fault of the same part was compared. The
+/// program states the rule, under "Parts without a test".
+fn open_parts(run: &Run) -> Vec<(&Part, &Site)> {
+    let list = &run.parts;
+    let mut compared: BTreeSet<usize> = run.harmless_parts.iter().copied().collect();
+    let unfit = list.unfit.iter();
+    let mut open: Vec<_> = unfit.map(|unfit| (&unfit.parts, &unfit.site)).collect();
+    for (fault, verdict) in &run.faults {
+        match verdict {
+            Verdict::Found(_) => compared.extend(&fault.parts),
+            Verdict::Undecided(reason) if reason.is_not_run() => {
+                open.push((&fault.parts, &fault.site));
+            }
+            Verdict::Undecided(_) => {}
+        }
+    }
+    let parts = open
+        .into_iter()
+        .filter_map(|(parts, site)| Some((list.all.get(*parts.first()?)?, site)));
+    parts
+        .filter(|(part, _)| !part.same.iter().any(|same| compared.contains(same)))
+        .collect()
 }
 
 /// Adds a fault to the score of each suite and returns those that miss it.
@@ -1185,7 +1181,7 @@ mod tests {
                 definition: "Specs.Fee.evaluate".into(),
                 lines: None,
             },
-            conditions: Vec::new(),
+            parts: Vec::new(),
             change: change.into(),
             before: "a\n  ≤ b".into(),
             after: "c".into(),
@@ -1233,6 +1229,47 @@ mod tests {
         run.interrupted(&Ending::TooMuchMemory, "", Some(0));
         assert_eq!((run.next_fault, run.faults.len()), (1, 1));
         assert_eq!(run.skip, [3]);
+    }
+
+    #[test]
+    fn only_a_compared_fault_of_the_same_part_is_a_test_of_it() {
+        let site = json!({"module": "Specs.A", "definition": "Specs.A.top", "lines": null});
+        let with = |mut value: Value| {
+            let fields = value.as_object_mut().expect("record");
+            fields.extend(site.as_object().expect("site").clone());
+            value
+        };
+        let run = |status: Value, parts: &[usize]| {
+            let mut run = Run::new(0, &job());
+            let list = json!({"found": 2, "kept": 2, "unfit": [with(json!({"parts": [0]}))], "parts": [
+                {"text": "n + 1", "same": [0, 2]},
+                {"text": "n", "same": [1]},
+                {"text": "x + 1", "same": [2]},
+            ]});
+            run.note("spec", list).expect("spec");
+            let fault = with(json!({"index": 0, "parts": parts}));
+            run.note("fault", fault).expect("fault");
+            run.note("result", status).expect("result");
+            let open = open_parts(&run)
+                .into_iter()
+                .map(|(part, _)| part.text.clone());
+            open.collect::<Vec<_>>()
+        };
+        let found = json!({"status": "found", "noticed": 0, "everyRun": 0, "repeatable": true,
+                           "input": 1, "model": 1, "fault": 2});
+        let undecided = |reason: &str| json!({"status": "undecided", "reason": reason});
+
+        assert_eq!(run(found.clone(), &[1, 0]), Vec::<String>::new());
+        assert_eq!(run(found.clone(), &[2]), Vec::<String>::new());
+        assert_eq!(
+            run(json!({"status": "harmless"}), &[0]),
+            Vec::<String>::new()
+        );
+        assert_eq!(run(found, &[1]), ["n + 1"]);
+        for reason in ["noInput", "didNotFinish", "doesNotFit"] {
+            assert_eq!(run(undecided(reason), &[0]), ["n + 1"], "{reason}");
+        }
+        assert_eq!(run(undecided("crashed"), &[1]), ["n + 1", "n"]);
     }
 
     #[test]
