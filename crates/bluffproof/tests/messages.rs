@@ -220,6 +220,35 @@ fn a_mistyped_spec_or_suite_name_is_named_with_those_there_are() {
 }
 
 #[test]
+fn committed_build_output_has_a_code_and_a_next_step_of_its_own() {
+    let project = project("(input : SpecInput)");
+    write(&project.path().join("formal/.lake/committed"), "");
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "--force", "formal/.lake/committed"],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(project.path())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "{args:?}");
+    }
+    let Some((report, first)) = failing(project.path(), &["--proof-only"], 11) else {
+        return;
+    };
+    assert_eq!(first["code"], "BP208", "{report}");
+    assert!(
+        said(&first, "message").starts_with("Git tracks"),
+        "{report}"
+    );
+    assert!(
+        said(&first, "hint").contains("git rm -r --cached"),
+        "{report}"
+    );
+}
+
+#[test]
 fn an_unused_hypothesis_is_refused_and_the_theorem_is_not_called_unproved() {
     let project = project("(input : SpecInput) (h : input.value > 0)");
     let Some((report, first)) = failing(project.path(), &["--proof-only"], 11) else {

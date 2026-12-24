@@ -128,6 +128,9 @@ codes! {
     Meaning "BP207" exit 11:
         "Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another",
         "Remove or rename what the message names";
+    TrackedBuild "BP208" exit 11:
+        "Git tracks a file in a build directory of Lake, which could hold another proof",
+        "Run `git rm -r --cached` on the directory, delete it and add it to `.gitignore`";
     Scenario "BP211" exit 12:
         "The model gives a different result than a scenario",
         "Correct `evaluate` in the Lean model";

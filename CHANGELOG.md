@@ -284,7 +284,8 @@ Files and toolchain:
 - `verify` refuses build output that Git tracks, in `.lake` or in the `buildDir` of
   `formal/lakefile.toml`. Lake uses a compiled file again when the record beside it fits, and a
   commit could bring both. Then a wrong proof passed, or the file ran code during the build. If you
-  commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`.
+  commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`. The
+  code is `BP208`.
 - `verify` refuses a module of the project that shares its first name with one of Lean, such as
   `Lake.Version`, before the build instead of after it, also when only the letter case differs.
 - No command passes escape sequences from the project to the terminal.

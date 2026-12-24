@@ -2844,6 +2844,7 @@ fn reuse_or_check_proofs(
     if let Err(err) = toolchain::refuse_tracked_builds(check.packages, check.lakefile) {
         report.forbidden_scan = GateStatus::Failed;
         report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+        report.failure = Some(Failure::at(Stage::ForbiddenScan, Code::TrackedBuild)(err));
         return None;
     }
     match cache.find(check, opts, (path_env, elan_home), oracle) {
