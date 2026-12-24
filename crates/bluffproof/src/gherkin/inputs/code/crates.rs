@@ -14,6 +14,7 @@ type Names = BTreeMap<String, PathBuf>;
 pub(super) struct Crates {
     tests: Names,
     libraries: BTreeMap<PathBuf, Names>,
+    skipped: usize,
 }
 
 impl Crates {
@@ -22,6 +23,7 @@ impl Crates {
         let mut manifests = Manifests {
             sources,
             read: BTreeMap::new(),
+            skipped: BTreeSet::new(),
         };
         let mut found = Self::default();
         let mut queue = VecDeque::from([PathBuf::new()]);
@@ -51,13 +53,20 @@ impl Crates {
                 found.libraries.insert(root, names);
             }
         }
+        found.skipped = manifests.skipped.len();
         found
+    }
+
+    /// How many path dependencies were not followed: links, those outside the project and those
+    /// past the limit.
+    pub(super) fn skipped(&self) -> usize {
+        self.skipped
     }
 
     /// The root file of the crate that is called `name` in the library with the root file `own`,
     /// or in the parity tests.
-    pub(super) fn named(&self, own: Option<&Path>, name: &str) -> Option<&Path> {
-        let names = own.map_or(Some(&self.tests), |own| self.libraries.get(own))?;
+    pub(super) fn named(&self, own: &Path, name: &str) -> Option<&Path> {
+        let names = self.libraries.get(own).unwrap_or(&self.tests);
         names.get(name).map(PathBuf::as_path)
     }
 }
@@ -66,6 +75,8 @@ impl Crates {
 struct Manifests<'a> {
     sources: &'a Sources,
     read: BTreeMap<PathBuf, Option<Rc<toml::Table>>>,
+    /// The directories that were not read, as the manifests write them or in the project.
+    skipped: BTreeSet<PathBuf>,
 }
 
 impl Manifests<'_> {
@@ -74,10 +85,15 @@ impl Manifests<'_> {
             return known.clone();
         }
         if self.read.len() >= MAX_FILES {
+            self.skipped.insert(dir.to_path_buf());
             return None;
         }
-        let text = self.sources.text(&dir.join("Cargo.toml"));
+        let path = dir.join("Cargo.toml");
+        let text = self.sources.text(&path);
         let found = text.and_then(|text| text.parse().ok()).map(Rc::new);
+        if found.is_none() && !self.sources.is_missing(&path) {
+            self.skipped.insert(dir.to_path_buf());
+        }
         self.read.insert(dir.to_path_buf(), found.clone());
         found
     }
@@ -109,17 +125,25 @@ impl Manifests<'_> {
     fn dependency(&mut self, dir: &Path, name: &str, value: &toml::Value) -> Option<PathBuf> {
         let path = |value: &toml::Value| value.get("path")?.as_str().map(PathBuf::from);
         if value.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
-            return normal(&dir.join(path(value)?));
+            return self.inside(&dir.join(path(value)?));
         }
         // The closest manifest with a workspace holds what its members share.
         for above in dir.ancestors() {
             let manifest = self.get(above);
             if let Some(workspace) = manifest.as_ref().and_then(|found| found.get("workspace")) {
                 let shared = workspace.get("dependencies")?.get(name)?;
-                return normal(&above.join(path(shared)?));
+                return self.inside(&above.join(path(shared)?));
             }
         }
         None
+    }
+
+    fn inside(&mut self, path: &Path) -> Option<PathBuf> {
+        let found = normal(path);
+        if found.is_none() {
+            self.skipped.insert(path.to_path_buf());
+        }
+        found
     }
 }
 

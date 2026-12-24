@@ -194,8 +194,8 @@ fn a_range_and_a_constant_in_the_code_reach_every_language_and_the_report() {
     let constants = &passed["codeConstants"][0];
     assert_eq!(constants["spec"], "Timer", "{passed:#}");
     assert_eq!(constants["skippedFiles"], 0, "{constants}");
-    // The three adapters and the file that each of them imports.
-    assert_eq!(constants["files"], 6, "{constants}");
+    // The three adapters, the file that each of them imports, and the root of the Rust crate.
+    assert_eq!(constants["files"], 7, "{constants}");
 
     // A branch on a number or a text that the feature and the model do not have.
     for file in ["src/timer.rs", "src/timer.ts", "src/timer.py"] {
