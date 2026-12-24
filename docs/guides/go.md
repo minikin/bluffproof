@@ -77,7 +77,7 @@ Counterexample (Go suite)
 ```
 
 A panic counts as a wrong answer and shows the message and the line in your code. The same holds for
-`runtime.Goexit`, for `os.Exit` and for a call that takes longer than 10 seconds.
+`runtime.Goexit`, for `os.Exit` and for a call that takes longer than 30 seconds.
 
 A panic in a goroutine that your code started ends the whole test, maybe some cases later. The report
 then names the case that was running and says that an earlier one can be the cause.
