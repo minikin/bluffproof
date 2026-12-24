@@ -458,7 +458,7 @@ fn conflicting_types_show_both_values_and_both_lines() {
     );
     refused(
         nested("{\"p\": [1, \"x\"]}", "{\"p\": []}"),
-        2,
+        3,
         &["inconsistent value types, \"x\" after [1]"],
     );
     refused(

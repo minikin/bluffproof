@@ -647,12 +647,25 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
     }
 
     if loaded.features.is_empty() {
-        let planned = plan_empty_compile(root, &slugs, opts).map_err(failed(Code::OutOfSync))?;
-        let outcome = Outcome::planned(&planned, std::iter::empty());
-        apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
-        return Ok(outcome);
+        return compile_without_features(root, &slugs, opts);
     }
     write_compiled(root, &loaded, &languages, opts)
+}
+
+/// Removes what features that are gone left behind.
+fn compile_without_features(
+    root: &Path,
+    slugs: &BTreeSet<&str>,
+    opts: &CompileOptions,
+) -> Result<Outcome, Failure> {
+    let planned = plan_empty_compile(root, slugs, opts).map_err(failed(Code::OutOfSync))?;
+    // Without formal/ there is nothing to clean up, and agent files would be all it wrote.
+    if !root.join("formal").is_dir() {
+        return Ok(Outcome::no_feature());
+    }
+    let outcome = Outcome::planned(&planned, std::iter::empty());
+    apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
+    Ok(outcome)
 }
 
 /// Writes what the features compile to.
@@ -8223,7 +8236,7 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
     })
 }
 
-fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
+pub(super) fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
     let mut out = String::from("\n  def evaluate (input : SpecInput) : SpecOutput :=\n");
     let (fallback, cases) = feature
         .scenarios

@@ -1831,7 +1831,7 @@ WHEN an order is light the system SHALL say so.
         assert!(shown.contains("\"express\": Option(Bool)"), "{shown}");
         refused(
             &edited("weightGrams is 500", "weightGrams is -500"),
-            14,
+            16,
             "declare the field with `@int(weightGrams)`",
         );
         for tag in ["@int(weightGrams)", "@optional(express)"] {
@@ -1863,7 +1863,7 @@ WHEN an order is light the system SHALL say so.
                 5,
                 "on its own line",
             ),
-            (purpose("`@range(weightGrams, 0..499)`"), 16, "500"),
+            (purpose("`@range(weightGrams, 0..499)`"), 18, "500"),
             (purpose("`@range(weightGrams, 9..1)`"), 5, "9..1"),
             (
                 edited(

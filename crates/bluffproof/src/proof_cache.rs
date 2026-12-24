@@ -315,7 +315,7 @@ impl Build {
     }
 }
 
-const BUILD_CHANGED: &str = "the build output changed during the run";
+pub(crate) const BUILD_CHANGED: &str = "the build output changed during the run";
 
 /// Every file that Lean can load from `dirs`, with the index of its directory, in a fixed order.
 fn module_files(dirs: &[PathBuf]) -> Result<Vec<(usize, String)>, String> {
