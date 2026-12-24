@@ -377,10 +377,12 @@ impl Search<'_> {
             }
         }
         // An `impl` can be in any module of the crate, and no path has to lead there.
-        for names in declared_modules(tokens) {
+        let declared = declared_modules(tokens);
+        self.skipped += declared.cut;
+        for names in declared.found {
             let mut module = from.module.clone();
             module.extend(names.into_iter().map(str::to_owned));
-            if module.len() > MAX_DEPTH {
+            if module.len() > MAX_DEPTH || self.others.len() >= MAX_LOOKUPS {
                 self.skipped += 1;
             } else {
                 self.add_other(&from.root, module, true);
@@ -458,24 +460,37 @@ fn module_files(root: &Path, module: &[String]) -> Vec<PathBuf> {
     vec![path.with_extension("rs"), path.join("mod.rs")]
 }
 
-/// The path of each module that a Rust file declares without its content, from that file on.
-fn declared_modules(tokens: &[Token]) -> Vec<Vec<&str>> {
-    let mut found = Vec::new();
-    // The open braces, with the names of those that hold a module.
-    let mut open: Vec<Option<&str>> = Vec::new();
+/// The path of each module that a Rust file declares without its content, from that file on, up to
+/// as many as are looked up.
+fn declared_modules(tokens: &[Token]) -> Imports<Vec<&str>> {
+    let mut found = Imports {
+        found: Vec::new(),
+        cut: 0,
+    };
+    let mut depth = 0_usize;
+    // The open modules, each with the depth of its content. Other braces are not looked at again.
+    let mut open: Vec<(&str, usize)> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         let name = index.checked_sub(2).and_then(|at| {
             let named = tokens[at].is_word("mod");
             named.then(|| word(&tokens[at + 1])).flatten()
         });
-        match token {
-            Token::Mark('{') => open.push(name),
-            Token::Mark('}') => {
-                open.pop();
+        match (token, name) {
+            (Token::Mark('{'), _) => {
+                depth += 1;
+                open.extend(name.map(|name| (name, depth)));
             }
-            Token::Mark(';') if name.is_some() => {
-                let names = open.iter().copied().chain([name]).flatten();
-                found.push(names.take(MAX_DEPTH + 1).collect());
+            (Token::Mark('}'), _) => {
+                open.pop_if(|(_, inside)| *inside == depth);
+                depth = depth.saturating_sub(1);
+            }
+            (Token::Mark(';'), Some(name)) => {
+                if open.len() < MAX_DEPTH && found.found.len() < MAX_LOOKUPS {
+                    let above = open.iter().map(|(name, _)| *name);
+                    found.found.push(above.chain([name]).collect());
+                } else {
+                    found.cut += 1;
+                }
             }
             _ => {}
         }

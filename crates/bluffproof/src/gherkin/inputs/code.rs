@@ -526,6 +526,63 @@ mod tests {
         assert_eq!(skipped(&files), (false, 8));
     }
 
+    /// The first file took minutes when each `mod` looked at every open brace.
+    #[test]
+    fn many_declared_modules_take_bounded_time() {
+        let start = std::time::Instant::now();
+        let nested = "mod a {".repeat(20_000) + &"mod x;".repeat(50_000);
+        let nearly = "mod a {".repeat(31) + &"mod x;".repeat(70_000);
+        for source in [
+            "{".repeat(240_000) + &"mod x;".repeat(40_000),
+            nested,
+            nearly,
+        ] {
+            let dir = project(&[
+                ("Cargo.toml", "[package]\nname = \"shop\"\n"),
+                ("tests/01_fee_oracle.rs", "use shop::f;"),
+                ("src/lib.rs", &format!("const A: u8 = 77; {source}")),
+            ]);
+            let (found, report) = read(dir.path(), &Constants::default());
+            assert_eq!(found.nats, BTreeSet::from([77]));
+            assert!(report.skipped_files > 0, "{report:?}");
+        }
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn rust_files_that_lead_to_each_other_are_read_once() {
+        let dir = project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"shop\"\n[dependencies]\nrates = { path = \"rates\" }\n",
+            ),
+            (
+                "tests/01_fee_oracle.rs",
+                "extern crate shop; use shop::a::P;",
+            ),
+            (
+                "src/lib.rs",
+                "mod lib; mod a; pub use shop; pub use rates; extern crate rates as r; const A: u8 = 71;",
+            ),
+            (
+                "src/a.rs",
+                "#[path = \"a.rs\"] mod again; pub use crate::a; use super::a::again; const B: u8 = 72;",
+            ),
+            (
+                "rates/Cargo.toml",
+                "[package]\nname = \"rates\"\n[dependencies]\nshop = { path = \"..\" }\n",
+            ),
+            (
+                "rates/src/lib.rs",
+                "pub use shop; pub use rates; extern crate shop as s; const C: u8 = 73;",
+            ),
+        ]);
+        let (found, report) = read(dir.path(), &Constants::default());
+        assert_eq!(found.nats, BTreeSet::from([71, 72, 73]));
+        // The test and three files. The module with a `#[path]` is not followed.
+        assert_eq!((report.files, report.skipped_files), (4, 1));
+    }
+
     #[test]
     fn a_dependency_behind_a_link_is_counted() {
         let library = "[package]\nname = \"rates\"\n";
