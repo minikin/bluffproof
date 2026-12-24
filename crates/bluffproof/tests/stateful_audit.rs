@@ -82,7 +82,15 @@ impl Project {
 #[test]
 fn rules_about_every_reachable_state_pass() {
     let project = Project::new();
+    let attempts = include_str!("fixtures/stateful/attempts.feature");
+    write(&project.root().join("specs/05-attempts.feature"), attempts);
+    project.compile();
     project.fill(MODEL, &format!("{RULES}\n{HONEST}"));
+    project.fill_module(
+        "Attempts",
+        include_str!("fixtures/stateful/attempts-model.lean"),
+        include_str!("fixtures/stateful/attempts-rules.lean"),
+    );
     let Some((report, log)) = project.verify() else {
         return;
     };

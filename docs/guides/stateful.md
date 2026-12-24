@@ -108,19 +108,24 @@ first by induction on `Reachable`: once for `start` and once for `next`. Write t
 `private theorem`. `verify` takes every other theorem for a rule, and a fact about the state alone is
 none.
 
-`verify` refuses a theorem that says nothing about what a command does:
+`verify` refuses the usual theorems that say nothing about what a command does:
 
 - one that is only about the fields of `State`, because no implementation shows them. Say what a
   command returns, or what `observe` shows.
-- one that does not cover the whole life of the object. A rule has one of two forms. It is about a
-  variable `state`, which it can assume to be `Reachable`. Or it uses `evaluate` with commands of
-  any length: `.acquire args :: rest` for a rule about the first command, or
+- one that is only about a few states or a few short sequences. A rule has one of two forms. It is
+  about a variable `state`, which it can assume to be `Reachable`. Or it uses `evaluate` with
+  commands that can go on: `.acquire args :: rest` for a rule about the first command, or
   `List.replicate n (.acquire args)` for one about many attempts.
 
 A rule may assume things about `rest` and `n`, but nothing that limits how long the sequence can get.
 `∀ command ∈ rest, command ≠ .reset` and `n ≤ setup.limit` are fine. `rest = []`, `rest.length < 5`
 and a condition of a form that `verify` does not know are refused, and so is every use of `Reachable`
-other than to assume it.
+other than to assume it. A theorem such as `steps.length ≠ 1 ∨ ...`, which holds for any longer run
+whatever the commands do, is refused too.
+
+This finds the usual mistakes, not all of them. A rule that passes can still say little, for example
+when an `∨` or an `if` in it holds for most sequences. The strength score does not show that either:
+it measures the compared inputs, not the rules. So read what each rule promises, and when.
 
 `verify` does not notice a rule whose condition no reachable state meets. For example, a rule that
 assumes `state.count > setup.limit` says nothing when the count never passes the limit. To check a
@@ -179,7 +184,7 @@ This lock never expires. No scenario of the feature shows that, and no single co
 - 1,000 random sequences of up to 50 commands, in which values come back or move by one
 
 A mistake that needs a longer sequence, or values that none of these reach, can pass. The proof
-covers every sequence, but only for the model.
+covers what the rules say, and only for the model.
 
 ## Limits
 

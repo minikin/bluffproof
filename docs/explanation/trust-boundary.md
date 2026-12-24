@@ -44,9 +44,10 @@ A bug in one of these checks could let a false pass through. They are ordinary c
   capabilities, a theorem fails if it never applies the model, speaks only about inputs that are
   written out, assumes something impossible, would hold for any model at all, or repeats the
   statement of another rule. [Below](#empty-theorems-a-reviewer-must-find) is what this does not find.
-- **Rules about every state.** In a `@stateful` feature, a theorem must hold for any reachable state,
-  or for command sequences of any length. `verify` accepts the
-  [forms that it knows](../guides/stateful.md#3-prove-the-rules) and refuses every other one.
+- **Rules about more than a few states, as far as the check finds that.** In a `@stateful` feature,
+  a theorem must be about a variable state or about command sequences that can go on. `verify` accepts the
+  [forms that it knows](../guides/stateful.md#3-prove-the-rules). A rule of such a form can still say
+  little. The strength score does not show that, because it measures the compared inputs, not the rules.
 - **Oracle routing.** The oracle must send each spec name to that spec's own model.
 
 ### Empty theorems a reviewer must find

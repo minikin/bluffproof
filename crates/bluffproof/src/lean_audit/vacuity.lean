@@ -597,13 +597,15 @@ private def Context.show (ctx : Context) (expr : Expr) : MetaM String := do
 
 /-! ## What a theorem about a machine covers
 
-A theorem about a machine has to hold at any point of its life. There are two ways to say that:
+A theorem about a machine should say something about any point of its life. There are two ways to
+say that:
 
 1. A variable `state`. `Reachable setup state` may stand as an assumption, and nowhere else.
 2. Commands with a part of any length: a variable `rest`, as in `first :: rest`, or `n` in
    `List.replicate n command`. What the theorem assumes about that part may not limit its length.
 
-Any other form is refused. So what this section does not know never counts as covered. -/
+Any other form is refused. A theorem of these forms can still say little: this section finds the
+usual mistakes, and not every condition that makes a rule hold for few sequences. -/
 
 private def Context.isReachable (ctx : Context) (expr : Expr) : Bool :=
   ctx.machine && expr.getAppFn.isConstOf (twinName (ctx.model ++ `Reachable))
@@ -660,6 +662,9 @@ private partial def Context.growing (ctx : Context) (env : Environment) (expr : 
     | HAppend.hAppend _ _ _ _ first second => ctx.growing env first ++ ctx.growing env second
     | List.append _ first second => ctx.growing env first ++ ctx.growing env second
     | List.map _ _ _ list => ctx.growing env list
+    | List.tail _ list => ctx.growing env list
+    | List.dropLast _ list => ctx.growing env list
+    | List.drop _ count list => if ctx.growing env count |>.isEmpty then ctx.growing env list else #[]
     | List.replicate _ count _ => ctx.growing env count
     | HAdd.hAdd _ _ _ _ first second => ctx.growing env first ++ ctx.growing env second
     | Nat.succ number => ctx.growing env number
@@ -708,6 +713,8 @@ private inductive Limit where
   | number
   /-- It has a condition on each item: a function of an item of this type. -/
   | items (type condition : Expr)
+  /-- It has a condition on each two items, one after the other in the list. -/
+  | pairs (type relation : Expr)
   | unknown
 
 /-- The type of the items of `part`, and how an item of `list` comes from one of them. -/
@@ -721,6 +728,9 @@ private partial def Context.itemOf (ctx : Context) (part list : Expr) : MetaM (O
   if ctx.isRun list then return ← same list
   match_expr list with
   | List.cons _ _ rest => ctx.itemOf part rest
+  | List.tail _ list => ctx.itemOf part list
+  | List.dropLast _ list => ctx.itemOf part list
+  | List.drop _ _ list => ctx.itemOf part list
   | HAppend.hAppend _ _ _ _ first second => return (← ctx.itemOf part first).or (← ctx.itemOf part second)
   | List.append _ first second => return (← ctx.itemOf part first).or (← ctx.itemOf part second)
   | List.map _ _ change list =>
@@ -764,7 +774,12 @@ private partial def Context.limitOf (ctx : Context) (part assumption : Expr) : M
   match_expr claim with
   | Membership.mem _ _ _ list member =>
     return if isGrowing list && !mentions part member then .none else .unknown
-  | List.Pairwise _ relation list => items list fun item => return (mkApp2 relation item item).headBeta
+  | List.Pairwise _ relation list =>
+    let some (type, item) ← ctx.itemOf part list | return .unknown
+    if mentions part relation || mentions part item then return .unknown
+    withLocalDeclD `first type fun first => withLocalDeclD `second type fun second => do
+      let holds := (mkApp2 relation (mkApp item first).headBeta (mkApp item second).headBeta).headBeta
+      return .pairs type (← mkLambdaFVars #[first, second] holds)
   | Eq _ value result =>
     if mentions part result then return .unknown
     match_expr value with
@@ -797,11 +812,15 @@ private def Context.oddNumber? (ctx : Context) (part : Expr) (assumptions : Arra
         return some claim
   return none
 
+/-- How many items in a row have to be possible, and how many steps count as a long run. -/
+private def chainLength : Nat := 4
+
 /-- The assumption that can limit how long `part` gets, if there is one. -/
 private def Context.limit? (ctx : Context) (goal : MVarId) (part : Expr) : MetaM (Option Expr) := goal.withContext do
   let assumptions := (← statements goal).toList.drop 1 |>.toArray
   let list? := (← whnfR (← inferType part)).isAppOf ``List
   let mut conditions : Array (Expr × Expr × Expr) := #[]
+  let mut relations : Array (Expr × Expr × Expr) := #[]
   let mut compared := none
   for assumption in assumptions do
     match ← ctx.limitOf part assumption with
@@ -809,6 +828,7 @@ private def Context.limit? (ctx : Context) (goal : MVarId) (part : Expr) : MetaM
     | .unknown => return some assumption
     | .number => compared := some assumption
     | .items type condition => conditions := conditions.push (type, condition, assumption)
+    | .pairs type relation => relations := relations.push (type, relation, assumption)
   if let some assumption := compared then
     let number ← if list? then mkAppM ``List.length #[part] else pure part
     if let some odd ← ctx.oddNumber? number assumptions then return some odd
@@ -829,6 +849,19 @@ private def Context.limit? (ctx : Context) (goal : MVarId) (part : Expr) : MetaM
     let one ← mkFreshExprSyntheticOpaqueMVar impossible
     let some one ← ctx.takeApart (← one.mvarId!.intros).2 | return some own[0]!.2.2
     if ← ctx.proves one then return some own[0]!.2.2
+  for (type, relation, assumption) in relations do
+    let own := conditions.filter (·.1 == type)
+    -- Items in a strict order differ, so one item does not stand for all. A few in a row show most
+    -- orders that no long list has.
+    let impossible ← withLocalDeclsDND ((Array.range chainLength).map fun index => (.mkSimple s!"item{index}", type)) fun items => do
+      let mut claims := items.flatMap fun item => own.map fun (_, condition, _) => (mkApp condition item).headBeta
+      for h : second in [0:items.size] do
+        for first in items.extract 0 second do
+          claims := claims.push (mkApp2 relation first items[second]).headBeta
+      mkForallFVars items (← claims.foldrM (fun claim rest => mkArrow claim rest) (mkConst ``False))
+    let chain ← mkFreshExprSyntheticOpaqueMVar impossible
+    let some chain ← ctx.takeApart (← chain.mvarId!.intros).2 | return some assumption
+    if ← ctx.proves chain then return some assumption
   return none
 
 /-- Whether the conclusion `expr` uses `part` only in ways that hold it to every length. In
@@ -869,7 +902,31 @@ private def Context.plainGoal (ctx : Context) (goal : MVarId) : MetaM MVarId := 
     catch _ => return goal
   simplify (← substVars (← simplify goal))
 
-/-- What `goal` covers of the life of a machine. `none` when it covers all of it. -/
+/-- Whether `goal` holds for any steps at all as soon as there are a few of them. Then it says
+something about a few short sequences only, as `steps.length ≠ 1 ∨ claim` does. -/
+private def Context.holdsForLongRuns (ctx : Context) (goal : MVarId) : MetaM Bool := goal.withContext do
+  let runs := (← statements goal).foldl (fun found expr => collectAll ctx.isRun expr found) #[]
+  let assumptions ← (← getLCtx).getFVarIds.filterM fun id => return !(← id.getDecl).isImplementationDetail && (← isProof (.fvar id))
+  let mut claim ← mkForallFVars (assumptions.map .fvar) (← instantiateMVars (← goal.getType))
+  -- How a condition is decided can still name the run in its old form.
+  claim := claim.replace fun expr =>
+    if (expr.isAppOf ``ite || expr.isAppOf ``dite) && expr.getAppNumArgs ≥ 5 then
+      let condition := expr.getArg! 1
+      let decided := mkApp (mkConst ``Classical.propDecidable) condition
+      some (mkAppN expr.getAppFn (expr.getAppArgs.set! 2 decided))
+    else none
+  for run in runs do
+    let_expr List step := (← whnfR (← inferType run)) | return false
+    let names := (Array.range chainLength).map fun index => (.mkSimple s!"step{index}", step)
+    claim ← withLocalDeclsDND (names.push (`others, ← inferType run)) fun vars => do
+      let steps ← vars.pop.foldrM (fun step steps => mkAppM ``List.cons #[step, steps]) vars.back!
+      mkForallFVars vars (claim.replace fun expr => if expr == run then some steps else none)
+  try check claim catch _ => return false
+  let long ← mkFreshExprSyntheticOpaqueMVar claim
+  let some long ← ctx.takeApart (← long.mvarId!.intros).2 | return true
+  ctx.proves long
+
+/-- What `goal` covers of the life of a machine. `none` when no limit was found. -/
 private def Context.coverage (ctx : Context) (goal : MVarId) : MetaM (Option Content) := do
   let goal ← ctx.plainGoal goal
   goal.withContext do
@@ -903,6 +960,8 @@ private def Context.coverage (ctx : Context) (goal : MVarId) : MetaM (Option Con
           limit := some s!"with {← ctx.show assumption}"
         else if !(← ctx.usesPlainly part target) then
           limit := some s!"the conclusion has a condition on {← ctx.show part}"
+        else if ← ctx.holdsForLongRuns goal then
+          return some (.limited "with many steps, it holds whatever they are")
         else return none
     if let some why := limit then return some (.limited why)
     let isInner (expr : Expr) : Bool := ctx.isModel expr || (ctx.isCall expr && expr.getAppArgs.any (·.hasLooseBVars))
@@ -986,7 +1045,7 @@ private def Context.describe (ctx : Context) (under : String) (part : Expr) : Co
   | .fixedInput =>
     let what := if ctx.machine then "the first commands after the start" else "inputs that are written out"
     return s!"{← ctx.show part} is only about {what}"
-  | .limited why => return s!"{← ctx.show part} does not cover sequences of every length: {why}"
+  | .limited why => return s!"{← ctx.show part} says nothing about long sequences: {why}"
   | .unreachable claim => return s!"{← ctx.show part} says something about `Reachable` itself: {claim}"
   | .hiddenState => return s!"{← ctx.show part} is only about the state inside the model, which no implementation shows"
   | .someInput => return s!"{← ctx.show part} says that some inputs have this result, but not which ones"
