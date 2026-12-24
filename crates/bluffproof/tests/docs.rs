@@ -274,7 +274,7 @@ fn corpus_counts_match_sources_and_documentation() {
     let specs = corpus.len();
     let theorems = corpus.values().map(|(theorems, _)| theorems).sum::<usize>();
     let examples = corpus.values().map(|(_, examples)| examples).sum::<usize>();
-    assert_eq!((specs, theorems, examples), (36, 316, 139));
+    assert_eq!((specs, theorems, examples), (36, 330, 139));
 
     let spec_docs = files_with_extension(&root.join("specs"), "md")
         .into_iter()
