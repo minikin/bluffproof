@@ -66,6 +66,18 @@ function sampleInput(
   if (Array.isArray(shape)) {
     return Array.from({ length: below(16) }, () => sampleInput(shape[0], below, guide, nats, strings));
   }
+@range@  if (isRange(shape)) {
+@range@    const [min, max] = shape.$range;
+@range@    const placed = nats.length;
+@range@    const drawn = sampleInput(shape.$of, below, guide, nats, strings) as number;
+@range@    if (below(4) !== 0 && fitRange(shape.$range, drawn) === drawn) return drawn;
+@range@    nats.length = placed;
+@range@    const kind = below(4);
+@range@    const other = min + below(Math.min(max - min + 1, MAX_SAFE_INT));
+@range@    const value = kind === 0 ? min : kind === 1 ? max : other;
+@range@    nats.push(Math.abs(value));
+@range@    return value;
+@range@  }
 @option@  if ('$option' in shape) {
 @option@    return below(4) === 0 ? null : sampleInput(shape.$option as Shape, below, guide, nats, strings);
 @option@  }

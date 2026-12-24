@@ -240,6 +240,8 @@ enum Shape {
     Nat,
 @int@    Int,
 @option@    Option(&'static Shape),
+@range@    /// A number of the given shape from the first end to the second, both included.
+@range@    Range(i64, i64, &'static Shape),
     Bool,
     String,
     Enum(&'static [&'static str]),
@@ -442,6 +444,7 @@ impl ParityReport {
 @int@            Json::Array(items.iter().map(|value| typed(item, value)).collect())
 @int@        }
 @int@@option@        (Shape::Option(inner), value) => typed(inner, value),
+@int@@range@        (Shape::Range(_, _, inner), value) => typed(inner, value),
 @int@        _ => value.clone(),
 @int@    }
 @int@}

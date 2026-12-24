@@ -246,6 +246,85 @@ fn a_go_parity_test_finds_planted_mistakes() {
     assert!(message(&report).contains("undefined: of"), "{report}");
 }
 
+const TIMER: &str =
+    "@slug(01-timer) @int(offset) @range(minutes, 10..525600) @range(offset, -720..840)
+Feature: Timer
+  Rule: The seconds are the minutes times 60
+    Scenario: One hour
+      Given minutes is 60 and offset is 60
+      Then seconds is 3600 and ahead is true
+";
+
+/// The code takes smaller numbers than the feature's types can hold.
+const TIMER_GO: &str = r#"package timer
+
+import "os"
+
+func Seconds(minutes uint32, offset int16) (uint64, bool) {
+	bug := os.Getenv("BUGS")
+	if bug == "end" && minutes == 525600 || bug == "low" && offset == -720 || bug == "all" {
+		return 1, false
+	}
+	return uint64(minutes) * 60, offset > 0
+}
+"#;
+
+#[test]
+fn numbers_of_a_go_test_stay_in_their_range() {
+    if !has_go() {
+        return;
+    }
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/01-timer.feature"), TIMER);
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    write(&root.join("go.mod"), "module example.com/shop\n\ngo 1.21\n");
+    write(&root.join("timer/timer.go"), TIMER_GO);
+    run(root, &["compile", "--no-agents", "--lang", "go"]);
+    fill_model(
+        root,
+        "Timer",
+        "def evaluate (input : SpecInput) : SpecOutput :=
+  { seconds := input.minutes * 60, ahead := decide (0 < input.offset) }",
+        "theorem rule_1_the_seconds_are_the_minutes_times_60 (input : SpecInput) :
+    (evaluate input).seconds = input.minutes * 60 := rfl",
+    );
+    // Numbers outside the range would lose digits here, and the comparison would fail.
+    write(
+        &root.join("tests/01_timer_oracle/adapter_test.go"),
+        "package oracle
+
+import \"example.com/shop/timer\"
+
+func evaluate(input Input) Output {
+	seconds, ahead := timer.Seconds(uint32(input.Minutes), int16(input.Offset))
+	return Output{Seconds: seconds, Ahead: ahead}
+}
+",
+    );
+    let Some((passed, report)) = verify(root, "", &[]) else {
+        return;
+    };
+    assert!(passed, "{report}");
+    assert_eq!(
+        report["ranges"].as_array().map(Vec::len),
+        Some(2),
+        "{report}"
+    );
+    assert_eq!(report["codeConstants"], Value::Null, "{report}");
+    // Both ends are always tried, and a simpler input never leaves the range.
+    for (bug, field, number) in [
+        ("end", "minutes", 525_600),
+        ("low", "offset", -720),
+        ("all", "minutes", 10),
+    ] {
+        let (passed, report) = verify(root, bug, &[]).expect("Lean toolchain");
+        assert!(!passed, "{report}");
+        let input = &report["diagnostics"][0]["counterexample"]["input"];
+        assert_eq!(input[field], number, "{bug}: {report}");
+    }
+}
+
 /// Goes wrong in a different way for each credit.
 const WRONG: &str = r#"package oracle
 

@@ -46,6 +46,7 @@ stops and names the file to change.
 |---|---|
 | `Nat` | `uint64` |
 | `Int`, with `@int` | `int64` |
+| A number with [`@range`](../reference/gherkin.md#number-ranges) | The same `uint64` or `int64`. `verify` sends only numbers of the range, so a conversion such as `uint32(input.Minutes)` is safe when the range fits. |
 | `Bool`, `String` | `bool`, `string` |
 | `@enum(tier: basic, gold)` | `type InputTier string`, with the constants `InputTierBasic` and `InputTierGold` |
 | `@optional(note)` | `*string`, where `nil` is `null` |

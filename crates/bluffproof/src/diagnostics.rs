@@ -986,6 +986,7 @@ impl<'a> Index<'a> {
                 found.spec = located(self.root, feature.rule_place(0));
             }
         }
+        explain_output_range(&mut found, &witness);
         for value in [
             &mut witness.input,
             &mut witness.expected,
@@ -1029,6 +1030,25 @@ pub(crate) const KEEPS_STATE: &str = "So evaluate keeps state between calls, or 
 
 /// Says that an input may be innocent.
 pub(crate) const PROCESS_ENDED: &str = "The process ended during this case, so no simpler input could be tried. The cause can be an earlier case, for example a goroutine or a thread that it started and that failed later. What the suite printed can tell more.";
+
+/// The model's own result is outside a `@range` of the output, so the code is not to blame.
+fn explain_output_range(found: &mut Diagnostic, witness: &Counterexample) {
+    let refused = (witness.expected.get("error"))
+        .and_then(Value::as_str)
+        .and_then(|error| error.strip_prefix("field 'result."))
+        .and_then(|error| error.split_once("' is "))
+        .filter(|(_, rest)| rest.contains(", outside its range "));
+    let Some((field, rest)) = refused else {
+        return;
+    };
+    let input = clip_line(&witness.input.to_string(), 160);
+    found.message = format!(
+        "for {input} the model's own result `{field}` is {rest}. This says nothing about your code"
+    );
+    found.hint = format!(
+        "Correct `evaluate` in the Lean model, or ask whoever owns the rules whether the `@range` of `{field}` is right. If no caller can pass such an input, a `@range` for the input can say so."
+    );
+}
 
 /// Starts the error of a suite whose log of oracle replies is not what the oracle answers.
 pub(crate) const DISTRUSTED_REPLY: &str = "the logged oracle reply for spec";

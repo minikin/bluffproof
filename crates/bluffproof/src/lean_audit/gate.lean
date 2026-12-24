@@ -34,7 +34,7 @@ unsafe def main (args : List String) : IO UInt32 := do
     return { file with header : SourceFile }
   let mut toolchain : NameSet := {}
   for { module, .. } in files.flatMap (·.header.imports) do
-    if (← SearchPath.findModuleWithExt [toolchainLib] "olean" module).isSome then
+    if isModuleName module && (← SearchPath.findModuleWithExt [toolchainLib] "olean" module).isSome then
       toolchain := toolchain.insert module
   let mut environments : Std.HashMap String Environment := {}
   for file in files, position in [0:files.size] do
@@ -43,6 +43,11 @@ unsafe def main (args : List String) : IO UInt32 := do
         ("fix", .str refusal.fix)]
     if file.header.isPrelude then
       refuse 1 { construct := "`prelude`", fix := "Remove it, so that the file starts from Lean's own definitions." }
+    for { module, .. } in file.header.imports do
+      unless isModuleName module do
+        let place := (file.header.«syntax».find? (·.getId == module)).bind (·.getPos?)
+        refuse (file.header.input.fileMap.toPosition (place.getD 0)).line
+          { construct := s!"import {module}", fix := "Import a module by its name. This is a path, so Lean would read a compiled file that nothing checks." }
     let imports := toolchainImports files toolchain.contains file
     let key := toString (imports.toList.map toString)
     let env ← match environments[key]? with

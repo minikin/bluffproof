@@ -205,6 +205,49 @@ private def checkParts (module : Name) (data : ModuleData) : IO Unit := do
     for file in #[parts[1]!, parts[2]!, main.withExtension "ir.sig", main.withExtension "ir"] do
       if ← file.pathExists then refuse file "which is not a `module` and has one file only"
 
+/-- Refuses what `leanchecker` would take from a compiled module without a check. It replays each
+declaration in the kernel, but it leaves some to a comparison at the end or does not compare them:
+
+- It looks constructors and recursors up by the name inside the entry, while Lean imports the name
+  of the entry. So one under another name is never looked at.
+- It adds `Quot` for each quotient entry and ignores what the entry says.
+- It replays an inductive type from its name, type and constructors, together with whatever its
+  list of mutual types names. It does not compare the number of indices or whether the type is
+  recursive, by which the kernel decides when two values are equal. The recursor holds the number of
+  indices too, and that one it compares.
+
+Lean writes none of this, but someone who can write to the build directory can. -/
+private def checkDeclarations (env : Environment) (module : Name) (index : ModuleIdx)
+    (data : ModuleData) : IO Unit := do
+  let refuse (name : Name) (reason : String) : IO Unit := throw <| IO.userError
+    s!"the compiled module {module} holds a declaration that the kernel check would not read: {name} {reason}. Something other than Lean wrote it, so nothing is proved. Run `lake clean` in formal/, or `bluffproof verify --fresh`, which does not use the build directory."
+  let own? (name : Name) : Option ConstantInfo :=
+    if env.getModuleIdxFor? name == some index then env.find? name else none
+  unless data.constNames.size == data.constants.size do refuse module "has names without declarations"
+  for name in data.constNames, info in data.constants do
+    unless info.name == name do refuse name s!"stands for {info.name}"
+    if info matches .quotInfo _ then refuse name "is a quotient"
+    let .inductInfo type := info | continue
+    for other in type.all do
+      let fits := match own? other with
+        | some (.inductInfo mutualType) => mutualType.all == type.all
+        | _ => false
+      unless fits do refuse name s!"is defined together with {other}, which does not say so"
+    let some (.recInfo recursor) := own? (mkRecName name) | refuse name "has no recursor"
+    unless recursor.numParams == type.numParams && recursor.numIndices == type.numIndices do
+      refuse name "has other indices than its recursor"
+    for constructor in type.ctors do
+      let some (.ctorInfo constructor) := own? constructor
+        | refuse name s!"names {constructor}, which is no constructor"
+      if !type.isRec && takesOneOf type.all constructor.type then
+        refuse name "is recursive and does not say so"
+where
+  takesOneOf (types : List Name) : Expr → Bool
+    | .forallE _ field rest _ =>
+      (field.find? fun part => part.isConst && types.contains part.constName!).isSome
+        || takesOneOf types rest
+    | _ => false
+
 /-- What the compiled `main` can run, by the names in its definitions. Lean compiles a recursive
 definition from `f._unsafe_rec`. The walk stops at each spec's `evalWireJson`, and what it finds
 outside the entry module, `Specs.OracleWire` and the toolchain fails. -/
@@ -236,7 +279,10 @@ def main (args : List String) : IO UInt32 := do
   let mut roots := #[]
   let mut modules : Nat := 0
   for module in env.header.moduleNames, data in env.header.moduleData, isToolchain in fromToolchain do
-    unless isToolchain do checkParts module data
+    if isToolchain then continue
+    checkParts module data
+    let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
+    checkDeclarations env module index data
   for module in env.header.moduleNames, data in env.header.moduleData, position in [0:env.header.moduleNames.size] do
     if fromToolchain[position]! then continue
     modules := modules + 1

@@ -296,6 +296,84 @@
             }
           }
         },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "spec",
+              "field",
+              "min",
+              "max",
+              "input",
+              "output"
+            ],
+            "properties": {
+              "spec": {
+                "type": "string"
+              },
+              "field": {
+                "type": "string"
+              },
+              "min": {
+                "type": "integer"
+              },
+              "max": {
+                "type": "integer"
+              },
+              "input": {
+                "type": "boolean"
+              },
+              "output": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "codeConstants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "spec",
+              "numbers",
+              "texts",
+              "leftOut",
+              "partlyTried",
+              "files",
+              "skippedFiles",
+              "inputs"
+            ],
+            "properties": {
+              "spec": {
+                "type": "string"
+              },
+              "numbers": {
+                "type": "integer"
+              },
+              "texts": {
+                "type": "integer"
+              },
+              "leftOut": {
+                "type": "integer"
+              },
+              "partlyTried": {
+                "type": "integer"
+              },
+              "files": {
+                "type": "integer"
+              },
+              "skippedFiles": {
+                "type": "integer"
+              },
+              "inputs": {
+                "type": "integer"
+              }
+            }
+          }
+        },
         "failureExcerpt": {
           "anyOf": [
             {

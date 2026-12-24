@@ -11,6 +11,7 @@ use super::compiler::{
     block_offsets, exists_or_symlink, generated_markers, out_of_sync, read_optional,
 };
 use super::inputs::Constants;
+use super::ranges::end_inputs;
 use super::{FeatureSpec, Fields, KnownWireType, catch_all, go};
 use crate::digest::{Algorithm, Digest};
 use crate::verify::{InitLanguage, canonical_target};
@@ -574,6 +575,21 @@ fn check_production_adapter(
     Ok(warning.into_iter().collect())
 }
 
+/// The text of a generated test outside its generated blocks, or all of it when it has none.
+pub(super) fn adapter_source(source: &str, language: InitLanguage) -> String {
+    regions(source, language).map_or_else(
+        || source.to_owned(),
+        |[header, footer]| {
+            let parts = [
+                &source[..header.start],
+                &source[header.end..footer.start],
+                &source[footer.end..],
+            ];
+            parts.join("\n")
+        },
+    )
+}
+
 /// The first line outside the generated blocks that catches every error.
 fn catch_all_line(
     source: &str,
@@ -642,8 +658,9 @@ pub(crate) fn generated_case_count(feature: &FeatureSpec) -> usize {
     exhaustive_inputs(feature).map_or(GENERATED_INPUTS, |cells| cells.len())
 }
 
-/// Every input of a domain made only of booleans, enums, and objects and optional values of those, when
-/// that domain has between 1 and 1,000 values. `None` keeps sampling.
+/// Every input of a domain made only of booleans, enums, numbers with a range, and objects and
+/// optional values of those, when that domain has between 1 and 1,000 values. `None` keeps
+/// sampling.
 pub(crate) fn exhaustive_inputs(feature: &FeatureSpec) -> Option<Vec<Value>> {
     let count = finite_input_count(&feature.input)?;
     let cells = enumerate_fields(&feature.input);
@@ -664,6 +681,7 @@ fn finite_input_count(fields: &Fields) -> Option<usize> {
 fn finite_type_size(ty: &KnownWireType) -> Option<usize> {
     match ty {
         KnownWireType::Bool => Some(2),
+        KnownWireType::Ranged { range, .. } => range.size(),
         KnownWireType::Enum { variants, .. } => Some(variants.len()).filter(|len| *len > 0),
         KnownWireType::Object { fields, .. } => finite_input_count(fields),
         KnownWireType::Option(inner) => finite_type_size(inner)?.checked_add(1),
@@ -694,6 +712,7 @@ fn enumerate_fields(fields: &Fields) -> Vec<Value> {
 fn enumerate_type(ty: &KnownWireType) -> Vec<Value> {
     match ty {
         KnownWireType::Bool => vec![Value::Bool(false), Value::Bool(true)],
+        KnownWireType::Ranged { range, .. } => range.values().collect(),
         KnownWireType::Enum { variants, .. } => variants
             .iter()
             .map(|variant| Value::String(variant.clone()))
@@ -721,6 +740,9 @@ fn sampled_domain_size(fields: &Fields) -> usize {
 fn sampled_type_size(ty: &KnownWireType) -> usize {
     match ty {
         KnownWireType::Bool => 2,
+        KnownWireType::Ranged { range, .. } => {
+            range.size().unwrap_or(usize::MAX).min(2 * DISTINCT_FLOOR)
+        }
         KnownWireType::Enum { variants, .. } => variants.len(),
         KnownWireType::Object { fields, .. } => sampled_domain_size(fields),
         KnownWireType::Nat | KnownWireType::Int | KnownWireType::String => 2 * DISTINCT_FLOOR,
@@ -836,7 +858,7 @@ fn erase_spans(bytes: &[u8], language: InitLanguage, erased: impl Fn(Span) -> bo
     masked
 }
 
-fn block_comment_end(bytes: &[u8], mut index: usize, nested: bool) -> usize {
+pub(super) fn block_comment_end(bytes: &[u8], mut index: usize, nested: bool) -> usize {
     let mut depth = 1;
     index += 2;
     while index < bytes.len() && depth > 0 {
@@ -942,11 +964,15 @@ fn regions(source: &str, language: InitLanguage) -> Option<[Range<usize>; 2]> {
 
 /// Keeps the template lines that fit the types of `feature`. A line can start with `@int@` or
 /// `@option@`, which keeps it when the feature has such a type, and with `@no-int@` or
-/// `@no-option@`, which keeps it when the feature has none. Generated tests of features without
-/// these types so hold no code for them.
+/// `@no-option@`, which keeps it when the feature has none. `@range@` and `@no-range@` do the same
+/// for a number with a range. Generated tests of features without these types so hold no code
+/// for them.
 fn typed_lines(feature: &FeatureSpec, template: &str) -> String {
     let (int, option) = (feature.uses_int(), feature.uses_option());
+    let ranged = feature.uses(|ty| matches!(ty, KnownWireType::Ranged { .. }));
     let marks = [
+        ("@range@", ranged),
+        ("@no-range@", !ranged),
         ("@int@", int),
         ("@no-int@", !int),
         ("@option@", option),
@@ -1134,7 +1160,9 @@ impl TypeScriptParts {
 }
 
 fn guide_fixture(feature: &FeatureSpec, language: Embedded) -> String {
-    let guide = Constants::of_feature(feature).guide(&[]).to_string();
+    let guide = Constants::of_feature(feature)
+        .guide(&end_inputs(feature))
+        .to_string();
     match language {
         Embedded::Rust => format!("#[rustfmt::skip]\nconst GUIDE: &str = {guide:?};\n"),
         Embedded::TypeScript => format!("const GUIDE: InputGuide = {guide};\n"),
@@ -1311,6 +1339,10 @@ fn shape(ty: &KnownWireType) -> Value {
     match ty {
         KnownWireType::Nat => json!("Nat"),
         KnownWireType::Int => json!("Int"),
+        KnownWireType::Ranged { signed, range } => {
+            let number = if *signed { "Int" } else { "Nat" };
+            json!({"$range": [range.min, range.max], "$of": number})
+        }
         KnownWireType::Option(inner) => json!({"$option": shape(inner)}),
         KnownWireType::Bool => json!("Bool"),
         KnownWireType::String => json!("String"),
@@ -1342,6 +1374,13 @@ fn rust_shape(ty: &KnownWireType) -> String {
     match ty {
         KnownWireType::Nat => "Shape::Nat".into(),
         KnownWireType::Int => "Shape::Int".into(),
+        KnownWireType::Ranged { signed, range } => {
+            let number = if *signed { "Int" } else { "Nat" };
+            format!(
+                "Shape::Range({}, {}, &Shape::{number})",
+                range.min, range.max
+            )
+        }
         KnownWireType::Option(inner) => format!("Shape::Option(&{})", rust_shape(inner)),
         KnownWireType::Bool => "Shape::Bool".into(),
         KnownWireType::String => "Shape::String".into(),
@@ -1396,6 +1435,7 @@ fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
             json!(9_007_199_254_740_992_u64),
             json!(-9_007_199_254_740_992_i64),
         ],
+        KnownWireType::Ranged { signed, range } => wrong_ranged(*signed, *range),
         // `null` is what an optional value adds to the values of its type.
         KnownWireType::Option(inner) => wrong_values(inner)
             .into_iter()
@@ -1410,29 +1450,7 @@ fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
             }
             vec![json!({"tag": null}), json!(candidate)]
         }
-        KnownWireType::Object { fields, .. } => {
-            let mut wrong = vec![json!([])];
-            if let Some((key, ty)) = fields.iter().next() {
-                let mut object: serde_json::Map<String, Value> = fields
-                    .iter()
-                    .map(|(name, ty)| (name.clone(), sample_value(ty)))
-                    .collect();
-                for value in wrong_values(ty) {
-                    object.insert(key.clone(), value);
-                    wrong.push(Value::Object(object.clone()));
-                }
-            }
-            // A missing optional value is not the same as `null`.
-            for (key, _) in (fields.iter()).filter(|(_, ty)| matches!(ty, KnownWireType::Option(_)))
-            {
-                let mut object: serde_json::Map<String, Value> = (fields.iter())
-                    .map(|(name, ty)| (name.clone(), sample_value(ty)))
-                    .collect();
-                object.remove(key);
-                wrong.push(Value::Object(object));
-            }
-            wrong
-        }
+        KnownWireType::Object { fields, .. } => wrong_objects(fields),
         KnownWireType::Array(element) => std::iter::once(json!({}))
             .chain(
                 wrong_values(element)
@@ -1443,9 +1461,43 @@ fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
     }
 }
 
+fn wrong_ranged(signed: bool, range: super::ranges::NumberRange) -> Vec<Value> {
+    let mut wrong = wrong_values(if signed {
+        &KnownWireType::Int
+    } else {
+        &KnownWireType::Nat
+    });
+    wrong.extend(range.just_outside(signed));
+    wrong
+}
+
+fn wrong_objects(fields: &Fields) -> Vec<Value> {
+    let mut wrong = vec![json!([])];
+    if let Some((key, ty)) = fields.iter().next() {
+        let mut object: serde_json::Map<String, Value> = fields
+            .iter()
+            .map(|(name, ty)| (name.clone(), sample_value(ty)))
+            .collect();
+        for value in wrong_values(ty) {
+            object.insert(key.clone(), value);
+            wrong.push(Value::Object(object.clone()));
+        }
+    }
+    // A missing optional value is not the same as `null`.
+    for (key, _) in (fields.iter()).filter(|(_, ty)| matches!(ty, KnownWireType::Option(_))) {
+        let mut object: serde_json::Map<String, Value> = (fields.iter())
+            .map(|(name, ty)| (name.clone(), sample_value(ty)))
+            .collect();
+        object.remove(key);
+        wrong.push(Value::Object(object));
+    }
+    wrong
+}
+
 pub(super) fn sample_value(ty: &KnownWireType) -> Value {
     match ty {
         KnownWireType::Nat | KnownWireType::Int => json!(0),
+        KnownWireType::Ranged { range, .. } => json!(range.plainest()),
         KnownWireType::Option(_) => Value::Null,
         KnownWireType::Bool => json!(false),
         KnownWireType::String => json!(""),
@@ -1861,6 +1913,7 @@ mod tests {
             output: Fields::new(),
             lines: super::super::SourceLines::default(),
             declared: std::collections::BTreeMap::new(),
+            ranges: std::collections::BTreeMap::new(),
         }
     }
 
