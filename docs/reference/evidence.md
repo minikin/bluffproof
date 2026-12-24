@@ -161,10 +161,14 @@ each of them, and the numbers next to it, into every field of the right type, on
 - It starts at the parity test, without the generated blocks, and follows the imports that lead to
   files of the project: relative ones in TypeScript and JavaScript; modules in the project, in
   `src/` or next to the file in Python; and in Rust the modules of the project's own library, of its
-  `path` dependencies and of theirs, also those declared with `workspace = true`.
-- It reads at most 64 files and 2 MB for each language of a feature, none above 512 KB, and never
-  follows a link or leaves the project. It does not follow path aliases of `tsconfig.json`,
-  `#[path]`, `include!` or an import whose path is computed.
+  `path` dependencies and of theirs, also those declared with `workspace = true`. Rust modules that
+  no path names, such as one with only an `impl`, are read last.
+- It reads at most 64 files and 2 MB for each language of a feature and 64 MB in a run, none above
+  512 KB, and at most 64 manifests. It looks for at most 5,000 file names, and uses the first 32
+  names of a longer path. It never follows a link or leaves the project. It does not follow
+  `#[path]` or `include!`. The report counts all of these as files left out.
+- It does not see path aliases of `tsconfig.json` or an import whose path is computed, and cannot
+  count them.
 - The first 100 numbers and 50 strings count, those closest to the adapter first. A product such as
   `24 * 60` counts too, and so do the numbers in `f"{...}"` and `` `${...}` ``. Strings have at most
   64 characters, and one with an inserted expression does not count.
@@ -173,9 +177,10 @@ each of them, and the numbers next to it, into every field of the right type, on
 - These inputs come on top of the others and replace none of them.
 
 The code is read in each run, so a changed constant needs no `compile`. A file that cannot be read
-is skipped and never fails a run. The report says how many constants and inputs there were, how
-many constants are in no input, because of a limit or because no field can hold them, and how many
-were not tried in every field. `codeConstants` in the JSON report has the numbers for each spec.
+is skipped and never fails a run. The report says how many constants and inputs there were, and
+what a limit left out: files, constants that are in no input, and constants that were not tried in
+every field, or without the numbers next to them. `codeConstants` in the JSON report has the numbers
+for each spec, and also counts the constants that no field can hold and the longer strings.
 **Combinations are not tried:** a
 branch on two constants of the code at once, such as `minutes == 777 && unit == "x"`, is found only
 by chance.
