@@ -280,6 +280,8 @@ Files and toolchain:
 
 ### Fixed
 
+- The first `verify` of a Rust project without a `Cargo.lock` no longer fails with BP003 when its suite
+  runs `cargo test` without `--locked`. `verify` lets Cargo write the file before it records the inputs.
 - A type with ten constructors or more can derive `DecidableEq`, `BEq` and `Ord` in a model. The
   Axiom Audit refused the function that Lean adds for them.
 - Ctrl-C and SIGTERM remove the temporary directories of `verify`.

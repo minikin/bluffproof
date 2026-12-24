@@ -2,6 +2,7 @@
 mod adapter;
 mod build_output;
 mod cached;
+mod cargo_lock;
 mod fresh;
 mod lake_outputs;
 mod lean_tools;
@@ -1247,6 +1248,9 @@ fn verify_and_stamp(
         snapshot_excluding_lake_outputs(root, config_path, &outputs, lake_outputs.as_ref())
     };
     let before = should_stamp.then(|| {
+        if !opts.proof_only {
+            cargo_lock::write_missing(root, plan);
+        }
         materialize_empty_lake_manifest(root, lake_config.as_ref().ok()).and_then(|()| snapshot())
     });
     if let Some(Ok(snapshot)) = &before {
