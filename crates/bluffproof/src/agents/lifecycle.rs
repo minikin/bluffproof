@@ -2052,67 +2052,106 @@ enum InlineShell<'w> {
     Hidden,
 }
 
-fn inline_shell(words: &[Word], mut piped: bool) -> InlineShell<'_> {
-    let (program, args) = shell_program(words);
-    let generated = |word: &Word| {
-        let raw = word.raw_str();
-        raw.starts_with("<(") || raw.contains("$(") || raw.contains('`')
-    };
-    let mut code = Vec::new();
-    let mut here_string = None;
-    let mut command_mode = false;
-    let mut stdin_mode = false;
-    let mut options = program != "eval";
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        let text = arg.as_str();
-        i += 1;
-        if arg.is_redirection() {
-            let target = args.get(i).filter(|word| !word.is_redirection());
-            if text == "<<<" {
-                here_string = target;
-            } else if text == "<" {
-                piped |= target.is_some_and(generated);
-            }
-            i += usize::from(target.is_some());
-        } else if options && matches!(text, "--" | "-") {
-            options = false;
-            stdin_mode |= text == "-";
-        } else if options && matches!(text, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file")
-        {
+/// The arguments and the input of a shell or of `eval`.
+#[derive(Default)]
+struct ShellCall<'w> {
+    /// The arguments that are no options: a script file or code, and its own arguments.
+    operands: Vec<&'w Word>,
+    here_string: Option<&'w Word>,
+    /// `-c`: the first operand is code.
+    command_mode: bool,
+    /// `-s` or `-`: the code comes from the input.
+    stdin_mode: bool,
+    /// The input comes from another program.
+    piped: bool,
+}
+
+impl<'w> ShellCall<'w> {
+    fn parse(args: &'w [Word], mut options: bool, piped: bool) -> Self {
+        let mut call = Self {
+            piped,
+            ..Self::default()
+        };
+        let mut i = 0;
+        while let Some(arg) = args.get(i) {
+            let text = arg.as_str();
             i += 1;
-        } else if options && text.len() > 1 && text.starts_with(['-', '+']) {
-            if !text.starts_with("--") {
-                command_mode |= text[1..].contains('c');
-                stdin_mode |= text[1..].contains('s');
+            if arg.is_redirection() {
+                let target = args.get(i).filter(|word| !word.is_redirection());
+                call.redirect(text, target);
+                i += usize::from(target.is_some());
+            } else if options && matches!(text, "--" | "-") {
+                options = false;
+                call.stdin_mode |= text == "-";
+            } else if options && takes_a_value(text) {
+                i += 1;
+            } else if options && text.len() > 1 && text.starts_with(['-', '+']) {
+                call.flags(text);
+            } else {
+                options = false;
+                call.operands.push(arg);
             }
-        } else {
-            options = false;
-            code.push(arg);
+        }
+        call
+    }
+
+    fn redirect(&mut self, operator: &str, target: Option<&'w Word>) {
+        if operator == "<<<" {
+            self.here_string = target;
+        } else if operator == "<" {
+            self.piped |= target.is_some_and(is_generated);
         }
     }
+
+    fn flags(&mut self, text: &str) {
+        if !text.starts_with("--") {
+            self.command_mode |= text[1..].contains('c');
+            self.stdin_mode |= text[1..].contains('s');
+        }
+    }
+
+    /// What a POSIX shell runs with these arguments, apart from a script file.
+    fn code(self) -> InlineShell<'w> {
+        let first = self.operands.first().copied();
+        if self.command_mode {
+            return first.map_or(InlineShell::None, |script| InlineShell::Code(vec![script]));
+        }
+        if !self.stdin_mode && first.is_some_and(is_generated) {
+            return InlineShell::Hidden;
+        }
+        let reads_stdin = self.stdin_mode
+            || first.is_none_or(|file| matches!(file.as_str(), "/dev/stdin" | "/dev/fd/0"));
+        match (reads_stdin, self.here_string) {
+            (true, Some(word)) => InlineShell::Code(vec![word]),
+            (true, None) if self.piped => InlineShell::Hidden,
+            _ => InlineShell::None,
+        }
+    }
+}
+
+/// Whether the shell option takes the next argument as its value.
+fn takes_a_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
+    )
+}
+
+/// Whether another program writes what the word stands for.
+fn is_generated(word: &Word) -> bool {
+    let raw = word.raw_str();
+    raw.starts_with("<(") || raw.contains("$(") || raw.contains('`')
+}
+
+fn inline_shell(words: &[Word], piped: bool) -> InlineShell<'_> {
+    let (program, args) = shell_program(words);
+    let call = ShellCall::parse(args, program != "eval", piped);
     if program == "eval" {
-        return InlineShell::Code(code);
-    }
-    if !POSIX_SHELLS.contains(&program) {
-        return InlineShell::None;
-    }
-    if command_mode {
-        return code
-            .first()
-            .map_or(InlineShell::None, |script| InlineShell::Code(vec![*script]));
-    }
-    if !stdin_mode && code.first().is_some_and(|file| generated(file)) {
-        return InlineShell::Hidden;
-    }
-    let reads_stdin = stdin_mode
-        || code
-            .first()
-            .is_none_or(|file| matches!(file.as_str(), "/dev/stdin" | "/dev/fd/0"));
-    match (reads_stdin, here_string) {
-        (true, Some(word)) => InlineShell::Code(vec![word]),
-        (true, None) if piped => InlineShell::Hidden,
-        _ => InlineShell::None,
+        InlineShell::Code(call.operands)
+    } else if POSIX_SHELLS.contains(&program) {
+        call.code()
+    } else {
+        InlineShell::None
     }
 }
 
