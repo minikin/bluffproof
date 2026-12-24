@@ -157,6 +157,18 @@ fn elan_is_pinned_to_a_release_with_a_checksum_per_target() {
     let action = fs::read_to_string(repository().join("action.yml")).expect("action.yml");
     assert!(action.contains("crates/bluffproof/src/elan-install.sh"));
     assert!(!action.contains("elan-init.sh"));
+    // A Lean file can run code during a build that no source check came before.
+    let builds = |line: &str| !line.trim().starts_with('#') && line.contains("lake build");
+    assert!(
+        !action.lines().any(builds),
+        "the Action builds unchecked files"
+    );
+    // A build output that `verify` refused must not come back from the cache.
+    let checked = action
+        .find("if \"$CLI\" \"${args[@]}\"")
+        .expect("the build");
+    let marked = action.find("built=true").expect("the mark");
+    assert!(checked < marked && action.contains("steps.build.outputs.built == 'true'"));
 }
 
 #[test]

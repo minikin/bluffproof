@@ -65,9 +65,9 @@ of this, so `verify` records what the oracle was asked, reads what the test repo
 asks the oracle for the same inputs again to compare the two itself.
 
 Random inputs rarely hit the one value where `>` and `>=` differ. So `verify` reads the constants
-in the model and in the theorems and has the test try the values on both sides of each. It adds
+in the model, in the theorems and in your code and has the test try the values on both sides of each. It adds
 your scenarios, the failing inputs of earlier runs, and 1,000 generated inputs. When all fields
-are booleans or enums and there are at most 1,000 combinations, it tries all of them.
+are booleans, enums or numbers with a small range and there are at most 1,000 combinations, it tries all of them.
 
 [Parity evidence](../reference/evidence.md) has the minimums and the full input rules.
 

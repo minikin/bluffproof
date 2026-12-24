@@ -69,13 +69,35 @@ def readInput (path : System.FilePath) : IO AuditInput := do
       entry?
     }
 
+private def isPathOfNames : Name → Bool
+  | .anonymous => true
+  | .num .. => false
+  | .str parent part =>
+    isPathOfNames parent && !part.isEmpty && part != "." && part != ".." &&
+      part.all fun (char : Char) => 32 ≤ char.val && !"/\\:«»".contains char
+
+/-- Whether an import can only name a file below a directory for modules. Lean joins the parts of the
+name to a path, so with `«/data/Evil»` or `Init.«../Evil»` it reads any compiled file of the machine,
+and `Init` makes that look like a module of Lean. The tools exchange names as text, and Lean prints
+some without the quotes they need, such as ``Low.«A.B»._inaccessible``. Then `leanchecker` would check
+another module, so a name must read back as itself. -/
+def isModuleName (module : Name) : Bool :=
+  !module.isAnonymous && isPathOfNames module && (toString module).toName == module
+
+/-- Fails for a module that no import may name. The source check refuses such an import before the
+build, so this one comes from a compiled file that something other than Lean wrote. -/
+def requireModuleName (module : Name) : IO Unit := do
+  unless isModuleName module do
+    throw <| IO.userError s!"a compiled module imports {module}, a name that can stand for another file, so nothing is proved. Run `lake clean` in formal/, or `bluffproof verify --fresh`, which does not use the build directory."
+
 /-- Loads `modules` with the toolchain directory first, so no project file can stand in for a
 toolchain module. Returns, by module index, whether the toolchain directory supplied it. -/
 def loadModules (input : AuditInput) (modules : Array Name) (loadExts : Bool) :
     IO (Environment × Array Bool) := do
   searchPathRef.set (input.toolchainLib :: input.projectLibs)
   let env ← importModules (modules.map fun module => { module }) {} (loadExts := loadExts)
-  let fromToolchain ← env.header.moduleNames.mapM fun module =>
+  let fromToolchain ← env.header.moduleNames.mapM fun module => do
+    requireModuleName module
     return (← SearchPath.findModuleWithExt [input.toolchainLib] "olean" module).isSome
   return (env, fromToolchain)
 

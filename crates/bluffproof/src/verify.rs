@@ -42,14 +42,15 @@ use crate::lean_audit::{
 use crate::project_fs::ProjectRoot;
 use crate::report::TOOLCHAIN_IN_PROJECT;
 use crate::report::{
-    GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport, suite_failure_header,
+    GateStatus, OutputFormat, RangeReport, SpecReportEntry, SuiteReportEntry, VerifyReport,
+    suite_failure_header,
 };
 use crate::repository::Repository;
 use crate::{agents, gherkin, lake_policy, proof_cache};
 
 use cached::{ProofCache, SpecAxioms};
 use lake_outputs::{
-    LibraryModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
+    LibraryModules, TargetModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
     snapshot_excluding_lake_outputs, source_dir,
 };
 #[cfg(test)]
@@ -124,6 +125,13 @@ pub(crate) enum InstallScope {
     Global,
 }
 
+/// The last stage to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Until {
+    Build,
+    End,
+}
+
 pub(crate) struct VerifyOptions {
     pub(crate) format: OutputFormat,
     pub(crate) output_path: Option<PathBuf>,
@@ -132,6 +140,7 @@ pub(crate) struct VerifyOptions {
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
     pub(crate) proof_only: bool,
+    pub(crate) until: Until,
     pub(crate) github_annotations: bool,
     /// Build from a copy of the sources instead of trusting `formal/.lake`.
     pub(crate) fresh: bool,
@@ -1217,6 +1226,7 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         return reject_report_outputs(&mut report, opts, err);
     }
     match plan {
+        Ok(plan) if opts.until == Until::Build => build_proofs(repo_root, opts, &plan, &mut report),
         Ok(plan) => {
             report.not_run.suites.clone_from(&plan.left_out);
             verify_and_stamp(repo_root, opts, &plan, &mut report, started)
@@ -1231,6 +1241,24 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
             finalize_verify(&mut report, opts, code, || Ok(()))
         }
     }
+}
+
+/// `verify --build-only`. It writes no stamp and never says that something is verified.
+fn build_proofs(
+    root: &Path,
+    opts: &VerifyOptions,
+    plan: &SuitePlan,
+    report: &mut VerifyReport,
+) -> i32 {
+    let code = verify_project(root, opts, plan, &lake_policy::load(root), report);
+    if report.lake_build == GateStatus::Passed {
+        println!(
+            "Checked the sources and built the proofs. Nothing is verified yet: run `bluffproof verify`."
+        );
+        return 0;
+    }
+    let code = diagnostics::conclude(root, plan.config_path.as_deref(), report, code);
+    finalize_verify(report, opts, code, || Ok(()))
 }
 
 /// The runner reads workflow commands from both streams, and the report goes to stdout.
@@ -1433,6 +1461,11 @@ fn lean_environment(
     Ok((path_env, elan_home, lean_path))
 }
 
+/// Whether Git tracks `path`, or cannot say so. `verify` did not write such a file here.
+pub(crate) fn comes_with_a_commit(repo_root: &Path, path: &Path) -> bool {
+    !matches!(toolchain::tracked_at(repo_root, &[path]), Ok(None))
+}
+
 /// The top of the Git repository that holds the project, or the project directory outside of one,
 /// with its links resolved.
 fn project_top(repo_root: &Path) -> PathBuf {
@@ -1502,6 +1535,7 @@ fn verify_project(
         Ok(inputs) => inputs,
         Err(err) => return parity_failed(report, err),
     };
+    report.code_constants.clone_from(&inputs.code);
     let parity_specs = ParityFeatures {
         selected: &gates.checked.features,
         inputs: &inputs,
@@ -2576,6 +2610,17 @@ fn scan_sources(
     Some(())
 }
 
+fn ranges_of(feature: &gherkin::FeatureSpec) -> impl Iterator<Item = RangeReport> {
+    feature.ranges.iter().map(|(field, declared)| RangeReport {
+        spec: feature.module.clone(),
+        field: field.clone(),
+        min: declared.range.min,
+        max: declared.range.max,
+        input: declared.input,
+        output: declared.output,
+    })
+}
+
 /// Reads the features and checks that their compiled files are current.
 fn check_features(
     repo_root: &Path,
@@ -2593,6 +2638,7 @@ fn check_features(
     match checked {
         Ok(checked) => {
             report.openspec.clone_from(&checked.openspec);
+            report.ranges = checked.features.iter().flat_map(ranges_of).collect();
             Some(checked)
         }
         Err(err) => {
@@ -2618,7 +2664,17 @@ fn reuse_or_check_proofs(
     cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<(SpecAxioms, LeanTools)> {
-    match cache.find(check, opts, (path_env, elan_home), oracle) {
+    if let Err(err) = toolchain::refuse_tracked_builds(check.packages, check.lakefile) {
+        report.forbidden_scan = GateStatus::Failed;
+        report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+        return None;
+    }
+    let saved = if opts.until == Until::Build {
+        Ok(None)
+    } else {
+        cache.find(check, opts, (path_env, elan_home), oracle)
+    };
+    match saved {
         Ok(Some(hit)) => {
             report.lake_build = GateStatus::Passed;
             report.kernel_check = GateStatus::Passed;
@@ -2645,6 +2701,9 @@ fn reuse_or_check_proofs(
         return None;
     }
     report.lake_build = GateStatus::Passed;
+    if opts.until == Until::Build {
+        return None;
+    }
     cache.built(check.packages, oracle);
     run_proof_checks(check, &sources, path_env, elan_home, report)
 }
@@ -2668,6 +2727,11 @@ fn build_modules(
         eprintln!(
             "warning: {discarded} build outputs in formal/ differ from Lake's record of them. Something else changed them, so Lake builds them again."
         );
+    }
+    // The build loads modules too, and takes one of the project before one of Lean. The checks after
+    // the build report a toolchain that cannot be used.
+    if let Ok(tools) = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home) {
+        tools.check_module_roots()?;
     }
     run_lake_build(&formal_dir, path_env, elan_home, &targets)?;
     oracle.map_or(Ok(()), build_output::check_linked)
@@ -2753,6 +2817,7 @@ fn run_proof_checks(
             let output = tools.audit(check.specs, check.entry)?;
             let records = parse_audit(&output, check.specs.len())?;
             sources.cover(&records.modules)?;
+            source_check::one_library_each(&records.modules, check.packages, check.entry)?;
             sources.list_theorems(check.specs)?;
             Ok((tools, records))
         });
@@ -3295,21 +3360,9 @@ fn push_unique_target(targets: &mut Vec<String>, target: &str) {
 
 /// Two targets that find one module in different files make Lake pick one of them, which need not
 /// be the file the source checks read.
-fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
-    let package = toml::Value::Table(lakefile.clone());
-    let base = source_dir(formal_dir, &package, "the package")?;
+fn one_source_per_module(package_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
     let mut sources: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
-    for (kind, target) in all_lake_targets(lakefile) {
-        let raw = config_text(target, "name", "", "a Lake target")?;
-        let owner = format!("the `{raw}` target");
-        let dir = source_dir(&base, target, &owner)?;
-        let modules = if kind == "lean_lib" {
-            LibraryModules::of(target, &raw)
-        } else {
-            let root = config_text(target, "root", &raw, &owner)?;
-            LibraryModules::of(&toml::Value::Table(toml::Table::new()), &root)
-        };
-        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+    for TargetModules { dir, modules, .. } in target_modules(package_dir, lakefile)? {
         for module in modules.under(&dir)? {
             let shown = module.join(".");
             if let Some(other) = sources.insert(module, dir.clone())
@@ -3324,6 +3377,32 @@ fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<()
         }
     }
     Ok(())
+}
+
+/// The modules of each target of a package, and where their sources are.
+fn target_modules(
+    package_dir: &Path,
+    lakefile: &toml::Table,
+) -> Result<Vec<TargetModules>, String> {
+    let package = toml::Value::Table(lakefile.clone());
+    let base = source_dir(package_dir, &package, "the package")?;
+    let modules = |(kind, target)| {
+        let raw = config_text(target, "name", "", "a Lake target")?;
+        let owner = format!("the `{raw}` target");
+        let dir = source_dir(&base, target, &owner)?;
+        let modules = if kind == "lean_lib" {
+            LibraryModules::of(target, &raw)
+        } else {
+            LibraryModules::of_executable(&config_text(target, "root", &raw, &owner)?)
+        };
+        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+        Ok(TargetModules {
+            library: kind == "lean_lib",
+            dir,
+            modules,
+        })
+    };
+    all_lake_targets(lakefile).map(modules).collect()
 }
 
 /// Every target the run builds: the package defaults and each declared library and executable,

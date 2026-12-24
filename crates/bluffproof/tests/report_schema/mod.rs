@@ -36,7 +36,7 @@ fn check_schema(root: &Value, schema: &Value, value: &Value) -> Result<(), Strin
                     "object" => value.is_object(),
                     "array" => value.is_array(),
                     "string" => value.is_string(),
-                    "integer" => value.is_u64(),
+                    "integer" => value.is_u64() || value.is_i64(),
                     "boolean" => value.is_boolean(),
                     "null" => value.is_null(),
                     other => panic!("unsupported type {other}"),

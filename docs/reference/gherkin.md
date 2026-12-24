@@ -17,6 +17,7 @@ Every error names the file and line, for example
 | `@enum(<field>: <a>, <b>)` | Before `Feature:`. Values of `<field>` must be one of the variants, which become a Lean `inductive`. A variant uses letters, digits, `-` and `_`, and cannot be a name that Lean declares for every type, such as `rec` or `casesOn`. Every declared field must be bound somewhere. |
 | `@int(<field>, <field>)` | Before `Feature:`. Makes the fields signed integers. See [Signed integers](#signed-integers). |
 | `@optional(<field>, <field>[])` | Before `Feature:`. Lets a field, or the elements of an array, be `null`. See [Optional values](#optional-values). |
+| `@range(<field>, <min>..<max>)` | Before `Feature:`. The numbers the field can hold, both ends included. See [Number ranges](#number-ranges). |
 | `Feature: <title>` | Required. Lines up to the first keyword are a description. |
 | `Background:` | Steps added to every scenario in its scope. One before the first scenario of the feature, and one at the top of each `Rule:`. |
 | `Rule: <title>` | A rule to prove. Its theorem stub is `rule_<n>_<title in snake_case>`. Lines up to the first keyword are a description. |
@@ -72,7 +73,8 @@ the same keys, such as `{"stock": [{"sku": "a1", "count": 3}, {"sku": "b2", "cou
 An array can hold the same key twice and has an order, so say in a rule what a repeated key
 means, and sort the entries in the output.
 
-This feature uses every construct except [`@int`](#signed-integers) and [`@optional`](#optional-values):
+This feature uses every construct except [`@int`](#signed-integers),
+[`@optional`](#optional-values) and [`@range`](#number-ranges):
 
 ```gherkin
 # Prices follow the 2026 carrier contract.
@@ -208,6 +210,45 @@ absent value is `Json::Null` in Rust, `null` in TypeScript and `None` in Python.
 implementation that returns `-0` in a feature with an `@int` field is compared as if it
 returned `0`.
 
+## Number ranges
+
+`@range(minutes, 0..525600)` says that every number field called `minutes` holds a number from 0
+to 525600, both included. It covers inputs and outputs, at any depth, inside arrays and in
+`@optional` fields. Use it when the code takes a `u32` or another type that cannot hold every
+number, or when a product of the inputs would pass `9007199254740991`.
+
+```gherkin
+@slug(04-timer) @int(offset) @range(minutes, 0..525600) @range(offset, -720..840)
+Feature: Timer
+
+  Rule: The seconds are the shifted minutes times 60
+
+    Scenario: One hour, one hour ahead
+      Given minutes is 60 and offset is 60
+      Then seconds is 7200
+```
+
+**Nothing outside a range is compared.** An implementation that is wrong at 525601 passes, so give
+a range only where no caller can pass another number. `verify` lists every range in its report,
+and [`diff`](cli.md#diff) lists a new or narrower one as a possible weakening. If callers can pass
+other numbers, write a rule that says what happens then, and leave the range out.
+
+- Each tag has one field, and each field has at most one range. Both ends are whole numbers
+  without separators. A negative end needs `@int` too. `5..5` allows one number.
+- `compile` refuses a range without a number, such as `9..0`, one for a field that is not a number
+  or not there, and a scenario with a number outside. `verify` refuses a saved failing input
+  outside, so it cannot be left out without a trace: widen the range or delete the line.
+- In the inputs, the parity tests always try both ends, and never go past them. The oracle answers
+  a number outside with an error.
+- For an output, the oracle answers with an error when the model returns a number outside, and
+  parity fails.
+- When all fields are small, the tests compare every combination, up to 1,000. `@range(day, 1..7)`
+  counts as 7 values.
+
+The Lean types stay `Nat` and `Int`, and each theorem still has to hold for every number. A range
+therefore cannot make a false rule provable. If a rule holds only inside the range, say so in the
+rule and give its theorem the condition, as in `(h : input.minutes ≤ 525600)`.
+
 ## Where Lean arithmetic differs
 
 The model is the reference, so parity fails when the implementation uses its language's own
@@ -231,7 +272,8 @@ To subtract below zero, use `Int`: `(input.used : Int) - input.limit`. To treat 
 as an error, give the output an optional field and return `none`.
 
 An output outside the range of its type is an oracle error, not a number. Keep the model's
-sums and products inside `9007199254740991`, for example with a rule that caps them.
+sums and products inside `9007199254740991`, for example with a rule that caps them
+or a [range](#number-ranges) for the inputs.
 
 ## Cucumber Markdown
 
@@ -241,7 +283,7 @@ keyword is a heading, every step is a list item, and a paragraph under `# Featur
 
 | Classic Gherkin | Cucumber Markdown |
 |---|---|
-| `@slug(<slug>)`, `@enum(<field>: <a>, <b>)`, `@int(<field>)`, `@optional(<field>)` | The tag in inline code on its own line above `# Feature:`, such as `` `@slug(02-shipping-quote)` ``. A bare tag line there works too. |
+| `@slug(<slug>)`, `@enum(<field>: <a>, <b>)`, `@int(<field>)`, `@optional(<field>)`, `@range(<field>, <min>..<max>)` | The tag in inline code on its own line above `# Feature:`, such as `` `@slug(02-shipping-quote)` ``. A bare tag line there works too. |
 | `Feature: <title>` | `# Feature: <title>` |
 | `Rule: <title>` | `## Rule: <title>` |
 | `Background:` | `### Background:` |

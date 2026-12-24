@@ -100,6 +100,7 @@ private partial def refuseCode (toolchainLib : System.FilePath) (modules : Array
     pending := pending.pop
     if seen.contains module then continue
     seen := seen.insert module
+    requireModuleName module
     if (← SearchPath.findModuleWithExt [toolchainLib] "olean" module).isSome then continue
     let (data, _) ← readModuleData (← findOLean module)
     for (extension, entries) in data.entries do
@@ -799,7 +800,8 @@ private unsafe def findEdges (model alone always : Runnable) (pool : Pool) (inpu
       let known := (pool.seen.getD path.field #[]).filterMap number?
       let near := (pool.numbers ++ known.push value).flatMap fun n => #[n - 1, n, n + 1]
       let points := (near ++ grid pool.limit density).filter (·.natAbs ≤ pool.limit)
-      let takesNegative := (← holds? alone always (put (-1))).isSome
+      -- A range can hold negative numbers without -1.
+      let takesNegative := known.any (· < 0) || (← holds? alone always (put (-1))).isSome
       let points := if takesNegative then points ++ points.map (- ·) else points
       let points := (points.qsort (· < ·)).toList.eraseReps
       let mut last? : Option (Int × Bool) := none

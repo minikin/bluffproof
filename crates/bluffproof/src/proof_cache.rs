@@ -971,6 +971,7 @@ mod tests {
                     dir: package,
                     ir_dir: lib_dir.clone(),
                     lib_dir,
+                    config: toml::Table::new(),
                 }],
             }
         }

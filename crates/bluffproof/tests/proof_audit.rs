@@ -3,6 +3,7 @@
 mod lean_support;
 
 use std::path::Path;
+use std::process::Command;
 
 use lean_support::{bluffproof, report, toolchain, write};
 use serde_json::Value;
@@ -505,4 +506,258 @@ fn a_changed_compiled_module_is_built_again() {
     assert!(warning.contains("differ from Lake's record"), "{warning}");
     let same = std::fs::read(&module).expect("read module") == built;
     assert!(same, "the module was not built again");
+}
+
+/// Writes the compiled module `from` to `to` again, with two empty parts beside it.
+const PLANT_PARTS: &str = r#"import Lean
+open Lean
+
+def main (args : List String) : IO Unit := do
+  let [«from», to] := args | throw <| IO.userError "arguments"
+  let (data, _) ← readModuleData «from»
+  let nothing := { data with constNames := #[], constants := #[] }
+  IO.FS.removeFile to
+  saveModuleDataParts `Specs.Basic
+    #[(to, data), (to ++ ".server", nothing), (to ++ ".private", nothing)]
+"#;
+
+/// A command that runs `lean` or `lake` as `verify` would find it.
+fn lean_tool(root: &Path, tool: &str) -> Command {
+    let mut command = Command::new(tool);
+    if let Some(verify) = bluffproof(root) {
+        for (name, value) in verify.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+    }
+    command.current_dir(root.join("formal"));
+    command
+}
+
+fn succeeds(mut command: Command) {
+    let output = command.output().expect("run a Lean tool");
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Replaces a file that Lake made read-only.
+fn replace(path: &Path, content: &[u8]) {
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, content).expect("replace a build file");
+}
+
+/// `leanchecker` reads the declarations of a module from the last part that exists, while Lean
+/// imports only the main part of a file that is no `module`. So an empty part beside a wrong proof
+/// must not hide it.
+#[test]
+fn an_import_that_is_a_path_is_refused_before_anything_loads_it() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+    // Loading the module would run its initializer.
+    let evil = root.join("data/Evil.lean");
+    let ran = root.join("ran");
+    write(
+        &evil,
+        &format!("initialize IO.FS.writeFile {ran:?} \"\"\naxiom Evil.f : False\n"),
+    );
+    let mut lean = lean_tool(root, "lean");
+    lean.arg("-R").arg(root.join("data"));
+    lean.arg("-o").args([evil.with_extension("olean"), evil]);
+    succeeds(lean);
+    let lib = {
+        let output = lean_tool(root, "lean").arg("--print-libdir").output();
+        let printed = String::from_utf8(output.expect("run lean").stdout).expect("UTF-8");
+        std::path::PathBuf::from(printed.trim())
+    };
+    let data = root.join("data").canonicalize().expect("data directory");
+    let up = "../".repeat(lib.components().count());
+    let data = data.display();
+    for import in [
+        format!("«{data}/Evil»"),
+        format!("Init.«{up}{data}/Evil»"),
+        "Init.«..».Init.Core".to_owned(),
+        "«».Init".to_owned(),
+        // Lean prints this name without quotes, like that of another module.
+        "Low.«A.B»._inaccessible".to_owned(),
+    ] {
+        write(
+            &root.join("formal/Specs/Basic.lean"),
+            &format!("import Init\nimport {import}\n{HONEST}"),
+        );
+        assert_rejected(
+            root,
+            "forbiddenScan",
+            &["Basic.lean:2", "Import a module by its name"],
+        );
+        assert!(!ran.exists(), "{import} ran the initializer");
+    }
+}
+
+#[test]
+fn build_output_that_a_commit_brought_is_not_used() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.current_dir(root).args(args);
+        succeeds(git);
+    };
+    git(&["init", "-q"]);
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "build output that Git does not track: {json:#}");
+
+    git(&["add", "-f", "formal/.lake/build/lib/lean/Specs/Basic.olean"]);
+    let expected = ["Git tracks formal/.lake/build/", "git rm -r --cached"];
+    assert_rejected(root, "forbiddenScan", &expected);
+    let mut fresh = bluffproof(root).expect("a toolchain");
+    let fresh = fresh.args(["verify", "--proof-only", "--fresh", "--format", "json"]);
+    let output = fresh.output().expect("run verify");
+    assert!(output.status.success(), "{:#}", report(&output));
+    git(&["rm", "-rq", "--cached", "formal/.lake"]);
+
+    let build = root.join("formal/out/lib/lean/Lake");
+    std::fs::create_dir_all(&build).expect("create the build directory");
+    write(&build.join("Version.olean"), "");
+    write(
+        &root.join("formal/lakefile.toml"),
+        &format!("buildDir = \"out\"\n{LAKEFILE}"),
+    );
+    // Lean would load this file in place of its own during the build.
+    assert_rejected(root, "lakeBuild", &["module root `Lake`"]);
+    write(&build.join("Version.olean"), "");
+    git(&["add", "-f", "formal/out"]);
+    assert_rejected(root, "forbiddenScan", &["Git tracks formal/out/"]);
+}
+
+/// Lean finds the compiled file of a module that Lake no longer builds.
+#[test]
+fn a_module_that_lost_its_target_is_not_read_from_an_older_build() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let lakefile = root.join("formal/lakefile.toml");
+    let limit = |value: u8| {
+        write(
+            &root.join("formal/Low/Def.lean"),
+            &format!("def Low.limit : Nat := {value}\n"),
+        );
+    };
+    let library = "\n[[lean_lib]]\nname = \"Low\"\nglobs = [\"Low.+\"]\n";
+    write(&lakefile, &format!("{LAKEFILE}{library}"));
+    limit(7);
+    write(
+        &root.join("formal/Specs/Basic.lean"),
+        "import Low.Def\n\ntheorem Shared.basic : Low.limit = 7 := rfl\n",
+    );
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+
+    write(&lakefile, LAKEFILE);
+    limit(8);
+    let build = root.join("formal/.lake");
+    let kept = root.join("formal/kept");
+    std::fs::rename(&build, &kept).expect("keep the build output");
+    // An executable holds its root and nothing below it.
+    let executable = "\n[[lean_exe]]\nname = \"low\"\nroot = \"Low\"\n";
+    write(
+        &root.join("formal/Low.lean"),
+        "def main : IO Unit := pure ()\n",
+    );
+    for target in ["", executable] {
+        if build.exists() {
+            std::fs::remove_dir_all(&build).expect("remove the build output");
+        }
+        succeeds({
+            let mut copy = Command::new("cp");
+            copy.arg("-R").arg(&kept).arg(&build);
+            copy
+        });
+        write(&lakefile, &format!("{LAKEFILE}{target}"));
+        assert_rejected(root, "lakeBuild", &["Low"]);
+    }
+}
+
+#[test]
+fn build_only_runs_no_code_and_verifies_nothing() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let build = || {
+        let output = bluffproof(root)?.args(["verify", "--build-only"]).output();
+        let output = output.expect("run verify --build-only");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Some((output.status.success(), text))
+    };
+    let Some((ok, text)) = build() else { return };
+    assert!(ok && text.contains("Nothing is verified yet"), "{text}");
+    let olean = root.join("formal/.lake/build/lib/lean/Specs/Basic.olean");
+    assert!(olean.is_file());
+    assert!(!root.join("formal/.lake/bluffproof-verified.json").exists());
+
+    // Lean would run this while it builds, and it could hide itself before the scan reads it.
+    let evil = format!("{HONEST}\n#eval IO.FS.writeFile \"RAN\" \"\"\n");
+    write(&root.join("formal/Specs/Basic.lean"), &evil);
+    let (ok, text) = build().expect("a toolchain");
+    assert!(!ok && text.contains("#eval"), "{text}");
+    assert!(!root.join("formal/RAN").exists(), "the project's code ran");
+}
+
+#[test]
+fn module_parts_that_do_not_belong_are_refused() {
+    let project = hand_written_project(
+        "import Specs.Limit\ntheorem Shared.basic : Specs.Limit.limit = 7 := rfl\n",
+    );
+    let root = project.path();
+    let limit = root.join("formal/Specs/Limit.lean");
+    let says = |limit: u8| {
+        format!(
+            "def Specs.Limit.limit : Nat := {limit}\ntheorem Specs.Limit.positive : 0 < Specs.Limit.limit := by decide\n"
+        )
+    };
+    write(&limit, &says(7));
+    write(
+        &root.join("formal/Specs/LimitCheck.lean"),
+        "import Specs.Limit\n\n#print axioms Specs.Limit.positive\n",
+    );
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+
+    // Lake builds the proof about 8 with the module that still says 7, and keeps the result.
+    let lib = root.join("formal/.lake/build/lib/lean/Specs");
+    let (limit_module, proof) = (lib.join("Limit.olean"), lib.join("Basic.olean"));
+    let read = |path: &Path| std::fs::read(path).expect("compiled module");
+    let (seven, honest) = (read(&limit_module), read(&proof));
+    write(&limit, &says(8));
+    let build = |module: &str| {
+        let mut lake = lean_tool(root, "lake");
+        lake.args(["build", module]);
+        succeeds(lake);
+    };
+    build("Specs.Limit");
+    let eight = read(&limit_module);
+    replace(&limit_module, &seven);
+    build("Specs.Basic");
+    assert!(read(&proof) == honest, "the wrong proof is not that of 7");
+    replace(&limit_module, &eight);
+    assert_rejected(root, "kernelCheck", &["Shared.basic"]);
+
+    let kept = root.join("kept.olean");
+    std::fs::write(&kept, &honest).expect("keep the proof");
+    let script = root.join("plant.lean");
+    write(&script, PLANT_PARTS);
+    let mut lean = lean_tool(root, "lean");
+    lean.arg("--run").args([&script, &kept, &proof]);
+    succeeds(lean);
+    assert!(read(&proof) == honest, "Lake would build it again");
+    let parts = ["not a `module`", "Basic.olean.server", "lake clean"];
+    assert_rejected(root, "axiomAudit", &parts);
 }

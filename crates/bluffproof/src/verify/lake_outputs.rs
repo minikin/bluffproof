@@ -207,6 +207,23 @@ pub(super) struct LibraryModules {
     globs: Vec<(Vec<String>, ModuleGlob)>,
 }
 
+/// A library or executable of a Lake package.
+pub(super) struct TargetModules {
+    pub(super) library: bool,
+    /// The directory its sources are in.
+    pub(super) dir: PathBuf,
+    pub(super) modules: LibraryModules,
+}
+
+impl TargetModules {
+    /// The source of `module` when this target holds the module and the file exists.
+    pub(super) fn source(&self, module: &[String]) -> Option<PathBuf> {
+        let mut source = self.dir.join(module.iter().collect::<PathBuf>());
+        source.as_mut_os_string().push(".lean");
+        (self.modules.holds(module) && source.is_file()).then_some(source)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ModuleGlob {
     One,
@@ -246,6 +263,15 @@ impl LibraryModules {
                     Some((lake_name(name)?, kind))
                 })
                 .collect::<Option<_>>()?,
+        })
+    }
+
+    /// The module of an executable. Lake looks for imports only in libraries, so an executable
+    /// holds nothing below its root.
+    pub(super) fn of_executable(root: &str) -> Option<Self> {
+        Some(Self {
+            roots: Vec::new(),
+            globs: vec![(lake_name(root)?, ModuleGlob::One)],
         })
     }
 

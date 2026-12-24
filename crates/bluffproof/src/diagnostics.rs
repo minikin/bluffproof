@@ -977,6 +977,7 @@ impl<'a> Index<'a> {
                 found.spec = located(self.root, feature.rule_place(0));
             }
         }
+        explain_output_range(&mut found, &witness);
         for value in [
             &mut witness.input,
             &mut witness.expected,
@@ -987,6 +988,25 @@ impl<'a> Index<'a> {
         found.counterexample = Some(witness);
         found
     }
+}
+
+/// The model's own result is outside a `@range` of the output, so the code is not to blame.
+fn explain_output_range(found: &mut Diagnostic, witness: &Counterexample) {
+    let refused = (witness.expected.get("error"))
+        .and_then(Value::as_str)
+        .and_then(|error| error.strip_prefix("field 'result."))
+        .and_then(|error| error.split_once("' is "))
+        .filter(|(_, rest)| rest.contains(", outside its range "));
+    let Some((field, rest)) = refused else {
+        return;
+    };
+    let input = clip_line(&witness.input.to_string(), 160);
+    found.message = format!(
+        "for {input} the model's own result `{field}` is {rest}. This says nothing about your code"
+    );
+    found.hint = format!(
+        "Correct `evaluate` in the Lean model, or ask whoever owns the rules whether the `@range` of `{field}` is right. If no caller can pass such an input, a `@range` for the input can say so."
+    );
 }
 
 /// Starts the error of a suite whose log of oracle replies is not what the oracle answers.
