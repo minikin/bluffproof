@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::lean_tools::{LeanTools, Sources};
-use super::{LeanCheck, lake_name};
+use super::{LeanCheck, lake_name, target_modules};
 use crate::gherkin::is_invisible;
-use crate::lake_policy;
+use crate::lake_policy::{self, LakePackage};
 use crate::lean_audit::{
     AuditedModule, DiscoveredSpec, canonical_lean_name, collect_lean_files, restore_escaped_idents,
     strip_lean_comments_and_literals,
@@ -305,6 +305,48 @@ fn counts_of_every_file(
     Ok(examples.into_values().collect())
 }
 
+/// Fails unless one library holds each module that a module imports, so that Lake built what Lean
+/// loaded. Lake finds no import in an executable. Lean still finds a compiled file of its root, also
+/// one from an older source, because Lake builds the two in any order.
+pub(super) fn one_library_each(
+    modules: &[AuditedModule],
+    packages: &[LakePackage],
+    entry: Option<&str>,
+) -> Result<(), String> {
+    let mut targets = Vec::new();
+    for package in packages {
+        targets.extend(target_modules(&package.dir, &package.config)?);
+    }
+    for module in modules {
+        let name = &module.name;
+        // Nothing imports the entry of the oracle unless a spec does.
+        if entry == Some(name.as_str()) && !module.proves {
+            continue;
+        }
+        let parts = lake_name(name).unwrap_or_default();
+        let libraries = targets.iter().filter(|target| target.library);
+        let sources: BTreeSet<_> = libraries
+            .filter_map(|target| target.source(&parts))
+            .collect();
+        if sources.is_empty() {
+            return Err(format!(
+                "the module {name} is imported, but no library of the project holds it. Lake builds an import only from a library, so Lean took an older compiled file. Add {name} to a `[[lean_lib]]` in its package's lakefile.toml."
+            ));
+        }
+        if sources.len() > 1 {
+            let shown: Vec<_> = sources
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            return Err(format!(
+                "the module {name} has a source file in more than one library: {}. Rename one.",
+                shown.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl CheckedSources {
     pub(super) fn input(&self) -> Sources<'_> {
         Sources {
@@ -473,6 +515,47 @@ fn looks_ascii(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_belongs_to_one_library() {
+        let root = tempfile::tempdir().expect("project");
+        for source in ["Main.lean", "Low/Def.lean", "a/Two.lean", "b/Two.lean"] {
+            let path = root.path().join(source);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            fs::write(path, "").expect("write source");
+        }
+        let check = |lakefile: &str, module: &str, proves: bool| {
+            let packages = [LakePackage {
+                dir: root.path().to_path_buf(),
+                lib_dir: root.path().join("lib"),
+                ir_dir: root.path().join("ir"),
+                config: lakefile.parse().expect("toml"),
+            }];
+            let module = AuditedModule {
+                name: module.to_owned(),
+                proves,
+                declarations: 1,
+            };
+            one_library_each(&[module], &packages, Some("Main"))
+        };
+        let library = "[[lean_lib]]\nname = \"Low\"\nglobs = [\"Low.+\"]\n";
+        let executables = "[[lean_exe]]\nname = \"low\"\nroot = \"Low.Def\"\n[[lean_exe]]\nname = \"main\"\nroot = \"Main\"\n";
+        let two = ["a", "b"].map(|dir| {
+            format!("[[lean_lib]]\nname = \"{dir}\"\nsrcDir = \"{dir}\"\nroots = [\"Two\"]\n")
+        });
+        assert_eq!(check(library, "Low.Def", true), Ok(()));
+        assert_eq!(check(executables, "Main", false), Ok(()));
+        for (lakefile, module, proves, reason) in [
+            (executables, "Low.Def", true, "no library"),
+            (executables, "Low.Def", false, "no library"),
+            (executables, "Main", true, "no library"),
+            (library, "Low.Gone", true, "no library"),
+            (two.concat().as_str(), "Two", true, "more than one library"),
+        ] {
+            let err = check(lakefile, module, proves).expect_err(module);
+            assert!(err.contains(reason), "{err}");
+        }
+    }
 
     #[test]
     fn text_that_looks_like_other_text_is_found() {

@@ -45,13 +45,6 @@ pub(super) fn discard_unrecorded(
 /// holds them any more. Lean still finds them, so a proof could use what an older source said.
 fn discard_orphans(package: &LakePackage) -> Result<(), String> {
     let targets = target_modules(&package.dir, &package.config)?;
-    let has_source = |module: &[String]| {
-        targets.iter().any(|(dir, modules)| {
-            let mut source = dir.join(module.iter().collect::<PathBuf>());
-            source.as_mut_os_string().push(".lean");
-            modules.holds(module) && source.is_file()
-        })
-    };
     for path in files_under(&package.lib_dir, |_| true)? {
         if path.extension() != Some(OsStr::new("olean")) {
             continue;
@@ -62,7 +55,11 @@ fn discard_orphans(package: &LakePackage) -> Result<(), String> {
             .iter()
             .map(|part| part.to_str().map(str::to_owned))
             .collect();
-        if !module.is_some_and(|module| has_source(&module)) {
+        if !module.is_some_and(|module| {
+            targets
+                .iter()
+                .any(|target| target.source(&module).is_some())
+        }) {
             discard(package, &[beside(&base, ".trace"), path])?;
         }
     }

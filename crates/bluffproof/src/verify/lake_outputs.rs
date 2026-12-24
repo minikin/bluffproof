@@ -207,6 +207,23 @@ pub(super) struct LibraryModules {
     globs: Vec<(Vec<String>, ModuleGlob)>,
 }
 
+/// A library or executable of a Lake package.
+pub(super) struct TargetModules {
+    pub(super) library: bool,
+    /// The directory its sources are in.
+    pub(super) dir: PathBuf,
+    pub(super) modules: LibraryModules,
+}
+
+impl TargetModules {
+    /// The source of `module` when this target holds the module and the file exists.
+    pub(super) fn source(&self, module: &[String]) -> Option<PathBuf> {
+        let mut source = self.dir.join(module.iter().collect::<PathBuf>());
+        source.as_mut_os_string().push(".lean");
+        (self.modules.holds(module) && source.is_file()).then_some(source)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ModuleGlob {
     One,
@@ -258,7 +275,7 @@ impl LibraryModules {
         })
     }
 
-    pub(super) fn holds(&self, module: &[String]) -> bool {
+    fn holds(&self, module: &[String]) -> bool {
         let matched = |module: &[String]| {
             self.globs.iter().any(|(name, kind)| match kind {
                 ModuleGlob::One => module == name.as_slice(),
