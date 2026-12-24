@@ -335,6 +335,10 @@ fn is_safe_report_file(path: &Path, kind: ReportOutput, opts: &VerifyOptions) ->
         basename,
         "Cargo.toml"
             | "Cargo.lock"
+            | "go.mod"
+            | "go.sum"
+            | "go.work"
+            | "go.work.sum"
             | "package.json"
             | "package-lock.json"
             | "pnpm-lock.yaml"

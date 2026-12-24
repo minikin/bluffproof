@@ -452,7 +452,7 @@ fn transfer(
 // ---------------------------------------------------------------------------------------------
 // The directory
 
-fn in_ci() -> bool {
+pub(crate) fn in_ci() -> bool {
     env::var_os("CI").is_some_and(|value| !value.is_empty() && value != "false" && value != "0")
 }
 

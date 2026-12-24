@@ -13,7 +13,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lean_support::{bluffproof, report, write};
+use lean_support::{bluffproof, has_tool, report, write};
 use report_schema::assert_matches_schema;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -305,7 +305,12 @@ struct Feature {
     dir: TempDir,
     /// The temporary directory of `verify`, so that one test does not reach the processes of another.
     temporary: TempDir,
+    /// The table of the suite in `.bluffproof.toml`.
+    suite: &'static str,
 }
+
+const PYTHON_SUITE: &str = "[suites.Python]\ncommand = [\"python3\", \"suite.py\"]\n";
+const GO_SUITE: &str = "[suites.Go]\ncommand = [\"go\", \"test\", \"-count=1\", \"./tests/...\"]\n";
 
 /// What a project says about its feature.
 struct Parts<'a> {
@@ -333,6 +338,7 @@ impl Feature {
                 .prefix("strength-test-")
                 .tempdir()
                 .expect("temporary directory"),
+            suite: PYTHON_SUITE,
         };
         let root = project.dir.path();
         write(&root.join("specs/01-bonus.feature.md"), parts.feature);
@@ -377,8 +383,40 @@ impl Feature {
         Some(project)
     }
 
+    /// The same feature, compared by the generated Go test instead of the Python one.
+    fn with_go() -> Option<Self> {
+        if !has_tool("Go", Command::new("go").arg("version").output().is_ok()) {
+            return None;
+        }
+        let mut project = Self::new()?;
+        project.suite = GO_SUITE;
+        project.config("");
+        let root = project.dir.path();
+        fs::remove_file(root.join("tests/test_01_bonus_oracle.py"))
+            .expect("remove the Python test");
+        write(&root.join("go.mod"), "module example.com/shop\n\ngo 1.21\n");
+        let output = bluffproof(root)?
+            .args(["compile", "--no-agents", "--lang", "go"])
+            .output()
+            .expect("run compile");
+        assert!(output.status.success(), "{output:?}");
+        write(
+            &root.join("tests/01_bonus_oracle/adapter_test.go"),
+            "package oracle
+
+func evaluate(input Input) Output {
+	if input.Total >= 300 {
+		return Output{Bonus: 0}
+	}
+	return Output{Bonus: 7}
+}
+",
+        );
+        Some(project)
+    }
+
     fn config(&self, more: &str) {
-        let suite = "[suites.Python]\ncommand = [\"python3\", \"suite.py\"]\n";
+        let suite = self.suite;
         write(
             &self.dir.path().join(".bluffproof.toml"),
             &format!("{suite}{more}"),
@@ -431,9 +469,57 @@ fn below_threshold<'a>(failed: &'a Value, code: &str) -> &'a str {
 
 #[test]
 fn a_threshold_fails_until_the_advised_input_is_saved() {
-    let Some(project) = Feature::new() else {
+    if let Some(project) = Feature::new() {
+        check_threshold(&project);
+    }
+}
+
+/// `verify` sends the inputs of a Go test itself. They count like those of another suite.
+#[test]
+fn a_go_suite_has_a_score_and_can_have_a_threshold() {
+    let Some(project) = Feature::with_go() else {
         return;
     };
+    let second = check_threshold(&project);
+    assert_eq!(second["suites"][0]["comparisonMode"], "runner");
+    let suite = &second["strength"][0]["suites"][0];
+    assert_eq!(suite["suite"], "Go", "{second:#}");
+    assert!(suite["noticed"].as_u64() > Some(0), "{second:#}");
+}
+
+/// A seed that a checkout holds must not decide the inputs of every run in it.
+#[test]
+fn a_kept_seed_is_repeated_and_named_but_not_in_ci_or_a_fresh_run() {
+    let Some(project) = Feature::with_go() else {
+        return;
+    };
+    let kept = project
+        .dir
+        .path()
+        .join("formal/.lake/bluffproof/failed-seeds.json");
+    let run = |ci: &str, more: &[&str]| {
+        write(&kept, "{\"00-bad\":\"x\",\"01-bonus\":5}");
+        let mut command = project.command();
+        command.args(more).env("CI", ci);
+        let output = command.env_remove("BLUFFPROOF_PARITY_SEED").output();
+        let report = report(&output.expect("run verify"));
+        assert_eq!(report["decision"], "passed", "{report:#}");
+        assert_matches_schema(&report);
+        let warnings = report["warnings"].to_string();
+        let used = warnings.contains("01-bonus: the random inputs use the seed 5 again");
+        assert_eq!(used, warnings.contains("seed"), "{warnings}");
+        // Only a run that repeated the seed can say that it passes now.
+        let left = fs::read_to_string(&kept).expect("kept seeds");
+        assert_eq!(left.contains("01-bonus"), !used, "{left}");
+        used
+    };
+    assert!(run("", &[]));
+    assert!(!run("true", &[]));
+    assert!(!run("", &["--fresh"]));
+}
+
+/// Returns the report of the run that reaches the threshold.
+fn check_threshold(project: &Feature) -> Value {
     let first = project.verify(0);
     let spec = &first["strength"][0];
     let missed = faults(&first, "missed");
@@ -473,6 +559,7 @@ fn a_threshold_fails_until_the_advised_input_is_saved() {
         spec["decidedEveryRun"]
     );
     assert_eq!(second["decision"], "passed");
+    second
 }
 
 /// Runs `verify` with a program that `signal` reaches, without and with a threshold.

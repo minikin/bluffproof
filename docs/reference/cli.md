@@ -331,7 +331,7 @@ says how the counterexample is found.
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |
 | `specs` | array | `moduleName`, `relPath`, `theoremCount`, `exampleCount`, `axioms`, `passed`, `comparisons` per module. `theoremCount` counts public theorems. `axioms` lists the axioms that any theorem of the module uses, private ones included. |
 | `omitted` | object | How many entries a failed run left out of `specs`, `diagnostics`, `suites`, `warnings`, `ranges`, `codeConstants` or `strength` to stay short, such as `{"specs": 30}`. Omitted when none. |
-| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`, which is `suite_reported`. Reports from earlier versions can hold `suite_assertions`. |
+| `suites` | array | `language` (the suite name), `command`, `passed`, `durationMs`, `detail` per suite. A passing suite also has `oracleReplies`, its non-error oracle replies, `suiteReportedComparisons`, the report lines that agreed with the oracle, and `comparisonMode`. It is `runner` when `verify` sent every input to an [adapter](adapter-protocol.md) itself, and `suite_reported` otherwise. Reports from earlier versions can hold `suite_assertions`. |
 | `totalDurationMs` | number | Wall time. Omitted when unknown. |
 | `commitSha`, `runUrl` | string | Footer links. Omitted when unknown. |
 
@@ -481,7 +481,8 @@ OPTIONS
   --name <slug>     Name the spec, like the <slug> argument
   --bdd             Start from a Gherkin feature in specs/<slug>.feature.md
   --from <feature>  Copy an existing Gherkin feature into specs/ and compile it
-  --lang <lang>     Write the parity test in rust, ts, or python (default: rust)
+  --lang <lang>     Write the parity test in rust, ts, python, or go (default: rust).
+                    go needs --bdd or --from
   --no-agents       Skip the agent rules, skills, and hooks
   -h, --help        Print help
 
@@ -494,7 +495,7 @@ EXAMPLES
 |---|---|
 | `--bdd` | Start from a Gherkin feature: write a one-scenario Cucumber Markdown `specs/<slug>.feature.md` and run `compile` on it |
 | `--from <feature>` | Copy an existing feature to `specs/<slug>.feature.md` or `specs/<slug>.feature`, by its extension, and run `compile` on it. See [Slug of a copied feature](#slug-of-a-copied-feature). |
-| `--lang <lang>` | `rust`, `ts` or `python`. Picks the parity test, and the manifest to create when the project root has none. |
+| `--lang <lang>` | `rust`, `ts`, `python` or `go`. Picks the parity test, and the manifest to create when the project root has none. `go` needs `--bdd` or `--from`, and creates `go.mod` even next to another manifest. |
 | `--no-agents` | Skip the agent files that `init` otherwise installs, as `bluffproof agents` would |
 
 ### Gherkin scaffold
@@ -587,7 +588,7 @@ ARGUMENTS
 
 OPTIONS
   --check            Write nothing and exit 10 when a generated file is out of date
-  --lang <lang>      Also write a parity test in rust, ts, or python
+  --lang <lang>      Also write a parity test in rust, ts, python, or go
   --force-tests      Replace whole parity tests, including the evaluate you connected
   --no-agents        Skip the agent rules, skills, and hooks
   --format <format>  Render human or json (default: human)
@@ -688,8 +689,14 @@ one is missing or commented out, `compile` and `compile --check` stop with
 `--force-tests` replaces the whole file, `evaluate` included, with a fresh copy from the
 template. A hand-written harness under another name is never read or changed.
 
+A Go test has two files instead of two blocks, in a directory for each feature.
+`tests/01_clamp_oracle/bluffproof_test.go` is generated as a whole, and `compile --check` fails
+when anything in it differs. `adapter_test.go` next to it holds `evaluate`. `compile` writes it once
+and moves it when the feature gets a new slug. `--force-tests` replaces both.
+
 `compile` writes one test per manifest at the project root, Rust for `Cargo.toml`,
-TypeScript for `package.json` and Python for `pyproject.toml`, and one for `--lang`. A
+TypeScript for `package.json`, Python for `pyproject.toml` and Go for `go.mod`, and one for
+`--lang`. A
 `[suites]` table in `.bluffproof.toml` turns off the per-manifest tests. `compile` then writes the
 test for `--lang`, or else for the languages that already have a parity test, or else for the first
 of those manifests.
@@ -699,6 +706,7 @@ of those manifests.
 | Rust | `tests/01_clamp_oracle.rs` | `proptest` when it is a dependency, else a built-in sampler |
 | TypeScript | `tests/01_clamp.oracle.test.ts`, for vitest when it is declared and `node:test` otherwise | `fast-check` when it is a dependency, else a built-in sampler |
 | Python | `tests/test_01_clamp_oracle.py`, a `unittest` case that pytest also runs | Hypothesis when the project depends on it, else a built-in sampler |
+| Go | `tests/01_clamp_oracle/bluffproof_test.go` and `adapter_test.go` | `verify`, over the [adapter protocol](adapter-protocol.md) |
 
 ### Checks
 
@@ -712,7 +720,7 @@ of those manifests.
   `import Specs.<Module>` lines
 - `formal/Main.lean` lacks the module's dispatch arm, or differs from the generated layout
   by an extra definition, statement or route
-- a generated block of a parity test in any of the three languages differs from the
+- a generated block of a parity test, or a generated Go file, differs from the
   feature, or the test for a root manifest is missing while `.bluffproof.toml` has no
   `[suites]` table
 - a `Rule:` has no distinct public theorem, as described in

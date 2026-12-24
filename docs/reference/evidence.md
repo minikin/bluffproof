@@ -17,6 +17,9 @@ names. The generated tests and the starter tests from `init` do this already:
 {"spec":"01-clamp","harness":"rust","input":{"high":10,"low":2,"value":15},"actual":{"result":10}}
 ```
 
+A Go test, and any other test that speaks the [adapter protocol](adapter-protocol.md), needs neither
+the shim nor this file. [Adapters](#adapters) says what `verify` does for them.
+
 `actual` is what your `evaluate` adapter returned. `harness` is `rust`, `typescript` or
 `python`, and only the generated tests set it.
 
@@ -49,9 +52,35 @@ came from your production code: a test that reports the oracle's own reply as `a
 so does code under test that asks the oracle and writes the report itself, because it runs in the
 same process as the test. The adapter is trusted, so read it in review.
 
+### Adapters
+
+`verify` sends the inputs to an [adapter](adapter-protocol.md) itself and compares each output as it
+arrives. So the counts below hold by construction, and what is left to check is that the outputs
+come from the test:
+
+- The adapter must answer every input, one at a time. Each case has a number that cannot be guessed,
+  so an answer sent early, late or twice fails.
+- Only one connection can answer for a spec, and it must send the hash of the fields that the feature
+  has now.
+- The adapter never sees the expected output, also not in the message about a failure.
+- The suite fails when anything in it asks the oracle about a spec that an adapter answers for.
+- The adapter must repeat a token that `verify` gives only to the running suite.
+- A spec with a generated Go test, for which no adapter connects, fails the suite. So does a suite that
+  exits with an error after a good session, and a process that keeps the connection open after the
+  suite has ended.
+
+`verify` cannot see which test is behind a connection. An adapter names its language and its spec
+itself, so another test that the suite's command starts can answer in place of the generated one.
+Read the [command](config.md) in review as well.
+
+A session that agrees on every input is recorded with the `comparisonMode` `runner`. As with every other
+test, code that is written to deceive can start the built oracle under its own path and copy
+the answers. Read the adapter in review.
+
 ## What a suite must show
 
-Every suite must exit 0 and start the oracle through the shim. The minimum depends on the spec.
+Every suite must exit 0, and start the oracle through the shim or connect an adapter. The minimum
+depends on the spec.
 
 ### Gherkin features and OpenSpec capabilities
 
@@ -176,6 +205,9 @@ each of them, and the numbers next to it, into every field of the right type, on
   and the exact constants come before the numbers next to them.
 - These inputs come on top of the others and replace none of them.
 
+Go code and code behind another [adapter](adapter-protocol.md) is not read. Name such a number in a
+scenario or a rule, or save an input with it.
+
 The code is read in each run, so a changed constant needs no `compile`. A file that cannot be read
 is skipped and never fails a run. The report says how many constants and inputs there were, and
 what a limit left out: files, constants that are in no input, and constants that were not tried in
@@ -200,7 +232,9 @@ After the guided inputs, the generated test draws 1,000 more, with proptest, fas
 Hypothesis when the project depends on it. Numbers are drawn by size first, so small,
 medium and large ones are equally likely, or taken from the constants and from other fields
 of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
-A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run.
+A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run. When an
+[adapter](#adapters) failed, the next run on the same computer uses the seed again and says so in a
+warning, but not with `--fresh` or when `CI` is set.
 
 ## Mistakes parity can miss
 

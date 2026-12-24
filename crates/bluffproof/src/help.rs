@@ -165,7 +165,8 @@ OPTIONS
   --name <slug>     Name the spec, like the <slug> argument
   --bdd             Start from a Gherkin feature in specs/<slug>.feature.md
   --from <feature>  Copy an existing Gherkin feature into specs/ and compile it
-  --lang <lang>     Write the parity test in rust, ts, or python (default: rust)
+  --lang <lang>     Write the parity test in rust, ts, python, or go (default: rust).
+                    go needs --bdd or --from
   --no-agents       Skip the agent rules, skills, and hooks
   -h, --help        Print help
 
@@ -185,7 +186,7 @@ ARGUMENTS
 
 OPTIONS
   --check            Write nothing and exit 10 when a generated file is out of date
-  --lang <lang>      Also write a parity test in rust, ts, or python
+  --lang <lang>      Also write a parity test in rust, ts, python, or go
   --force-tests      Replace whole parity tests, including the evaluate you connected
   --no-agents        Skip the agent rules, skills, and hooks
   --format <format>  Render human or json (default: human)

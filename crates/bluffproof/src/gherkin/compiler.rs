@@ -271,8 +271,9 @@ fn plan_retired_harnesses(
                     && canonical_or_self(&super::harness::path(root, feature, src.language))
                         == canonical_or_self(&src.path)
             });
-            (!unchanged_dest).then(|| src.path.clone())
+            (!unchanged_dest).then(|| super::harness::files_of(root, src))
         })
+        .flatten()
         .collect();
     Ok(RetiredPlan {
         retired,
@@ -325,6 +326,12 @@ fn plan_compile_outputs(
                 metadata_from.insert(planned.0.clone(), retired.path.clone());
             }
             files.push(planned);
+            if language == InitLanguage::Go {
+                let previous = migrated.map(|retired| retired.slug.as_str());
+                let adapter = super::go::plan_adapter(root, feature, previous, opts.force_tests)?;
+                metadata_from.extend(super::go::moved_adapter(root, adapter.as_ref(), previous));
+                files.extend(adapter);
+            }
         }
     }
     let installation = (!opts.no_agents)
@@ -824,15 +831,24 @@ fn example_feature(slug: &str) -> Result<(FeatureSpec, String), String> {
     Ok((feature, source))
 }
 
+/// Whether `init` has to create a project for the tests.
+fn init_needs_manifest(root: &Path, language: Option<InitLanguage>) -> bool {
+    let has = |name: &&str| root.join(name).is_file();
+    // Another manifest does not make the project a Go module.
+    if language == Some(InitLanguage::Go) {
+        !has(&"go.mod")
+    } else {
+        !super::harness::MANIFESTS.iter().any(has)
+    }
+}
+
 pub(crate) fn init_bdd(
     root: &Path,
     slug: Option<&str>,
     from: Option<&Path>,
     opts: &CompileOptions,
 ) -> Result<Outcome, Failure> {
-    let manifest_missing = !["Cargo.toml", "package.json", "pyproject.toml"]
-        .iter()
-        .any(|name| root.join(name).is_file());
+    let manifest_missing = init_needs_manifest(root, opts.language);
     let (path, feature, pending_write) =
         resolve_init_target(root, slug, from).map_err(failed(Code::Feature))?;
     let siblings =
@@ -1780,6 +1796,29 @@ fn feature_path_conflict(first: &Path, second: &Path) -> String {
     )
 }
 
+fn rust_test_project(root: &Path, name: &str) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut files = vec![
+        (
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.88\"\npublish = false\n"
+            ),
+        ),
+        (
+            root.join("Cargo.lock"),
+            format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        ),
+    ];
+    let lib = root.join("src/lib.rs");
+    match fs::symlink_metadata(&lib) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        Ok(_) => return Err(format!("refusing to overwrite existing {}", lib.display())),
+        Err(err) if err.kind() == ErrorKind::NotFound => files.push((lib, String::new())),
+        Err(err) => return Err(format!("checking {}: {err}", lib.display())),
+    }
+    Ok(files)
+}
+
 fn plan_init_test_project(
     root: &Path,
     slug: &str,
@@ -1787,28 +1826,7 @@ fn plan_init_test_project(
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let name = format!("bdd-{slug}");
     let planned = match language {
-        InitLanguage::Rust => {
-            let mut list = vec![
-                (
-                    root.join("Cargo.toml"),
-                    format!(
-                        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.88\"\npublish = false\n"
-                    ),
-                ),
-                (
-                    root.join("Cargo.lock"),
-                    format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
-                ),
-            ];
-            let lib = root.join("src/lib.rs");
-            match fs::symlink_metadata(&lib) {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
-                Ok(_) => return Err(format!("refusing to overwrite existing {}", lib.display())),
-                Err(err) if err.kind() == ErrorKind::NotFound => list.push((lib, String::new())),
-                Err(err) => return Err(format!("checking {}: {err}", lib.display())),
-            }
-            list
-        }
+        InitLanguage::Rust => rust_test_project(root, &name)?,
         InitLanguage::TypeScript => vec![(
             root.join("package.json"),
             format!("{{\"name\":\"{name}\",\"private\":true,\"type\":\"module\"}}\n"),
@@ -1817,6 +1835,7 @@ fn plan_init_test_project(
             root.join("pyproject.toml"),
             format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
         )],
+        InitLanguage::Go => vec![(root.join("go.mod"), super::go::module_file(root))],
     };
     let check_existing: Vec<_> = match language {
         InitLanguage::Rust => planned.iter().take(2).map(|(p, _)| p).collect(),

@@ -7,6 +7,9 @@ line from its stdout. The protocol is NDJSON in both directions.
 Every request and reply on this page was produced by
 `formal/.lake/build/bin/bluffproof-oracle` built from this repository.
 
+A test can also leave the oracle to `verify`, and only answer its inputs: see the
+[adapter protocol](adapter-protocol.md).
+
 ## Transport
 
 - One request is one line of UTF-8 JSON terminated by `\n`. Leading and trailing ASCII

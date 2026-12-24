@@ -6,13 +6,18 @@
 use crate::repository::{file_name, parent};
 
 /// By whole name, in lower case.
-const NAMES: [&str; 58] = [
+const NAMES: [&str; 62] = [
     // Rust
     "cargo.toml",
     "cargo.lock",
     "build.rs",
     "rust-toolchain",
     "rust-toolchain.toml",
+    // Go
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
     // JavaScript and TypeScript
     "package.json",
     "package.json5",

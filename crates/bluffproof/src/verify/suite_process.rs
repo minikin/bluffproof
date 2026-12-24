@@ -646,6 +646,16 @@ pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> 
     }
 }
 
+/// Like `output`, but also kills the suite as soon as `stop` is set.
+#[cfg(unix)]
+pub(super) fn output_until(
+    cmd: Command,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Output, String> {
+    unix::output(cmd, timeout, "suite", Some(stop))
+}
+
 /// Runs a Lean tool named `what` like a suite: in its own process group, which is killed on
 /// timeout and soon after `stop` is set.
 pub(super) fn tool_output(

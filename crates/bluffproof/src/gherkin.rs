@@ -1,5 +1,6 @@
 mod catch_all;
 pub(crate) mod compiler;
+mod go;
 pub(crate) mod harness;
 pub(crate) mod inputs;
 mod markdown;
@@ -8,6 +9,7 @@ mod outcome;
 mod placeholder;
 pub(crate) mod ranges;
 mod rename;
+pub(crate) mod sampler;
 mod values;
 
 use std::borrow::Cow;
@@ -2994,6 +2996,13 @@ fn check_known_option(inner: WireType, context: &str) -> Result<KnownWireType, S
     Ok(KnownWireType::Option(Box::new(check_known(
         inner, context,
     )?)))
+}
+
+/// Reads JSON whose objects name each key once.
+pub(crate) fn parse_unique_json(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text)
+        .map(|UniqueJson(value)| value)
+        .map_err(|err| err.to_string())
 }
 
 struct UniqueJson(Value);

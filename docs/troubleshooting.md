@@ -725,6 +725,22 @@ Usually the code under test ended the process, for example with `process.exit(0)
 input that the message names. The same happens when the suite's command hides a failure, such
 as `npm test || true`, or stops the test early.
 
+**`no adapter connected for spec "01-clamp"`.** The suite ran, and the generated Go test did not. Check
+that the command in `.bluffproof.toml` includes `./tests/...`, has `-count=1` and no `-run` that leaves
+out `TestParity`. A suite in a container cannot connect.
+
+**`the go adapter of spec "01-clamp" was refused: it was made for other fields than the feature has now`.**
+Run `bluffproof compile`. An adapter that you wrote yourself has to send the schema in the message,
+after you have checked that it handles the new fields.
+
+**`the Go suite failed: tests/01_clamp_oracle/adapter_test.go:3:8: ...`** (`BP302`) Go could not compile
+the test, so nothing was compared. Correct the code at that line. For an import, the hint says what
+to change: your own package starts with the module name in `go.mod`, as in `example.com/shop/cart`.
+
+**`tests/01_clamp_oracle/adapter_test.go still calls notConnected`.** Import your package in that file
+and let `evaluate` return what your code computes. The [Go guide](guides/go.md#connect-your-code) has
+an example.
+
 **`the rust parity test of spec "01-clamp" wrote no start record for its final record or its comparisons`.**
 The generated test is older than this version of Bluffproof, so run `bluffproof compile`. In a
 hand-written test, leave `harness` out of the lines.
@@ -918,12 +934,13 @@ snapshots, so it refuses a `buildDir` that holds `.lean` files or a source direc
 `buildDir` to its own directory. A file Lake does not account for, such as a data file a suite
 reads, is still checked, even when it is named like a Lake output.
 
-**Missing JavaScript or Python test runner.** When `vitest` or `pytest` is missing,
-`verify` exits with one of these messages.
+**Missing test runner.** When `vitest`, `pytest` or `go` is missing,
+`verify` exits with one of these messages (`BP304`).
 
 ```text
 program ./node_modules/.bin/vitest is missing; run `npm ci`
 program pytest is missing; install pytest in PATH or .venv/bin
+program go is missing; install Go 1.21 or later from https://go.dev/dl/ and put its bin directory in PATH
 ```
 
 Install dependencies with `npm ci` or install `pytest`. `verify` adds `.venv/bin` at
@@ -931,8 +948,8 @@ the repository root to `PATH`, so a virtual environment there is found without
 activation.
 
 **`no differential test suites were selected (--require-suites or require_suites)`.** No
-`[suites]` table, and none of `Cargo.toml`, `package.json` or `pyproject.toml` at the
-repository root. Add a `[suites.<name>]` table, or run with `--proof-only` while
+`[suites]` table, and none of `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` with a
+generated test at the repository root. The message names a manifest in a subfolder. Add a `[suites.<name>]` table, or run with `--proof-only` while
 there is no harness yet.
 
 **The oracle replies `{"error":"unknown spec 'rate-limit'"}`.** `formal/Main.lean` has no

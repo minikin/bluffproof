@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod adapter;
 mod build_output;
 mod cached;
 mod fresh;
@@ -23,8 +25,8 @@ pub(crate) use toolchain::run_toolchain;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -184,6 +186,9 @@ impl Suite {
                 }
                 "./node_modules/.bin/vitest" => "; run `npm ci`",
                 "pytest" => "; install pytest in PATH or .venv/bin",
+                "go" => {
+                    "; install Go 1.21 or later from https://go.dev/dl/ and put its bin directory in PATH"
+                }
                 _ => "",
             };
             return Err(format!("program {} is missing{hint}", program.display()));
@@ -293,6 +298,8 @@ pub(crate) fn bdd_language(root: &Path) -> InitLanguage {
         InitLanguage::TypeScript
     } else if root.join("pyproject.toml").is_file() {
         InitLanguage::Python
+    } else if root.join("go.mod").is_file() {
+        InitLanguage::Go
     } else {
         InitLanguage::Rust
     }
@@ -348,7 +355,15 @@ fn detect_suites(repo_root: &Path) -> Vec<Suite> {
             suites.push(suite);
         }
     }
+    suites.extend(go_suite(repo_root));
     suites
+}
+
+fn go_suite(root: &Path) -> Option<Suite> {
+    // Go keeps the result of a test that passed. `-count=1` runs it again.
+    let command = ["go", "test", "-count=1", "./tests/..."];
+    let tested = root.join("go.mod").is_file() && gherkin::harness::has_go_tests(root);
+    tested.then(|| Suite::new("Go", root, &command))
 }
 
 fn bdd_tests(root: &Path, suffix: &str) -> Vec<String> {
@@ -414,7 +429,7 @@ pub(crate) fn find_repo_root(start: &Path) -> PathBuf {
 
 #[must_use]
 pub(crate) fn find_init_root(start: &Path) -> PathBuf {
-    let manifests = ["Cargo.toml", "package.json", "pyproject.toml"];
+    let manifests = gherkin::harness::MANIFESTS;
     if has_formal_lakefile(start)
         || manifests.iter().any(|name| start.join(name).is_file())
         || start.join(".git").exists()
@@ -837,6 +852,8 @@ pub(crate) enum InitLanguage {
     Rust,
     TypeScript,
     Python,
+    /// Only for features. Its test is an adapter, which a hand-written spec cannot use.
+    Go,
 }
 
 impl std::str::FromStr for InitLanguage {
@@ -847,8 +864,9 @@ impl std::str::FromStr for InitLanguage {
             "rust" => Ok(Self::Rust),
             "ts" => Ok(Self::TypeScript),
             "python" => Ok(Self::Python),
+            "go" => Ok(Self::Go),
             _ => Err(format!(
-                "unknown --lang {lang:?}; expected rust, ts, or python"
+                "unknown --lang {lang:?}; expected rust, ts, python, or go"
             )),
         }
     }
@@ -1002,7 +1020,11 @@ def test_matches_lean_oracle():
         assert type(actual.get("result")) is int, _mismatch(value, expected, actual)
 "#;
 
-fn scaffold_parity(repo_root: &Path, slug: &str, language: InitLanguage) -> (PathBuf, String) {
+fn scaffold_parity(
+    repo_root: &Path,
+    slug: &str,
+    language: InitLanguage,
+) -> Result<(PathBuf, String), String> {
     let snake = slug.replace('-', "_");
     let (path, template) = match language {
         InitLanguage::Rust => (format!("tests/{snake}_oracle.rs"), RUST_PARITY_TEMPLATE),
@@ -1014,8 +1036,13 @@ fn scaffold_parity(repo_root: &Path, slug: &str, language: InitLanguage) -> (Pat
             format!("tests/test_{snake}_oracle.py"),
             PYTHON_PARITY_TEMPLATE,
         ),
+        InitLanguage::Go => {
+            return Err(format!(
+                "error: Go needs a Gherkin feature. Run `bluffproof init {slug} --bdd --lang go`."
+            ));
+        }
     };
-    (repo_root.join(path), template.replace("@slug@", slug))
+    Ok((repo_root.join(path), template.replace("@slug@", slug)))
 }
 
 /// The Lean module name `init` scaffolds for `slug`, or the usage error to print.
@@ -1038,8 +1065,10 @@ fn init_module_name(slug: &str) -> Result<String, String> {
 }
 
 pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> i32 {
-    let pascal = match init_module_name(slug) {
-        Ok(pascal) => pascal,
+    let planned = init_module_name(slug)
+        .and_then(|pascal| Ok((pascal, scaffold_parity(repo_root, slug, language)?)));
+    let (pascal, (parity_path, parity_content)) = match planned {
+        Ok(planned) => planned,
         Err(err) => {
             eprintln!("{err}");
             return 2;
@@ -1056,7 +1085,6 @@ pub(crate) fn run_init(repo_root: &Path, slug: &str, language: InitLanguage) -> 
     let lean_spec_path = formal_dir.join(format!("Specs/{pascal}.lean"));
     let lean_check_path = formal_dir.join(format!("Specs/{pascal}Check.lean"));
 
-    let (parity_path, parity_content) = scaffold_parity(repo_root, slug, language);
     let dispatch_arm = render_dispatch_arm(slug, short_slug, &pascal);
     let specs_entry_content =
         format!("import Specs.OracleWire\nimport Specs.{pascal}\nimport Specs.{pascal}Check\n");
@@ -1520,7 +1548,7 @@ fn verify_project(
         report.passed = true;
         return 0;
     }
-    let inputs = match plan_parity_inputs(repo_root, plan, &gates) {
+    let inputs = match plan_parity_inputs(repo_root, opts.fresh, plan, &gates) {
         Ok(inputs) => inputs,
         Err(err) => return parity_failed(report, err),
     };
@@ -1709,13 +1737,14 @@ fn check_proofs(root: &Path, config_path: Option<&Path>) -> (i32, VerifyReport) 
 
 fn plan_parity_inputs(
     repo_root: &Path,
+    fresh: bool,
     plan: &SuitePlan,
     gates: &LeanGateResult,
 ) -> Result<ParityInputs, String> {
     if plan.suites.is_empty() {
         return Ok(ParityInputs::default());
     }
-    ParityInputs::plan(
+    let inputs = ParityInputs::plan(
         repo_root,
         &gates.checked.features,
         &gates.checked.all_slugs,
@@ -1730,7 +1759,12 @@ fn plan_parity_inputs(
                 }
             })
         },
-    )
+    )?;
+    // A seed in a checkout would give every such run the same inputs.
+    if fresh || proof_cache::in_ci() {
+        return Ok(inputs);
+    }
+    Ok(inputs.repeat_failed(repo_root))
 }
 
 fn unmatched_override_error(oracle: &ParityOracle, built: &Result<OracleTarget, String>) -> String {
@@ -2010,7 +2044,7 @@ fn configured_elsewhere(suite: &Suite) -> bool {
 fn read_table(path: &Path) -> Result<Option<toml::Table>, ()> {
     match fs::read_to_string(path) {
         Ok(text) => text.parse().map(Some).map_err(|_| ()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(()),
     }
 }
@@ -2048,17 +2082,70 @@ fn lacks_lock_file(cwd: &Path) -> bool {
         .any(|dir| dir.join("Cargo.lock").exists())
 }
 
-fn empty_suite_parity(require_suites: bool, report: &mut VerifyReport) -> i32 {
+fn empty_suite_parity(root: &Path, require_suites: bool, report: &mut VerifyReport) -> i32 {
     if require_suites {
         report.oracle_parity = GateStatus::Failed;
-        report.failure_excerpt = Some(
-            "no differential test suites were selected (--require-suites or require_suites)".into(),
+        let mut message = String::from(
+            "no differential test suites were selected (--require-suites or require_suites)",
         );
+        if let Some(manifest) = manifest_below(root) {
+            let _ = write!(
+                message,
+                ". `verify` starts a suite by itself only for a manifest in the main folder, and found {}. Name the command that runs the tests in a [suites.<name>] table of .bluffproof.toml",
+                manifest.display()
+            );
+            if manifest.ends_with("go.mod") {
+                let _ = write!(
+                    message,
+                    ". The generated tests need a module of their own in tests/. The section \"Other layouts\" of the Go guide shows both files: {}",
+                    diagnostics::GO_LAYOUTS
+                );
+            }
+        }
+        report.failure_excerpt = Some(message);
         return 1;
     }
     report.oracle_parity = GateStatus::Pending;
     report.passed = true;
     0
+}
+
+/// A manifest at most two folders below `root`, when `root` itself has none.
+fn manifest_below(root: &Path) -> Option<PathBuf> {
+    let manifest_in = |folder: &Path| {
+        let mut paths = gherkin::harness::MANIFESTS
+            .iter()
+            .map(|name| folder.join(name));
+        paths.find(|path| path.is_file())
+    };
+    if manifest_in(root).is_some() {
+        return None;
+    }
+    let mut folders = vec![root.to_path_buf()];
+    for _ in 0..2 {
+        folders = folders
+            .iter()
+            .flat_map(|folder| folders_in(folder))
+            .collect();
+        folders.sort();
+        if let Some(found) = folders.iter().find_map(|folder| manifest_in(folder)) {
+            return found.strip_prefix(root).ok().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+/// The folders in `folder` that can hold a project's own code.
+fn folders_in(folder: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let own = |name: &str| {
+        !name.starts_with('.') && !matches!(name, "node_modules" | "target" | "vendor" | "formal")
+    };
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_str().is_some_and(own))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 fn parity_failed(report: &mut VerifyReport, reason: String) -> i32 {
@@ -2078,7 +2165,7 @@ fn run_parity(
 ) -> i32 {
     let features = specs.selected;
     if plan.suites.is_empty() {
-        return empty_suite_parity(plan.require_suites, report);
+        return empty_suite_parity(root, plan.require_suites, report);
     }
 
     let aliases = slug_aliases(features.iter().map(|feature| feature.slug.as_str()));
@@ -2090,7 +2177,7 @@ fn run_parity(
         Err(err) => return parity_failed(report, err),
     };
     if suite_runs.is_empty() {
-        return empty_suite_parity(plan.require_suites, report);
+        return empty_suite_parity(root, plan.require_suites, report);
     }
     let oracle = match oracle_bin.and_then(|binary| TrustedOracle::new(root, binary)) {
         Ok(oracle) => oracle,
@@ -2167,15 +2254,24 @@ fn record_suites(
     report: &mut VerifyReport,
 ) -> BTreeSet<(String, String)> {
     let mut tested = BTreeSet::new();
+    report.warnings.extend(repeated_seeds(specs, &runs));
+    let seeds = runs.iter().flat_map(|(_, observed)| &observed.seeds);
+    if let Err(err) = inputs::remember_seeds(root, seeds) {
+        eprintln!("warning: the next run cannot repeat the inputs of this one: {err}");
+    }
     for (mut entry, observed) in runs {
         report.suite_facts.insert(
             entry.language.clone(),
             SuiteFacts {
                 failing: observed.failing.clone(),
                 exited_zero: observed.exited_zero,
+                problem: observed.problem,
             },
         );
-        for note in save_failing_inputs(root, specs.selected, &observed.failing) {
+        // In the order in which the suite compared them.
+        let mut failing = observed.before;
+        failing.extend(observed.failing);
+        for note in save_failing_inputs(root, specs.selected, &failing) {
             entry.detail.push('\n');
             entry.detail.push_str(&note);
         }
@@ -2185,6 +2281,20 @@ fn record_suites(
         report.suites.push(entry);
     }
     tested
+}
+
+/// Says which features got the random inputs of the last failed run again.
+fn repeated_seeds(
+    specs: ParityFeatures<'_>,
+    runs: &[(SuiteReportEntry, SuiteObservations)],
+) -> BTreeSet<String> {
+    let seeds = runs.iter().flat_map(|(_, observed)| &observed.seeds);
+    seeds
+        .filter(|(slug, (seed, _))| specs.inputs.failed_seed(slug) == Some(*seed))
+        .map(|(slug, (seed, _))| {
+            format!("{slug}: the random inputs use the seed {seed} again, because the last run failed with it. They change again after a run that passes.")
+        })
+        .collect()
 }
 
 /// The output of every suite that failed.
@@ -3830,7 +3940,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_suites_ignores_go_and_detects_supported_manifests() {
+    fn detect_suites_needs_a_feature_for_go_and_detects_the_other_manifests() {
         let root = tempfile::tempdir().expect("create test repo");
         fs::write(root.path().join("go.mod"), "module example.test/parity\n")
             .expect("write go.mod");
@@ -3842,12 +3952,21 @@ mod tests {
         let suites = detect_suites(root.path());
         let names: Vec<_> = suites.iter().map(|suite| suite.name.as_str()).collect();
         assert_eq!(names, ["Rust", "TypeScript", "Python"]);
+
+        fs::create_dir(root.path().join("specs")).expect("create specs");
+        fs::write(root.path().join("specs/limit.feature.md"), "").expect("write feature");
+        let suites = detect_suites(root.path());
+        assert_eq!(suites.last().expect("a suite").name, "Go");
     }
 
     #[test]
-    fn init_language_rejects_go() {
-        let error = "go".parse::<InitLanguage>().unwrap_err();
-        assert!(error.contains("expected rust, ts, or python"), "{error}");
+    fn init_language_accepts_go_and_names_the_choices() {
+        assert_eq!("go".parse(), Ok(InitLanguage::Go));
+        let error = "java".parse::<InitLanguage>().unwrap_err();
+        assert!(
+            error.contains("expected rust, ts, python, or go"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4040,6 +4159,34 @@ command = ["broken"]
         fs::remove_file(&bin_new).expect("rm new bin");
         assert!(chosen(None, None).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_manifest_in_a_subfolder_is_named_when_no_suite_starts() {
+        let root = temp_test_dir("nested-manifest");
+        let message = || {
+            let mut report = VerifyReport::default();
+            assert_eq!(empty_suite_parity(&root, true, &mut report), 1);
+            report.failure_excerpt.expect("message")
+        };
+        for ignored in ["node_modules/a", "formal", ".cache/b"] {
+            fs::create_dir_all(root.join(ignored)).expect("directory");
+            fs::write(root.join(ignored).join("package.json"), "{}").expect("manifest");
+        }
+        assert!(!message().contains("[suites."), "{}", message());
+        fs::create_dir_all(root.join("svc")).expect("directory");
+        fs::write(root.join("svc/go.mod"), "module x\n").expect("manifest");
+        let hint = message();
+        assert!(hint.starts_with("no differential test suites were selected"));
+        // The folder of the manifest would be the wrong `cwd`: no generated test is in it.
+        assert!(
+            hint.contains("found svc/go.mod") && hint.contains("go.md#other-layouts"),
+            "{hint}"
+        );
+        assert!(!hint.contains("cwd"), "{hint}");
+        fs::write(root.join("go.mod"), "module y\n").expect("manifest");
+        assert!(!message().contains("[suites."), "{}", message());
         let _ = fs::remove_dir_all(&root);
     }
 
