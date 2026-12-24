@@ -198,6 +198,8 @@ fn a_go_parity_test_finds_planted_mistakes() {
     let text = message(&report);
     assert!(text.contains("still calls notConnected"), "{text}");
     assert!(text.contains("Import your package there"), "{text}");
+    assert_eq!(report["diagnostics"][0]["code"], "BP304", "{report}");
+    assert_eq!(report["lakeBuild"], "pending", "{report}");
 
     write(&cart, ADAPTER);
     write(
@@ -245,6 +247,32 @@ fn a_go_parity_test_finds_planted_mistakes() {
     let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
     assert!(!passed, "{report}");
     assert!(message(&report).contains("undefined: of"), "{report}");
+    let found = &report["diagnostics"][0];
+    assert_eq!(found["code"], "BP302", "{report}");
+    let place = json!({"file": "tests/01_cart_oracle/adapter_test.go", "line": 17});
+    assert_eq!(found["file"], place, "{report}");
+    let hint = "Correct the Go code at tests/01_cart_oracle/adapter_test.go:17.";
+    assert_eq!(found["hint"], hint, "{report}");
+
+    // So is an import that leads nowhere.
+    write(&cart, &ADAPTER.replace("shop/cart", "shop/crat"));
+    let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
+    assert!(!passed, "{report}");
+    let found = &report["diagnostics"][0];
+    assert_eq!(found["code"], "BP302", "{report}");
+    assert_eq!(found["file"]["line"], 3, "{report}");
+    let hint = found["hint"].as_str().expect("hint");
+    assert!(hint.contains("correct the path of that import"), "{report}");
+
+    // Without Go no suite starts.
+    write(
+        &root.join(".bluffproof.toml"),
+        "[suites.Go]\ncommand = [\"go\", \"test\", \"-count=1\", \"./tests/...\"]\nenv = { PATH = \"/nowhere\" }\n",
+    );
+    let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
+    assert!(!passed, "{report}");
+    assert_eq!(report["diagnostics"][0]["code"], "BP304", "{report}");
+    assert!(message(&report).contains("install Go 1.21"), "{report}");
 }
 
 const TIMER: &str =

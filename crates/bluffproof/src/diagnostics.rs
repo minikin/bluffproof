@@ -963,6 +963,8 @@ impl<'a> Index<'a> {
                 (Code::Evidence, headline(&text))
             } else if let Some(problem) = &facts.problem {
                 (Code::Suite, headline(problem))
+            } else if never_started(&text) {
+                (Code::ParitySetup, headline(&text))
             } else {
                 (Code::Suite, failure_line(&text))
             };
@@ -972,6 +974,7 @@ impl<'a> Index<'a> {
                 .feature_of(shrunk, &text)
                 .and_then(|feature| located(self.root, feature.title_place()));
             explain_missing_module(&mut found);
+            self.explain_go(&mut found);
             return found;
         };
         witness.suite = Some(name.clone());
@@ -1105,6 +1108,63 @@ impl Index<'_> {
         );
         found.file = test.map(|file| Location { file, line: None });
     }
+}
+
+impl Index<'_> {
+    /// Go names the place of what it cannot find or compile.
+    fn explain_go(&self, found: &mut Diagnostic) {
+        let text = &found.message;
+        if text.contains("does not contain main module") || text.contains("go.mod file not found") {
+            found.hint = format!(
+                "The tests are outside the Go module where the command runs. Give the suite a `cwd` in .bluffproof.toml with the go.mod of the tests: {GO_LAYOUTS}"
+            );
+            return;
+        }
+        let Some((before, after)) = text.split_once(".go:") else {
+            return;
+        };
+        let line: usize = match after.split(':').next().map(str::parse) {
+            Some(Ok(line)) => line,
+            _ => return,
+        };
+        let path = before.rsplit(' ').next().unwrap_or_default();
+        let file = format!("{path}.go");
+        let hint = go_import_hint(after)
+            .unwrap_or_else(|| format!("Correct the Go code at {file}:{line}."));
+        found.hint = hint;
+        // A suite with a `cwd` names its files from there.
+        found.file = self.root.join(&file).is_file().then_some(Location {
+            file,
+            line: Some(line),
+        });
+    }
+}
+
+/// The section of the guide about a `go.mod` that is not in the main folder.
+pub(crate) const GO_LAYOUTS: &str =
+    "https://github.com/minikin/bluffproof/blob/main/docs/guides/go.md#other-layouts";
+
+/// What to do about an import that Go cannot resolve.
+fn go_import_hint(error: &str) -> Option<String> {
+    let hint = if let Some((_, rest)) = error.split_once("no required module provides package ") {
+        let package = rest.split([';', ' ']).next().unwrap_or_default();
+        format!(
+            "For a package of your own, correct the path of that import. For one of another module, run `go get {package}`."
+        )
+    } else if error.contains(" is not in std") || error.contains("local import ") {
+        "Import your own package by its full path: the module name in go.mod, then the directory, as in `example.com/shop/cart`.".into()
+    } else if error.contains("missing go.sum entry") {
+        "Run `go mod tidy` in the directory of go.mod, and commit go.mod and go.sum.".into()
+    } else {
+        return None;
+    };
+    Some(hint)
+}
+
+/// Whether `verify` could not start the suite, because of what `Suite::check` found.
+fn never_started(text: &str) -> bool {
+    let missing = text.starts_with("program ") && text.contains(" is missing");
+    missing || text.starts_with("working directory does not exist")
 }
 
 /// The keys `actual` lacks and the ones it has beyond `expected`, when both are outputs and their
@@ -2174,6 +2234,7 @@ end Specs.Shipping
         ] {
             let found = failed_suite(output, &facts);
             assert!(found.message.contains(cause), "{}", found.message);
+            assert_eq!(found.code, Code::Suite);
         }
         let refusal = "the go adapter of spec \"a\" failed: an answer has the id 0";
         let facts = SuiteFacts {
@@ -2186,6 +2247,47 @@ end Specs.Shipping
         );
         assert_eq!(found.code, Code::Suite);
         assert!(found.message.ends_with(refusal), "{}", found.message);
+    }
+
+    #[test]
+    fn a_go_test_that_cannot_run_has_a_next_step() {
+        let at = "tests/a/adapter_test.go:3:8:";
+        for (output, code, hint) in [
+            (
+                "program go is missing; install Go 1.21 or later".to_owned(),
+                Code::ParitySetup,
+                "Fix the cause in the message.",
+            ),
+            (
+                "FAIL\t./tests/... [setup failed]\nFAIL\n# ./tests/...\npattern ./tests/...: directory prefix tests does not contain main module or its selected dependencies".to_owned(),
+                Code::Suite,
+                "Give the suite a `cwd`",
+            ),
+            (
+                format!("# x/tests/a\n{at} no required module provides package x/crat; to add it:\n\tgo get x/crat\nFAIL\tx/tests/a [setup failed]\nFAIL"),
+                Code::Suite,
+                "correct the path of that import. For one of another module, run `go get x/crat`.",
+            ),
+            (
+                format!("{at} package cart is not in std (/go/src/cart)\nFAIL\tx/tests/a [setup failed]"),
+                Code::Suite,
+                "the module name in go.mod",
+            ),
+            (
+                format!("{at} missing go.sum entry for module providing package y; to add:\n\tgo get -t x\nFAIL\tx/tests/a [setup failed]"),
+                Code::Suite,
+                "go mod tidy",
+            ),
+            (
+                format!("# x/tests/a [x/tests/a.test]\n{at} undefined: z\nFAIL\tx/tests/a [build failed]\nFAIL"),
+                Code::Suite,
+                "Correct the Go code at tests/a/adapter_test.go:3.",
+            ),
+        ] {
+            let found = failed_suite(&output, &SuiteFacts::default());
+            assert_eq!(found.code, code, "{found:?}");
+            assert!(found.hint.contains(hint), "{found:?}");
+        }
     }
 
     #[test]

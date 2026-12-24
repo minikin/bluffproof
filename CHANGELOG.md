@@ -348,6 +348,8 @@ Files and toolchain:
   longer blames the implementation. A wrong output key is named, a module that Node cannot
   find is the headline of the failure, and a number a feature cannot hold is reported at the
   line of its step.
+- A suite whose program or working directory is missing is `BP304`, not a failed test (`BP302`).
+  Where Go cannot compile the test or find an import, the report names the line and what to do.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

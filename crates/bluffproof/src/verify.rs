@@ -2047,8 +2047,10 @@ fn empty_suite_parity(root: &Path, require_suites: bool, report: &mut VerifyRepo
                 manifest.display()
             );
             if manifest.ends_with("go.mod") {
-                message.push_str(
-                    ". The generated tests need a module of their own in tests/. The section \"Other layouts\" of the Go guide shows both files: https://github.com/minikin/bluffproof/blob/main/docs/guides/go.md#other-layouts",
+                let _ = write!(
+                    message,
+                    ". The generated tests need a module of their own in tests/. The section \"Other layouts\" of the Go guide shows both files: {}",
+                    diagnostics::GO_LAYOUTS
                 );
             }
         }
