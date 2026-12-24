@@ -396,7 +396,8 @@ Files and toolchain:
 - The TypeScript test shows how `actual` differs when it prints like `expected`.
 - The starter model of `init` rejects an output above 9007199254740991, and the starter tests stop
   an oracle that does not answer.
-- Field and variant names such as `admit`, `repeat`, `extern` and `using` work.
+- Field and variant names such as `admit`, `repeat`, `extern` and `using` work, and so do output
+  fields named `given`, `requires`, `ensures` or `throws`.
 - `compile` refreshes the stub `evaluate` and rule stubs while nobody has edited them.
 - A decimal or an exponent in a JSON block gets a clear message.
 - `compile --check` and `verify` read the features and shared Lean files once.
