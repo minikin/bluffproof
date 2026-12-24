@@ -23,7 +23,6 @@ use super::cached::{PRELOADS, is_set};
 use super::lean_tools::{CHECK_TIMEOUT, failure_text};
 use super::{TempDirGuard, suite_process};
 use crate::digest::{Algorithm, Digest};
-use crate::gherkin::inputs;
 use crate::proof_cache::{CacheOptions, Store};
 
 /// A Lean program that is a part of Bluffproof. It imports only the toolchain.
@@ -64,7 +63,10 @@ pub(super) const MEANING: Program = Program {
 };
 pub(super) const CONSTANTS: Program = Program {
     name: "constants",
-    text: inputs::EXTRACTOR,
+    text: concat!(
+        include_str!("../lean_audit/common.lean"),
+        include_str!("../gherkin/model_constants.lean")
+    ),
     repeated: false,
 };
 

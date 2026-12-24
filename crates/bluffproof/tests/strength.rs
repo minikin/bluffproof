@@ -263,9 +263,12 @@ const FEATURE: &str = "# Feature: Bonus
 * Then bonus is 0
 ";
 
-/// True from 300 on, which no constant of the model tells.
+/// True from 300 on, which no constant of the model tells. `verify` compares the constants of the code
+/// too, so the adapters of these tests compute their limits in the same way.
 const BONUS: &str = "def evaluate (input : SpecInput) : SpecOutput :=
   { bonus := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }";
+const BONUS_ADAPTER: &str = "n = value[\"total\"]
+    return {\"bonus\": 0 if n * n + 3 * n >= 90900 else 7}";
 const BONUS_RULE: &str = "theorem rule_1_the_bonus_is_zero_or_seven (input : SpecInput) :
     (evaluate input).bonus = 0 ∨ (evaluate input).bonus = 7 := by
   simp only [evaluate]
@@ -315,7 +318,7 @@ impl Feature {
             feature: FEATURE,
             model: BONUS,
             rule: BONUS_RULE,
-            adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+            adapter: BONUS_ADAPTER,
         })
     }
 
@@ -550,8 +553,8 @@ fn a_limit_is_found_wherever_the_model_keeps_it() {
     );
     let adapter = "n = value[\"total\"]
     low = lambda condition: 0 if condition else 7
-    return {\"error\": low(n >= 317), \"inResult\": low(n >= 431), \"inInstance\": low(n >= 523),
-            \"inHalf\": low(613 <= n < 2000), \"inTwo\": low(n >= 727)}";
+    return {\"error\": low(n * n + 3 * n >= 101440), \"inResult\": low(n * n + 3 * n >= 187054), \"inInstance\": low(n * n + 3 * n >= 275098),
+            \"inHalf\": low(n * n + 5 * n >= 378834 and n < 2000), \"inTwo\": low(n * n + 3 * n >= 530710)}";
     let Some(project) = Feature::with(&Parts {
         feature: &feature,
         model: PLACES,
@@ -590,6 +593,68 @@ fn a_limit_is_found_wherever_the_model_keeps_it() {
     }
 }
 
+/// The first condition changes at -123456, which no constant tells. The second one changes only at
+/// numbers outside the range.
+const RANGED: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.delta * input.delta + 3 * input.delta ≥ 15241013568 then 0 else
+      if input.delta ≤ -9000000 then 1 else 7 }";
+
+#[test]
+fn the_input_that_catches_a_fault_lies_in_the_range() {
+    let feature = "`@int(delta)` `@range(delta, -8000000..-10)`
+
+# Feature: Bonus
+
+## Rule: The fee is at most seven
+
+### Scenario: Small
+
+* Given delta is -40
+* Then fee is 7
+
+### Scenario: Large
+
+* Given delta is -700000
+* Then fee is 0
+";
+    let Some(project) = Feature::with(&Parts {
+        feature,
+        model: RANGED,
+        rule: "theorem rule_1_the_fee_is_at_most_seven (input : SpecInput) :
+    (evaluate input).fee ≤ 7 := by
+  simp only [evaluate]
+  split
+  · simp
+  · split <;> simp",
+        adapter: "n = value[\"delta\"]
+    return {\"fee\": 0 if n * n + 3 * n >= 15241013568 else 7}",
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    assert_eq!(report["strength"][0]["status"], "scored", "{report:#}");
+    let missed = faults(&report, "missed");
+    let limit = missed
+        .iter()
+        .find(|fault| fault["catching"]["input"] == json!({ "delta": -123_456 }));
+    assert!(limit.is_some(), "{report:#}");
+    for fault in &missed {
+        let delta = fault["catching"]["input"]["delta"].as_i64();
+        assert!(
+            delta.is_some_and(|delta| (-8_000_000..=-10).contains(&delta)),
+            "{fault:#}"
+        );
+    }
+    // Only numbers outside the range tell this one, and nobody can pass them.
+    let outside = faults(&report, "undecided");
+    let outside = outside.iter().filter(|fault| {
+        let change = fault["change"].as_str().expect("change");
+        change.starts_with("`input.delta ≤ -9000000` became `input.delta < -9000000`")
+    });
+    let reasons: Vec<_> = outside.map(|fault| &fault["reason"]).collect();
+    assert_eq!(reasons, ["noInput"], "{report:#}");
+}
+
 /// Runs more steps than the score allows for some of the numbers that a run draws, and for none that
 /// every run compares.
 const SLOW: &str = "def count : Nat → Nat → Nat
@@ -611,7 +676,7 @@ fn an_input_that_only_this_run_drew_does_not_decide_a_threshold() {
   split
   · simp
   · split <;> simp",
-        adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+        adapter: BONUS_ADAPTER,
     }) else {
         return;
     };

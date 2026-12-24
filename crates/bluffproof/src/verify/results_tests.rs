@@ -189,6 +189,42 @@ fn another_toolchain_or_import_or_an_unclear_file_checks_modules_again() {
     }
 }
 
+/// A name that is a path can stand for the files of another module or for one of Lean's own.
+#[test]
+fn a_module_whose_name_is_a_path_is_always_checked() {
+    let mut fixture = Fixture::new();
+    fixture.check_all();
+    let named = [
+        "«Specs/B»",
+        "Specs.«../Specs/B»",
+        "Init.«../Specs/B»",
+        "Specs.«./B»",
+        "«/Specs/B»",
+        "Specs.«»",
+    ];
+    for name in named {
+        // The file is there, so that only the name decides.
+        let mut modules = fixture.modules.clone();
+        modules.push(module(name, &[]));
+        std::mem::swap(&mut fixture.modules, &mut modules);
+        fixture
+            .results(|results| results.keep(&[name]))
+            .expect("keep");
+        assert_eq!(fixture.passed(), ALL, "{name}");
+        // Nor does one that imports it count.
+        fixture.modules[2].imports.push(name.into());
+        assert!(
+            !fixture.passed().contains(&fixture.modules[2].name),
+            "{name}"
+        );
+        fixture.modules = modules;
+    }
+    // Quotes alone make no path.
+    fixture.modules.push(module("Specs.«B»", &[]));
+    let quoted = fixture.results(|results| results.names.contains_key("Specs.«B»"));
+    assert!(quoted);
+}
+
 #[test]
 fn results_of_files_that_changed_meanwhile_are_not_kept() {
     let fixture = Fixture::new();

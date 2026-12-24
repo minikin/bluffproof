@@ -128,7 +128,7 @@ fn files_below<'a>(
         }
         let module = known.get(name)?;
         pending.extend(module.imports.iter().map(String::as_str));
-        let path = lake_name(name)?.join("/");
+        let path = module_path(name)?;
         let own = built.iter().filter(|file| {
             (file.path.strip_prefix(&path)).is_some_and(|rest| rest.starts_with('.'))
         });
@@ -143,6 +143,18 @@ fn files_below<'a>(
     files.sort();
     files.dedup();
     Some(files)
+}
+
+/// The path of the files of a module, without an ending, or `None` when the name holds a path. Such
+/// a name stands for files that Lean takes for another module, so nothing kept may count for it. The
+/// Axiom Audit refuses it before.
+fn module_path(name: &str) -> Option<String> {
+    let parts = lake_name(name)?;
+    let is_name = |part: &String| {
+        let refused = |char: char| char.is_control() || "/\\:«»".contains(char);
+        !matches!(part.as_str(), "." | "..") && !part.contains(refused)
+    };
+    parts.iter().all(is_name).then(|| parts.join("/"))
 }
 
 fn named(parts: &[impl AsRef<str>], files: &[&BuiltFile]) -> String {

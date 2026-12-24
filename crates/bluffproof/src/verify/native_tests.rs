@@ -408,6 +408,12 @@ fn a_compiled_program_gives_the_same_answer_as_an_interpreted_one() {
             answers.insert((name, args.to_owned(), accepted), compiled.1);
         }
     }
+    let path = "Specs.«../Specs/Order»";
+    for tools in [&native, &interpreted] {
+        let (code, _, error) = answer(tools, &CONSTANTS, &[path]);
+        assert_eq!(code, Some(1));
+        assert!(error.contains("no module name but a path"), "{error}");
+    }
     assert!(!native_was_interpreted(&native));
     for name in ["source", "audit", "constants"] {
         let of = |accepted| {
@@ -421,7 +427,7 @@ fn a_compiled_program_gives_the_same_answer_as_an_interpreted_one() {
 }
 
 fn native_was_interpreted(tools: &LeanTools) -> bool {
-    [&SOURCE, &AUDIT, &MEANING, &CONSTANTS]
+    [&SOURCE, &AUDIT, &MEANING, &CONSTANTS, &STRENGTH]
         .iter()
         .any(|program| {
             let (command, _dir) = tools.program(program).expect("command");

@@ -6130,22 +6130,29 @@ fn hook_symlink_orphan_delete_and_large_heredoc_perf_hold() {
         Some(2)
     );
 
-    // Compares two sizes instead of a wall-clock limit, which a busy machine exceeds. Eight times
-    // the input takes about 8 times as long when the scan is linear and 64 times when quadratic.
+    // Compares the processor time of two sizes, since on a busy machine the wall clock also counts
+    // the wait for a turn. Eight times the input takes about 8 times as long when the scan is
+    // linear and 64 times when quadratic.
     let scan = |count: usize| {
         let command = "cat <<'E'\nx\nE\n".repeat(count);
         let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": command}});
-        let started = std::time::Instant::now();
-        let res = hook(root, "claude", "PreToolUse", &payload);
-        let elapsed = started.elapsed();
+        let mut command = Command::new("bash");
+        command
+            .args(["-c", "TIMEFORMAT=%3U; time \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_bluffproof"))
+            .current_dir(root)
+            .env("LC_ALL", "C")
+            .env_remove("BLUFFPROOF_ALLOW_SPEC_EDIT");
+        let res = run_hook(&mut command, "claude", "PreToolUse", &payload);
         assert_eq!(response(&res), json!({}));
-        elapsed
+        let seconds = String::from_utf8_lossy(&res.stderr).trim().parse::<f64>();
+        seconds.expect("the processor time in seconds")
     };
-    let fastest = |count| (0..3).map(|_| scan(count)).min().expect("three runs");
+    let fastest = |count| (0..3).map(|_| scan(count)).fold(f64::MAX, f64::min);
     let (small, large) = (fastest(2_000), fastest(16_000));
     assert!(
-        large < small * 24,
-        "16k heredocs took {large:?} against {small:?} for 2k, so the scan is not linear"
+        large < small * 24.0,
+        "16k heredocs took {large} s against {small} s for 2k, so the scan is not linear"
     );
 }
 
