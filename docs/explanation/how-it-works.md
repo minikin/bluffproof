@@ -108,10 +108,35 @@ count. It is used only when all of this holds:
 The oracle is hashed before the scenario replay and the suites use it. `--proof-only` without
 Gherkin features does not run the oracle and does not hash it.
 
-An entry is written after the four stages and the replay passed for all specs, and only if the files
-stayed the same meanwhile. Suites do not matter for it, because they say nothing about the proofs.
+An entry is written after the four stages and the replay passed, and only if the files stayed the
+same meanwhile. A run with `--spec` writes one that counts only for the same selection again, never
+for all specs. Suites do not matter for it, because they say nothing about the proofs.
 There is no key when a proof input is a symlink, when a Lean file uses `include_str`, or when a
-variable such as `LEAN_CC` replaces a part of the toolchain.
+variable such as `LEAN_CC` replaces a part of the toolchain. `LD_PRELOAD`, `LD_AUDIT` and
+`DYLD_INSERT_LIBRARIES` put other code into every program, `bluffproof` included, so with one of
+them `verify` reads and writes no cache and says so. No variable that starts with `LD_` or `DYLD_`
+reaches a tool of the Lean toolchain, which finds its own libraries without them.
+
+### After a change
+
+When the project changed, `verify` runs the stages again, but the kernel does not check every module
+again. Its answer about a module depends on that module, on all it imports and on Lean, so a result
+is kept under a hash of exactly these: every compiled file of the module and of all modules it
+imports, the installed toolchain and the build of `bluffproof`. The hashes are taken from the files in
+the build directory in each run. `modulesReused` in the report counts the results that were used.
+
+The parts of a compiled `module` must name the same imports, or the Axiom Audit fails before the
+kernel check. A run also fails when a compiled module changed, appeared or went away while the
+checks ran, with and without the cache.
+
+The Forbidden Scan, the Axiom Audit and its check of what each statement means are never reused for a
+part of the project, because an instance, a name or an axiom in one module can change what another one
+says. They read every module that the run is about.
+
+The constants of the model, which parity needs to choose its inputs, are kept in the same way, for
+the hash of all compiled modules.
+
+### What the cache is worth
 
 The cache is a convenience, not evidence for others. It is outside the project, private to your user
 account, and entries that others own or can write to are ignored. But every program that runs as you
@@ -119,6 +144,30 @@ can write a false entry, and a coding agent that is not confined to the project 
 Therefore `verify` ignores it in CI and with `--fresh`. Use `--no-cache` where you doubt it. A
 directory for `--proof-cache` is trusted because you name it: fill it from a job that runs no
 untrusted code, and mount it read-only.
+
+## Compiled checks
+
+The source check, the Axiom Audit, the search for constants and the
+[strength score](../reference/evidence.md#strength-score) are Lean programs that come with Bluffproof. Lean can interpret them, but then it reads thousands of lines again in every run. So
+`verify` compiles each of them with the C compiler of the pinned toolchain and keeps the result in
+`programs`, next to the proof cache, for later runs and other projects. The first run with a toolchain
+does this while Lake builds. It stops the compiler when the build or a check fails.
+
+- The compiler runs in a private directory and gets no variable of yours, so nothing in the project
+  and nothing in the environment takes part. Your own Lean files are not compiled this way.
+- A program is found by a hash of its text, the compiler flags, the platform and the path, size and
+  last change of every file of the toolchain. A toolchain that was changed for a while and then
+  restored counts as another one.
+- A kept program must be a regular file of yours that nobody else can write to, with the hash that
+  was recorded for it. Each run copies it into a private directory first and starts the copy.
+- In CI, with `--fresh` and with `--no-cache` nothing is read or kept. Such a run needs each check
+  once, and compiling would take longer than it saves, so Lean interprets them. It compiles only the
+  program for the strength score, which can start many times.
+
+When compiling fails, for example because macOS has no command line tools or the temporary directory
+does not allow programs, `verify` prints one `note:` with the reason, and Lean interprets the same
+text. The result is the same. `BLUFFPROOF_COMPILE_CHECKS=0` always interprets. With `1` a run without
+the cache compiles the programs for itself, in a private directory.
 
 <a id="what-is-proven-and-what-is-tested"></a>
 

@@ -6,9 +6,12 @@ use std::env;
 use std::ffi::OsStr;
 use std::path::Path;
 
+use super::results::{self, KernelResults};
 use super::{LeanCheck, LeanTools, OracleTarget, TempDirGuard, VerifyOptions};
 use crate::config::Config;
+use crate::digest::{Algorithm, Digest};
 use crate::lake_policy::LakePackage;
+use crate::lean_audit::AuditedModule;
 use crate::proof_cache::{Build, Entry, Proven, ProvenSpec, Source, Store};
 use crate::proof_key::package_key;
 use crate::report::ProofCacheReport;
@@ -28,6 +31,14 @@ const TOOL_OVERRIDES: [&str; 10] = [
     "LEAN_SYSROOT",
 ];
 
+/// These load a library into every program, Bluffproof included, so nothing vouches for what a run
+/// with one of them finds. Other variables of the loader are kept from the tools of the toolchain.
+pub(super) const PRELOADS: [&str; 3] = ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"];
+
+pub(super) fn is_set(name: &&str) -> bool {
+    env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
 /// The axioms each spec depends on, by module.
 pub(super) type SpecAxioms = BTreeMap<String, Vec<String>>;
 
@@ -39,6 +50,8 @@ pub(super) struct ProofCache {
     save: Option<Store>,
     key: Option<String>,
     build: Option<Build>,
+    /// Where the modules are that this run checked or found.
+    packages: Vec<LakePackage>,
     pub(super) report: Option<ProofCacheReport>,
     /// The build output of a saved entry, which the suites still use.
     unpacked: Option<TempDirGuard>,
@@ -72,6 +85,7 @@ impl ProofCache {
             save: None,
             key: None,
             build: None,
+            packages: Vec::new(),
             report: None,
             unpacked: None,
         };
@@ -122,7 +136,7 @@ impl ProofCache {
         }
         self.key = Some(key.clone());
         let needs_oracle = !opts.proof_only || !check.blocks.is_empty();
-        match self.look_up(&key, check, (path_env, elan_home), oracle, needs_oracle) {
+        match self.look_up_both(&key, check, (path_env, elan_home), oracle, needs_oracle) {
             Ok(hit) => {
                 if let (Some(_), Some(report)) = (&hit, &mut self.report) {
                     report.used = true;
@@ -133,6 +147,26 @@ impl ProofCache {
                 self.note(reason);
                 Ok(None)
             }
+        }
+    }
+
+    /// Looks for the proofs of all specs, and for a run of `--spec` also for its own.
+    fn look_up_both(
+        &mut self,
+        key: &str,
+        check: &LeanCheck<'_>,
+        tool_env: (&OsStr, Option<&Path>),
+        oracle: &mut Result<OracleTarget, String>,
+        needs_oracle: bool,
+    ) -> Result<Option<Hit>, String> {
+        let all = self.look_up(key, check, tool_env, oracle, needs_oracle);
+        if !check.filtered || matches!(all, Ok(Some(_))) {
+            return all;
+        }
+        let own = selection_key(key, check);
+        match self.look_up(&own, check, tool_env, oracle, needs_oracle) {
+            Ok(Some(hit)) => Ok(Some(hit)),
+            _ => all,
         }
     }
 
@@ -164,33 +198,99 @@ impl ProofCache {
             (Source::Local, _) => {}
             (Source::Trusted, _) => unpacked = Some(unpack(store, &entry, &mut packages)?),
         }
-        let tools = LeanTools::resolve(check.repo_root, &packages, path_env, elan_home)?;
+        let tools = LeanTools::resolve(check, &packages, path_env, elan_home)?;
         check_same_lean(&entry, &tools)?;
         if let (Some(dir), Ok(target)) = (&unpacked, oracle) {
             target.binary = dir.path().join("oracle");
         }
         self.unpacked = unpacked;
+        self.packages = packages;
         Ok(Some(Hit { axioms, tools }))
     }
 
-    /// Notes what Lake just built, before it is checked.
+    /// Notes what Lake just built, before it is checked. Also a run without a cache needs it, to
+    /// know that nothing changed while the checks ran.
     pub(super) fn built(
         &mut self,
         packages: &[LakePackage],
         oracle: &Result<OracleTarget, String>,
     ) {
-        if self.key.is_none() {
-            return;
-        }
         let oracle = oracle.as_ref().ok().map(|target| target.binary.as_path());
         match Build::read(packages, oracle) {
-            Ok(build) => self.build = Some(build),
+            Ok(build) => {
+                self.build = Some(build);
+                self.packages = packages.to_vec();
+            }
             Err(reason) => self.note(reason),
         }
     }
 
-    /// Records that every Lean stage and the scenario replay passed. A run of `--spec` checked
-    /// only a part and records nothing. The error is one of `--save-proofs`.
+    /// Fails when a compiled module is not the one that Lake built and that the checks read.
+    pub(super) fn build_unchanged(&self) -> Result<(), String> {
+        let Some(build) = &self.build else {
+            return Ok(());
+        };
+        build.modules_unchanged().map_err(|reason| {
+            format!("{reason}, so nothing is proved. Something else wrote to the build directory, such as an editor that builds the project. Run `verify` again when it is done.")
+        })
+    }
+
+    /// The directory for the results of single checks. There is none when this run has no key, as
+    /// for a replaced tool, or when it reads only a trusted directory.
+    fn results(&self) -> Option<Store> {
+        self.key.as_ref()?;
+        self.store.as_ref()?.results()
+    }
+
+    /// Replays the modules of the audit through the kernel, except those that passed before with the
+    /// same files and, when `proofs_only`, those no selected proof imports.
+    pub(super) fn check_kernel(
+        &mut self,
+        modules: &[AuditedModule],
+        proofs_only: bool,
+        tools: &LeanTools,
+    ) -> Result<(), String> {
+        let selected: Vec<&str> = modules
+            .iter()
+            .filter(|module| module.declarations > 0 && (!proofs_only || module.proves))
+            .map(|module| module.name.as_str())
+            .collect();
+        let store = self.results();
+        let known = (store.as_ref().zip(self.build.as_ref()))
+            .and_then(|(store, build)| KernelResults::find(store, build, modules, tools).ok());
+        let Some(known) = known else {
+            return tools.check_kernel(&selected);
+        };
+        let (reused, pending): (Vec<&str>, Vec<&str>) =
+            (selected.iter()).partition(|module| known.passed().contains(*module));
+        tools.check_kernel(&pending)?;
+        self.build_unchanged()?;
+        let kept = known.keep(&pending);
+        if let Some(report) = &mut self.report {
+            report.modules_reused = reused.len();
+        }
+        if let Err(reason) = kept {
+            self.note(format!("the kernel checks were not stored: {reason}"));
+        }
+        Ok(())
+    }
+
+    /// What the constant extractor prints about `modules`, from an earlier run or from `run`.
+    pub(super) fn constants(
+        &self,
+        tools: &LeanTools,
+        modules: &[String],
+        run: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        match self.results() {
+            Some(store) => results::constants(&store, &self.packages, tools, modules, run),
+            None => run(),
+        }
+    }
+
+    /// Records that every Lean stage and the scenario replay passed. What a run of `--spec` records
+    /// counts only for the same specs again, and is never saved. The error is one of
+    /// `--save-proofs`.
     pub(super) fn keep(
         &mut self,
         check: &LeanCheck<'_>,
@@ -198,7 +298,9 @@ impl ProofCache {
         axioms: &SpecAxioms,
         tools: &LeanTools,
     ) -> Result<(), String> {
-        if check.filtered || self.report.as_ref().is_some_and(|report| report.used) {
+        if (check.filtered && self.save.is_some())
+            || self.report.as_ref().is_some_and(|report| report.used)
+        {
             return Ok(());
         }
         let kept = self.write(check, opts, axioms, tools);
@@ -237,11 +339,9 @@ impl ProofCache {
         if local.is_none() && self.save.is_none() {
             return Ok(false);
         }
-        build.unchanged()?;
-        if cacheable(check.repo_root, opts.suites.config_path.as_deref())? != *key {
-            return Err("the proof inputs changed during the run. Lake writes formal/lake-manifest.json when it is missing: commit it, then run `verify` again".into());
-        }
+        inputs_unchanged(key, build, check, opts)?;
         let lean = tools.version()?;
+        let key = stored_key(key, check);
         let proven = |toolchain| Proven {
             key: key.clone(),
             lean: lean.clone(),
@@ -259,13 +359,77 @@ impl ProofCache {
     }
 }
 
+#[cfg(test)]
+impl ProofCache {
+    /// A run that found nothing in `store` and has built `packages`.
+    pub(super) fn after_build(store: Option<Store>, packages: &[LakePackage]) -> Self {
+        let mut cache = Self {
+            key: store.as_ref().map(|_| "key".to_owned()),
+            store,
+            save: None,
+            build: None,
+            packages: Vec::new(),
+            report: None,
+            unpacked: None,
+        };
+        cache.built(packages, &Err("no oracle".into()));
+        cache
+    }
+}
+
+/// Fails when the build or anything the key names changed since the run read it.
+fn inputs_unchanged(
+    key: &str,
+    build: &Build,
+    check: &LeanCheck<'_>,
+    opts: &VerifyOptions,
+) -> Result<(), String> {
+    build.unchanged()?;
+    if cacheable(check.repo_root, opts.suites.config_path.as_deref())? == key {
+        Ok(())
+    } else {
+        Err("the proof inputs changed during the run. Lake writes formal/lake-manifest.json when it is missing: commit it, then run `verify` again".into())
+    }
+}
+
+/// The key that the result of this run counts for.
+fn stored_key(key: &str, check: &LeanCheck<'_>) -> String {
+    if check.filtered {
+        selection_key(key, check)
+    } else {
+        key.to_owned()
+    }
+}
+
+/// The key for a run that checks only the selected specs. No other selection and no complete run
+/// looks for it.
+fn selection_key(key: &str, check: &LeanCheck<'_>) -> String {
+    let mut digest = Digest::new(Algorithm::Sha256);
+    let mut feed = |value: &str| {
+        digest.update(&(value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    };
+    feed("bluffproof selected specs 1");
+    feed(key);
+    for spec in check.specs {
+        feed(&spec.module_name);
+    }
+    feed("");
+    for feature in check.features {
+        feed(&feature.module);
+    }
+    format!("sha256:{}", digest.hex())
+}
+
 /// The key of the project at `root`, or why its proofs cannot be cached.
 fn cacheable(root: &Path, config_path: Option<&Path>) -> Result<String, String> {
-    if let Some(name) = TOOL_OVERRIDES
-        .into_iter()
-        .find(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
-    {
+    if let Some(name) = TOOL_OVERRIDES.into_iter().find(is_set) {
         return Err(format!("{name} is set, which can replace a part of Lean"));
+    }
+    if let Some(name) = PRELOADS.into_iter().find(is_set) {
+        return Err(format!(
+            "{name} is set, which puts other code into each program"
+        ));
     }
     if config_path.is_some() {
         // The key reads the project's own file.
@@ -321,7 +485,10 @@ fn unpack(
     Ok(dir)
 }
 
+/// Fails when the modules could not be read as the cached run did. A hit skips the build, and with it
+/// the check of the module roots.
 fn check_same_lean(entry: &Entry, tools: &LeanTools) -> Result<(), String> {
+    tools.check_module_roots()?;
     if tools.version()? != entry.lean {
         return Err("the cached proofs were checked by another Lean".into());
     }

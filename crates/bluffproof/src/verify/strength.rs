@@ -17,26 +17,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::lean_tools::LeanTools;
+use super::native::STRENGTH;
 use super::parity::{TrustedOracle, canonical_json};
 use super::suite_process::{Ending, Limits, available_memory, watched};
 use super::{ParityFeatures, TempDirGuard, lake_name, route_module, run_in_order};
-use crate::digest::{Algorithm, Digest};
 use crate::gherkin::harness::exhaustive_inputs;
 use crate::gherkin::inputs::corpus_file;
 use crate::lean_audit::strip_lean_comments;
-use crate::proof_cache::Store;
 use crate::report::VerifyReport;
 use crate::strength::{
     Catching, FaultReport, FaultStatus, SpecStrength, StrengthStatus, SuiteStrength, Undecided,
 };
-
-pub(super) const PROGRAM: &str = concat!(
-    include_str!("../lean_audit/common.lean"),
-    include_str!("../lean_audit/strength_faults.lean"),
-    include_str!("../lean_audit/strength.lean")
-);
-const MODULE: &str = "BluffproofStrength";
-const STUB: &str = "import BluffproofStrength\n\nunsafe def main := Strength.run\n";
 
 /// Lean itself needs about 700 MB of the memory. It maps its library and its modules, up to 1.6 GB.
 const LIMITS: Limits = Limits {
@@ -87,8 +78,6 @@ pub(super) struct Context<'a> {
     pub(super) sources: Option<PathBuf>,
     pub(super) tools: &'a LeanTools,
     pub(super) oracle: Result<TrustedOracle, String>,
-    /// Keeps the compiled program for later runs.
-    pub(super) programs: Option<Store>,
 }
 
 /// The score of each job, in order.
@@ -104,14 +93,10 @@ pub(super) fn score(context: &Context<'_>, jobs: &[Job]) -> Vec<SpecStrength> {
     if let Err(reason) = &context.oracle {
         return unavailable(reason);
     }
-    let program = match Program::prepare(context) {
-        Ok(program) => program,
-        Err(reason) => return unavailable(&reason),
-    };
     let batches = batches(jobs, workers(available_memory()));
     let runs = run_in_order(&batches, batches.len(), |batch| {
         let mut runs: Vec<Run> = batch.iter().map(|&id| Run::new(id, &jobs[id])).collect();
-        run_batch(context, &program, jobs, &mut runs);
+        run_batch(context, jobs, &mut runs);
         runs
     });
     let mut runs: Vec<Run> = runs.into_iter().flatten().collect();
@@ -224,51 +209,6 @@ impl Job {
                 .unwrap_or(0);
         }
     }
-}
-
-/// The compiled program in a private directory.
-struct Program {
-    dir: TempDirGuard,
-}
-
-impl Program {
-    fn prepare(context: &Context<'_>) -> Result<Self, String> {
-        let dir = TempDirGuard::new("bluffproof-strength")?;
-        let write = |path: &Path, bytes: &[u8]| {
-            fs::write(path, bytes).map_err(|err| format!("cannot write {}: {err}", path.display()))
-        };
-        write(&dir.path().join("run.lean"), STUB.as_bytes())?;
-        let compiled = dir.path().join(format!("{MODULE}.olean"));
-        let name = program_name(context.tools)?;
-        let kept = context
-            .programs
-            .as_ref()
-            .and_then(|store| store.program(&name));
-        if let Some(bytes) = kept {
-            write(&compiled, &bytes)?;
-            return Ok(Self { dir });
-        }
-        let source = dir.path().join(format!("{MODULE}.lean"));
-        write(&source, PROGRAM.as_bytes())?;
-        context.tools.compile(&source, &compiled)?;
-        if let Some(store) = &context.programs
-            && let Ok(bytes) = fs::read(&compiled)
-        {
-            // The next run compiles it again.
-            let _ = store.keep_program(&name, &bytes);
-        }
-        Ok(Self { dir })
-    }
-}
-
-/// Changes with the program and with the installation of Lean.
-fn program_name(tools: &LeanTools) -> Result<String, String> {
-    let mut digest = Digest::new(Algorithm::Sha256);
-    for part in [PROGRAM, &tools.version()?, &tools.installation()?] {
-        digest.update(&part.len().to_be_bytes());
-        digest.update(part.as_bytes());
-    }
-    Ok(digest.hex())
 }
 
 /// How far the program is with one job.
@@ -500,14 +440,14 @@ fn describe_ending(ending: &Ending, errors: &str) -> String {
 }
 
 /// Runs the program until every job has an outcome.
-fn run_batch(context: &Context<'_>, program: &Program, jobs: &[Job], runs: &mut [Run]) {
+fn run_batch(context: &Context<'_>, jobs: &[Job], runs: &mut [Run]) {
     let fail = |runs: &mut [Run], reason: &str| {
         for run in runs.iter_mut().filter(|run| run.outcome.is_none()) {
             run.outcome = Some(Err(reason.to_owned()));
         }
     };
     while let Some(first) = runs.iter().position(|run| run.outcome.is_none()) {
-        if let Err(reason) = run_once(context, program, jobs, runs, first) {
+        if let Err(reason) = run_once(context, jobs, runs, first) {
             fail(runs, &reason);
         }
     }
@@ -516,7 +456,6 @@ fn run_batch(context: &Context<'_>, program: &Program, jobs: &[Job], runs: &mut 
 /// Runs the program once on the jobs without an outcome. The first of them is `first`.
 fn run_once(
     context: &Context<'_>,
-    program: &Program,
     jobs: &[Job],
     runs: &mut [Run],
     first: usize,
@@ -526,11 +465,8 @@ fn run_once(
     let pending: Vec<_> = runs.iter().filter(|run| run.outcome.is_none()).collect();
     write_input(&path, context.tools, jobs, &pending)
         .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
-    let command = context.tools.program_command(
-        program.dir.path(),
-        &program.dir.path().join("run.lean"),
-        &path,
-    )?;
+    let (mut command, _private) = context.tools.program(&STRENGTH)?;
+    command.arg(&path);
 
     let started_at = runs[first].next_fault;
     let mut current = None;

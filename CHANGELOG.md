@@ -189,6 +189,15 @@ Files and toolchain:
   `--fresh` and with `--no-cache`. `verify --fresh --save-proofs <dir>` saves proofs, and
   `--proof-cache <dir>` or `BLUFFPROOF_PROOF_CACHE` accepts them from a trusted directory, also in
   CI. See [Proof cache](docs/explanation/how-it-works.md#proof-cache).
+- `verify` compiles its own Lean checks once for each toolchain and keeps them next to the proof
+  cache, instead of having Lean interpret them in every run. In CI, with `--fresh` and with
+  `--no-cache` Lean still interprets them. Where compiling does not work, `verify` says so once and Lean
+  interprets them, with the same result. `BLUFFPROOF_COMPILE_CHECKS=0` turns it off. See
+  [Compiled checks](docs/explanation/how-it-works.md#compiled-checks).
+- After a change, `verify` checks only the modules again with the kernel that changed or import
+  something that did, and a repeated `verify --spec` uses its own earlier result. `modulesReused` in
+  the JSON report counts the others. The Axiom Audit still reads all modules. See
+  [After a change](docs/explanation/how-it-works.md#after-a-change).
 - `verify` names the Lean installation it used (`toolchainPath` in JSON) and warns when it is
   inside the repository (`toolchainInProject`).
 - OpenSpec projects can compile and verify their capabilities in place. List them under
@@ -287,9 +296,12 @@ Files and toolchain:
   `Order.olean.private` that something put beside `Order.olean`. `leanchecker` read the proofs from
   that part, so a wrong proof in `Order.olean` passed, also with `--no-cache` and in CI when
   `formal/.lake` came from a cache.
+- `verify` fails when a compiled module changes, appears or goes away while the checks run. It
+  passes no variable that starts with `LD_` or `DYLD_` to Lean's tools, so a library in `LD_PRELOAD`
+  cannot make `leanchecker` accept a proof.
 - `verify` refuses compiled declarations that `leanchecker` accepts without looking at them, such as
   a constructor that is stored under another name. Lean does not write them, but someone who can
-  write to `formal/.lake` could prove anything with one.
+  write to `formal/.lake` could prove anything with one. The code for such a file is `BP209`.
 - `verify` refuses an `import` that is a path, such as `import «/data/Order»` or
   `import Init.«../Order»`. Lean reads any compiled file through one, and `verify` could take it for
   a module of Lean that needs no check. So a project with a compiled file could pass with a wrong

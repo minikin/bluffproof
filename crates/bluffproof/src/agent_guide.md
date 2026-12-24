@@ -263,8 +263,7 @@ fn evaluate(input: &Json) -> Json {
 }
 ```
 
-Go: edit only `tests/01_withdrawal_oracle/adapter_test.go`, and return
-`Output{Paid: paid, Left: left}`.
+Go, in `tests/01_withdrawal_oracle/adapter_test.go`: return `Output{Paid: paid, Left: left}`.
 
 ## Step 7: compare
 

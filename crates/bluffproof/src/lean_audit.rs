@@ -162,6 +162,8 @@ pub(crate) struct AuditedModule {
     pub(crate) proves: bool,
     /// How many constants the module declares.
     pub(crate) declarations: usize,
+    /// The modules outside the toolchain that it imports itself.
+    pub(crate) imports: Vec<String>,
 }
 
 /// One line the audit programs print.
@@ -3257,7 +3259,7 @@ def main (args : List String) : IO Unit := do
             }
             let err = result.expect_err("a part that does not belong");
             assert!(
-                err.contains(expected) && err.contains("lake clean"),
+                err.contains(expected) && err.contains(crate::diagnostics::FOREIGN_BUILD),
                 "{err}"
             );
         }
@@ -3338,7 +3340,7 @@ def main (args : List String) : IO Unit := do
             assert!(output.status.success(), "{output:?}");
             let err = run_audit(root, &specs).expect_err(how);
             assert!(
-                err.contains(expected) && err.contains("lake clean"),
+                err.contains(expected) && err.contains(crate::diagnostics::FOREIGN_BUILD),
                 "{how}: {err}"
             );
         }
@@ -3390,6 +3392,7 @@ def main (args : List String) : IO Unit := do
         assert!(output.status.success(), "{output:?}");
         let err = run_audit(root, &specs).expect_err("the import is no module name");
         assert!(err.contains("can stand for another file"), "{err}");
+        assert!(err.contains(crate::diagnostics::FOREIGN_BUILD), "{err}");
     }
 
     #[test]

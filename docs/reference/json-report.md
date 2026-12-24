@@ -153,6 +153,7 @@ one counts.
 | `BP206` | 11 | The Axiom Audit rejected a theorem or a decoder, or could not run |
 | `BP207` | 11 | Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another |
 | `BP208` | 11 | Git tracks a file in a build directory of Lake, which could hold another proof |
+| `BP209` | 11 | The build directory holds a compiled file that Lean would not have written |
 | `BP211` | 12 | The model gives a different result than a scenario |
 | `BP212` | 12 | The compiled oracle gives a different result than a scenario |
 | `BP301` | 13 | The implementation and the model give different results |

@@ -173,6 +173,15 @@ private def axiomUsers (env : Environment) (roots : Array Name) :
     marks := marks.push (names[ax]!, marked)
   return (ids, marks)
 
+/-- The modules outside the toolchain that `data` imports itself. `checkParts` has made sure that
+each part of the module names the same ones, because `leanchecker` reads those of another part. -/
+private def projectImports (env : Environment) (fromToolchain : Array Bool) (data : ModuleData) :
+    Json :=
+  .arr <| data.imports.filterMap fun used => match env.getModuleIdx? used.module with
+    | some index => if fromToolchain[index.toNat]! then none else some (jsonName used.module)
+    -- An import that is not loaded is named, so that nobody takes the list for complete.
+    | none => some (jsonName used.module)
+
 /-- The modules `roots` import, themselves included. -/
 private def importClosure (env : Environment) (roots : Array Name) : NameSet := Id.run do
   let mut seen : NameSet := {}
@@ -287,7 +296,7 @@ def main (args : List String) : IO UInt32 := do
     if fromToolchain[position]! then continue
     modules := modules + 1
     emit "module" [("name", jsonName module), ("proves", selected.contains module),
-      ("declarations", data.constNames.size)]
+      ("declarations", data.constNames.size), ("imports", projectImports env fromToolchain data)]
     let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
     let audit : ModuleAudit := { env, fromToolchain, index, isEntry := input.entry? == some module }
     audit.extensions data

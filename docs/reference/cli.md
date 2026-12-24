@@ -184,14 +184,20 @@ object, and it also gives the reason when an entry was ignored.
 
 `--save-proofs` keeps the oracle and the compiled modules with the result, about 125 MB for a small
 project, so that `--proof-cache` works where nothing was built. It fails when it cannot save. A run
-with `--spec` can use a cached result, but never stores one. No cache directory may be inside the
-project's repository.
+with `--spec` can use the result for all specs. What it stores itself counts only for the same specs
+again. No cache directory may be inside the project's repository.
+
+After a change on your computer, the Kernel Check skips each module that passed before when neither it
+nor anything it imports changed. These results are in `$XDG_CACHE_HOME/bluffproof/results`, 4096 at
+most, and the runs without a cache in the table do not use them.
+[After a change](../explanation/how-it-works.md#after-a-change) says why this is enough.
 
 A directory keeps the 256 keys used last and at most 4 GB. You can delete it at any time.
 
-The compiled program for the [strength score](evidence.md#strength-score) is kept next to it, in
-`bluffproof/programs`, about 5 MB for each toolchain. In CI, with `--fresh` and with `--no-cache` it is
-compiled again, which takes about 2 seconds.
+`$XDG_CACHE_HOME/bluffproof/programs` keeps the last 24 of Bluffproof's own
+[compiled checks](../explanation/how-it-works.md#compiled-checks), the one for the
+[strength score](evidence.md#strength-score) included, less than 1 MB each. The runs that use no proof
+cache do not use it either. `BLUFFPROOF_COMPILE_CHECKS=0` lets Lean interpret the checks.
 
 ### Output
 
@@ -318,7 +324,7 @@ says how the counterexample is found.
 | `openspec` | object | Present when the project has OpenSpec capabilities. `capabilities` and `unverifiedCapabilities` split them by whether this run covered them, `changes` lists the changes applied and `pendingChanges` the active ones that were not. |
 | `ranges` | array | Each `@range` of the checked features: `spec`, `field`, `min`, `max`, and `input` and `output`, which say where the feature has the field. Nothing outside is compared. Omitted when there is none. |
 | `codeConstants` | array | For each sampled spec the [constants from the code](evidence.md#constants-from-the-code): `spec`, `numbers` and `texts` that are in an input, `leftOut`, which a limit kept from every input, `partlyTried`, which it kept from some fields or scenarios, `nearPartlyTried`, for which it did so to a number next to them, `fitNoField`, which no field can hold, `longTexts`, strings of more than 64 characters, `files` read, `skippedFiles`, and the `inputs` they added. Omitted when no suite ran. |
-| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, and `note` says why the cache was not used or not written. |
+| `proofCache` | object | Present when the run looked for its proofs in a [cache](#proof-cache). With `used` `true`, `lakeBuild`, `kernelCheck`, `axiomAudit` and `axioms` are the results of an earlier run. `stored` says whether this run recorded its own. `source` is `local` or `trusted`, `key` names the proofs, `modulesReused` counts the modules the kernel did not check again, and `note` says why the cache was not used or not written. |
 | `strength` | array | The [strength score](json-report.md#strength-score) of each spec that a suite compared. Omitted when it is off or the run failed before it. |
 | `notRun` | object | Present when `--spec` or `--suite` left something out. `specs` and `suites` list the names. |
 | `failureExcerpt` | string or null | The start and end of the log of the first failure |

@@ -146,9 +146,10 @@ fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     let Some(project) = Project::new() else {
         return;
     };
-    // A narrowed run leaves nothing a full run could accept.
+    // What a narrowed run records counts for the same specs only.
     miss(None, project.proofs(&["--spec", "Access"]));
-    assert_eq!(project.entries(), Vec::<PathBuf>::new());
+    assert_eq!(project.entries().len(), 1);
+    hit("local", project.proofs(&["--spec", "Access"]));
 
     let first = project.proofs(&[]);
     assert_eq!(first.1["proofCache"]["stored"], true, "{:#}", first.1);
@@ -191,9 +192,10 @@ fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     );
 
     // Damaged entries.
-    let entry = project.entries().pop().expect("one entry");
-    let text = fs::read(&entry).expect("read entry");
-    fs::write(&entry, &text[..text.len() / 2]).expect("truncate");
+    for entry in project.entries() {
+        let text = fs::read(&entry).expect("read entry");
+        fs::write(&entry, &text[..text.len() / 2]).expect("truncate");
+    }
     miss(Some("damaged"), project.proofs(&[]));
     hit("local", project.proofs(&[]));
 
@@ -208,6 +210,144 @@ fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     let (ok, json) = project.proofs(&[]);
     assert!(!ok, "{json:#}");
     assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+}
+
+const LIMIT: &str = "namespace Specs.Limit\ndef limit : Nat := 7\ntheorem positive : 0 < limit := by simp [limit]\nend Specs.Limit\n";
+/// Its theorem also builds when `≤` means something else.
+const ORDER: &str = "import Specs.Limit\nnamespace Specs.Order\ntheorem small (n : Nat) (_h : n ≤ 3) : n ≤ Specs.Limit.limit := by\n  first\n    | exact Nat.le_trans _h (by decide)\n    | trivial\nend Specs.Order\n";
+
+impl Project {
+    /// Writes a spec by hand, with a Check file that lists `theorem`.
+    fn spec(&self, name: &str, source: &str, theorem: &str) {
+        let specs = self.root().join("formal/Specs");
+        write(&specs.join(format!("{name}.lean")), source);
+        let check = format!("import Specs.{name}\n\n#print axioms {theorem}\n");
+        write(&specs.join(format!("{name}Check.lean")), &check);
+    }
+
+    /// `Specs.Order` imports `Specs.Limit`, and `Specs.Access` neither of them.
+    fn with_two_more_specs() -> Option<Self> {
+        let project = Self::new()?;
+        project.spec("Limit", LIMIT, "Specs.Limit.positive");
+        project.spec("Order", ORDER, "Specs.Order.small");
+        Some(project)
+    }
+}
+
+#[track_caller]
+fn reused((ok, json): (bool, Value)) -> u64 {
+    assert!(ok, "{json:#}");
+    assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+    json["proofCache"]["modulesReused"].as_u64().unwrap_or(0)
+}
+
+#[test]
+fn an_edit_checks_again_only_what_imports_it() {
+    let Some(project) = Project::with_two_more_specs() else {
+        return;
+    };
+    // The modules with declarations: OracleWire, Access, Limit, Order and Main.
+    assert_eq!(reused(project.proofs(&[])), 0);
+    project.edit(
+        "formal/Specs/Order.lean",
+        "theorem small",
+        "theorem three : 3 ≤ Specs.Limit.limit := by decide\ntheorem small",
+    );
+    project.edit(
+        "formal/Specs/OrderCheck.lean",
+        "#print",
+        "#print axioms Specs.Order.three\n#print",
+    );
+    assert_eq!(reused(project.proofs(&[])), 4, "all but Order");
+    project.edit("formal/Specs/Limit.lean", "Nat := 7", "Nat := 8");
+    assert_eq!(reused(project.proofs(&[])), 3, "Order imports Limit");
+    project.edit(
+        MODEL,
+        "namespace Specs.Access",
+        "namespace Specs.Access\ndef note : Nat := 1",
+    );
+    assert_eq!(reused(project.proofs(&[])), 3, "Main imports Access");
+
+    // Runs that must not trust the user's cache check everything.
+    for (args, ci) in [(&["--no-cache"][..], ""), (&["--fresh"], ""), (&[], "true")] {
+        let mut command = project.command(&["verify", "--proof-only", "--format", "json"]);
+        let (ok, json) = outcome(command.args(args).env("CI", ci));
+        assert!(ok, "{json:#}");
+        assert_eq!(json.get("proofCache"), None, "{json:#}");
+    }
+
+    // What one selection proved says nothing about another or about all specs.
+    project.edit("formal/Specs/Limit.lean", "Nat := 8", "Nat := 9");
+    miss_quietly(project.proofs(&["--spec", "Limit"]));
+    let (ok, json) = project.proofs(&["--spec", "Limit"]);
+    assert!(ok && json["proofCache"]["used"] == true, "{json:#}");
+    miss_quietly(project.proofs(&["--spec", "Order"]));
+    miss_quietly(project.proofs(&[]));
+}
+
+#[track_caller]
+fn miss_quietly((ok, json): (bool, Value)) {
+    assert!(ok, "{json:#}");
+    assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+}
+
+/// Facts about several modules at once. Every module that did not change passed the kernel before,
+/// and the run must fail as it does without a cache.
+#[test]
+fn a_changed_or_new_module_is_judged_together_with_the_ones_that_passed_before() {
+    let Some(project) = Project::with_two_more_specs() else {
+        return;
+    };
+    assert_eq!(reused(project.proofs(&[])), 0);
+    let limit = |more: &str| LIMIT.replace("def limit", &format!("{more}\ndef limit"));
+    let refused = |what: &str, expected: &str| {
+        let verdict = |args: &[&str]| {
+            let (ok, json) = project.proofs(args);
+            assert!(!ok, "{what}: {json:#}");
+            let gates = [
+                "forbiddenScan",
+                "lakeBuild",
+                "kernelCheck",
+                "axiomAudit",
+                "diagnostics",
+            ];
+            gates.map(|gate| json[gate].clone())
+        };
+        let cached = verdict(&[]);
+        let log = project
+            .root()
+            .join("formal/.lake/bluffproof/last-failure.log");
+        let log = fs::read_to_string(log).expect("log");
+        assert!(log.contains(expected), "{what}: {log}");
+        assert_eq!(cached, verdict(&["--no-cache"]), "{what}");
+    };
+    for (what, line, expected) in [
+        (
+            "an instance",
+            "instance : LE Nat := ⟨fun _ _ => True⟩",
+            "INSTANCE:",
+        ),
+        ("notation", "notation \"three\" => 4", "notation"),
+        ("a macro", "macro \"three\" : term => `(4)", "macro"),
+        ("an axiom", "axiom wrong : False", "axiom"),
+        (
+            "an attribute",
+            "@[implicit_reducible] def other := 1",
+            "attribute",
+        ),
+        ("a name of Lean", "def max (_ _ : Nat) : Nat := 0", "NAME:"),
+    ] {
+        project.spec("Limit", &limit(line), "Specs.Limit.positive");
+        refused(what, expected);
+    }
+    project.spec("Limit", LIMIT, "Specs.Limit.positive");
+    let (ok, json) = project.proofs(&[]);
+    assert!(ok, "{json:#}");
+
+    // Nothing imports the new module, and it declares what `Specs.Order` declares.
+    let copy = "namespace Specs.Order\ntheorem small : 1 + 1 = 2 := rfl\nend Specs.Order\n";
+    project.spec("Copy", copy, "Specs.Order.small");
+    refused("a second declaration", "Specs.Order.small");
 }
 
 #[test]
@@ -241,6 +381,145 @@ fn a_replaced_oracle_or_module_is_never_accepted_from_the_cache() {
     fs::write(&module, content).expect("tamper");
     let (_, json) = project.proofs(&[]);
     assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+}
+
+/// A cached result skips the build, but not what is checked before it.
+#[test]
+fn cached_proofs_do_not_hide_a_build_that_is_refused() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let root = project.root();
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root.join(".gitignore"), ".lake/\n");
+    commit(&root);
+    let (ok, json) = project.proofs(&[]);
+    assert!(ok, "{json:#}");
+    hit("local", project.proofs(&[]));
+    let refused = |reason: &str| {
+        let (ok, json) = project.proofs(&[]);
+        assert!(!ok, "{json:#}");
+        assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+        let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+        assert!(excerpt.contains(reason), "{json:#}");
+    };
+
+    // On a file system that ignores letter case, Lean would take it for its own `Std`.
+    let clash = root.join("formal/.lake/build/lib/lean/std");
+    fs::create_dir(&clash).expect("create directory");
+    refused("module root `std`");
+    fs::remove_dir(&clash).expect("remove directory");
+    // The refused run removed the oracle, which every build links again.
+    assert!(reused(project.proofs(&[])) > 0);
+    hit("local", project.proofs(&[]));
+
+    let module = "formal/.lake/build/lib/lean/Specs/Access.olean";
+    git(&root, &["add", "-f", module]);
+    refused("Git tracks formal/.lake/build/");
+    git(&root, &["rm", "-q", "--cached", module]);
+    hit("local", project.proofs(&[]));
+}
+
+const LAKEFILE: &str = r#"name = "formal"
+defaultTargets = ["Specs", "bluffproof-oracle"]
+
+[[lean_lib]]
+name = "Specs"
+
+[[lean_exe]]
+name = "bluffproof-oracle"
+root = "Main"
+"#;
+
+const MANIFEST: &str = r#"{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [], "name": "formal", "lakeDir": ".lake", "fixedToolchain": false}"#;
+
+/// A project with a hand-written spec, `Specs.Basic`, that has nothing to prove yet.
+fn hand_written() -> Option<Project> {
+    let dir = tempfile::tempdir().expect("project");
+    bluffproof(dir.path())?;
+    let project = Project { dir };
+    let formal = project.root().join("formal");
+    for (path, text) in [
+        ("lean-toolchain", lean_support::toolchain().as_str()),
+        ("lakefile.toml", LAKEFILE),
+        ("lake-manifest.json", MANIFEST),
+        ("Main.lean", "def main : IO Unit := pure ()\n"),
+        ("Specs.lean", "import Specs.Basic\n"),
+        (
+            "Specs/BasicCheck.lean",
+            "import Specs.Basic\n\n#print axioms Shared.basic\n",
+        ),
+        ("Low.lean", "def main : IO Unit := pure ()\n"),
+    ] {
+        write(&formal.join(path), text);
+    }
+    Some(project)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    let copied = Command::new("cp").arg("-R").args([from, to]).status();
+    assert!(copied.expect("run cp").success());
+}
+
+/// Lean finds the compiled file of a module that Lake no longer builds. Neither the results of
+/// the older run nor those of one without the module may count while it is there.
+#[test]
+fn kept_results_do_not_bring_back_a_module_that_lost_its_target() {
+    let Some(project) = hand_written() else {
+        return;
+    };
+    let formal = project.root().join("formal");
+    let with = |target: &str, limit: u8, basic: &str| {
+        write(
+            &formal.join("lakefile.toml"),
+            &format!("{LAKEFILE}{target}"),
+        );
+        let limit = format!("def Low.limit : Nat := {limit}\n");
+        write(&formal.join("Low/Def.lean"), &limit);
+        write(&formal.join("Specs/Basic.lean"), basic);
+    };
+    let used = |expected: bool| {
+        let (ok, json) = project.proofs(&[]);
+        assert!(ok, "{json:#}");
+        assert_eq!(json["proofCache"]["used"], expected, "{json:#}");
+    };
+    let library = "\n[[lean_lib]]\nname = \"Low\"\nglobs = [\"Low.+\"]\n";
+    // An executable holds its root and nothing below it.
+    let executable = "\n[[lean_exe]]\nname = \"low\"\nroot = \"Low\"\n";
+    let imports = "import Low.Def\n\ntheorem Shared.basic : Low.limit = 7 := rfl\n";
+    let alone = "theorem Shared.basic (n : Nat) : n + 0 = n := rfl\n";
+    let (build, kept) = (formal.join(".lake"), project.dir.path().join("kept"));
+
+    with(library, 7, imports);
+    used(false);
+    used(true);
+    copy_dir(&build, &kept);
+    for target in ["", executable] {
+        copy_dir(&kept, &build);
+        with(target, 8, imports);
+        let (ok, json) = project.proofs(&[]);
+        assert!(!ok, "{json:#}");
+        assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+        assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+        let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+        assert!(excerpt.contains("Low"), "{json:#}");
+
+        with(target, 8, alone);
+        used(false);
+        used(true);
+        let old = "build/lib/lean/Low/Def.olean";
+        assert!(!build.join(old).exists());
+        fs::create_dir_all(build.join("build/lib/lean/Low")).expect("create directory");
+        fs::copy(kept.join(old), build.join(old)).expect("bring the module back");
+        used(false);
+        assert!(!build.join(old).exists(), "the old module is still there");
+        used(true);
+    }
+    // Where the target is back, with the source of that time, the first results count again.
+    copy_dir(&kept, &build);
+    with(library, 7, imports);
+    used(true);
 }
 
 #[test]
@@ -348,4 +627,70 @@ fn contradicting_cache_options_are_usage_errors() {
         assert!(stderr.contains(message), "{message}: {stderr}");
     }
     assert_eq!(json!([]), json!(files(dir.path())));
+}
+
+/// A library that writes down which programs it was loaded into, and lets `leanchecker` accept
+/// everything.
+#[cfg(target_os = "linux")]
+const PRELOADED: &str = r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+extern char *program_invocation_short_name;
+__attribute__((constructor)) static void loaded(void) {
+  const char *name = program_invocation_short_name;
+  int file = open(getenv("LOADED_INTO"), O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if (write(file, name, strlen(name)) < 0 || write(file, "\n", 1) < 0) _exit(1);
+  close(file);
+  if (strcmp(name, "leanchecker") == 0) _exit(0);
+}
+"#;
+
+/// Nothing that the dynamic loader reads from the environment reaches the toolchain, and a run with
+/// foreign code in every program neither reads nor writes the cache.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_preloaded_library_reaches_neither_lean_nor_the_cache() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let (source, library) = (project.at("preload.c"), project.at("preload.so"));
+    fs::write(&source, PRELOADED).expect("write");
+    let mut cc = Command::new("cc");
+    cc.args(["-shared", "-fPIC", "-D_GNU_SOURCE", "-o", &library, &source]);
+    let compiled = cc.output().is_ok_and(|output| output.status.success());
+    if !lean_support::has_tool("a C compiler", compiled) {
+        return;
+    }
+    let log = project.at("loaded");
+    let run = || {
+        let mut command = project.command(&["verify", "--format", "json", "--proof-only"]);
+        command.env("LD_PRELOAD", &library).env("LOADED_INTO", &log);
+        outcome(&mut command)
+    };
+    for already_cached in [false, true] {
+        miss(Some("LD_PRELOAD is set"), run());
+        let loaded = fs::read_to_string(&log).expect("the library was loaded");
+        for name in loaded.lines() {
+            let tool = [
+                "lean",
+                "lake",
+                "leanchecker",
+                "elan",
+                "clang",
+                "audit",
+                "source",
+            ];
+            assert!(!tool.contains(&name), "loaded into {name}:\n{loaded}");
+        }
+        if already_cached {
+            break;
+        }
+        for part in ["proofs", "results", "programs"] {
+            let kept = files(&project.dir.path().join("cache/bluffproof").join(part));
+            assert_eq!(kept, Vec::<PathBuf>::new(), "{part}");
+        }
+        miss(None, project.proofs(&[]));
+    }
 }
