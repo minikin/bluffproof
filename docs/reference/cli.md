@@ -75,6 +75,7 @@ OPTIONS
   --spec <filter>          Match Lean module names by substring
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
+  --build-only             Check the sources and build the proofs, but verify nothing
   --fresh                  Build in a new directory and trust no existing formal/.lake
   --no-cache               Check the proofs even when they passed before for the same files
   --proof-cache <dir>      Accept saved proofs from this trusted directory, also in CI
@@ -115,6 +116,7 @@ EXIT CODES
 | Flag | Default | Effect |
 |---|---|---|
 | `--proof-only` | off | Run Forbidden Scan, Lake Build of every library and executable the Lake configuration declares, Kernel Check and Axiom Audit. With Gherkin features in `specs/`, the scenario replay also runs. Skip suite discovery and execution while still reading `.bluffproof.toml` and validating any `--suite` names. A passing run prints `Lean proofs passed. Oracle parity skipped.` |
+| `--build-only` | off | Run the Forbidden Scan and the Lake Build, then stop. Nothing is verified, and no report or stamp is written. The Action fills its build cache this way. It implies `--proof-only`. |
 | `--require-suites` | off, or `require_suites` from the config | Fail with exit 13 when no suite is selected, or when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a binary other than the oracle this run built. |
 | `--suite <name>` | every configured suite | Run only the named `[suites.<name>]` table. Repeatable. |
 | `--config <path>` | `.bluffproof.toml` in the project root | Read this config file instead. A missing default file is fine. A missing `--config` file is an error, and so is one that is a symbolic link or larger than 1 MiB. |

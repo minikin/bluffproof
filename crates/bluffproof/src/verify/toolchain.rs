@@ -166,7 +166,10 @@ pub(super) fn refuse_tracked_builds(
         );
         let places: Vec<&Path> = places.iter().map(PathBuf::as_path).collect();
         // A dependency can be a submodule, which has an index of its own.
-        if let Some(tracked) = tracked_at(&package.dir, &places)? {
+        let tracked = tracked_at(&package.dir, &places).map_err(|err| {
+            format!("{err}\nWithout Git, use `bluffproof verify --fresh`, which trusts no build output that is already there.")
+        })?;
+        if let Some(tracked) = tracked {
             return Err(format!(
                 "Git tracks {tracked}, which is in a build directory of Lake. Compiled files that come with the repository can hold a proof of something else, so nothing is proved. Remove the directory with `git rm -r --cached`, delete it, and add it to `.gitignore`. `bluffproof verify --fresh` does not use it."
             ));
@@ -177,11 +180,19 @@ pub(super) fn refuse_tracked_builds(
 
 /// The first path in Git's index that is one of `paths`, below it, or a link or submodule on the way
 /// to it. Names are compared without regard to case, as macOS and Windows open them.
-fn tracked_at(repo_root: &Path, paths: &[&Path]) -> Result<Option<String>, String> {
+///
+/// Git is not asked when none of `paths` exists, so a checkout without Git builds from its sources.
+pub(super) fn tracked_at(repo_root: &Path, paths: &[&Path]) -> Result<Option<String>, String> {
+    let paths = paths.iter().map(|path| repo_root.join(path));
+    let absolute: Vec<PathBuf> = paths
+        .filter(|path| path.symlink_metadata().is_ok())
+        .collect();
+    if absolute.is_empty() {
+        return Ok(None);
+    }
     let Some(repository) = repository(repo_root) else {
         return Ok(None);
     };
-    let absolute: Vec<PathBuf> = paths.iter().map(|path| repo_root.join(path)).collect();
     let resolved = absolute.iter().filter_map(|path| path.canonicalize().ok());
     let resolved: Vec<PathBuf> = resolved.collect();
     let places: Vec<&[u8]> = absolute
@@ -203,11 +214,22 @@ fn tracked_at(repo_root: &Path, paths: &[&Path]) -> Result<Option<String>, Strin
     if !output.status.success() {
         return Err(git_failure("ls-files", &output));
     }
-    let tracked = records(&output.stdout).find(|entry| {
+    let names = |entry: &[u8]| {
         places
             .iter()
             .any(|place| within_any_case(entry, place) || within_any_case(place, entry))
-    });
+    };
+    // macOS also opens `.lake` as `.la\u{212a}e`, with the Kelvin sign, so it has to say where
+    // such a path leads.
+    let opens = |entry: &[u8]| {
+        !entry.is_ascii()
+            && repository
+                .top
+                .join(OsStr::from_bytes(entry))
+                .canonicalize()
+                .is_ok_and(|entry| resolved.iter().any(|place| entry.starts_with(place)))
+    };
+    let tracked = records(&output.stdout).find(|entry| names(entry) || opens(entry));
     Ok(tracked.map(|entry| String::from_utf8_lossy(entry).into_owned()))
 }
 
@@ -436,6 +458,43 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    #[test]
+    fn a_tracked_name_that_the_disk_opens_as_the_build_directory_counts() {
+        let project = tempfile::tempdir().expect("temp dir");
+        let root = project.path();
+        let git = |args: &[&str]| {
+            let mut git = Command::new("git");
+            let status = git.current_dir(root).args(args).status();
+            assert!(status.expect("run git").success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        let formal = root.join("formal");
+        // With the Kelvin sign. Only a file system without letter case takes it for `.lake`.
+        let kelvin = formal.join(".la\u{212a}e");
+        fs::create_dir_all(&kelvin).expect("create directory");
+        fs::write(kelvin.join("a.olean"), "").expect("write file");
+        git(&["add", "-f", "."]);
+        let same = formal.join(".lake").exists();
+        let packages = [LakePackage {
+            lib_dir: formal.join(".lake/build/lib/lean"),
+            ir_dir: formal.join(".lake/build/ir"),
+            dir: formal.clone(),
+            config: toml::Table::new(),
+        }];
+        let check = || refuse_tracked_builds(&packages, &toml::Table::new());
+        assert_eq!(check().is_err(), same);
+
+        fs::create_dir_all(formal.join(".lake")).expect("create directory");
+        assert_eq!(check().is_err(), same);
+        // Without build output there is nothing to ask Git, which may not even work.
+        fs::remove_dir_all(&formal).expect("remove directory");
+        fs::write(root.join(".git/index"), "broken").expect("break the index");
+        check().expect("no build output");
+        fs::create_dir_all(formal.join(".lake")).expect("create directory");
+        let err = check().expect_err("Git cannot answer");
+        assert!(err.contains("--fresh"), "{err}");
+    }
 
     const PINNED: &str = "leanprover/lean4:v4.36.0";
 

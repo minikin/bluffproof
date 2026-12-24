@@ -214,28 +214,43 @@ runs:
         CONFIG: ${{ inputs.config }}
       run: bash "$GITHUB_ACTION_PATH/scripts/action/spec-diff.sh"
 
-    # Lake trusts the outputs it finds, so the cache is saved after `lake build` alone, before
-    # any parity suite runs. `verify` runs `lake build --wfail` again and replays the warnings.
+    # Lake trusts the outputs it finds, so the cache is saved after the build alone, before any
+    # parity suite runs. Not a plain `lake build`: a Lean file can run code during it, so the
+    # source check of `verify` has to come first. An older release does not have the option.
     - name: Restore formal Lake build cache
       id: lake-cache
       if: ${{ inputs.lake-cache == 'true' }}
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ inputs.working-directory }}/formal/.lake
-        key: ${{ runner.os }}-${{ runner.arch }}-lake2-${{ steps.lean-toolchain.outputs.directory-key }}-${{ steps.lean-toolchain.outputs.version }}-${{ hashFiles(format('{0}/formal/lake*.toml', inputs.working-directory), format('{0}/formal/lake-manifest.json', inputs.working-directory), format('{0}/formal/**/*.lean', inputs.working-directory)) }}
+        key: ${{ runner.os }}-${{ runner.arch }}-lake3-${{ steps.lean-toolchain.outputs.directory-key }}-${{ steps.lean-toolchain.outputs.version }}-${{ hashFiles(format('{0}/formal/lake*.toml', inputs.working-directory), format('{0}/formal/lake-manifest.json', inputs.working-directory), format('{0}/formal/**/*.lean', inputs.working-directory)) }}
         restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-lake2-${{ steps.lean-toolchain.outputs.directory-key }}-${{ steps.lean-toolchain.outputs.version }}-
+          ${{ runner.os }}-${{ runner.arch }}-lake3-${{ steps.lean-toolchain.outputs.directory-key }}-${{ steps.lean-toolchain.outputs.version }}-
 
     - name: Build the proofs before saving their cache
+      id: build
       if: ${{ inputs.lake-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true' }}
       shell: bash
-      working-directory: ${{ inputs.working-directory }}/formal
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CLI: ${{ steps.install.outputs.binary }}
+        CONFIG: ${{ inputs.config }}
       run: |
-        lake build || echo "::notice::lake build failed; bluffproof verify reports why."
+        args=(verify --build-only)
+        if [[ -n "$CONFIG" ]]; then args+=(--config "$CONFIG"); fi
+        help=$("$CLI" verify --help)
+        if [[ "$help" == *--build-only* ]]; then
+          if "$CLI" "${args[@]}" > /dev/null 2>&1; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The proofs do not build. The next step reports why."
+          fi
+        fi
 
-    # Not after a cancel, which can leave a partly written .lake.
+    # Only what `verify` built itself. A refused .lake can come from the commit, and the next commit
+    # could use it from the cache. A cancel can leave a partly written one.
     - name: Save formal Lake build cache
-      if: ${{ !cancelled() && inputs.lake-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true' }}
+      if: ${{ !cancelled() && steps.build.outputs.built == 'true' }}
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ inputs.working-directory }}/formal/.lake
