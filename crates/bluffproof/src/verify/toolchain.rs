@@ -455,7 +455,7 @@ pub(super) fn toolchain_commands_run(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
+    use super::super::tests::write_script;
 
     use super::*;
 
@@ -510,8 +510,7 @@ mod tests {
              'toolchain install') {install} ;;\n\
              *) {run} ;;\nesac\n"
         );
-        fs::write(&bin, script).expect("write elan");
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("make executable");
+        write_script(&bin, &script);
         fs::write(home.path().join("list"), "").expect("no toolchain");
         home
     }

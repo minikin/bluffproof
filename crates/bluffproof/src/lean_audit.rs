@@ -1121,19 +1121,55 @@ fn unprinted_theorems(
     let missing = theorems
         .iter()
         .filter(|theorem| !printed.contains(*theorem));
+    let missing: Vec<_> = missing.collect();
+    // A name the check module prints and the module no longer declares is likely the old one.
+    let gone: Vec<_> = (printed.iter())
+        .filter(|name| !theorems.contains(name) && !name.ends_with(".evalWireJson"))
+        .map(|name| format!("`{name}`"))
+        .collect();
+    let renamed = if gone.is_empty() || missing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "It still names {}, which the module does not declare as a public theorem: if you renamed a theorem, restore its name. ",
+            gone.join(", ")
+        )
+    };
     let fix = if content.contains("-- BEGIN GENERATED TYPES") {
-        "Run `bluffproof compile`, or write `private theorem` if it is only a helper lemma."
+        "For a helper lemma, write `private theorem` instead. Run `bluffproof compile`."
     } else {
         "Add that line, or write `private theorem` if it is only a helper lemma."
     };
     Ok(missing
+        .into_iter()
         .map(|theorem| {
             format!(
-                "{}: missing `#print axioms {theorem}`. {fix}",
+                "{}: missing `#print axioms {theorem}`. {renamed}{fix}",
                 check_path.display()
             )
         })
         .collect())
+}
+
+/// Why no spec is left: the name given to `--spec` matches none, or there is none at all.
+fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
+    match filter {
+        Some(name) if !stems.is_empty() => format!(
+            "no spec is called `{name}`. `--spec` takes one of these names, or a part of it: {}.",
+            listed_names(stems)
+        ),
+        _ => "no matching spec modules discovered under formal/Specs".into(),
+    }
+}
+
+/// The first names of a list, and how many follow.
+pub(crate) fn listed_names(names: &[String]) -> String {
+    const LISTED: usize = 10;
+    let mut shown = names[..names.len().min(LISTED)].join(", ");
+    if names.len() > LISTED {
+        shown = format!("{shown} and {} more", names.len() - LISTED);
+    }
+    shown
 }
 
 /// Specs and their paired checks under `specs_root`, the `Specs` directory of the source root
@@ -1154,6 +1190,7 @@ pub(crate) fn discover_specs(
 
     let mut discovered = Vec::new();
     let mut check_gaps = Vec::new();
+    let stems: Vec<String> = spec_files.iter().map(|(stem, _)| stem.clone()).collect();
 
     for (stem, path) in spec_files {
         let module_name = format_spec_module_name(&stem);
@@ -1173,9 +1210,14 @@ pub(crate) fn discover_specs(
             .map(|decl| decl.name)
             .collect();
         let Some(check_path) = check_files.get(&stem) else {
+            // Beside the spec, wherever the lakefile's `srcDir` puts it.
+            let missing = path.with_file_name(format!("{stem}Check.lean"));
+            let missing =
+                Path::new("formal").join(missing.strip_prefix(formal_dir).unwrap_or(&missing));
             check_gaps.push(format!(
-                "{}: missing paired check module formal/Specs/{stem}Check.lean",
-                path.display()
+                "{}: missing paired check module {}. Add it, with an `import` of the module and a `#print axioms` line for each public theorem.",
+                path.display(),
+                missing.display()
             ));
             continue;
         };
@@ -1199,9 +1241,7 @@ pub(crate) fn discover_specs(
         return Err(check_gaps.join("\n"));
     }
     if discovered.is_empty() {
-        return Err(String::from(
-            "no matching spec modules discovered under formal/Specs",
-        ));
+        return Err(nothing_discovered(filter, &stems));
     }
 
     Ok(discovered)
@@ -2360,6 +2400,24 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn a_missing_check_module_is_named_where_the_source_directory_puts_it() {
+        let dir = tempfile::tempdir().expect("project");
+        let formal = dir.path().join("formal");
+        let specs = formal.join("lean").join("Specs");
+        fs::create_dir_all(&specs).expect("specs");
+        fs::write(
+            specs.join("Extra.lean"),
+            "namespace Specs.Extra\nend Specs.Extra\n",
+        )
+        .expect("spec");
+        let err = discover_specs(&formal, &specs, None).expect_err("no check module");
+        assert!(
+            err.contains("missing paired check module formal/lean/Specs/ExtraCheck.lean."),
+            "{err}"
+        );
+    }
 
     #[test]
     fn root_qualified_theorems_drop_the_enclosing_namespace() {

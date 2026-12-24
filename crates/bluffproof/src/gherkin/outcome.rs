@@ -81,9 +81,22 @@ pub(crate) struct Outcome {
     pub(super) openspec_notes: Vec<String>,
     features: Vec<Types>,
     next: Option<String>,
+    /// There is no project to compile, so `next` is all there is to say.
+    no_feature: bool,
 }
 
 impl Outcome {
+    pub(super) fn no_feature() -> Self {
+        Self {
+            next: Some(
+                "No feature in this project, so nothing was compiled or installed.\nNext: add a feature with `bluffproof init <slug> --bdd`."
+                    .into(),
+            ),
+            no_feature: true,
+            ..Self::default()
+        }
+    }
+
     /// Compares the planned files with the disk, so it has to run before they are written.
     pub(super) fn planned<'a>(
         planned: &'a PlannedCompile,
@@ -174,6 +187,10 @@ impl Outcome {
         let Some(next) = &self.next else {
             return 0;
         };
+        if self.no_feature {
+            println!("{next}");
+            return 0;
+        }
         self.print_written(root);
         if !self.features.is_empty() {
             println!("Fields read from the scenarios, input => output:");
@@ -200,15 +217,17 @@ impl Outcome {
             let names: Vec<_> = paths.iter().map(|path| relative(root, path)).collect();
             json!(names)
         };
+        let nothing = self.next.iter().filter(|_| self.no_feature);
+        let notes: Vec<&String> = nothing
+            .chain(&self.openspec_notes)
+            .chain(&self.notes)
+            .collect();
         let details: Map<String, Value> = [
             ("created".into(), names(&self.created)),
             ("updated".into(), names(&self.updated)),
             ("removed".into(), names(&self.removed)),
             ("agentFiles".into(), json!(self.agent_files)),
-            (
-                "notes".into(),
-                json!([self.openspec_notes.as_slice(), &self.notes].concat()),
-            ),
+            ("notes".into(), json!(notes)),
             (
                 "features".into(),
                 self.features.iter().map(Types::json).collect(),

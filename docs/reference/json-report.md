@@ -134,12 +134,13 @@ one counts.
 | `BP001` | 1 | Unexpected error, such as a file that cannot be read or written |
 | `BP002` | 1 | A report file could not be written |
 | `BP003` | 1 | The project changed while `verify` ran, or the verification stamp could not be written |
-| `BP011` | 2 | Invalid configuration, or an unknown `--suite` |
+| `BP011` | 2 | Invalid configuration, or an unknown `--spec` or `--suite` |
 | `BP012` | 2 | Lean, Lake or the pinned toolchain is missing |
 | `BP013` | 2 | A report path is a verification input |
 | `BP014` | 2 | `doctor` found a suite or an oracle that cannot run |
 | `BP015` | 2 | `check-approved` or `plan` could not compare the project with the commit |
 | `BP016` | 2 | `--save-proofs` could not save the proofs |
+| `BP017` | 2 | There is no Bluffproof project in this directory |
 | `BP101` | 2 | A feature or an OpenSpec spec does not parse, or two of them collide |
 | `BP102` | 10 | Generated files do not match the features |
 | `BP103` | 10 | A model or theorem you wrote no longer fits the feature |
@@ -151,6 +152,7 @@ one counts.
 | `BP205` | 11 | The Lean kernel rejected a module |
 | `BP206` | 11 | The Axiom Audit rejected a theorem or a decoder, or could not run |
 | `BP207` | 11 | Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another |
+| `BP208` | 11 | Git tracks a file in a build directory of Lake, which could hold another proof |
 | `BP211` | 12 | The model gives a different result than a scenario |
 | `BP212` | 12 | The compiled oracle gives a different result than a scenario |
 | `BP301` | 13 | The implementation and the model give different results |
@@ -159,6 +161,7 @@ one counts.
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
 | `BP305` | 13 | The inputs that a suite compares notice fewer faults than `min_percent` asks for |
 | `BP306` | 13 | `min_percent` is set, but a spec has no strength score |
+| `BP307` | 13 | The model's result for a compared input is too large for the interface to carry |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
 | `BP402` | 15 | `check-approved` found a protected file that differs |
 

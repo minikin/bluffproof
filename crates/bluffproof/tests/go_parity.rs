@@ -211,8 +211,9 @@ fn a_go_parity_test_finds_planted_mistakes() {
     let first = json!({"value": 1_u64 << 52});
     let found = &report["diagnostics"][0];
     assert_eq!(found["counterexample"]["input"], first, "{report}");
+    assert_eq!(found["code"], "BP307", "{report}");
     let hint = found["hint"].as_str().expect("hint");
-    assert!(hint.contains("Change the model"), "{report}");
+    assert!(hint.contains("what happens for large inputs"), "{report}");
 
     let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
     assert!(passed, "{report}");

@@ -4,7 +4,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -14,9 +13,15 @@ fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// Another process writes the file. A child that another test starts would inherit a file open for
+/// writing here, and Linux does not run such a file.
 fn executable(path: &Path, source: &str) {
-    fs::write(path, source).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    let written = std::process::Command::new("sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(source)
+        .status();
+    assert!(written.expect("write script").success());
 }
 
 /// A `curl` that writes `$FAKE_DOWNLOAD` to the `-o` destination and never uses the network.
