@@ -1,0 +1,24 @@
+# Feature: Either
+
+## Rule: Large orders are flagged or small
+
+### Scenario: Case 1
+
+* Given total is 50
+* Then review is false
+
+### Scenario: Case 2
+
+* Given total is 6000
+* Then review is true
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { review := decide (input.total > 5000) }
+=== rules
+-- Rule 1: Large orders are flagged or small
+theorem rule_1_large_orders_are_flagged_or_small (input : SpecInput) :
+    input.total ≤ 5000 ∨ (evaluate input).review = true := by
+  simp [evaluate]; omega
+=== code
+def evaluate(v):
+    return {'review': v['total']>5000}

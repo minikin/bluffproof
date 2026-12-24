@@ -605,7 +605,7 @@ enum Expected {
 }
 
 /// The specs in `tests/weak_rules`.
-const SPECS: [(&str, Expected); 41] = [
+const SPECS: [(&str, Expected); 66] = [
     // Rules about the fields, in one variable each.
     ("curry", Expected::Complete),
     ("curry2", Expected::Complete),
@@ -622,6 +622,13 @@ const SPECS: [(&str, Expected); 41] = [
     ("onout2", Expected::Complete),
     ("opt", Expected::Complete),
     ("text", Expected::Complete),
+    ("combined", Expected::Complete),
+    ("least", Expected::Complete),
+    ("onlyif", Expected::Complete),
+    ("positive", Expected::Complete),
+    ("bound", Expected::Complete),
+    ("each", Expected::Complete),
+    ("nested", Expected::Complete),
     // One rule gives an answer, and another one compares it with that for a second input.
     ("members6", Expected::Complete),
     ("members7", Expected::Complete),
@@ -633,16 +640,32 @@ const SPECS: [(&str, Expected); 41] = [
     ("periodic", Expected::Complete),
     ("shift", Expected::Complete),
     ("step", Expected::Complete),
+    ("members7b", Expected::Complete),
+    ("symm3", Expected::Complete),
+    ("twelve", Expected::Complete),
+    ("folded", Expected::Complete),
+    ("monotone", Expected::Complete),
+    // The places before an empty one. The first of these is about two lists.
+    ("twolists", Expected::Complete),
+    ("twolistsb", Expected::Complete),
+    ("outsidec", Expected::Complete),
+    // The same, but the place that decides is behind the last item, and no list has it.
+    ("outside", Expected::Unclear),
+    ("outsideb", Expected::Unclear),
     // For one fault, only a value that was not tried would do.
     ("succ", Expected::Unclear),
     ("twoin", Expected::Complete),
     // The model and the rules hold for every number, but only those of the range are compared.
     ("ranged", Expected::Complete),
     ("rangedperiodic", Expected::Complete),
+    ("rangedrule", Expected::Complete),
     // A type repeats the condition, so a fault changes several places.
     ("repeated", Expected::Complete),
     // Statements that Lean cannot evaluate, or not for all values.
     ("exi", Expected::Unclear),
+    ("bounded", Expected::Unclear),
+    ("instance", Expected::Unclear),
+    ("optional", Expected::Unclear),
     ("inst", Expected::Unclear),
     ("mapped", Expected::Unclear),
     ("propdef", Expected::Unclear),
@@ -651,6 +674,10 @@ const SPECS: [(&str, Expected); 41] = [
     // Only private theorems say what a definition in the rule does.
     ("viahelper", Expected::Unclear),
     ("weak", Expected::Weak),
+    ("cap", Expected::Weak),
+    ("nestedweak", Expected::Weak),
+    ("either", Expected::Weak),
+    ("members", Expected::Weak),
     ("rangedweak", Expected::Weak),
     ("repeatedweak", Expected::Weak),
     // Only a private theorem says all of it.
@@ -748,16 +775,26 @@ fn only_a_rule_that_surely_says_too_little_is_a_warning() {
     for gap in gaps("rangedweak") {
         assert!(count(&gap["input"], "total") <= 1000, "{gap:#}");
     }
-    // The rule says something about totals below 100 and above 5000 only.
-    for gap in gaps("priv") {
-        assert_eq!(gap["theorems"], json!([]), "{gap:#}");
+    // Their rules hold for these inputs whatever the answer is.
+    for name in ["priv", "either", "members"] {
+        for gap in gaps(name) {
+            assert_eq!(gap["theorems"], json!([]), "{gap:#}");
+        }
     }
-    for name in ["weak", "rangedweak", "repeatedweak"] {
+    for name in ["weak", "cap", "nestedweak", "rangedweak", "repeatedweak"] {
         for gap in gaps(name) {
             let theorems = gap["theorems"].as_array().expect("theorems");
             assert_eq!(theorems.len(), 1, "{gap:#}");
         }
     }
+    let bounded = specs
+        .iter()
+        .find(|spec| spec["moduleName"] == "Specs.Bounded");
+    assert_eq!(
+        bounded.expect("spec")["rules"]["unread"][0]["reason"],
+        "the type of the variable `i` is `Fin input.prices.length`, which depends on another variable. \
+         A number with a condition works, such as `place < items.length`"
+    );
 
     let text = project.text();
     for line in [

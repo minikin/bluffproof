@@ -1,0 +1,83 @@
+# Feature: Outsideb
+
+## Rule: Every item costs thirty seven at least but one is free in a bundle
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"items": ["x", "y"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 74}
+```
+
+## Rule: The fee is at most thirty seven for each place before an empty one
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"items": ["x", "y", "z"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 111}
+```
+
+## Rule: In a bundle one item is free
+
+### Scenario: Case 3
+
+* Given the order
+
+```json
+{"items": ["x", "y", "z", "x", "y"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 148}
+```
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.items.length
+  { fee := if n * n + 3 * n ≥ 28 then 37 * n - 37 else 37 * n }
+=== rules
+-- Rule 1: Every item costs thirty seven at least but one is free in a bundle
+theorem rule_1_every_item_costs_thirty_seven_at_least_but_one_is_free_in_a_bundle (input : SpecInput) :
+    (if input.items.length * input.items.length + 3 * input.items.length ≥ 28 then 37 * input.items.length - 37 else 37 * input.items.length) ≤ (evaluate input).fee := by
+  simp only [evaluate]; exact Nat.le_refl _
+
+theorem rule_2_the_fee_is_at_most_thirty_seven_for_each_place_before_an_empty_one (input : SpecInput) (i : Nat)
+    (h : ¬ input.items[i]?.isSome) : (evaluate input).fee ≤ 37 * i := by
+  have := (by simpa using h : input.items.length ≤ i)
+  simp only [evaluate]; split <;> omega
+
+theorem rule_3_in_a_bundle_one_item_is_free (input : SpecInput) (i : Nat)
+    (h : ¬ input.items[i]?.isSome) (g : i * i + 3 * i ≥ 28) : (evaluate input).fee ≤ 37 * i - 37 := by
+  have := (by simpa using h : input.items.length ≤ i)
+  have k : 4 ≤ i := by
+    false_or_by_contra
+    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+    rcases this with rfl | rfl | rfl | rfl <;> omega
+  simp only [evaluate]; split
+  · omega
+  · rename_i c
+    have : input.items.length < 4 := by
+      false_or_by_contra
+      have := Nat.mul_le_mul (show 4 ≤ input.items.length by omega) (show 4 ≤ input.items.length by omega)
+      omega
+    omega
+=== code
+def evaluate(v):
+    n=len(v['items'])
+    return {'fee': 37*n-37 if n*n+3*n>=28 else 37*n}

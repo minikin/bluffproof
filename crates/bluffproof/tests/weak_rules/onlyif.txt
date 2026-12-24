@@ -1,0 +1,30 @@
+# Feature: Onlyif
+
+## Rule: Only large orders are free
+
+### Scenario: Case 1
+
+* Given total is 290
+* Then free is false
+
+## Rule: Only small orders are not free
+
+### Scenario: Case 2
+
+* Given total is 310
+* Then free is true
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { free := decide (input.total * input.total + 3 * input.total ≥ 90900) }
+=== rules
+-- Rule 1: Only large orders are free
+theorem rule_1_only_large_orders_are_free (input : SpecInput) (h : (evaluate input).free = true) :
+    input.total * input.total + 3 * input.total ≥ 90900 := by
+  simpa [evaluate] using h
+
+theorem rule_2_only_small_orders_are_not_free (input : SpecInput) (h : (evaluate input).free = false) :
+    ¬ input.total * input.total + 3 * input.total ≥ 90900 := by
+  simpa [evaluate] using h
+=== code
+def evaluate(v):
+    return {'free': v['total']>=300}

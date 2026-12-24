@@ -1,0 +1,84 @@
+# Feature: Twolistsb
+
+## Rule: A price without a quantity ends the order
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"prices": ["x", "y", "z", "x", "y", "z"], "counts": ["x", "y"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 74}
+```
+
+## Rule: Every price before that is paid
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"prices": ["x", "y", "z", "x", "y", "z", "x"], "counts": ["x", "y", "z", "x", "y"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 148}
+```
+
+## Rule: In a bundle one item is free
+
+### Scenario: Case 3
+
+* Given the order
+
+```json
+{"prices": ["x", "y", "z"], "counts": ["x", "y", "z"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 111}
+```
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := min input.prices.length input.counts.length
+  { fee := if n * n + 3 * n ≥ 28 then 37 * n - 37 else 37 * n }
+=== rules
+-- Rule 1: A price without a quantity ends the order
+theorem rule_1_a_price_without_a_quantity_ends_the_order (input : SpecInput) (i : Nat) (price : String)
+    (h : input.prices[i]? = some price) (g : input.counts[i]? = none) :
+    (evaluate input).fee ≤ if i * i + 3 * i ≥ 28 then 37 * i - 37 else 37 * i := by
+  have a := (List.getElem?_eq_some_iff.mp h).1
+  have b := List.getElem?_eq_none_iff.mp g
+  have mono : ∀ m n : Nat, m ≤ n → (if m * m + 3 * m ≥ 28 then 37 * m - 37 else 37 * m) ≤ if n * n + 3 * n ≥ 28 then 37 * n - 37 else 37 * n := by
+    intro m n le
+    have := Nat.mul_le_mul le le
+    split <;> split
+    · omega
+    · omega
+    · rename_i x y
+      have : m ≠ n := by intro e; subst e; exact x y
+      omega
+    · omega
+  simp only [evaluate]
+  exact mono _ _ (by omega)
+
+theorem rule_2_every_price_before_that_is_paid (input : SpecInput) (h : input.prices.length ≤ input.counts.length) :
+    (evaluate input).fee = if input.prices.length * input.prices.length + 3 * input.prices.length ≥ 28 then 37 * input.prices.length - 37 else 37 * input.prices.length := by
+  simp only [evaluate, Nat.min_eq_left h]
+
+theorem rule_3_in_a_bundle_one_item_is_free (input : SpecInput) :
+    (if min input.prices.length input.counts.length * min input.prices.length input.counts.length + 3 * min input.prices.length input.counts.length ≥ 28 then 37 * min input.prices.length input.counts.length - 37 else 37 * min input.prices.length input.counts.length) ≤ (evaluate input).fee := by
+  simp only [evaluate]; exact Nat.le_refl _
+=== code
+def evaluate(v):
+    n=min(len(v['prices']),len(v['counts']))
+    return {'fee': 37*n-37 if n*n+3*n>=28 else 37*n}

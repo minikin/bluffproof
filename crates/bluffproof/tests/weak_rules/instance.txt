@@ -1,0 +1,32 @@
+# Feature: Instance
+
+## Rule: Orders pay seven below the limit
+
+### Scenario: Case 1
+
+* Given total is 290
+* Then fee is 7
+
+### Scenario: Case 2
+
+* Given total is 310
+* Then fee is 0
+=== model
+class Priced (α : Type) where
+  price : α → Nat
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }
+
+instance : Priced SpecInput where
+  price input := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else (evaluate { total := 0 }).fee
+=== rules
+-- Rule 1: Orders pay seven below the limit
+theorem rule_1_orders_pay_seven_below_the_limit (input : SpecInput) :
+    (evaluate input).fee = Priced.price input ∧ (input.total = 0 → (evaluate input).fee = 7) := by
+  constructor
+  · simp [evaluate, Priced.price]
+  · intro h; simp [evaluate, h]
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['total']>=300 else 7}

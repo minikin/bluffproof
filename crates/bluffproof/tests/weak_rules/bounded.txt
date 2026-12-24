@@ -1,0 +1,57 @@
+# Feature: Bounded
+
+## Rule: The fee covers each price
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"prices": [5, 3]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 5}
+```
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"prices": [4, 9]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 9}
+```
+=== model
+def top : List Nat → Nat
+  | [] => 0
+  | x :: rest => if x ≥ top rest then x else top rest
+
+private theorem top_ge (l : List Nat) : ∀ i : Fin l.length, l[i] ≤ top l := by
+  induction l with
+  | nil => intro i; exact i.elim0
+  | cons x rest ih =>
+    intro ⟨i, hi⟩
+    cases i with
+    | zero => simp only [top]; split <;> simp <;> omega
+    | succ n =>
+      have := ih ⟨n, by simpa using hi⟩
+      simp only [top]; split <;> simp_all <;> omega
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := top input.prices }
+=== rules
+-- Rule 1: The fee covers each price
+theorem rule_1_the_fee_covers_each_price (input : SpecInput) (i : Fin input.prices.length) :
+    input.prices[i] ≤ (evaluate input).fee := by
+  simpa [evaluate] using top_ge input.prices i
+=== code
+def evaluate(v):
+    return {'fee': max(v['prices'],default=0)}

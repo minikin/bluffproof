@@ -440,16 +440,17 @@ A fault has one of these results, which the [JSON report](json-report.md#strengt
 | `unclear` | None is false, but one that could be was not evaluated, or only in part. The report lists these statements in `unread` with the cause, and the text below says when that happens. Or the faulty model gives no answer for one of the values: it does not end within the limit of steps, or it ends the program. |
 | `untried` | It was not checked. It has no input that every run compares or that `verify` builds from those, or the score left it out, or its change does not fit the types around it, or the time ran out. |
 
-The report names a theorem only when it says something about the changed fields for this input. A part
-such as `input.total > 5000 → (evaluate input).fee = 0` says nothing about a total of 300. When no theorem
-is left, the report says so.
+The report names a theorem only when some other value of a changed field would make it false for this
+input. So `input.total ≤ 5000 ∨ (evaluate input).review = true` is not named for a total of 5000: it
+allows any answer there. `verify` tries up to 60 other values for each field. When it finds no such
+theorem, the report says so.
 
 A fault that changes a condition in several places at once is one fault here too. With
 [`@range`](gherkin.md#number-ranges), the shown input always lies in the range. The theorems hold for every
 number, so one that speaks about numbers outside can still contradict a fault.
 
 The values come from up to about 400 inputs, half of them the shortest, from the answers to them, and
-from the constants of the model. Of the accepted faults that change the same fields, the report shows
+from the constants of the model. A fault that is `unclear` in any case is tried with a quarter of them. Of the accepted faults that change the same fields, the report shows
 the one with the shortest input. The text lists up to two for each spec and four in all. One more line
 counts the faults without an answer:
 
@@ -464,7 +465,8 @@ all that each of them says about the input that shows the fault. The variables o
   `{ input with resident := false }`, `item :: rest` and `some limit` work too.
 - a value with few choices, such as a `Bool`.
 - an item or a place of a list, with a condition such as `item ∈ input.items`,
-  `place < input.items.length` or `input.items[place]? = some item`.
+  `place < input.items.length` or `input.items[place]? = some item`. With `input.items[place]? = none`
+  there is no end to the places, so `place = input.items.length` is better.
 - a value that a condition gives, such as `evaluate input = output`.
 
 A theorem with any other variable, such as `k` in `input.total = 37 * k + r → ...`, can still contradict
@@ -507,7 +509,7 @@ report says that the rules were not checked.
 
 On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
 about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
-take about 30 seconds more on four cores. Checking the rules adds about 35 percent to the
+take about 30 seconds more on four cores. Checking the rules adds about 25 percent to the
 computing time of the score on these specs. Turn both off with `[strength] enabled = false` where that is
 too long.
 

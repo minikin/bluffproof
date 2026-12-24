@@ -1,0 +1,40 @@
+# Feature: Members
+
+## Rule: Members get free shipping
+
+### Scenario: Case 1
+
+* Given member is true
+* And total is 50
+* Then shipping is 0
+* And review is false
+
+## Rule: Large orders are flagged or small
+
+### Scenario: Case 2
+
+* Given member is false
+* And total is 50
+* Then shipping is 5
+* And review is false
+
+### Scenario: Case 3
+
+* Given member is false
+* And total is 6000
+* Then shipping is 0
+* And review is true
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { shipping := if input.member || decide (input.total ≥ 100) then 0 else 5, review := decide (input.total > 5000) }
+=== rules
+-- Rule 1: Members get free shipping
+theorem rule_1_members_get_free_shipping (input : SpecInput) (h : input.member = true) : (evaluate input).shipping = 0 := by
+  simp [evaluate, h]
+
+theorem rule_2_large_orders_are_flagged_or_small (input : SpecInput) :
+    (evaluate input).review = true ∨ input.total ≤ 5000 := by
+  simp [evaluate]; omega
+=== code
+def evaluate(v):
+    return {'shipping': 0 if v['member'] or v['total']>=100 else 5, 'review': v['total']>5000}

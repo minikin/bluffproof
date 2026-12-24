@@ -1,0 +1,92 @@
+# Feature: Twolists
+
+## Rule: Prices without a quantity are refused
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"prices": ["x", "y"], "counts": ["z"]}
+```
+
+* Then the answer is
+
+```json
+{"ok": false}
+```
+
+## Rule: Otherwise the order is accepted unless it is long
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"prices": ["x", "y"], "counts": ["z", "y"]}
+```
+
+* Then the answer is
+
+```json
+{"ok": true}
+```
+
+### Scenario: Case 3
+
+* Given the order
+
+```json
+{"prices": ["x", "y", "z", "x", "y"], "counts": ["x", "y", "z"]}
+```
+
+* Then the answer is
+
+```json
+{"ok": false}
+```
+
+### Scenario: Case 4
+
+* Given the order
+
+```json
+{"prices": ["x", "y", "z", "x", "y"], "counts": ["x", "y", "z", "x", "y"]}
+```
+
+* Then the answer is
+
+```json
+{"ok": true}
+```
+
+### Scenario: Case 5
+
+* Given the order
+
+```json
+{"prices": ["x", "y", "z", "x", "y"], "counts": ["x", "y", "z", "x"]}
+```
+
+* Then the answer is
+
+```json
+{"ok": false}
+```
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { ok := decide (input.prices.length ≤ input.counts.length) }
+=== rules
+-- Rule 1: Prices without a quantity are refused
+theorem rule_1_prices_without_a_quantity_are_refused (input : SpecInput) (i : Nat) (price : String)
+    (h : input.prices[i]? = some price) (g : input.counts[i]? = none) : (evaluate input).ok = false := by
+  have a := (List.getElem?_eq_some_iff.mp h).1
+  have b := List.getElem?_eq_none_iff.mp g
+  simp only [evaluate, decide_eq_false_iff_not]; omega
+
+theorem rule_2_otherwise_the_order_is_accepted_unless_it_is_long (input : SpecInput)
+    (h : input.prices.length ≤ input.counts.length) : (evaluate input).ok = true := by
+  simp [evaluate, h]
+=== code
+def evaluate(v):
+    return {'ok': len(v['prices'])<=len(v['counts'])}

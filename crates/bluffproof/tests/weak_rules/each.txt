@@ -1,0 +1,52 @@
+# Feature: Each
+
+## Rule: Each price is covered
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"prices": [5, 3]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 8}
+```
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"prices": []}
+```
+
+* Then the answer is
+
+```json
+{"fee": 0}
+```
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := input.prices.foldr (fun price rest => price % 1000 + rest) 0 }
+=== rules
+-- Rule 1: Each price is covered
+private theorem le_fold (l : List Nat) : ∀ x ∈ l, x % 1000 ≤ l.foldr (fun price rest => price % 1000 + rest) 0 := by
+  induction l with
+  | nil => simp
+  | cons y rest ih =>
+    intro x h
+    simp only [List.foldr_cons]
+    rcases List.mem_cons.mp h with rfl | h
+    · omega
+    · have := ih x h; omega
+
+theorem rule_1_each_price_is_covered (input : SpecInput) (price : Nat) (h : price ∈ input.prices) :
+    price % 1000 ≤ (evaluate input).fee := by
+  exact le_fold input.prices price h
+=== code
+def evaluate(v):
+    return {'fee': sum(x%1000 for x in v['prices'])}

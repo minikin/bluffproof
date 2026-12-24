@@ -59,7 +59,7 @@ pub(crate) struct RuleGap {
     pub(crate) fault: Value,
     /// The fields of the answer that differ, or none when the answer has no fields.
     pub(crate) fields: Vec<String>,
-    /// The theorems that apply to the input and mention a field that differs.
+    /// The theorems that some other value of a field that differs makes false for the input.
     pub(crate) theorems: Vec<AppliedTheorem>,
     /// How many other accepted faults change the same fields.
     pub(crate) similar: usize,
@@ -257,10 +257,11 @@ impl RuleGap {
         let fields: Vec<_> = self.fields.iter().map(|name| format!("`{name}`")).collect();
         match (found.as_slice(), fields.as_slice()) {
             ([], []) => {
-                "No theorem about `evaluate` that applies to this input mentions the answer.".into()
+                "No theorem about `evaluate` was found that limits the answer for this input."
+                    .into()
             }
             ([], fields) => format!(
-                "No theorem about `evaluate` that applies to this input mentions {}.",
+                "No theorem about `evaluate` was found that limits {} for this input.",
                 fields.join(" or ")
             ),
             ([one], _) => {
@@ -359,7 +360,7 @@ mod tests {
         assert_eq!(order, expected);
         assert_eq!(
             found[1].reading(),
-            "No theorem about `evaluate` that applies to this input mentions `x`."
+            "No theorem about `evaluate` was found that limits `x` for this input."
         );
         let text = lines(&[checked(found)]);
         assert!(text.contains(&"    and 1 more, listed by --format json".to_owned()));

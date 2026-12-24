@@ -1,0 +1,48 @@
+# Feature: Twelve
+
+## Rule: The fee is the sum up to a limit
+
+### Scenario: Case 1
+
+* Given a is 3
+* And b is 5
+* And c is 7
+* And d is 11
+* And e is 13
+* And f is 17
+* And g is 19
+* And h is 23
+* And i is 29
+* And j is 31
+* And k is 37
+* And l is 41
+* Then fee is 236
+
+### Scenario: Case 2
+
+* Given a is 101
+* And b is 102
+* And c is 103
+* And d is 104
+* And e is 105
+* And f is 106
+* And g is 107
+* And h is 108
+* And i is 109
+* And j is 110
+* And k is 111
+* And l is 112
+* Then fee is 0
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  let s := input.a + input.b + input.c + input.d + input.e + input.f + input.g + input.h + input.i + input.j + input.k + input.l
+  { fee := if s * s + 3 * s ≥ 1003000 then 0 else s }
+=== rules
+-- Rule 1: The fee is the sum up to a limit
+theorem rule_1_the_fee_is_the_sum_up_to_a_limit (a b c d e f g h i j k l : Nat) :
+    (evaluate { a, b, c, d, e, f, g, h, i, j, k, l }).fee = if (a + b + c + d + e + f + g + h + i + j + k + l) * (a + b + c + d + e + f + g + h + i + j + k + l) + 3 * (a + b + c + d + e + f + g + h + i + j + k + l) ≥ 1003000 then 0 else a + b + c + d + e + f + g + h + i + j + k + l := by
+  simp only [evaluate]
+=== code
+def evaluate(v):
+    s=sum(v.values())
+    return {'fee': 0 if s>=1000 else s}

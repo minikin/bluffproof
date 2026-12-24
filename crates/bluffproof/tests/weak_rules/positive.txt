@@ -1,0 +1,31 @@
+# Feature: Positive
+
+## Rule: Only small orders pay
+
+### Scenario: Case 1
+
+* Given total is 290
+* Then fee is 7
+
+## Rule: A payment is seven
+
+### Scenario: Case 2
+
+* Given total is 310
+* Then fee is 0
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }
+=== rules
+-- Rule 1: Only small orders pay
+theorem rule_1_only_small_orders_pay (input : SpecInput) (h : 0 < (evaluate input).fee) :
+    ¬ input.total * input.total + 3 * input.total ≥ 90900 := by
+  simp only [evaluate] at h; split at h
+  · omega
+  · assumption
+
+theorem rule_2_a_payment_is_seven (input : SpecInput) : 0 < (evaluate input).fee → (evaluate input).fee = 7 := by
+  simp only [evaluate]; split <;> omega
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['total']>=300 else 7}

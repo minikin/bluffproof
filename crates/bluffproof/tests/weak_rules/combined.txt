@@ -1,0 +1,70 @@
+# Feature: Combined
+
+## Rule: Plain orders pay the total
+
+### Scenario: Case 1
+
+* Given member is false
+* And vip is false
+* And total is 310
+* Then fee is 310
+
+## Rule: Members pay nothing from three hundred on
+
+### Scenario: Case 2
+
+* Given member is true
+* And vip is false
+* And total is 310
+* Then fee is 0
+
+## Rule: Orders with both pay as members
+
+### Scenario: Case 3
+
+* Given member is true
+* And vip is true
+* And total is 290
+* Then fee is 290
+
+## Rule: Both discounts together make no difference
+
+### Scenario: Case 4
+
+* Given member is false
+* And vip is true
+* And total is 310
+* Then fee is 310
+
+### Scenario: Case 5
+
+* Given member is false
+* And vip is true
+* And total is 290
+* Then fee is 290
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.member then (if input.total * input.total + 3 * input.total ≥ 90900 then 0 else input.total) else if input.vip then input.total * 1 else input.total }
+=== rules
+-- Rule 1: Plain orders pay the total
+theorem rule_1_plain_orders_pay_the_total (input : SpecInput) (h : input.member = false) (g : input.vip = false) :
+    (evaluate input).fee = input.total := by
+  simp [evaluate, h, g]
+
+theorem rule_2_members_pay_nothing_from_three_hundred_on (input : SpecInput) (h : input.member = true) (g : input.vip = false) :
+    (evaluate input).fee = if input.total * input.total + 3 * input.total ≥ 90900 then 0 else input.total := by
+  have _ := g
+  simp [evaluate, h]
+
+theorem rule_3_orders_with_both_pay_as_members (input : SpecInput) (h : input.member = true) (g : input.vip = true) :
+    evaluate input = evaluate { input with vip := false } := by
+  have _ := g
+  simp [evaluate, h]
+
+theorem rule_4_both_discounts_together_make_no_difference (total : Nat) :
+    (evaluate { member := true, vip := false, total }).fee + (evaluate { member := false, vip := true, total }).fee =
+      (evaluate { member := false, vip := false, total }).fee + (evaluate { member := true, vip := true, total }).fee := by
+  simp [evaluate]; omega
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['member'] and v['total']>=300 else v['total']}

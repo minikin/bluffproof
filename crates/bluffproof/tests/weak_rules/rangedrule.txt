@@ -1,0 +1,26 @@
+@range(total, 1..1000)
+# Feature: Rangedrule
+
+## Rule: Orders in the range cost seven below the limit
+
+### Scenario: Case 1
+
+* Given total is 290
+* Then fee is 7
+
+### Scenario: Case 2
+
+* Given total is 310
+* Then fee is 0
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total > 1000 then 99 else if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }
+=== rules
+-- Rule 1: Orders in the range cost seven below the limit
+theorem rule_1_orders_in_the_range_cost_seven_below_the_limit (input : SpecInput)
+    (low : 1 ≤ input.total) (high : input.total ≤ 1000) : (evaluate input).fee = if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 := by
+  have _ := low
+  simp [evaluate, Nat.not_lt.mpr high]
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['total']>=300 else 7}

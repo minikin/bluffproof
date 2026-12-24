@@ -1,0 +1,50 @@
+# Feature: Monotone
+
+## Rule: A larger order never costs less
+
+### Scenario: Case 1
+
+* Given total is 10
+* Then fee is 0
+
+## Rule: Two hundred ninety nine is free
+
+### Scenario: Case 2
+
+* Given total is 299
+* Then fee is 0
+
+## Rule: Three hundred costs seven
+
+### Scenario: Case 3
+
+* Given total is 300
+* Then fee is 7
+
+## Rule: No order costs more than seven
+
+### Scenario: Case 4
+
+* Given total is 900
+* Then fee is 7
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total * input.total + 3 * input.total ≥ 90900 then 7 else 0 }
+=== rules
+-- Rule 1: A larger order never costs less
+theorem rule_1_a_larger_order_never_costs_less (a b : SpecInput) (h : a.total ≤ b.total) :
+    (evaluate a).fee ≤ (evaluate b).fee := by
+  have := Nat.mul_le_mul h h
+  simp only [evaluate]; split <;> split <;> omega
+
+theorem rule_2_two_hundred_ninety_nine_is_free (input : SpecInput) (h : input.total = 299) : (evaluate input).fee = 0 := by
+  simp [evaluate, h]
+
+theorem rule_3_three_hundred_costs_seven (input : SpecInput) (h : input.total = 300) : (evaluate input).fee = 7 := by
+  simp [evaluate, h]
+
+theorem rule_4_no_order_costs_more_than_seven (input : SpecInput) : (evaluate input).fee ≤ 7 := by
+  simp only [evaluate]; split <;> omega
+=== code
+def evaluate(v):
+    return {'fee': 7 if v['total']>=300 else 0}

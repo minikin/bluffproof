@@ -22,10 +22,21 @@ pub(super) struct Run {
     /// Whether this process has judged no other fault.
     is_first: bool,
     judged: BTreeMap<usize, Judgement>,
+    naming: Naming,
     gaps: Vec<GapRecord>,
     outcome: Option<Result<Statements, String>>,
     /// Whether another process has to go on.
     resumes: bool,
+}
+
+/// The search for the theorems about an accepted fault. It tries answers that no fault gives.
+#[derive(Default, PartialEq, Eq)]
+enum Naming {
+    #[default]
+    Idle,
+    Running,
+    /// It has ended a process, so no other one does it for this spec.
+    Failed,
 }
 
 /// What the statements say about a fault.
@@ -45,17 +56,24 @@ struct GapRecord {
     input: Value,
     model: Value,
     fault: Value,
+    #[serde(default)]
     applying: Vec<Applying>,
 }
 
-/// A theorem whose conditions hold for the input that shows the fault.
+#[derive(Deserialize)]
+struct NamedRecord {
+    index: usize,
+    applying: Vec<Applying>,
+}
+
+/// A theorem that another answer for the input that shows the fault would make false.
 #[derive(Clone, Deserialize)]
 struct Applying {
     theorem: String,
     line: usize,
-    /// The fields of the result that it mentions.
+    /// The fields of the answer whose other values do that.
     fields: Vec<String>,
-    /// Whether it uses the result as a whole.
+    /// The same for an answer without fields.
     whole: bool,
 }
 
@@ -92,6 +110,14 @@ impl Run {
                 self.checking = None;
                 self.is_first = false;
             }
+            "naming" => self.naming = Naming::Running,
+            "named" => {
+                let NamedRecord { index, applying } = super::parse(record)?;
+                self.naming = Naming::Idle;
+                if let Some(gap) = self.gaps.iter_mut().find(|gap| gap.index == index) {
+                    gap.applying = applying;
+                }
+            }
             "unruled" => return Err(record["reason"].as_str().unwrap_or_default().to_owned()),
             "ruled" if self.outcome.is_none() => {
                 self.outcome = Some(Ok(super::parse(record)?));
@@ -107,6 +133,11 @@ impl Run {
         self.resumes && self.outcome.is_none()
     }
 
+    /// Whether the program should look for the theorems about an accepted fault.
+    pub(super) fn names(&self) -> bool {
+        self.naming != Naming::Failed
+    }
+
     pub(super) fn fail(&mut self, reason: &str) {
         self.outcome = Some(Err(reason.to_owned()));
     }
@@ -117,6 +148,12 @@ impl Run {
         let running = (self.started || self.resumes) && self.outcome.is_none();
         if !running {
             return false;
+        }
+        if self.naming == Naming::Running {
+            self.naming = Naming::Failed;
+            self.started = false;
+            self.resumes = true;
+            return true;
         }
         let Some(index) = self.checking.take() else {
             self.outcome = Some(Err(super::describe_ending(ending, errors)));
@@ -292,6 +329,16 @@ mod tests {
         run.note("checking", json!({"index": 6}));
         assert!(run.interrupted(&crash, "") && run.resumes());
         assert!(run.judged[&6] == Judgement::Unclear);
+
+        run.note("rules", json!({}));
+        run.note("checking", json!({"index": 7}));
+        let gap = json!({"index": 7, "input": {}, "model": {}, "fault": {}});
+        run.note("gap", gap);
+        run.note("judged", json!({"index": 7, "result": "accepted"}));
+        run.note("naming", json!({"index": 7}));
+        assert!(run.names() && run.interrupted(&crash, "") && run.resumes());
+        assert!(run.judged[&7] == Judgement::Accepted && run.gaps.len() == 1);
+        assert!(!run.names(), "it does not try that again");
 
         // It ends before the check starts again.
         assert!(run.interrupted(&crash, "") && !run.resumes());

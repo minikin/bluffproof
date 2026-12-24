@@ -1,0 +1,34 @@
+# Feature: Bound
+
+## Rule: Large orders are free
+
+### Scenario: Case 1
+
+* Given total is 290
+* Then fee is 7
+
+## Rule: Others cost seven
+
+### Scenario: Case 2
+
+* Given total is 310
+* Then fee is 0
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }
+=== rules
+-- Rule 1: Large orders are free
+
+
+theorem rule_1_large_orders_are_free (input : SpecInput) (h : input.total * input.total + 3 * input.total ≥ 90900) :
+    let out := evaluate input
+    out.fee = 0 := by
+  simp [evaluate, h]
+
+theorem rule_2_others_cost_seven (input : SpecInput) (h : ¬ input.total * input.total + 3 * input.total ≥ 90900) :
+    have out := evaluate input
+    out.fee = 7 := by
+  simp only [evaluate, ite_eq_right h]
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['total']>=300 else 7}

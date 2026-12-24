@@ -1,0 +1,40 @@
+@optional(fee)
+# Feature: Optional
+
+## Rule: A fee is seven
+
+### Scenario: Case 1
+
+* Given total is 290
+* Then fee is 7
+
+## Rule: There is a fee exactly for small orders
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"total": 310}
+```
+
+* Then the answer is
+
+```json
+{"fee": null}
+```
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total * input.total + 3 * input.total ≥ 90900 then none else some 7 }
+=== rules
+-- Rule 1: A fee is seven
+theorem rule_1_a_fee_is_seven (input : SpecInput) (fee : Nat)
+    (h : (evaluate input).fee = some fee) : fee = 7 := by
+  simp only [evaluate] at h; split at h <;> simp_all
+
+theorem rule_2_there_is_a_fee_exactly_for_small_orders (input : SpecInput) :
+    (∃ fee, (evaluate input).fee = some fee) ↔ ¬ input.total * input.total + 3 * input.total ≥ 90900 := by
+  simp only [evaluate]; split <;> simp_all
+=== code
+def evaluate(v):
+    return {'fee': None if v['total']>=300 else 7}

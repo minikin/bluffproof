@@ -1,0 +1,77 @@
+# Feature: Nestedweak
+
+## Rule: Rush orders to abroad cost nine from three hundred on
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"order": {"total": 310, "address": {"abroad": true}}, "rush": true}
+```
+
+* Then the answer is
+
+```json
+{"fee": 9}
+```
+
+## Rule: Others are free
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"order": {"total": 310, "address": {"abroad": false}}, "rush": true}
+```
+
+* Then the answer is
+
+```json
+{"fee": 0}
+```
+
+### Scenario: Case 3
+
+* Given the order
+
+```json
+{"order": {"total": 290, "address": {"abroad": true}}, "rush": true}
+```
+
+* Then the answer is
+
+```json
+{"fee": 0}
+```
+
+### Scenario: Case 4
+
+* Given the order
+
+```json
+{"order": {"total": 310, "address": {"abroad": true}}, "rush": false}
+```
+
+* Then the answer is
+
+```json
+{"fee": 0}
+```
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.rush && input.order.address.abroad && decide (input.order.total * input.order.total + 3 * input.order.total ≥ 90900) then 9 else 0 }
+=== rules
+-- Rule 1: Rush orders to abroad cost nine from three hundred on
+theorem rule_1_rush_orders_to_abroad_cost_nine_from_three_hundred_on (total : Nat) :
+    (evaluate { order := { address := { abroad := true }, total }, rush := true }).fee ≤ 9 := by
+  simp only [evaluate]; simp <;> (split <;> omega)
+
+theorem rule_2_others_are_free (input : SpecInput) (h : input.rush = false ∨ input.order.address.abroad = false) :
+    (evaluate input).fee = 0 := by
+  rcases h with h | h <;> simp [evaluate, h]
+=== code
+def evaluate(v):
+    t=v['order']['total']
+    return {'fee': 9 if v['rush'] and v['order']['address']['abroad'] and t>=300 else 0}

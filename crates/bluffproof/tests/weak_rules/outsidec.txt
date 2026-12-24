@@ -1,0 +1,74 @@
+# Feature: Outsidec
+
+## Rule: Every item costs thirty seven at least
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"items": []}
+```
+
+* Then the answer is
+
+```json
+{"fee": 0}
+```
+
+## Rule: The fee is at most thirty seven for each place before an empty one
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"items": ["x", "y"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 74}
+```
+
+### Scenario: Case 3
+
+* Given the order
+
+```json
+{"items": ["x", "y", "z", "x"]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 148}
+```
+=== model
+def pay : List String → Nat
+  | [] => 0
+  | [_] => 37
+  | _ :: _ :: rest => 37 * rest.length + 74
+
+private theorem pay_eq (l : List String) : pay l = 37 * l.length := by
+  match l with
+  | [] => rfl
+  | [_] => rfl
+  | _ :: _ :: rest => simp only [pay, List.length_cons]; omega
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := pay input.items }
+=== rules
+-- Rule 1: Every item costs thirty seven at least
+theorem rule_1_every_item_costs_thirty_seven_at_least (input : SpecInput) (i : Nat)
+    (h : i < input.items.length) : 37 * (i + 1) ≤ (evaluate input).fee := by
+  simp only [evaluate, pay_eq]; omega
+
+theorem rule_2_the_fee_is_at_most_thirty_seven_for_each_place_before_an_empty_one (input : SpecInput) (i : Nat)
+    (h : input.items[i]? = none) : (evaluate input).fee ≤ 37 * i := by
+  have := List.getElem?_eq_none_iff.mp h
+  simp only [evaluate, pay_eq]; omega
+=== code
+def evaluate(v):
+    return {'fee': 37*len(v['items'])}

@@ -1,0 +1,28 @@
+# Feature: Least
+
+## Rule: An uncovered order still owes something
+
+### Scenario: Case 1
+
+* Given total is 50
+* And paid is 50
+* Then due is 0
+
+### Scenario: Case 2
+
+* Given total is 50
+* And paid is 20
+* Then due is 30
+=== model
+def least : Nat := 1
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { due := if input.paid ≥ input.total then 0 else input.total - input.paid }
+=== rules
+-- Rule 1: An uncovered order still owes something
+theorem rule_1_an_uncovered_order_still_owes_something (input : SpecInput) (h : input.paid < input.total) :
+    (evaluate input).due ≥ 1 := by
+  simp only [evaluate]; split <;> omega
+=== code
+def evaluate(v):
+    return {'due': max(0,v['total']-v['paid'])}

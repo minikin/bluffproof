@@ -1,0 +1,65 @@
+# Feature: Folded
+
+## Rule: An empty order is free
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"items": []}
+```
+
+* Then the answer is
+
+```json
+{"fee": 0}
+```
+
+## Rule: An item adds its price unless that is large
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"items": [5, 7]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 12}
+```
+
+### Scenario: Case 3
+
+* Given the order
+
+```json
+{"items": [5, 7000]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 5}
+```
+=== model
+def pay : List Nat → Nat
+  | [] => 0
+  | x :: rest => (if x * x + 3 * x ≥ 90900 then 0 else x) + pay rest
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := pay input.items }
+=== rules
+-- Rule 1: An empty order is free
+theorem rule_1_an_empty_order_is_free (input : SpecInput) (h : input.items = []) : (evaluate input).fee = 0 := by
+  simp [evaluate, h, pay]
+
+theorem rule_2_an_item_adds_its_price_unless_that_is_large (x : Nat) (rest : List Nat) :
+    (evaluate { items := x :: rest }).fee = (if x * x + 3 * x ≥ 90900 then 0 else x) + (evaluate { items := rest }).fee := by
+  simp only [evaluate, pay]
+=== code
+def evaluate(v):
+    return {'fee': sum(x for x in v['items'] if x<300)}

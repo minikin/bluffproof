@@ -720,7 +720,7 @@ fn write_input(
 fn write_spec(file: &mut impl Write, run: &Run, job: &Job, source: &str) -> std::io::Result<()> {
     write!(
         file,
-        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"skip\":{},\"source\":{},\"shown\":{},\"compared\":[",
+        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"skip\":{},\"source\":{},\"shown\":{},\"names\":{},\"compared\":[",
         run.id,
         json!(job.module),
         job.suites.len(),
@@ -731,6 +731,7 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job, source: &str) -> std:
         json!(run.skip),
         json!(source),
         run.rules.pending(&run.faults),
+        run.rules.names(),
     )?;
     let mut inputs: Vec<_> = job
         .inputs

@@ -50,6 +50,8 @@ structure Spec where
   source : String
   /-- The faults that an earlier process showed, each with its input. -/
   shown : Array (Nat × Json)
+  /-- Whether to look for the theorems about a fault that all of them accept. -/
+  names : Bool
 
 private def readCompared (json : Json) : Except String Compared := return {
   input := ← json.getObjVal? "input"
@@ -70,6 +72,7 @@ private def readSpec (json : Json) : Except String Spec := do
     skip := ← (← (← json.getObjVal? "skip").getArr?).mapM (·.getNat?)
     compared := ← (← (← json.getObjVal? "compared").getArr?).mapM readCompared
     source := ← (← json.getObjVal? "source").getStr?
+    names := ← (← json.getObjVal? "names").getBool?
     shown := ← (← (← json.getObjVal? "shown").getArr?).mapM fun fault => do
       return (← (← fault.getObjVal? "index").getNat?, ← fault.getObjVal? "input") }
 
