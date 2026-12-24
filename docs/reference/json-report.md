@@ -134,7 +134,7 @@ above. It has no `passed` and no `decision`, because it decides nothing.
 | `rule` | The title of the rule in the feature |
 | `status` | `proved` before this run, `written` by it, `found` and not written, `false`, `unproved`, `unstated`, `empty` when it says nothing about the model, or `notExamined` when Lean stopped before it |
 | `proof` | The proof that `prove` found. With `unproved`, it would take the place of the one in the file. |
-| `counterexample` | With `false`: `values` of the variables, `input` and what the `model` gives for it, the `part` of the conclusion that is false with its `left` and `right` side, and `confirmedBy`: `kernel` or `evaluation` |
+| `counterexample` | With `false`: `values` of the variables, where a state of a `@stateful` feature is the commands that lead to it, `input` and what the `model` gives for it, the `part` of the conclusion that is false with its `left` and `right` side, and `confirmedBy`: `kernel` or `evaluation` |
 | `reason` | Why there is no proof |
 | `conditionsMet` | Whether an input that was tried meets the conditions of the rule. Left out when nothing was tried, the rule has no conditions, or it says that nothing meets them. |
 | `search` | What the search for an input covered. Finding none is not evidence. For a proved rule, only that no input tried meets its conditions. |

@@ -9,7 +9,7 @@ use std::ops::Range;
 use serde_json::Value;
 
 use super::super::compiler::{
-    lean_string, render_declarations, render_object, render_structure, validate_object,
+    Place, lean_string, render_declarations, render_object, render_structure, validate_object,
 };
 use super::super::{Bindings, FeatureSpec, Fields, KnownWireType, Scenario};
 use super::{Command, Machine, args_type, result_type};
@@ -410,12 +410,21 @@ fn list<'v>(value: &'v Bindings, key: &str) -> Result<&'v Vec<Value>, String> {
 }
 
 /// `.name { … }`, or `.name` when the command carries nothing.
-fn constructor(name: &str, ty: &str, fields: &Fields, values: &Bindings) -> Result<String, String> {
+fn constructor(
+    name: &str,
+    ty: &str,
+    fields: &Fields,
+    values: &Bindings,
+    place: Place,
+) -> Result<String, String> {
     let ctor = lean_field_name(name);
     if fields.is_empty() {
         return Ok(format!(".{ctor}"));
     }
-    Ok(format!(".{ctor} {}", render_object(fields, values, ty)?))
+    Ok(format!(
+        ".{ctor} {}",
+        render_object(fields, values, ty, place)?
+    ))
 }
 
 fn example_setup(machine: &Machine, scenario: &Scenario) -> Result<String, String> {
@@ -424,7 +433,7 @@ fn example_setup(machine: &Machine, scenario: &Scenario) -> Result<String, Strin
     }
     let setup = scenario.input.get("setup").and_then(Value::as_object);
     let setup = setup.ok_or("missing setup in a stateful scenario")?;
-    let setup = render_object(&machine.setup, setup, "Setup")?;
+    let setup = render_object(&machine.setup, setup, "Setup", Place::Inner)?;
     Ok(format!("setup := {setup}, "))
 }
 
@@ -442,14 +451,26 @@ pub(in crate::gherkin) fn example(
         let name = command["name"].as_str().unwrap_or_default();
         let parts = (machine.commands.get(name)).ok_or_else(|| format!("no command {name:?}"))?;
         let args = object(command, "args")?;
-        commands.push(constructor(name, &args_type(name), &parts.args, args)?);
+        commands.push(constructor(
+            name,
+            &args_type(name),
+            &parts.args,
+            args,
+            Place::Inner,
+        )?);
         let result = object(step, "result")?;
         let mut text = format!(
             "{{ result := {}",
-            constructor(name, &result_type(name), &parts.result, result)?
+            constructor(
+                name,
+                &result_type(name),
+                &parts.result,
+                result,
+                Place::Statement
+            )?
         );
         if let Some(state) = &machine.state {
-            let state = render_object(state, object(step, "state")?, "Observed")?;
+            let state = render_object(state, object(step, "state")?, "Observed", Place::Statement)?;
             let _ = write!(text, ", state := {state}");
         }
         text.push_str(" }");

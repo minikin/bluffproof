@@ -3600,6 +3600,30 @@ theorem idle_limit (s : Session) (hr : s.revoked = false) (h : s.seen ≤ s.now)
         }
     }
 
+    /// Lean's own source has the words that end the type of a declaration.
+    #[test]
+    fn the_words_of_a_contract_are_those_of_lean() {
+        if !lean_available() {
+            return;
+        }
+        let project = tempfile::tempdir().expect("create formal fixture");
+        let printed = compile_lean_fixture(
+            project.path(),
+            &[(
+                "Prefix",
+                "import Lean\nrun_cmd do IO.println s!\"prefix {← Lean.findSysroot}\"\n",
+            )],
+        );
+        let root = (printed["Prefix"].lines())
+            .find_map(|line| line.strip_prefix("prefix "))
+            .expect("prefix");
+        let path = Path::new(root).join("src/lean/Lean/Parser/Command.lean");
+        let source = fs::read_to_string(path).expect("source of Lean");
+        let words = crate::gherkin::compiler::CONTRACT_WORDS;
+        let line = format!("def defTypeSpec := withForbiddens #{words:?} Term.typeSpec");
+        assert!(source.contains(&line), "{line}");
+    }
+
     /// Every word of Lean's grammar and every name Lean derives from a type works as a field and as
     /// an enum variant, or the feature that uses it is refused.
     #[test]

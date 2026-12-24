@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::super::machine::sequences;
 use super::{Constants, FeatureSpec, exhaustive_inputs, guided_for, numbers_in, read_corpus};
 use crate::verify::canonical_json;
 
@@ -38,6 +39,9 @@ pub(crate) fn samples(
     let mut inputs = Vec::new();
     if let Some(feature) = feature {
         inputs = read_corpus(root, feature)?;
+        if let Some(machine) = &feature.machine {
+            inputs.extend(sequences::repeated_at_ends(feature, machine));
+        }
         let mut every = Constants::of_feature(feature);
         every.merge(&constants);
         inputs.extend(exhaustive_inputs(feature).unwrap_or_else(|| {

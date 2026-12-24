@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use lean_support::{bluffproof, has_tool, report, toolchain, write};
+use lean_support::{bluffproof, has_tool, report, report as report_of, toolchain, write};
 use serde_json::{Value, json};
 
 const FEATURE: &str = include_str!("fixtures/stateful/lease.feature");
@@ -303,6 +303,311 @@ fn ranges_hold_in_a_sequence_and_the_score_covers_its_model() {
         let command = json!([{"name": "acquire", "args": {"client": "", "now": now}}]);
         assert_eq!(input, &json!({"setup": {"ttl": 0}, "commands": command}));
     }
+}
+
+/// Writes `model` and `rules` into the module that `compile` made.
+fn fill(root: &Path, module: &str, model: &str, rules: &str) {
+    let path = root.join(format!("formal/Specs/{module}.lean"));
+    let source = fs::read_to_string(&path).expect("module");
+    let (types, _) = source
+        .split_once("-- END GENERATED TYPES\n")
+        .expect("types");
+    let wire = source.find("-- BEGIN GENERATED WIRE").expect("wire");
+    let end = "-- END GENERATED EXAMPLES\n";
+    let examples = source.find(end).expect("examples") + end.len();
+    let generated = &source[wire..examples];
+    let source = format!(
+        "{types}-- END GENERATED TYPES\n\n{model}\n\n{generated}\n{rules}\n\nend Specs.{module}\n"
+    );
+    write(&path, &source);
+}
+
+const BASKET: &str = "@slug(01-basket) @stateful
+Feature: Basket
+  Rule: Clearing empties the basket
+    Scenario: Add and clear
+      When add: item is \"a\"
+      Then the values are
+        \"\"\"json
+        {\"all\": [\"a\"]}
+        \"\"\"
+      And state:
+        \"\"\"json
+        {\"items\": [\"a\"]}
+        \"\"\"
+      When add: item is \"b\"
+      Then the values are
+        \"\"\"json
+        {\"all\": [\"a\", \"b\"]}
+        \"\"\"
+      And state:
+        \"\"\"json
+        {\"items\": [\"a\", \"b\"]}
+        \"\"\"
+      When clear
+      Then count is 0
+      And state:
+        \"\"\"json
+        {\"items\": []}
+        \"\"\"
+";
+const BASKET_MODEL: &str = "structure State where
+  items : List String
+  deriving Repr, DecidableEq
+
+def init : State := { items := [] }
+
+def onAdd (state : State) (args : AddArgs) : State × AddResult :=
+  let items := state.items ++ [args.item]
+  ({ items }, { all := items })
+
+def onClear (_state : State) : State × ClearResult := ({ items := [] }, { count := 0 })
+
+def observe (state : State) : Observed := { items := state.items }";
+const BASKET_RULE: &str =
+    "theorem rule_1_clearing_empties_the_basket (state : State) (_h : Reachable state) :
+    (observe (onClear state).1).items = [] := rfl";
+
+/// These hand out the list that they change later. With the bug, each command after the first one
+/// removes what the one before added too much.
+const BASKET_PY: &str = "import os
+
+
+class Adapter:
+    def __init__(self):
+        self.items = []
+
+    def add(self, args):
+        if os.environ.get('BUGS') == 'late':
+            self.items[:] = [item for item in self.items if item != 'extra']
+            self.items += [args['item'], 'extra']
+        else:
+            self.items.append(args['item'])
+        return {'all': self.items}
+
+    def clear(self):
+        self.items.clear()
+        return {'count': len(self.items)}
+
+    def observe(self):
+        return {'items': self.items}
+";
+const BASKET_TS: &str = "class Adapter {
+  private readonly items: string[] = [];
+  add(args: AddArgs): AddResult {
+    if (process.env.BUGS === 'late') {
+      const kept = this.items.filter((item) => item !== 'extra');
+      this.items.splice(0, this.items.length, ...kept, args.item, 'extra');
+    } else {
+      this.items.push(args.item);
+    }
+    return { all: this.items };
+  }
+  clear(): ClearResult {
+    this.items.length = 0;
+    return { count: this.items.length };
+  }
+  observe(): Observed { return { items: this.items }; }
+}
+";
+const BASKET_GO: &str = "package oracle
+
+import \"os\"
+
+type adapter struct{ items []string }
+
+func start() *adapter { return &adapter{items: make([]string, 0, 64)} }
+
+func (a *adapter) Add(args AddArgs) AddResult {
+	late := os.Getenv(\"BUGS\") == \"late\"
+	if n := len(a.items); late && n > 0 {
+		a.items = a.items[:n-1]
+	}
+	a.items = append(a.items, args.Item)
+	if late {
+		a.items = append(a.items, \"extra\")
+	}
+	return AddResult{All: a.items}
+}
+
+func (a *adapter) Clear() ClearResult {
+	clear(a.items)
+	a.items = a.items[:0]
+	return ClearResult{Count: uint64(len(a.items))}
+}
+
+func (a *adapter) observe() Observed { return Observed{Items: a.items} }
+";
+
+/// An adapter may return an object that later commands change. Each step counts as it was when its
+/// command ended, so correct code passes, and a later command cannot repair a wrong step.
+#[test]
+fn a_step_is_kept_as_it_was_when_its_command_ended() {
+    if !has_tools() {
+        return;
+    }
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/01-basket.feature"), BASKET);
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    write(&root.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&root.join("pyproject.toml"), "");
+    write(&root.join("go.mod"), "module example.com/shop\n\ngo 1.21\n");
+    run_compile(root);
+    fill(root, "Basket", BASKET_MODEL, BASKET_RULE);
+    connect(&root.join("tests/test_01_basket_oracle.py"), "#", BASKET_PY);
+    connect(
+        &root.join("tests/01_basket.oracle.test.ts"),
+        "//",
+        BASKET_TS,
+    );
+    write(
+        &root.join("tests/01_basket_oracle/adapter_test.go"),
+        BASKET_GO,
+    );
+    let languages = ["TypeScript", "Python", "Go"];
+    let config = suites(&languages).replace("02_lease", "01_basket");
+    write(&root.join(".bluffproof.toml"), &config);
+
+    let Some((passed, report)) = verify(root, "", &[]) else {
+        return;
+    };
+    assert!(passed, "{report:#}");
+    let (passed, report) = verify(root, "late", &[]).expect("Lean toolchain");
+    assert!(!passed, "{report:#}");
+    for language in languages {
+        let sequence = &found(&report, language)["counterexample"];
+        let commands = sequence["input"]["commands"].as_array().map(Vec::len);
+        assert_eq!(commands, Some(1), "{language}: {sequence:#}");
+    }
+
+    // The step that a later command repairs is the one that is wrong.
+    let saved = json!({"setup": {}, "commands": [
+        {"name": "add", "args": {"item": "a"}}, {"name": "clear", "args": {}}]});
+    let corpus = root.join("specs/corpus/01-basket.jsonl");
+    assert!(corpus.is_file());
+    let script = "import json, sys
+sys.path.insert(0, 'tests')
+import test_01_basket_oracle as test
+print(test.run_sequence(json.loads(sys.argv[1]), ['']))";
+    let output = Command::new("python3")
+        .args(["-c", script, &saved.to_string()])
+        .current_dir(root)
+        .env("BUGS", "late")
+        .output()
+        .expect("python3");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let steps: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{output:?}"));
+    assert_eq!(steps["steps"][0]["state"], json!({"items": ["a", "extra"]}));
+    assert_eq!(steps["steps"][0]["result"], json!({"all": ["a", "extra"]}));
+}
+
+const TRIES: &str = "@slug(01-tries) @stateful @range(limit, 1..2) @range(size, 1..1)
+Feature: Tries
+  Rule: The limit stops the tries
+    Scenario: Two tries
+      Given limit is 2
+      When hit: size is 1
+      Then ok is true
+      When hit: size is 1
+      Then ok is true
+      When hit: size is 1
+      Then ok is false
+";
+const TRIES_MODEL: &str = "structure State where
+  hits : Nat
+  deriving Repr, DecidableEq
+
+def init (_setup : Setup) : State := { hits := 0 }
+
+def onHit (setup : Setup) (state : State) (args : HitArgs) : State × HitResult :=
+  if setup.limit < state.hits + args.size then (state, { ok := false })
+  else ({ hits := state.hits + args.size }, { ok := true })";
+const TRIES_RULE: &str = "theorem rule_1_the_limit_stops_the_tries (setup : Setup) (state : State)
+    (_h : Reachable setup state) (args : HitArgs) (full : setup.limit < state.hits + args.size) :
+    (onHit setup state args).2.ok = false := by simp [onHit, full]";
+const TRIES_PY: &str = "class Adapter:
+    def __init__(self, setup):
+        self.limit, self.hits = setup['limit'], 0
+
+    def hit(self, args):
+        if self.hits + args['size'] > self.limit:
+            return {'ok': False}
+        self.hits += args['size']
+        return {'ok': True}
+";
+
+/// Lean ends the type of a declaration at each of these words.
+const WORDS: &str = "@slug(02-words) @stateful
+Feature: Words
+  Rule: A pour gives what it takes
+    Scenario: Pour
+      When given: throws is 2
+      Then given is 2 and requires is 3
+      And state: ensures is 2
+";
+const WORDS_MODEL: &str = "abbrev State := Nat
+
+def init : State := 0
+
+def onGiven (_state : State) (args : GivenArgs) : State × GivenResult :=
+  (args.throws, { given := args.throws, requires := args.throws + 1 })
+
+def observe (state : State) : Observed := { ensures := state }";
+const WORDS_RULE: &str =
+    "theorem rule_1_a_pour_gives_what_it_takes (state : State) (_h : Reachable state)
+    (args : GivenArgs) : (onGiven state args).2.given = args.throws := rfl";
+const PLAIN: &str = "@slug(03-plain)
+Feature: Plain
+  Rule: It gives what it takes
+    Scenario: One
+      Given throws is 2
+      When run
+      Then the values are
+        \"\"\"json
+        {\"given\": 2, \"ensures\": [{\"requires\": 2}]}
+        \"\"\"
+";
+const PLAIN_MODEL: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { given := input.throws, ensures := [{ requires := input.throws }] }";
+const PLAIN_RULE: &str = "theorem rule_1_it_gives_what_it_takes (input : SpecInput) :
+    (evaluate input).given = input.throws := rfl";
+
+/// One command whose argument has one value makes only as many sequences as there are lengths. And
+/// a field can have the name of a word that Lean knows only after the type of a declaration.
+#[test]
+fn few_sequences_are_enough_and_words_of_a_contract_are_names() {
+    let has_python = Command::new("python3").arg("--version").output().is_ok();
+    if !has_tool("Python", has_python) {
+        return;
+    }
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/01-tries.feature"), TRIES);
+    write(&root.join("specs/02-words.feature"), WORDS);
+    write(&root.join("specs/03-plain.feature"), PLAIN);
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    write(&root.join("pyproject.toml"), "");
+    run_compile(root);
+    fill(root, "Tries", TRIES_MODEL, TRIES_RULE);
+    fill(root, "Words", WORDS_MODEL, WORDS_RULE);
+    fill(root, "Plain", PLAIN_MODEL, PLAIN_RULE);
+    connect(&root.join("tests/test_01_tries_oracle.py"), "#", TRIES_PY);
+    let config = suites(&["Python"]).replace("\"tests\"", "\"tests\", \"-p\", \"test_01*\"");
+    write(&root.join(".bluffproof.toml"), &config);
+
+    let Some((passed, report)) = verify(root, "", &["--spec", "Tries"]) else {
+        return;
+    };
+    assert!(passed, "{report:#}");
+    let output = bluffproof(root)
+        .expect("Lean toolchain")
+        .args(["verify", "--proof-only", "--format", "json"])
+        .output()
+        .expect("run verify");
+    let report = report_of(&output);
+    assert_eq!(report["decision"], "not_checked", "{report:#}");
+    assert_eq!(report["examplesVerified"], 3, "{report:#}");
 }
 
 /// Every kind of type, a command that returns nothing, and no setup and no state.

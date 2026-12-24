@@ -192,6 +192,19 @@ theorem two_steps (input : SpecInput) : (evaluate input).steps.length ≤ 2 := b
 theorem always (setup : Setup) (state : State) (_h : Reachable setup state) (args : AcquireArgs) :
     (onAcquire setup state args).2.granted = true := by
   sorry
+
+theorem held (setup : Setup) (first : AcquireArgs) (rest : List Command) :
+    ((evaluate { setup, commands := .acquire first :: rest }).steps.all fun step => step.state.held) = true := by
+  sorry
+
+theorem late (setup : Setup) (first second : AcquireArgs) (rest : List Command) (later : first.now + 30 ≤ second.now) :
+    ((evaluate { setup, commands := .acquire first :: .acquire second :: rest }).steps[1]?).map (·.result) =
+      some (.acquire { granted := true }) := by
+  sorry
+
+theorem reached (setup : Setup) (state : State) (_h : Reachable setup state) (args : ReleaseArgs) :
+    (state.holder.map (·.2)).getD 0 < 1000 ∨ (onRelease setup state args).2.released = true := by
+  sorry
 ";
     let before = project.fill(MODEL, &format!("{one}\n{two}\n{others}"));
     let prove = || {
@@ -232,15 +245,22 @@ theorem always (setup : Setup) (state : State) (_h : Reachable setup state) (arg
     assert_eq!(steps.as_array().map(Vec::len), Some(3), "{wrong:#}");
     let first = rule("rule_1_a_held_lease_blocks_other_clients");
     assert_eq!(first["status"], "written", "{first:#}");
-    // Without states to try there is no search, and it says so.
+    // A state is what some commands lead to. The values give those commands.
     let always = rule("always");
-    assert_eq!(always["status"], "unproved", "{always:#}");
-    assert!(
-        always["search"]
-            .to_string()
-            .contains("Not searched for a counterexample"),
-        "{always:#}"
-    );
+    assert_eq!(always["status"], "false", "{always:#}");
+    let values = always["counterexample"]["values"]
+        .as_array()
+        .expect("values");
+    assert_eq!(values[1][0]["name"], "acquire", "{always:#}");
+    for name in ["held", "late"] {
+        let found = rule(name);
+        assert_eq!(found["status"], "false", "{found:#}");
+    }
+    // Only a state that no command leads to breaks this one, so nothing is found.
+    let reached = rule("reached");
+    assert_eq!(reached["status"], "unproved", "{reached:#}");
+    let search = reached["search"].as_str().expect("search");
+    assert!(search.starts_with("No counterexample among"), "{search}");
 
     let path = project.root().join("formal/Specs/Lease.lean");
     let after = fs::read_to_string(path).expect("module");

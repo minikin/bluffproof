@@ -146,6 +146,9 @@ pub(super) struct Theorem {
     pub(super) model: Option<Value>,
     /// The values of all variables.
     pub(super) values: Option<Vec<Value>>,
+    /// Whether one of them is a state, given as the commands that lead to it.
+    #[serde(default)]
+    pub(super) reached: bool,
     pub(super) part: Option<String>,
     pub(super) left: Option<String>,
     pub(super) right: Option<String>,

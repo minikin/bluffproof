@@ -280,14 +280,15 @@ impl Writer<'_> {
                 writeln!(parts.commands, "            result = {call}")
             };
         }
-        parts.step = "{\"result\": result}".into();
+        parts.step = r#"f'{{"result": {result}}}'"#.into();
         if let Some(state) = &machine.state {
             let _ = write!(
                 parts.adapter,
                 "\n    def observe(self):\n        # The state after a command: {}.\n        return not_connected()\n",
                 describe_fields(state)
             );
-            parts.step = "{\"result\": result, \"state\": adapter.observe()}".into();
+            parts.step =
+                r#"f'{{"result": {result}, "state": {as_json(adapter.observe())}}}'"#.into();
         }
         parts
     }
@@ -346,12 +347,12 @@ impl Writer<'_> {
                 writeln!(parts.commands, "        result = {call};\n        break;")
             };
         }
-        parts.step = "{ result }".into();
+        parts.step = "{ result: kept(result) }".into();
         if machine.state.is_some() {
             parts.adapter.push_str(
                 "\n  /** The state after a command. */\n  observe(): Observed {\n    return notConnected();\n  }\n",
             );
-            parts.step = "{ result, state: await adapter.observe() }".into();
+            parts.step = "{ result: kept(result), state: kept(await adapter.observe()) }".into();
         }
         parts.adapter.push_str("}\n");
         parts

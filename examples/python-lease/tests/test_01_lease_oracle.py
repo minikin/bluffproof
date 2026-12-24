@@ -40,6 +40,10 @@ class Adapter:
 
 
 # BEGIN GENERATED PARITY TESTS
+def as_json(value):
+    return json.dumps(value, allow_nan=False)
+
+
 def run_sequence(value, place):
     """Run one sequence of commands on a new adapter. `place` names the step that runs."""
     adapter = Adapter(value["setup"])
@@ -53,15 +57,17 @@ def run_sequence(value, place):
             result = adapter.release(args)
         else:
             raise AssertionError("the feature has no such command")
-        steps.append({"result": result, "state": adapter.observe()})
-    return {"steps": steps}
+        # As text at once, because a later command can change the objects.
+        result = as_json(result)
+        steps.append(f'{{"result": {result}, "state": {as_json(adapter.observe())}}}')
+    return '{"steps": [' + ", ".join(steps) + "]}"
 
 
 def answer(message):
     place = ["start"]
     try:
         output = run_sequence(message["input"], place)
-        return json.dumps({"type": "result", "id": message["id"], "output": output}, allow_nan=False)
+        return f'{{"type": "result", "id": {as_json(message["id"])}, "output": {output}}}'
     except (Exception, SystemExit) as error:  # Code that raises has given a wrong answer.
         text = f"{place[0]}: {type(error).__name__}: {error}"
         return json.dumps({"type": "panic", "id": message["id"], "message": text})

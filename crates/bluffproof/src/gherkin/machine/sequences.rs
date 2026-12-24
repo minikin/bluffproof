@@ -283,11 +283,7 @@ fn repeated(
     let Some(setup) = scenarios().find_map(|scenario| scenario.input.get("setup")) else {
         return Default::default();
     };
-    let examples: BTreeMap<&str, &Value> = scenarios()
-        .filter_map(|scenario| scenario.input.get("commands")?.as_array())
-        .flatten()
-        .map(|command| (name(command), command))
-        .collect();
+    let examples = examples(feature);
     let mut found = Vec::new();
     let mut total = 0;
     let counts = constants.boundaries().into_iter();
@@ -382,6 +378,58 @@ pub(in crate::gherkin) fn guided(
         found.extend(near.iter().map(unflat));
     }
     found
+}
+
+/// `values` with every number that has a range at one end of it.
+fn at_ends(fields: &Fields, values: &Value, upper: bool) -> Value {
+    let mut values = values.clone();
+    for (key, ty) in fields {
+        if let Some(range) = NumberRange::of(ty) {
+            values[key] = json!(if upper { range.max } else { range.min });
+        }
+    }
+    values
+}
+
+/// Short sequences that repeat one command and then run every command, with the values of the
+/// scenarios and with all numbers at an end of their range. A total passes its limit in them.
+pub(in crate::gherkin) fn repeated_at_ends(feature: &FeatureSpec, machine: &Machine) -> Vec<Value> {
+    const TIMES: [usize; 4] = [2, 3, 5, 10];
+    let mut found = Vec::new();
+    let Some(setup) = (feature.scenarios.iter()).find_map(|scenario| scenario.input.get("setup"))
+    else {
+        return found;
+    };
+    let examples = examples(feature);
+    let variants = |fields: &Fields, values: &Value| {
+        let ends = [true, false].map(|upper| at_ends(fields, values, upper));
+        let [upper, lower] = ends;
+        let mut variants = vec![values.clone(), upper, lower];
+        variants.dedup();
+        variants
+    };
+    for setup in variants(&machine.setup, setup) {
+        for (command, example) in &examples {
+            for args in variants(&machine.commands[*command].args, &example["args"]) {
+                let command = json!({"name": command, "args": args});
+                for times in TIMES {
+                    let others = examples.values().map(|other| (*other).clone());
+                    let copies = iter::repeat_n(command.clone(), times);
+                    found.push(input(&setup, &copies.chain(others).collect::<Vec<_>>()));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The last use of each command in the scenarios.
+fn examples(feature: &FeatureSpec) -> BTreeMap<&str, &Value> {
+    (feature.scenarios.iter())
+        .filter_map(|scenario| scenario.input.get("commands")?.as_array())
+        .flatten()
+        .map(|command| (name(command), command))
+        .collect()
 }
 
 /// The first use of each command, and the first setup, with each number that has a range at the two
@@ -578,10 +626,11 @@ pub(crate) fn gap<'v>(machine: &Machine, inputs: impl Iterator<Item = &'v str>) 
     })
 }
 
-/// The number of setups when the feature has one command, and that takes no values. Its sequences
-/// differ only in their length and their setup, and a run reaches most of the 50 lengths.
+/// The number of setups when the feature has one command, and that can take only one value for each
+/// argument. Its sequences differ only in their length and their setup, and a run reaches most of the
+/// 50 lengths.
 fn few_setups(machine: &Machine) -> Option<usize> {
-    let plain = |command: &super::Command| command.args.is_empty();
+    let plain = |command: &super::Command| sampled_domain_size(&command.args) == 1;
     let is_one = machine.commands.len() == 1 && machine.commands.values().all(plain);
     is_one.then(|| sampled_domain_size(&machine.setup))
 }

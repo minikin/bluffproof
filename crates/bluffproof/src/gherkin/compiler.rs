@@ -8302,10 +8302,24 @@ fn validate_node(out: &mut String, ty: &KnownWireType, expr: &str, context: &str
     }
 }
 
+/// Words that end the statement of an `example`, unless brackets stand around them. They are not in
+/// Lean's token table.
+pub(crate) const CONTRACT_WORDS: [&str; 4] = ["given", "requires", "ensures", "throws"];
+
+/// Where a value is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Inside brackets.
+    Inner,
+    /// In the statement of an `example`, without brackets around it.
+    Statement,
+}
+
 pub(super) fn render_object(
     fields: &Fields,
     value: &super::Bindings,
     name: &str,
+    place: Place,
 ) -> Result<String, String> {
     if fields.is_empty() {
         return Ok(format!("{name}.mk"));
@@ -8316,18 +8330,19 @@ pub(super) fn render_object(
             let value = value
                 .get(key)
                 .ok_or_else(|| format!("missing field {key:?} in {name}"))?;
-            Ok(format!(
-                "{} := {}",
-                lean_field_name(key),
-                render_value(ty, value)?
-            ))
+            let field = if place == Place::Statement && CONTRACT_WORDS.contains(&key.as_str()) {
+                format!("«{key}»")
+            } else {
+                lean_field_name(key)
+            };
+            Ok(format!("{field} := {}", render_value(ty, value, place)?))
         })
         .collect::<Result<Vec<_>, String>>()?
         .join(", ");
     Ok(format!("{{ {assignments} : {name} }}"))
 }
 
-fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
+fn render_value(ty: &KnownWireType, value: &Value, place: Place) -> Result<String, String> {
     Ok(match (ty, value) {
         (
             KnownWireType::Nat
@@ -8338,7 +8353,7 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
         ) => value.to_string(),
         (KnownWireType::Option(_), Value::Null) => "none".into(),
         (KnownWireType::Option(inner), _) => {
-            let value = render_value(inner, value)?;
+            let value = render_value(inner, value, Place::Inner)?;
             if value.starts_with('-') {
                 format!("(some ({value}))")
             } else {
@@ -8348,12 +8363,12 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
         (KnownWireType::String, Value::String(s)) => lean_string(s),
         (KnownWireType::Enum { name, .. }, Value::String(s)) => format!("{name}.«{s}»"),
         (KnownWireType::Object { type_name, fields }, Value::Object(object)) => {
-            render_object(fields, object, type_name)?
+            render_object(fields, object, type_name, place)?
         }
         (KnownWireType::Array(element), Value::Array(values)) => {
             let values = values
                 .iter()
-                .map(|value| render_value(element, value))
+                .map(|value| render_value(element, value, place))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
             format!("[{values}]")
@@ -8372,11 +8387,21 @@ pub(super) fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
         .split_last()
         .ok_or("feature has no scenarios")?;
     for scenario in cases {
-        let input = render_object(&feature.input, &scenario.input, "SpecInput")?;
-        let output = render_object(&feature.output, &scenario.output, "SpecOutput")?;
+        let input = render_object(&feature.input, &scenario.input, "SpecInput", Place::Inner)?;
+        let output = render_object(
+            &feature.output,
+            &scenario.output,
+            "SpecOutput",
+            Place::Statement,
+        )?;
         let _ = writeln!(out, "    if input = ({input}) then {output} else");
     }
-    let output = render_object(&feature.output, &fallback.output, "SpecOutput")?;
+    let output = render_object(
+        &feature.output,
+        &fallback.output,
+        "SpecOutput",
+        Place::Statement,
+    )?;
     if cases.is_empty() {
         out = out.replace("(input :", "(_input :");
     }
@@ -8396,8 +8421,13 @@ pub(super) fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
         let (input, output) = match &feature.machine {
             Some(machine) => super::machine::lean::example(machine, scenario)?,
             None => (
-                render_object(&feature.input, &scenario.input, "SpecInput")?,
-                render_object(&feature.output, &scenario.output, "SpecOutput")?,
+                render_object(&feature.input, &scenario.input, "SpecInput", Place::Inner)?,
+                render_object(
+                    &feature.output,
+                    &scenario.output,
+                    "SpecOutput",
+                    Place::Statement,
+                )?,
             ),
         };
         let _ = write!(
