@@ -528,6 +528,28 @@
               "minPercent": {
                 "type": "integer"
               },
+              "untestedConditions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["condition", "definition"],
+                  "properties": {
+                    "condition": {
+                      "type": "string"
+                    },
+                    "definition": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
               "notRun": {
                 "type": "integer"
               },

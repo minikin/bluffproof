@@ -147,7 +147,7 @@ codes! {
         "The inputs that a suite compares notice fewer faults than `min_percent` asks for",
         "Add the inputs that the report names, as scenarios or in specs/corpus";
     Unscored "BP306" exit 13:
-        "`min_percent` is set, but a spec has no strength score",
+        "`min_percent` is set, but a spec has no strength score, or a condition that no fault could be tried in",
         "Fix the cause in the message, or take `min_percent` out of the configuration";
     Weakening "BP401" exit 14:
         "`diff --fail-on-weakening` found something removed, changed or loosened",

@@ -242,20 +242,25 @@ changed model has no answer, and the fault shows as
 `{"error":"a value is outside of its bounds"}`. This happens where the copy makes such a value, so a
 fault that breaks a bound counts as noticed even if the rest of the model does not use that value.
 
+A type can repeat a condition of the model: in `Fin.last (if a ≤ 3 then 0 else 7)` it is also a part
+of the type of the result. `verify` then changes all copies in the definition together. It cannot do
+so when the type of the definition itself holds the condition.
+
 A fault counts as **noticed** when the changed model gives another answer than the model on an
 input that the suite compared, and as **missed** when only another input shows the difference. All
-others are **undecided**, and `11 of 12 faults noticed` leaves them out:
+others are **undecided**, and the percentage leaves them out. The report says so for those that
+do not fit: `11 of 12 faults noticed, 2 undecided; 3 more could not be tried and do not count`.
 
 | `reason` | Meaning |
 |---|---|
 | `noInput` | No tried input shows a difference. The change may mean the same, or `verify` did not find the input that shows it. |
 | `didNotFinish` | The changed model took more than 20 times the steps of the model on an input, mostly in a loop, and no other input shows a difference |
-| `doesNotFit` | The change does not fit the types around it, so there is no such model. In `Fin.last (if a ≤ 3 then 0 else 7)` the condition is also a part of the type of the result. |
+| `doesNotFit` | The change does not fit the types around it, so `verify` did not try it. It could still be a mistake in an implementation. |
 | `rejected` | The changed model breaks a proof, and it is not safe to run it without that proof |
 | `crashed` | The changed model crashed or needed too much memory |
 | `notBuilt` | Lean could not compile the changed model |
 
-`verify` could not test the last three. After 11 crashes in one spec it does not try the rest, which
+`verify` could not test the last three, which count as not noticed for a [threshold](#threshold). After 11 crashes in one spec it does not try the rest, which
 counts in `notRun` without an entry in the list. The report names five of each kind. Conditions that
 became always true or always false come first among the undecided ones: maybe no input ever tried
 that condition both ways. No fault is lost: the noticed, the missed, the undecided and those not
@@ -272,7 +277,7 @@ answer are in `harmless` of the JSON report.
 
 To find an input that shows a fault, `verify` changes the compared inputs, and looks for the limit of
 each condition between two inputs where the condition differs. It can overlook a limit when all
-inputs it tried lie on one side of it.
+inputs it tried lie on one side of it, or when it matters only in a small range of numbers.
 
 With several suites, each has its own score, and a fault is listed when any of them misses it. The
 report lists five faults of each kind, and the [JSON report](json-report.md#strength-score) all of them.
@@ -303,11 +308,23 @@ A fault that `verify` could not test counts as not noticed: nothing says that th
 other undecided faults are not in the percentage. Many of them change nothing that an input could
 show, so with them even a perfect suite could miss the threshold. Faults that were not tried because
 the model has more than 100 are not in it either. So 100 percent does not mean that every
-fault is noticed. A run that reaches the threshold says how many are undecided:
+fault is noticed. The first line of the score says how many are left out:
 
 ```text
-  Every run notices at least 100%, 9 undecided (`min_percent = 90`)
+Strength: 6 of 6 faults noticed, 2 undecided; 13 more could not be tried and do not count
+  Every run notices at least 100% of the faults that count (`min_percent = 90`)
 ```
+
+A threshold also fails with the code `BP306` when a condition has faults that do not fit or are
+rejected, and no fault of that condition was tried, there or in another definition with the same
+condition. No score says anything about a mistake in it. The message names the condition. Put it in
+a definition of its own that returns `Bool`, and call that instead:
+
+```lean
+def isFree (total : Nat) : Bool := decide (total ≥ 300)
+```
+
+Without a threshold, the JSON report names such conditions in `untestedConditions`.
 
 With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
 cause: there is no score, no suite compared the spec, or no fault was decided. The message names the

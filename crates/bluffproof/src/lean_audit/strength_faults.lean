@@ -13,6 +13,18 @@ inductive Kind where
   /-- A case of a `match` gives the result of another one. -/
   | wrongCase (number count : Nat)
 
+/-- A changed term. The types around it can hold copies of it, which then have to change as well. -/
+structure Swap where
+  old : Expr
+  new : Expr
+  /-- The two terms of `Fault.alone?` in the place of `old`. -/
+  alone? : Option (Expr × Expr) := none
+  /-- Whether `old` is a condition, so that Lean has to decide `new` in another way. -/
+  isCondition : Bool := false
+  /-- How many copies the last term had in which this did not fit. -/
+  tried : Nat := 0
+  deriving Inhabited
+
 /-- One change, and what a reader needs to see of it. -/
 structure Fault where
   kind : Kind := .replaced
@@ -32,8 +44,12 @@ structure Fault where
   /-- Two bodies for the search of the limit of that condition: with it alone, and with true, in
   the place of the whole condition. They differ where it does not hold. -/
   alone? : Option (Expr × Expr) := none
-  /-- Whether there is a model with the change. If not, the term next to the fault is unchanged. -/
+  /-- Whether the change fits the types around it. If not, the term next to the fault is unchanged. -/
   fits : Bool := true
+  /-- What to change in all places at once if the change of one place does not fit. -/
+  swaps : Array Swap := #[]
+  /-- The condition with the change that the program decides, and the smallest one around the change. -/
+  conditions : Array Expr := #[]
   /-- Whether the change is in an implicit argument, which can repeat what another one says. -/
   isImplicit : Bool := false
   deriving Inhabited
@@ -140,6 +156,66 @@ private def fits (changed type : Expr) : MetaM Bool := do
     let changed ← eraseProofs changed
     isTypeCorrect changed <&&> do isDefEq (← inferType changed) type
   catch _ => return false
+
+/-- How many copies of `old` are in `term`. -/
+private partial def copies (old term : Expr) : Nat := (count term).run' {}
+where
+  count (term : Expr) : StateM (Std.HashMap Expr Nat) Nat := do
+    if term == old then return 1
+    if let some known := (← get)[term]? then return known
+    let found ← match term with
+      | .app function arg => return (← count function) + (← count arg)
+      | .lam _ type body _ | .forallE _ type body _ => return (← count type) + (← count body)
+      | .letE _ type value body _ => return (← count type) + (← count value) + (← count body)
+      | .mdata _ body | .proj _ _ body => count body
+      | _ => pure 0
+    modify (·.insert term found)
+    return found
+
+/-- `term` with `new` for all copies of `old`. -/
+private def Swap.apply (swap : Swap) (new term : Expr) : MetaM Expr := do
+  if !swap.isCondition then return term.replace fun part => if part == swap.old then some new else none
+  let decision ← synthInstance (mkApp (mkConst ``Decidable) new)
+  Meta.transform term (pre := fun part => do
+    if part == swap.old then return .done new
+    unless part.getAppFn.isConst do return .continue
+    let (``Decidable, #[condition]) := (← inferType part).getAppFnArgs | return .continue
+    if ← withReducible (isDefEq condition swap.old) then return .done decision
+    return .continue)
+
+/-- `term` without the functions that Lean made for a `match` and whose types hold `old`. -/
+private def withoutMatchers (old term : Expr) : MetaM Expr := do
+  let env ← getEnv
+  Meta.transform term (pre := fun part => do
+    let some name := part.getAppFn.constName? | return .continue
+    unless isMatcherCore env name do return .continue
+    let some value ← delta? part.getAppFn | return .continue
+    let whole := value.beta part.getAppArgs
+    return if copies old whole > 0 then .visit whole else .continue)
+
+/-- Tries the changes that do not fit again, now with all copies in `term`. The caller goes from the
+inside to the outside, so the changed part stays as small as possible. -/
+private def withCopies (faults : Faults) (term : Expr) : MetaM Faults :=
+  faults.mapM fun (fault, same) => do
+    if fault.fits || fault.swaps.isEmpty then return (fault, same)
+    let mut swaps := #[]
+    for swap in fault.swaps do
+      let count := copies swap.old term
+      if count > swap.tried then
+        for simplify in [pure, withoutMatchers swap.old] do
+          let changed? ← try
+              let term ← simplify term
+              let changed ← swap.apply swap.new term
+              if ← fits changed (← inferType term) then
+                let alone? ← swap.alone?.mapM fun (alone, always) =>
+                  return (← swap.apply alone term, ← swap.apply always term)
+                pure (some (alone?, changed))
+              else pure none
+            catch _ => pure none
+          if let some (alone?, changed) := changed? then
+            return ({ fault with fits := true, alone?, isBare := false }, changed)
+      swaps := swaps.push { swap with tried := max count swap.tried }
+    return ({ fault with swaps }, same)
 
 private def isNumber (type : Expr) : MetaM Bool := do
   let type ← whnfR type
@@ -374,6 +450,9 @@ mutual
 
 /-- Every fault in `term`, which the compiled model computes. -/
 private partial def faultsIn (term : Expr) : MetaM Faults := do
+  withCopies (← partFaults term) term
+
+private partial def partFaults (term : Expr) : MetaM Faults := do
   match term with
   | .mdata data body => rebuild (← faultsIn body) fun body => return .mdata data body
   | .lam .. => lambdaBoundedTelescope term 1 fun params body => do
@@ -442,15 +521,24 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
     let others := match neutral? with
       | some value => args.set! (1 - position) (mkConst value)
       | none => args
-    let mut inside ← rebuild (← faultsOf domain args[position]!) (put args) (wrapAlone := put others)
+    let mut inside ← faultsOf domain args[position]!
+    -- No program can get a number wrong that is only a part of a type.
+    if isIndex && !(args[position]!.isAppOf ``OfNat.ofNat || args[position]!.isRawNatLit) then
+      inside := inside.map fun (fault, arg) =>
+        if !fault.fits then (fault, arg) else
+          let swap := { old := args[position]!, new := arg, alone? := fault.alone? }
+          ({ fault with swaps := #[swap] ++ fault.swaps }, arg)
+    inside ← rebuild inside (put args) (wrapAlone := put others)
     inside := widen inside term
     if !inside.isEmpty && isIndex then
       let isImplicit := binder.isImplicit || binder.isStrictImplicit
-      if isImplicit && function.constName?.any (isOfToolchain (← getEnv)) then
+      let ofLean := function.constName?.any (isOfToolchain (← getEnv))
+      if isImplicit && ofLean then
         -- The `3` of `Vector Nat 3` is a part of a type, where no program can have a mistake. A
         -- condition in a type can hold one, and the report names it.
         inside := inside.filter (·.1.alone?.isSome)
-      inside ← fitting (inside.map fun (fault, changed) => ({ fault with isImplicit }, changed)) (← inferType term) term
+      inside := (← fitting inside (← inferType term) term).map fun (fault, changed) =>
+        ({ fault with isImplicit := isImplicit && (ofLean || !fault.fits) }, changed)
     found := found ++ inside
   return found
 
@@ -521,15 +609,22 @@ private partial def decided (term condition : Expr) (build : Expr → Expr → M
   let lctx ← getLCtx
   let insts ← getLocalInstances
   let fault (kind : Kind) (after : Expr) : Fault := { kind, before := condition, after, lctx, insts }
-  let mut found := #[(fault .alwaysTrue (mkConst ``True), yes), (fault .alwaysFalse (mkConst ``False), no)]
+  let always (kind : Kind) (after changed : Expr) : Fault × Expr :=
+    let alone? := some (condition, mkConst ``True)
+    ({ fault kind after with swaps := #[{ old := condition, new := after, alone?, isCondition := true }] }, changed)
+  let mut found := #[always .alwaysTrue (mkConst ``True) yes, always .alwaysFalse (mkConst ``False) no]
   for (fault, changed) in (← conditionFaults condition) ++ (← insideCondition condition) do
     let changed? ← if fault.fits then withDecision? changed build else pure none
+    let part ← searched (fault.part?.getD condition)
+    let swap := { old := condition, new := changed, alone? := some (part, mkConst ``True), isCondition := true }
+    let fault := { fault with swaps := if fault.fits then #[swap] else #[] }
     found := found.push <| match changed? with
       | some changed => (fault, changed)
       | none => leftOut fault term
   found.mapM fun (fault, term) => do
     let part ← searched (fault.part?.getD condition)
-    return ({ fault with part? := none, alone? := (← withDecision? part build).map (·, yes) }, term)
+    let conditions := if fault.conditions.isEmpty then #[condition] ++ fault.part?.toArray else fault.conditions
+    return ({ fault with part? := none, conditions, alone? := (← withDecision? part build).map (·, yes) }, term)
 
 /-- The faults of the terms that a condition compares, each with the changed condition. -/
 private partial def insideCondition (condition : Expr) : MetaM Faults := do

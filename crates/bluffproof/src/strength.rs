@@ -33,7 +33,7 @@ pub(crate) struct SpecStrength {
     pub(crate) candidates: usize,
     /// The faults that no tried input tells from the model, or that `verify` could not run.
     pub(crate) undecided: usize,
-    /// Those of them that do not fit the types around them, so that no model has them.
+    /// Those of them that do not fit the types around them, so that `verify` could not make them.
     pub(crate) left_out: usize,
     /// The faults that change no answer, because all inputs were compared.
     pub(crate) harmless: usize,
@@ -45,8 +45,23 @@ pub(crate) struct SpecStrength {
     /// The percentage that the project asks for, when all specs of the run reach it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) min_percent: Option<u8>,
+    /// The conditions for which no fault could be tried anywhere. Nobody knows whether a suite would
+    /// notice a mistake in them, so the spec does not reach any `min_percent`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) untested_conditions: Vec<UntestedCondition>,
     /// The faults that a suite missed or that are undecided.
     pub(crate) faults: Vec<FaultReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UntestedCondition {
+    pub(crate) condition: String,
+    pub(crate) definition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +195,7 @@ impl SpecStrength {
             not_run: 0,
             untried: 0,
             min_percent: None,
+            untested_conditions: Vec::new(),
             faults: Vec::new(),
         }
     }
@@ -190,6 +206,11 @@ impl SpecStrength {
             *reason = clip_line(reason, bytes);
         }
         self.suites.truncate(items);
+        self.untested_conditions.truncate(items);
+        for untested in &mut self.untested_conditions {
+            untested.condition = clip_line(&untested.condition, bytes);
+            untested.definition = clip_line(&untested.definition, bytes);
+        }
         self.faults.truncate(items);
         for fault in &mut self.faults {
             fault.shrink(bytes, items);
@@ -210,11 +231,15 @@ impl FaultReport {
     }
 
     fn place(&self) -> String {
-        match (&self.file, self.line) {
-            (Some(file), Some(line)) => format!("{}, {file}:{line}", self.definition),
-            (Some(file), None) => format!("{}, {file}", self.definition),
-            _ => self.definition.clone(),
-        }
+        place(&self.definition, self.file.as_deref(), self.line)
+    }
+}
+
+fn place(definition: &str, file: Option<&str>, line: Option<usize>) -> String {
+    match (file, line) {
+        (Some(file), Some(line)) => format!("{definition}, {file}:{line}"),
+        (Some(file), None) => format!("{definition}, {file}"),
+        _ => definition.to_owned(),
     }
 }
 
@@ -249,15 +274,36 @@ pub(crate) fn summary(specs: &[SpecStrength]) -> Option<String> {
         [] => return None,
         parts => format!("{} faults noticed", parts.join(", ")),
     };
-    let undecided: usize = specs.iter().map(|spec| spec.undecided).sum();
-    if undecided > 0 {
-        let _ = write!(text, ", {} undecided", group_digits(undecided));
-    }
+    text += &undecided_part(specs);
     let untried: usize = specs.iter().map(|spec| spec.untried).sum();
     if untried > 0 {
         let _ = write!(text, ", {} not tried", group_digits(untried));
     }
+    text += &left_out_part(specs);
     Some(text)
+}
+
+/// Says how many of the tried faults are undecided.
+fn undecided_part(specs: &[SpecStrength]) -> String {
+    let undecided = specs
+        .iter()
+        .map(|spec| spec.undecided.saturating_sub(spec.left_out));
+    match undecided.sum() {
+        0 => String::new(),
+        count => format!(", {} undecided", group_digits(count)),
+    }
+}
+
+/// Says how many faults the percentages leave out because `verify` could not make them.
+fn left_out_part(specs: &[SpecStrength]) -> String {
+    match specs.iter().map(|spec| spec.left_out).sum() {
+        0 => String::new(),
+        1 => "; 1 more could not be tried and does not count".into(),
+        count => format!(
+            "; {} more could not be tried and do not count",
+            group_digits(count)
+        ),
+    }
 }
 
 /// The score, the faults that a suite missed and the specs without a score, one line each.
@@ -352,8 +398,8 @@ fn not_run_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
     ));
 }
 
-/// Says that every spec reaches the threshold, and how many faults that leaves out. A run that
-/// does not reach it fails with a message of its own.
+/// Says that every spec reaches the threshold. A run that does not reach it fails with a message of
+/// its own.
 fn threshold_line(specs: &[SpecStrength]) -> Option<String> {
     let min_percent = specs.iter().find_map(|spec| spec.min_percent)?;
     let mut lowest = None;
@@ -363,13 +409,8 @@ fn threshold_line(specs: &[SpecStrength]) -> Option<String> {
         lowest = lowest.into_iter().chain(percents).min();
     }
     let lowest = lowest.filter(|&lowest| lowest >= usize::from(min_percent))?;
-    let undecided: usize = specs.iter().map(|spec| spec.undecided).sum();
-    let undecided = match undecided {
-        0 => String::new(),
-        count => format!(", {} undecided", group_digits(count)),
-    };
     Some(format!(
-        "  Every run notices at least {lowest}%{undecided} (`min_percent = {min_percent}`)"
+        "  Every run notices at least {lowest}% of the faults that count (`min_percent = {min_percent}`)"
     ))
 }
 
@@ -388,7 +429,7 @@ fn undecided_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
     for (fault, reason) in undecided.iter().take(LISTED) {
         let change = clip_line(&fault.change, 2 * VALUE);
         let why = match reason {
-            Undecided::DoesNotFit => ", does not fit the types around it",
+            Undecided::DoesNotFit => ", not tried because it does not fit the types around it",
             _ => "",
         };
         lines.push(format!("  Undecided{why}: {change}"));
@@ -411,7 +452,7 @@ fn undecided_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
 /// Why the scores do not reach `min_percent`, one line for each spec or suite.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Shortfall {
-    /// The specs without a percentage. Nothing says that they reach it.
+    /// The specs without a percentage, and the conditions that it says nothing about.
     pub(crate) unscored: Vec<String>,
     pub(crate) below: Vec<String>,
 }
@@ -426,6 +467,11 @@ pub(crate) fn shortfall(
     let mut found = Shortfall::default();
     for module in modules {
         let spec = specs.iter().find(|spec| spec.module_name == *module);
+        let untested = spec.map_or(&[][..], |spec| &spec.untested_conditions);
+        let untested = untested.iter().take(LISTED);
+        found
+            .unscored
+            .extend(untested.map(|condition| no_test(condition, min_percent)));
         match spec.map_or(Err("no suite compared it"), basis) {
             Ok((spec, decided)) => found.below.extend(below(spec, decided, min_percent)),
             Err(reason) => found.unscored.push(format!(
@@ -434,6 +480,18 @@ pub(crate) fn shortfall(
         }
     }
     found
+}
+
+fn no_test(untested: &UntestedCondition, min_percent: u8) -> String {
+    let place = place(
+        &untested.definition,
+        untested.file.as_deref(),
+        untested.line,
+    );
+    format!(
+        "No fault in the condition `{}` could be tried, so nothing says whether a suite would notice a mistake in it (`min_percent = {min_percent}`). It is in {place}. A type or a proof there depends on it. Put it in a definition of its own that returns `Bool`, such as `def isFree (total : Nat) : Bool := decide (total ≥ 300)`, and call that instead",
+        clip_line(&untested.condition, VALUE)
+    )
 }
 
 /// The number of faults that the percentages of `spec` are computed from. A fault that did not run
@@ -525,6 +583,7 @@ mod tests {
             not_run: 0,
             untried: 0,
             min_percent: None,
+            untested_conditions: Vec::new(),
             faults,
         }
     }
@@ -645,10 +704,14 @@ mod tests {
         }];
         let text = lines(&specs);
         assert_eq!(
+            text[0],
+            "Strength: 6 of 6 faults noticed; 1 more could not be tried and does not count"
+        );
+        assert_eq!(
             text[1..],
             [
-                "  Every run notices at least 100%, 1 undecided (`min_percent = 100`)",
-                "  Undecided, does not fit the types around it: `a ≤ 3` became `a < 3`",
+                "  Every run notices at least 100% of the faults that count (`min_percent = 100`)",
+                "  Undecided, not tried because it does not fit the types around it: `a ≤ 3` became `a < 3`",
                 "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12",
                 "  Undecided and left out: 1 that do not fit the types around them"
             ]
@@ -673,7 +736,7 @@ mod tests {
         let text = lines(&specs);
         assert_eq!(
             text[1],
-            "  Every run notices at least 100%, 9 undecided (`min_percent = 90`)"
+            "  Every run notices at least 100% of the faults that count (`min_percent = 90`)"
         );
         assert_eq!(
             text[2],
@@ -686,6 +749,36 @@ mod tests {
 
         specs[0].not_run = 1;
         assert!(!lines(&specs)[1].contains("Every run"));
+    }
+
+    #[test]
+    fn a_condition_without_a_tried_fault_reaches_no_threshold() {
+        let spec = SpecStrength {
+            undecided: 15,
+            left_out: 13,
+            untested_conditions: vec![UntestedCondition {
+                condition: "n ≥ 300".into(),
+                definition: "Specs.Fee.top".into(),
+                file: Some("formal/Specs/Fee.lean".into()),
+                line: Some(19),
+            }],
+            ..scored(vec![suite("Rust", 6, 0, 6)], Vec::new())
+        };
+        assert_eq!(
+            summary(std::slice::from_ref(&spec)).as_deref(),
+            Some("6 of 6 faults noticed, 2 undecided; 13 more could not be tried and do not count")
+        );
+        let found = check(spec, 1);
+        assert_eq!(found.below, [""; 0]);
+        let [message] = found.unscored.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert!(
+            message.starts_with("No fault in the condition `n ≥ 300` could be tried")
+                && message.contains("Specs.Fee.top, formal/Specs/Fee.lean:19")
+                && message.contains("a definition of its own that returns `Bool`"),
+            "{message}"
+        );
     }
 
     fn check(mut spec: SpecStrength, min_percent: u8) -> Shortfall {
