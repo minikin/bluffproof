@@ -10,3 +10,5 @@ import Specs.HttpByteRange
 #print axioms Specs.HttpByteRange.unsatisfiable_zeroed
 #print axioms Specs.HttpByteRange.status_iff_satisfiable
 #print axioms Specs.HttpByteRange.safe_int_outputs
+#print axioms Specs.HttpByteRange.empty_entity_reason
+#print axioms Specs.HttpByteRange.start_out_of_range_reason

@@ -559,4 +559,115 @@ theorem evaluate_trace_accounting (input : SpecInput)
   refine ⟨trivial, hrun.2.2.2.1, hrun.2.2.1, ?_, hrun.2.2.2.2⟩
   simpa using hrun.1
 
+/-- Without nodes, or with a node of weight 0, nothing is counted and nothing is selected. -/
+theorem evaluate_invalid_config_is_blank (input : SpecInput)
+    (h : input.nodes = [] ∨ hasZeroWeight input.nodes = true) :
+    (evaluate input).totalWeightCapped = 0 ∧
+      (evaluate input).totalWeightOverflowed = false ∧
+      (evaluate input).selectedNodeIds = [] ∧
+      (evaluate input).finalWeights = [] := by
+  by_cases hempty : input.nodes.isEmpty
+  · simp [evaluate, hempty]
+  · rcases h with h | h
+    · simp [h] at hempty
+    · simp [evaluate, hempty, h]
+
+private theorem totalWeight_eq_sum (nodes : List NodeWeight) :
+    totalWeight nodes = (nodes.map (·.weight)).sum := by
+  induction nodes with
+  | nil => rfl
+  | cons n ns ih => simp [totalWeight, ih]
+
+/-- The total weight is the sum of all weights, cut at the largest safe number and marked then. -/
+theorem evaluate_total_weight (input : SpecInput)
+    (hne : input.nodes ≠ []) (hpos : hasZeroWeight input.nodes = false) :
+    (evaluate input).totalWeightCapped =
+        min (input.nodes.map (·.weight)).sum OracleWire.maxSafeInt ∧
+      ((evaluate input).totalWeightOverflowed = true ↔
+        OracleWire.maxSafeInt < (input.nodes.map (·.weight)).sum) := by
+  have hempty : input.nodes.isEmpty = false := by simpa using hne
+  simp [evaluate, hempty, hpos, totalWeight_eq_sum, Nat.min_def]
+
+private theorem addWeights_getD (cw : List Int) (nodes : List NodeWeight)
+    (hlen : cw.length = nodes.length) (i : Nat) (n : NodeWeight) (hn : nodes[i]? = some n) :
+    (addWeights cw nodes).getD i 0 = cw.getD i 0 + n.weight := by
+  induction cw generalizing nodes i with
+  | nil => cases nodes <;> simp at hlen hn
+  | cons c cs ih =>
+    cases nodes with
+    | nil => simp at hlen
+    | cons m ms =>
+      cases i with
+      | zero => simp at hn; subst hn; simp [addWeights]
+      | succ i => simpa [addWeights] using ih ms (by simpa using hlen) i (by simpa using hn)
+
+private theorem subAt_getD (idx : Nat) (delta : Int) (xs : List Int) (i : Nat)
+    (hi : i < xs.length) :
+    (subAt idx delta xs).getD i 0 = xs.getD i 0 - if idx = i then delta else 0 := by
+  induction xs generalizing idx i with
+  | nil => simp at hi
+  | cons x xs ih =>
+    cases idx <;> cases i <;> simp [subAt]
+    rename_i k j
+    simpa using ih k j (by simpa using hi)
+
+private theorem runRequests_weight (nodes : List NodeWeight) (i : Nat) (n : NodeWeight)
+    (hn : nodes[i]? = some n) (cw : List Int) (reqs : List RouteRequest)
+    (hlen : cw.length = nodes.length) :
+    (runRequests nodes (totalWeight nodes) cw reqs).1.getD i 0 =
+      cw.getD i 0 + reqs.length * n.weight -
+        ((runRequests nodes (totalWeight nodes) cw reqs).2.2.countP (·.selectedIndex = i)) *
+          (totalWeight nodes : Int) := by
+  induction reqs generalizing cw with
+  | nil => simp [runRequests]
+  | cons r rs ih =>
+    have hi : i < nodes.length := (List.getElem?_eq_some_iff.mp hn).1
+    have hadd : (addWeights cw nodes).length = nodes.length := addWeights_length cw nodes hlen
+    have hnext : (stepWeights nodes (totalWeight nodes) cw).2.length = nodes.length := by
+      simp [stepWeights, subAt_length, hadd]
+    have hstep : (stepWeights nodes (totalWeight nodes) cw).2.getD i 0 = cw.getD i 0 + n.weight -
+        if (stepWeights nodes (totalWeight nodes) cw).1 = i then (totalWeight nodes : Int) else 0 := by
+      simp only [stepWeights]
+      rw [subAt_getD _ _ _ _ (by omega), addWeights_getD cw nodes hlen i n hn]
+      rfl
+    simp only [runRequests, ih _ hnext, hstep, List.countP_cons, List.length_cons]
+    generalize List.countP _ _ = selected
+    by_cases hsel : (stepWeights nodes (totalWeight nodes) cw).1 = i <;>
+      simp only [hsel, decide_true, decide_false, ↓reduceIte, Bool.false_eq_true, Int.add_mul,
+        Int.natCast_add, Int.natCast_one, Int.one_mul, Nat.add_zero] <;> omega
+
+/-- Each request adds the weight of a node to its account, and each selection takes the total
+weight away. The account shows the sign, the size up to the largest safe number, and a mark when it
+is larger. -/
+theorem evaluate_final_weight_exact (input : SpecInput)
+    (hpos : hasZeroWeight input.nodes = false) (i : Nat) (hi : i < input.nodes.length) :
+    let out := evaluate input
+    let total : Nat := (input.nodes.map (·.weight)).sum
+    let account : Int := (input.requests.length * input.nodes[i].weight : Nat) -
+      (out.steps.countP (·.selectedIndex = i) * total : Nat)
+    out.finalWeights[i]? = some
+      { sign := if account < 0 then WeightSign.negative else WeightSign.nonNegative
+        magnitudeCapped := min account.natAbs OracleWire.maxSafeInt
+        overflowed := OracleWire.maxSafeInt < account.natAbs } := by
+  have hne : input.nodes ≠ [] := by intro h; simp [h] at hi
+  have hempty : input.nodes.isEmpty = false := by simpa using hne
+  have hn : input.nodes[i]? = some input.nodes[i] := List.getElem?_eq_getElem hi
+  have hinit : (initWeights input.nodes).getD i 0 = 0 := by
+    have : ∀ (ns : List NodeWeight) (k : Nat), (initWeights ns).getD k 0 = 0 := by
+      intro ns
+      induction ns with
+      | nil => simp [initWeights]
+      | cons m ms ih => intro k; cases k <;> simp [initWeights]; simpa using ih _
+    exact this _ _
+  have hw := runRequests_weight input.nodes i _ hn (initWeights input.nodes) input.requests
+    (initWeights_length input.nodes)
+  have hl := (runRequests_invariants input.nodes (initWeights input.nodes) input.requests
+    hne (initWeights_length input.nodes) (initWeights_sum input.nodes)).1
+  rw [hinit, Int.zero_add] at hw
+  simp only [evaluate, hempty, hpos, Bool.false_eq_true, ↓reduceIte, ← totalWeight_eq_sum,
+    Int.natCast_mul, ← hw]
+  rw [List.getElem?_map, List.getElem?_eq_getElem (by rw [hl]; exact hi)]
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hl]; exact hi)]
+  rfl
+
 end Specs.SmoothWrr

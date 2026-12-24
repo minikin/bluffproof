@@ -227,7 +227,7 @@ published package against a hand-written spec
 ([typescript-lru-cache](examples/typescript-lru-cache),
 [python-cidr-acl](examples/python-cidr-acl), [rust-semver](examples/rust-semver)).
 
-The repository also holds a [spec library](specs/README.md) to copy from: 36 specs, 316 theorems
+The repository also holds a [spec library](specs/README.md) to copy from: 36 specs, 330 theorems
 and 139 examples, each spec with Rust, TypeScript and Python implementations.
 
 ## Documentation

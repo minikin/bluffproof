@@ -269,7 +269,7 @@ stale.
 `human` output on this repository with `--proof-only`, shortened:
 
 ```text
-bluffproof verify PASSED: 36/36 specs, 316 theorems, 139 examples (leanprover/lean4:v4.36.0)
+bluffproof verify PASSED: 36/36 specs, 330 theorems, 139 examples (leanprover/lean4:v4.36.0)
   Proofs: passed | Corpus: passed | Parity: skipped
   Duration: 17.5s
 Lean proofs passed. Oracle parity skipped.

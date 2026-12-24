@@ -10,3 +10,5 @@ import Specs.VectorClock
 #print axioms Specs.VectorClock.leClock_merge_right
 #print axioms Specs.VectorClock.evaluate_dimensions
 #print axioms Specs.VectorClock.evaluate_trace_accounting
+#print axioms Specs.VectorClock.evaluate_applied_iff_nodes_exist
+#print axioms Specs.VectorClock.evaluate_start_clocks

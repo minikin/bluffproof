@@ -470,4 +470,75 @@ theorem lookupTokens_scalar_mismatch (nodes : List AstNode) (idx : Nat) (node : 
     lookupTokens nodes idx (tok :: rest) = Except.error LookupError.typeMismatch := by
   rcases hscalar with h | h | h | h <;> simp [lookupTokens, hget, h]
 
+/-- A readable pointer into a document whose start node does not exist is a dangling reference. -/
+theorem evaluate_missing_root (input : SpecInput) (tokens : List String)
+    (hparse : parsePointer input.pointer = Except.ok tokens)
+    (hroot : input.nodes.length ≤ input.rootIdx) :
+    (evaluate input).status = LookupStatus.danglingRef := by
+  have hnone : input.nodes[input.rootIdx]? = none := List.getElem?_eq_none hroot
+  cases tokens <;> simp [evaluate, hparse, lookupTokens, hnone, projectFailure, errorToStatus]
+
+/-- Only the value field that belongs to the matched kind can hold something. -/
+theorem evaluate_other_values_empty (input : SpecInput) :
+    ((evaluate input).matchedKind ≠ ValueKind.bool → (evaluate input).matchedBoolVal = false) ∧
+      ((evaluate input).matchedKind ≠ ValueKind.uint → (evaluate input).matchedUintVal = 0) ∧
+      ((evaluate input).matchedKind ≠ ValueKind.str → (evaluate input).matchedStrVal = "") := by
+  dsimp only [evaluate]
+  cases parsePointer input.pointer with
+  | error err => simp [projectFailure]
+  | ok tokens =>
+      dsimp only
+      cases lookupTokens input.nodes input.rootIdx tokens with
+      | error err => simp [projectFailure]
+      | ok res => simp +contextual [projectSuccess]
+
+/-- An index after the last element of an array is out of bounds. -/
+theorem evaluate_index_after_the_end (input : SpecInput) (token : String) (node : AstNode)
+    (index : Nat) (hparse : parsePointer input.pointer = Except.ok [token])
+    (hroot : input.nodes[input.rootIdx]? = some node) (harr : node.kind = ValueKind.arr)
+    (hindex : parseArrayIndex token = Except.ok index) (hend : node.arrElems.length ≤ index) :
+    (evaluate input).status = LookupStatus.outOfBounds := by
+  have hnone : node.arrElems[index]? = none := List.getElem?_eq_none hend
+  simp [evaluate, hparse, lookupTokens, hroot, harr, hindex, hnone, projectFailure, errorToStatus]
+
+private theorem lookupTokens_node (nodes : List AstNode) (idx : Nat) (tokens : List String)
+    (res : Nat × AstNode) (h : lookupTokens nodes idx tokens = Except.ok res) :
+    nodes[res.1]? = some res.2 := by
+  induction tokens generalizing idx with
+  | nil =>
+      simp only [lookupTokens] at h
+      split at h
+      · simp at h
+      · rename_i node hnode
+        simp only [Except.ok.injEq] at h
+        subst h
+        exact hnode
+  | cons tok rest ih =>
+      simp only [lookupTokens] at h
+      repeat' split at h
+      all_goals first
+        | exact ih _ h
+        | simp at h
+
+/-- A lookup that finds a node shows its kind, and the value that belongs to this kind. -/
+theorem evaluate_found_value (input : SpecInput) (node : AstNode)
+    (hfound : (evaluate input).found = true)
+    (hnode : input.nodes[(evaluate input).matchedNodeIdx]? = some node) :
+    (evaluate input).matchedKind = node.kind ∧
+      (node.kind = ValueKind.bool → (evaluate input).matchedBoolVal = node.boolVal) ∧
+      (node.kind = ValueKind.uint → (evaluate input).matchedUintVal = node.uintVal) ∧
+      (node.kind = ValueKind.str → (evaluate input).matchedStrVal = node.strVal) := by
+  dsimp only [evaluate] at hfound hnode ⊢
+  cases hp : parsePointer input.pointer with
+  | error err => simp [hp, projectFailure] at hfound
+  | ok tokens =>
+      cases hl : lookupTokens input.nodes input.rootIdx tokens with
+      | error err => simp [hp, hl, projectFailure] at hfound
+      | ok res =>
+          have hres := lookupTokens_node _ _ _ _ hl
+          simp only [hp, hl, projectSuccess] at hnode ⊢
+          rw [hres, Option.some.injEq] at hnode
+          subst hnode
+          simp +contextual
+
 end Specs.JsonPointer

@@ -7,3 +7,5 @@ import Specs.MvRegister
 #print axioms Specs.MvRegister.mergeSiblings_commutative
 #print axioms Specs.MvRegister.mergeSiblings_associative
 #print axioms Specs.MvRegister.evaluate_accounting
+#print axioms Specs.MvRegister.evaluate_counters_stay_safe
+#print axioms Specs.MvRegister.evaluate_write_at_limit_rejected

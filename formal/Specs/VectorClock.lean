@@ -620,4 +620,54 @@ theorem evaluate_trace_accounting (input : SpecInput) :
   refine ⟨hstepsLen, hcounts.1, ?_⟩
   simpa [hstepsLen] using hcounts.2
 
+/-- An operation is applied exactly when every node that it names exists. One that is not applied
+shows no order and no clock. -/
+theorem evaluate_applied_iff_nodes_exist (input : SpecInput) :
+    ∀ s ∈ (evaluate input).steps,
+      (s.applied = true ↔ s.nodeA < input.initialClocks.length ∧
+        (s.kind ≠ OpKind.tick → s.nodeB < input.initialClocks.length)) ∧
+      (s.applied = false → s.order = none ∧ s.clock = []) := by
+  have hset : ∀ (cs : List (List Nat)) (i : Nat) (v : List Nat),
+      (setClock cs i v).length = cs.length := setClock_length
+  have hstep : ∀ (cs : List (List Nat)) (op : Operation),
+      (step cs op).1.length = cs.length ∧
+      ((step cs op).2.applied = true ↔ (step cs op).2.nodeA < cs.length ∧
+        ((step cs op).2.kind ≠ OpKind.tick → (step cs op).2.nodeB < cs.length)) ∧
+      ((step cs op).2.applied = false → (step cs op).2.order = none ∧ (step cs op).2.clock = []) := by
+    intro cs op
+    cases hk : op.kind <;> simp only [step, hk] <;> split <;> simp_all
+  have hrun : ∀ (ops : List Operation) (cs : List (List Nat)),
+      ∀ s ∈ (runSteps cs ops).2,
+        (s.applied = true ↔ s.nodeA < cs.length ∧ (s.kind ≠ OpKind.tick → s.nodeB < cs.length)) ∧
+        (s.applied = false → s.order = none ∧ s.clock = []) := by
+    intro ops
+    induction ops with
+    | nil => intro cs s hs; simp [runSteps] at hs
+    | cons op rest ih =>
+      intro cs s hs
+      simp only [runSteps, List.mem_cons] at hs
+      rcases hs with rfl | hs
+      · exact (hstep cs op).2
+      · have h := ih (step cs op).1 s hs
+        rwa [(hstep cs op).1] at h
+  intro s hs
+  have h := hrun input.operations (initClocks input.initialClocks) s hs
+  simpa [initClocks] using h
+
+private theorem normalizeClock_eq (n : Nat) (c : List Nat) :
+    normalizeClock n c = c.take n ++ List.replicate (n - c.length) 0 := by
+  induction n generalizing c with
+  | zero => simp [normalizeClock]
+  | succ n ih =>
+    cases c with
+    | nil => simp [normalizeClock, ih, List.replicate_succ]
+    | cons x xs => simp [normalizeClock, ih]
+
+/-- At the start, each clock is cut to one counter for each node, or filled up with zeros. -/
+theorem evaluate_start_clocks (input : SpecInput) (hops : input.operations = []) :
+    (evaluate input).finalClocks = input.initialClocks.map (fun c =>
+      c.take input.initialClocks.length ++
+        List.replicate (input.initialClocks.length - c.length) 0) := by
+  simp [evaluate, hops, runSteps, initClocks, normalizeClock_eq]
+
 end Specs.VectorClock

@@ -9,3 +9,4 @@ import Specs.Ipv4Cidr
 #print axioms Specs.Ipv4Cidr.evaluate_slash32_contains_iff
 #print axioms Specs.Ipv4Cidr.evaluate_overlaps_symmetric
 #print axioms Specs.Ipv4Cidr.evaluate_overlaps_refl
+#print axioms Specs.Ipv4Cidr.evaluate_probe_valid_iff

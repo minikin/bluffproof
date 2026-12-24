@@ -6,3 +6,6 @@ import Specs.SmoothWrr
 #print axioms Specs.SmoothWrr.bestIndex_maximal_and_lowest
 #print axioms Specs.SmoothWrr.evaluate_zero_sum_invariant
 #print axioms Specs.SmoothWrr.evaluate_trace_accounting
+#print axioms Specs.SmoothWrr.evaluate_invalid_config_is_blank
+#print axioms Specs.SmoothWrr.evaluate_total_weight
+#print axioms Specs.SmoothWrr.evaluate_final_weight_exact

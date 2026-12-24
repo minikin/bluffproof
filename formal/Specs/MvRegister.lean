@@ -1024,4 +1024,196 @@ theorem evaluate_accounting (input : SpecInput) :
   refine ⟨Nat.min_le_left _ _, hlen _ _ _, ?_, hrun.1, hrun.2, rfl⟩
   rw [countOutcome_sum, hlen]
 
+private def ClockSafe (c : List Nat) : Prop :=
+  ∀ n ∈ c, n ≤ OracleWire.maxSafeInt
+
+private theorem clockSafe_normalize (n : Nat) (c : List Nat) (h : ClockSafe c) :
+    ClockSafe (normalizeClock n c) := by
+  induction n generalizing c with
+  | zero => simp [ClockSafe, normalizeClock]
+  | succ n ih =>
+    cases c with
+    | nil =>
+      intro x hx
+      simp only [normalizeClock, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact Nat.zero_le _
+      · exact ih [] h x hx
+    | cons y ys =>
+      intro x hx
+      simp only [normalizeClock, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact h x (by simp)
+      · exact ih ys (fun z hz => h z (by simp [hz])) x hx
+
+private theorem clockSafe_max (a b : List Nat) (ha : ClockSafe a) (hb : ClockSafe b) :
+    ClockSafe (maxClockPairwise a b) := by
+  induction a generalizing b with
+  | nil => simpa [maxClockPairwise] using hb
+  | cons x xs ih =>
+    cases b with
+    | nil => simpa [maxClockPairwise] using ha
+    | cons y ys =>
+      intro z hz
+      simp only [maxClockPairwise, List.mem_cons] at hz
+      rcases hz with rfl | hz
+      · exact Nat.max_le.mpr ⟨ha x (by simp), hb y (by simp)⟩
+      · exact ih ys (fun w hw => ha w (by simp [hw])) (fun w hw => hb w (by simp [hw])) z hz
+
+private theorem clockSafe_incAt (c : List Nat) (k : Nat) (h : ClockSafe c)
+    (hk : getAt c k < OracleWire.maxSafeInt) : ClockSafe (incAt c k) := by
+  induction c generalizing k with
+  | nil => simp [ClockSafe, incAt]
+  | cons x xs ih =>
+    have hxs : ClockSafe xs := fun w hw => h w (by simp [hw])
+    intro z hz
+    cases k with
+    | zero =>
+      simp only [incAt, List.mem_cons] at hz
+      rcases hz with rfl | hz
+      · exact hk
+      · exact hxs z hz
+    | succ k =>
+      simp only [incAt, List.mem_cons] at hz
+      rcases hz with rfl | hz
+      · exact h z (by simp)
+      · exact ih k hxs hk z hz
+
+private theorem clockSafe_mergeAll (n : Nat) (xs : List Sibling)
+    (h : ∀ s ∈ xs, ClockSafe s.versionClock) : ClockSafe (mergeAllClocks n xs) := by
+  have hfold : ∀ acc : List Nat, ClockSafe acc →
+      ClockSafe (xs.foldl (fun a s => maxClockPairwise a (normalizeClock n s.versionClock)) acc) := by
+    induction xs with
+    | nil => intro acc hacc; exact hacc
+    | cons s ss ih =>
+      intro acc hacc
+      exact ih (fun t ht => h t (by simp [ht])) _
+        (clockSafe_max _ _ hacc (clockSafe_normalize n _ (h s (by simp))))
+  exact hfold _ (clockSafe_normalize n [] (by simp [ClockSafe]))
+
+private theorem clockSafe_prune (n : Nat) (xs : List Sibling)
+    (h : ∀ s ∈ xs, ClockSafe s.versionClock) :
+    ∀ s ∈ pruneSiblings n xs, ClockSafe s.versionClock := by
+  intro s hs
+  simp only [pruneSiblings, mem_sortDedupSiblings, List.mem_filter, List.mem_map] at hs
+  obtain ⟨⟨t, ht, rfl⟩, _⟩ := hs
+  exact clockSafe_normalize n _ (h t ht)
+
+private theorem clockSafe_run (n : Nat) (ops : List RegisterOp) (st : List Sibling)
+    (hst : ∀ s ∈ st, ClockSafe s.versionClock)
+    (hops : ∀ op ∈ ops, ∀ s ∈ op.peer, ClockSafe s.versionClock) :
+    ∀ s ∈ (runSteps n st ops).1, ClockSafe s.versionClock := by
+  induction ops generalizing st with
+  | nil => exact hst
+  | cons op rest ih =>
+    refine ih (step n st op).1 ?_ (fun o ho => hops o (by simp [ho]))
+    cases hkind : op.kind
+    · simp only [step, hkind]
+      split
+      · split
+        · rename_i hlt
+          intro s hs
+          simp only [List.mem_singleton] at hs
+          subst hs
+          exact clockSafe_incAt _ _ (clockSafe_mergeAll n st hst) hlt
+        · exact hst
+      · exact hst
+    · simp only [step, hkind]
+      refine clockSafe_prune n (st ++ op.peer) (fun s hs => ?_)
+      rcases List.mem_append.mp hs with hs | hs
+      · exact hst s hs
+      · exact hops op (by simp) s hs
+
+/-- No counter ever gets larger than the largest number that is safe in JSON. -/
+theorem evaluate_counters_stay_safe (input : SpecInput)
+    (hinit : ∀ s ∈ input.initial, ∀ n ∈ s.versionClock, n ≤ OracleWire.maxSafeInt)
+    (hpeers : ∀ op ∈ input.operations, ∀ s ∈ op.peer, ∀ n ∈ s.versionClock,
+      n ≤ OracleWire.maxSafeInt) :
+    ∀ s ∈ (evaluate input).finalSiblings, ∀ n ∈ s.versionClock, n ≤ OracleWire.maxSafeInt :=
+  clockSafe_run _ input.operations _ (clockSafe_prune _ input.initial hinit) hpeers
+
+private theorem getAt_eq_getD (a : List Nat) (k : Nat) : getAt a k = a.getD k 0 := by
+  induction a generalizing k with
+  | nil => simp [getAt]
+  | cons x xs ih => cases k <;> simp [getAt, ih]
+
+private theorem getAt_max_left (a b : List Nat) (k : Nat) :
+    a.getD k 0 ≤ getAt (maxClockPairwise a b) k := by
+  induction a generalizing b k with
+  | nil => simp
+  | cons x xs ih =>
+    cases b with
+    | nil => simp [maxClockPairwise, getAt_eq_getD]
+    | cons y ys =>
+      cases k with
+      | zero => simpa [maxClockPairwise, getAt] using Nat.le_max_left x y
+      | succ k => simpa [maxClockPairwise, getAt] using ih ys k
+
+private theorem getAt_max_right (a b : List Nat) (k : Nat) :
+    b.getD k 0 ≤ getAt (maxClockPairwise a b) k := by
+  induction a generalizing b k with
+  | nil => simp [maxClockPairwise, getAt_eq_getD]
+  | cons x xs ih =>
+    cases b with
+    | nil => simp
+    | cons y ys =>
+      cases k with
+      | zero => simpa [maxClockPairwise, getAt] using Nat.le_max_right x y
+      | succ k => simpa [maxClockPairwise, getAt] using ih ys k
+
+private theorem normalizeClock_of_length (c : List Nat) : normalizeClock c.length c = c := by
+  induction c with
+  | nil => rfl
+  | cons x xs ih => simp [normalizeClock, ih]
+
+private theorem getD_le_mergeAll (n : Nat) (xs : List Sibling) (s : Sibling) (hs : s ∈ xs)
+    (hlen : s.versionClock.length = n) (k : Nat) :
+    s.versionClock.getD k 0 ≤ getAt (mergeAllClocks n xs) k := by
+  have hgrow : ∀ (ys : List Sibling) (acc : List Nat), acc.getD k 0 ≤
+      getAt (ys.foldl (fun a t => maxClockPairwise a (normalizeClock n t.versionClock)) acc) k := by
+    intro ys
+    induction ys with
+    | nil => intro acc; simp [getAt_eq_getD]
+    | cons t ts ih =>
+      intro acc
+      refine Nat.le_trans (getAt_max_left acc (normalizeClock n t.versionClock) k) ?_
+      rw [getAt_eq_getD]
+      exact ih _
+  have hfold : ∀ (ys : List Sibling) (acc : List Nat), s ∈ ys → s.versionClock.getD k 0 ≤
+      getAt (ys.foldl (fun a t => maxClockPairwise a (normalizeClock n t.versionClock)) acc) k := by
+    intro ys
+    induction ys with
+    | nil => intro acc h; simp at h
+    | cons t ts ih =>
+      intro acc h
+      rcases List.mem_cons.mp h with rfl | h
+      · have hmax := getAt_max_right acc (normalizeClock n s.versionClock) k
+        have hnorm : normalizeClock n s.versionClock = s.versionClock := by
+          rw [← hlen, normalizeClock_of_length]
+        rw [hnorm] at hmax
+        refine Nat.le_trans hmax ?_
+        rw [getAt_eq_getD, List.foldl_cons, hnorm]
+        exact hgrow ts _
+      · exact ih _ h
+  exact hfold xs _ hs
+
+/-- A write is rejected, and changes nothing, when the counter of its replica is already at the
+largest number that is safe in JSON. -/
+theorem evaluate_write_at_limit_rejected (input : SpecInput) (op : RegisterOp)
+    (hops : input.operations = [op]) (hwrite : op.kind = RegisterOpKind.write)
+    (hfull : ∃ s ∈ (evaluate { input with operations := [] }).finalSiblings,
+      OracleWire.maxSafeInt ≤ s.versionClock.getD op.replica 0) :
+    (evaluate input).rejectedCount = 1 ∧
+      (evaluate input).finalSiblings =
+        (evaluate { input with operations := [] }).finalSiblings := by
+  obtain ⟨s, hs, hge⟩ := hfull
+  have hlen := (evaluate_accounting { input with operations := [] }).2.2.2.1 s hs
+  simp only [evaluate, runSteps] at hs hlen
+  have hle := getD_le_mergeAll _ _ s hs hlen op.replica
+  have hnot : ¬ getAt (mergeAllClocks (Nat.min maxReplicas input.nodeCount)
+      (pruneSiblings (Nat.min maxReplicas input.nodeCount) input.initial)) op.replica <
+        OracleWire.maxSafeInt := Nat.not_lt_of_ge (Nat.le_trans hge hle)
+  simp only [evaluate, hops, runSteps, step, hwrite, hnot, ↓reduceIte]
+  split <;> simp [countOutcome]
+
 end Specs.MvRegister

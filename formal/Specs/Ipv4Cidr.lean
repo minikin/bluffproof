@@ -416,4 +416,12 @@ theorem evaluate_overlaps_refl (a : CidrBlock) (p : Ipv4Addr)
   simp only [Bool.true_and, Bool.and_eq_true, decide_eq_true_eq]
   exact ⟨by omega, by omega⟩
 
+/-- The probe address is valid exactly when each of its four numbers fits into a byte. -/
+theorem evaluate_probe_valid_iff (input : SpecInput) :
+    (evaluate input).probeStatus = AddrStatus.valid ↔
+      input.probeIp.a ≤ 255 ∧ input.probeIp.b ≤ 255 ∧
+        input.probeIp.c ≤ 255 ∧ input.probeIp.d ≤ 255 := by
+  rw [evaluate_probeStatus, ← isValidAddr_iff]
+  cases h : isValidAddr input.probeIp <;> simp [validateAddr, h]
+
 end Specs.Ipv4Cidr

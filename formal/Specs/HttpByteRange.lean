@@ -315,4 +315,28 @@ theorem safe_int_outputs (input : SpecInput)
     have hz := unsatisfiable_zeroed input hfalse
     omega
 
+/-- An empty entity is the reason of the refusal, unless the range itself is faulty. -/
+theorem empty_entity_reason (input : SpecInput) (hlen : input.entityLen = 0)
+    (hbounds : input.kind = RangeKind.bounds → input.start ≤ input.«end»)
+    (hsuffix : input.kind = RangeKind.suffix → 0 < input.«end») :
+    (evaluate input).reason = UnsatisfiableReason.emptyEntity := by
+  cases hk : input.kind
+  · have hnotlt : ¬ input.«end» < input.start := Nat.not_lt_of_ge (hbounds hk)
+    simp [evaluate, hk, hnotlt, hlen, mkUnsatisfiable]
+  · have hend : input.«end» ≠ 0 := Nat.ne_of_gt (hsuffix hk)
+    simp [evaluate, hk, hend, hlen, mkUnsatisfiable]
+  · simp [evaluate, hk, hlen, mkUnsatisfiable]
+
+/-- A start after the last byte is the reason of the refusal when nothing else is wrong. -/
+theorem start_out_of_range_reason (input : SpecInput) (hlen : 0 < input.entityLen)
+    (hstart : input.entityLen ≤ input.start) (hkind : input.kind ≠ RangeKind.suffix)
+    (hbounds : input.kind = RangeKind.bounds → input.start ≤ input.«end») :
+    (evaluate input).reason = UnsatisfiableReason.startOutOfRange := by
+  have hne : input.entityLen ≠ 0 := Nat.ne_of_gt hlen
+  cases hk : input.kind
+  · have hnotlt : ¬ input.«end» < input.start := Nat.not_lt_of_ge (hbounds hk)
+    simp [evaluate, hk, hnotlt, hne, hstart, mkUnsatisfiable]
+  · exact absurd hk hkind
+  · simp [evaluate, hk, hne, hstart, mkUnsatisfiable]
+
 end Specs.HttpByteRange
