@@ -6214,14 +6214,14 @@ fn hook_directory_operands_expansion_edges_and_redirect_forms_are_checked() {
 fn hook_seconds(root: &Path, command: &str) -> f64 {
     let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": command}});
     let run = || {
-        let mut timed = Command::new("bash");
-        timed
+        let mut command_line = Command::new("bash");
+        command_line
             .args(["-c", "TIMEFORMAT='%3U %3S'; time \"$0\" \"$@\""])
             .arg(env!("CARGO_BIN_EXE_bluffproof"))
             .current_dir(root)
             .env("LC_ALL", "C")
             .env_remove("BLUFFPROOF_ALLOW_SPEC_EDIT");
-        let output = run_hook(&mut timed, "claude", "PreToolUse", &payload);
+        let output = run_hook(&mut command_line, "claude", "PreToolUse", &payload);
         assert_eq!(response(&output), json!({}));
         let times = String::from_utf8_lossy(&output.stderr);
         let seconds = |time: &str| time.parse::<f64>().expect("the processor time in seconds");
