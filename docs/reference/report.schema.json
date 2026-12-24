@@ -631,8 +631,42 @@
                 "items": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["part", "definition"],
+                  "required": ["reason", "kind", "part", "definition"],
                   "properties": {
+                    "reason": {
+                      "enum": ["noFault", "neverTrue", "neverFalse", "neverTaken"]
+                    },
+                    "kind": {
+                      "enum": ["condition", "case", "value", "call"]
+                    },
+                    "part": {
+                      "type": "string"
+                    },
+                    "definition": {
+                      "type": "string"
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
+              "notCovered": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["reason", "kind", "part", "definition"],
+                  "properties": {
+                    "reason": {
+                      "enum": ["notChanged", "neverTrue", "neverFalse", "neverTaken"]
+                    },
+                    "kind": {
+                      "enum": ["condition", "case", "value", "call"]
+                    },
                     "part": {
                       "type": "string"
                     },

@@ -433,7 +433,11 @@ and then has the Lean kernel confirm that the statement is false for it. JSON ha
 place of `kernel` in `confirmedBy` when the kernel could not. When no input is found, that is not
 evidence that the rule holds. Every input stays inside each
 [`@range`](gherkin.md#number-ranges). A proof still has to hold for every number, so a rule that is
-false only outside stays `unproved` until its theorem has the range as a condition. In a
+false only outside stays `unproved` until its theorem has the range as a condition. For a
+[`@stateful`](../guides/stateful.md) feature it tries sequences of commands: those of the scenarios,
+sequences that repeat a command, also with every number at an end of its range, and those that
+`verify` makes from the constants of the model. A variable `state` gets only states that some of these
+commands lead to, and the report shows the commands in place of the state. In a
 hand-written spec, the search needs variables that Lean can read
 from JSON and values to try, which it has for numbers, booleans and strings. Otherwise the report
 says why it did not search.
@@ -956,7 +960,7 @@ a tag.
 | `error` | `true` | `true` | No decision could be made. The exit code is 2 |
 
 Without [`inputs`](config.md#files-outside-the-package) in `.bluffproof.toml`, a change anywhere
-outside the package needs a comparison. With `inputs`, only these outside changes do:
+outside the package needs a comparison, except for the files of prose named below. With `inputs`, only these outside changes do:
 
 - a file that `inputs` matches, at the base or now, so a change cannot shorten its own list.
   One in a `formal/` or `specs/` directory, or a `.lean` file, needs a proof as well
@@ -967,8 +971,11 @@ outside the package needs a comparison. With `inputs`, only these outside change
 - a `.gitignore`
 
 `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `LICENSE`,
-`AGENTS.md`, `CLAUDE.md` and `GEMINI.md` need nothing outside the proof directories, unless Rust
-code includes them. Any other Markdown counts, because programs embed it.
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md` need nothing when they are outside the package, unless
+`inputs` matches them or Rust code includes them. If your code or tests read one of these at run
+time, list it in `inputs`. Inside a package, every file counts, because code in any language can
+read it without a trace that `plan` could find. If the package is the top of the repository, that
+includes its `README.md`.
 
 Files that a `.gitignore` leaves out are not compared, except in the proof directories. A symlink
 among the proof inputs always needs a proof. Elsewhere in the package, a symlink counts as a

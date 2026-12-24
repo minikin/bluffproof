@@ -8,7 +8,6 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use super::PROSE;
 use crate::repository::{RepoPath, Repository, file_name, join, parent, resolve, shown, within};
 
 pub(super) struct References<'a> {
@@ -105,8 +104,7 @@ impl<'a> References<'a> {
 
     fn in_file(&mut self, path: &RepoPath) -> Result<Vec<Target>, String> {
         if self.links.contains(path) {
-            let prose = PROSE.iter().any(|name| file_name(path) == name.as_bytes());
-            if prose || self.repository.node(path)?.is_none() {
+            if self.repository.node(path)?.is_none() {
                 return Ok(Vec::new());
             }
             let target = self.repository.read_link(path)?;

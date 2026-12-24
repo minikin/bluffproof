@@ -348,6 +348,30 @@ fn a_type_tag_that_appears_or_goes_away_is_a_weakening() {
     );
 }
 
+/// Dropping the state from every scenario leaves a feature that compiles and checks less.
+#[test]
+fn a_sequence_that_checks_less_is_a_weakening() {
+    let repo = Repo::empty();
+    let path = "specs/02-lease.feature";
+    let feature = include_str!("fixtures/stateful/lease.feature");
+    write(repo.root(), path, feature);
+    repo.mark_base();
+    let states = |line: &&str| !line.trim_start().starts_with("And state:");
+    let without: Vec<_> = feature.lines().filter(states).collect();
+    write(repo.root(), path, without.join("\n"));
+    let report = repo.json();
+    let changed = "weakening changed scenario A stranger releases nothing";
+    assert!(lines(&report).contains(&changed.to_owned()), "{report:#}");
+    let before = report["changes"][0]["before"].as_str().expect("before");
+    assert!(before.contains("\"state\":{\"held\":true}"), "{before}");
+
+    let stateless = "@slug(02-lease)\nFeature: Lease lock\n  Scenario: One\n    Given ttl is 3\n    Then held is true\n";
+    write(repo.root(), path, stateless);
+    let report = repo.json();
+    let gone = "weakening changed type commands";
+    assert!(lines(&report).contains(&gone.to_owned()), "{report:#}");
+}
+
 /// The range stays, and only the sides of the feature that have the field change.
 #[test]
 fn a_range_of_a_field_that_moves_says_what_changed() {

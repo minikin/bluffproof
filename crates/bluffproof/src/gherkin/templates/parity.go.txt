@@ -24,17 +24,11 @@ const paritySchema = "@schema@"
 
 // BEGIN GENERATED PARITY TESTS (do not edit; regenerate with: bluffproof compile)
 
-// notConnected stands in for your code until evaluate in adapter_test.go calls it.
-func notConnected(Input) Output {
-	panic("evaluate in adapter_test.go does not call your code yet")
-}
-
-// TestParity gives evaluate the inputs that bluffproof verify sends, and returns what it computes.
-// Bluffproof compares the outputs with the proven model. Without bluffproof verify it is skipped.
+@connect@// Bluffproof compares the outputs with the proven model. Without bluffproof verify it is skipped.
 func TestParity(t *testing.T) {
 	address := os.Getenv("BLUFFPROOF_ADAPTER_SOCKET")
 	if address == "" {
-		t.Skip("run bluffproof verify --require-suites to compare evaluate with the model")
+		t.Skip("run bluffproof verify --require-suites to compare @subject@ with the model")
 	}
 	socket, err := net.Dial("unix", address)
 	if err != nil {
@@ -97,29 +91,20 @@ func paritySend(t *testing.T, socket net.Conn, message parityMessage) {
 	}
 }
 
-// parityAnswer runs evaluate in a goroutine of its own, so that runtime.Goexit cannot end the test.
+// parityAnswer runs @subject@ in a goroutine of its own, so that runtime.Goexit cannot end the test.
 func parityAnswer(message parityMessage) parityMessage {
 	answer := parityMessage{Type: "panic", ID: message.ID}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		returned := false
-		defer func() {
+@place@		defer func() {
 			cause := recover()
 			if cause != nil {
-				answer.Message = fmt.Sprintf("%v%s", cause, parityOrigin())
-			} else if !returned {
-				answer.Message = "evaluate called runtime.Goexit"
-			}
+@cause@			} else if !returned {
+@exit@			}
 		}()
-		var input Input
-		if err := json.Unmarshal(message.Input, &input); err != nil {
-			panic(fmt.Sprintf("cannot read the input: %v", err))
-		}
-		output := evaluate(input)
-		returned = true
-		plain, err := parityPlain(reflect.ValueOf(output), "output")
-		if err != nil {
+@call@		if err != nil {
 			answer.Message = err.Error()
 			return
 		}
@@ -201,5 +186,5 @@ func parityPlain(value reflect.Value, place string) (interface{}, error) {
 	}
 	return value.Interface(), nil
 }
-
+@run@
 // END GENERATED PARITY TESTS

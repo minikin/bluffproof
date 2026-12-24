@@ -184,24 +184,44 @@ pub(super) fn code_inputs(
     report: &mut CodeConstants,
 ) -> Vec<Value> {
     let bases = feature.scenarios.iter();
-    let bases: Vec<Value> = bases.map(|case| case.input.clone().into()).collect();
+    let bases: Vec<_> = bases
+        .map(|case| (&feature.input, case.input.clone().into()))
+        .collect();
+    planted_inputs(&bases, code, known, &BTreeMap::new(), report)
+}
+
+/// The same for `bases`, objects with their fields. `repeated` says for how many numbers of
+/// commands, of those that a constant gives, there is a sequence already.
+pub(in crate::gherkin) fn planted_inputs(
+    bases: &[(&Fields, Value)],
+    code: &Constants,
+    known: &[Value],
+    repeated: &BTreeMap<u64, bool>,
+    report: &mut CodeConstants,
+) -> Vec<Value> {
+    let values = bases.iter().map(|(_, base)| base);
     let mut inputs = Inputs {
-        seen: bases.iter().chain(known).map(canonical_json).collect(),
+        seen: values.chain(known).map(canonical_json).collect(),
         found: Vec::new(),
         large: 0,
     };
     let numbers = code.nats.iter().copied().map(Planted::Number);
     let texts = code.strings.iter().map(|text| Planted::Text(text));
     let exact: Vec<_> = numbers.chain(texts).collect();
-    let mut turns = vec![Turns::default(); exact.len()];
-    for base in &bases {
-        inputs.in_turn(&feature.input, base, &exact, &mut turns);
+    let turn = |nat| Turns::of_repeat(repeated.get(&nat));
+    let own = exact.iter().map(|constant| match constant {
+        Planted::Number(nat) => turn(*nat),
+        Planted::Text(_) => Turns::default(),
+    });
+    let mut turns: Vec<_> = own.collect();
+    for (fields, base) in bases {
+        inputs.in_turn(fields, base, &exact, &mut turns);
     }
     let beside = code.boundaries();
     let near: Vec<_> = beside.iter().copied().map(Planted::Number).collect();
-    let mut near_turns = vec![Turns::default(); near.len()];
-    for base in &bases {
-        inputs.in_turn(&feature.input, base, &near, &mut near_turns);
+    let mut near_turns: Vec<_> = beside.iter().copied().map(turn).collect();
+    for (fields, base) in bases {
+        inputs.in_turn(fields, base, &near, &mut near_turns);
     }
     let near_turns: BTreeMap<u64, Turns> = beside.into_iter().zip(near_turns).collect();
     for (constant, own) in exact.iter().zip(turns) {
@@ -219,6 +239,14 @@ struct Turns {
 }
 
 impl Turns {
+    /// A number of commands, and whether a sequence has it.
+    fn of_repeat(tried: Option<&bool>) -> Self {
+        Self {
+            tried: usize::from(tried == Some(&true)),
+            all: usize::from(tried.is_some()),
+        }
+    }
+
     fn is_cut(self) -> bool {
         self.tried < self.all
     }
@@ -298,10 +326,10 @@ impl Inputs {
         constants: &[Planted<'_>],
         turns: &mut [Turns],
     ) {
-        // Every scenario has the same fields, so an earlier one says which constants fit.
-        if self.found.len() >= CODE && turns.iter().any(|turns| turns.all > 0) {
-            for turns in turns.iter_mut().filter(|turns| turns.all > 0) {
-                turns.all += 1;
+        if self.found.len() >= CODE {
+            for (constant, turns) in constants.iter().zip(turns) {
+                let fits = fields.values().any(|ty| holds(ty, *constant));
+                turns.all += usize::from(fits);
             }
             return;
         }
@@ -448,8 +476,35 @@ struct Guide<'a> {
     strings: BTreeSet<String>,
 }
 
+/// At most `budget` values near `base`, an object with `fields` that is part of a scenario of
+/// `feature`: numbers at the constants and next to them, and numbers that relate to each other.
+pub(in crate::gherkin) fn near(
+    feature: &FeatureSpec,
+    model: &Constants,
+    fields: &Fields,
+    base: &Value,
+    budget: usize,
+) -> Vec<Value> {
+    let guide = Guide::over(fields, feature, model);
+    let mut inputs = Inputs {
+        seen: BTreeSet::from([canonical_json(base)]),
+        found: Vec::new(),
+        large: 0,
+    };
+    inputs.stage(budget / 2, |emit| guide.related(base, emit));
+    inputs.stage(budget / 4, |emit| {
+        (guide.objects(fields, base, false).into_iter()).try_for_each(emit)
+    });
+    inputs.stage(budget / 4, |emit| guide.sums(base, emit));
+    inputs.found
+}
+
 impl<'a> Guide<'a> {
     fn new(feature: &'a FeatureSpec, model: &Constants) -> Self {
+        Self::over(&feature.input, feature, model)
+    }
+
+    fn over(over: &'a Fields, feature: &FeatureSpec, model: &Constants) -> Self {
         let mut rules = Constants::of_rules(feature);
         rules.merge(model);
         let mut all = Constants::of_feature(feature);
@@ -474,7 +529,7 @@ impl<'a> Guide<'a> {
         let mut wide = all.clone();
         wide.nats.extend(quotients(&core));
         let mut fields = Vec::new();
-        leaves(&feature.input, "", &mut fields);
+        leaves(over, "", &mut fields);
         Self {
             fields,
             nats: wide.boundaries(),

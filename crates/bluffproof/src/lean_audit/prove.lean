@@ -49,6 +49,8 @@ structure Spec where
   /-- Whether `compile` made the spec, so that each of its theorems has to say something about
   `evaluate`. -/
   compiled : Bool
+  /-- Whether the model is a machine that runs commands. -/
+  machine : Bool
   /-- The theorem of each rule, in the order of the feature. -/
   rules : Array Name
   search : Search
@@ -102,6 +104,7 @@ private def readSpec (json : Json) : Except String Spec := do
     limited := ← pairs json "limited" readSearch
     known := ← pairs json "known" fun proof => return proof.getStr?.toOption
     compiled := ← (← json.getObjVal? "compiled").getBool?
+    machine := ← (← json.getObjVal? "machine").getBool?
     rules := ← names json "rules"
     unjudged := ← names json "unjudged" }
 
@@ -285,6 +288,23 @@ partial def Spec.allows (spec : Spec) (json : Json) (field := "") : Bool :=
   | .obj fields => fields.toList.all fun (name, value) => spec.allows value name
   | _ => true
 
+/-- The module of a model that runs commands. -/
+def Spec.machine? (spec : Spec) : Option Name := if spec.machine then some spec.module else none
+
+/-- Values without the ones that came before. -/
+def distinct (values : Array Json) : Array Json :=
+  (values.foldl (init := (({} : Std.HashSet String), #[])) fun (seen, found) json =>
+    let text := json.compress
+    if seen.contains text then (seen, found) else (seen.insert text, found.push json)).2
+
+/-- Lists of commands: how each input starts, and what is left of it after its first command. -/
+def commandLists (inputs : Array Json) : Array Json :=
+  let lists := (inputs.extract 0 300).filterMap fun input =>
+    (input.getObjVal? "commands").toOption.bind fun list => list.getArr?.toOption
+  distinct <| #[.arr #[]] ++ lists.flatMap fun list =>
+    let starts := (List.range (min list.size 5)).toArray.map fun size => list.extract 0 (size + 1)
+    (starts ++ #[list, list.extract 1 list.size]).map .arr
+
 /-- The values to try for a variable of type `type`. -/
 def pool (spec : Spec) (type : Expr) : Array Json :=
   let all := spec.scenarios ++ spec.inputs
@@ -297,26 +317,29 @@ def pool (spec : Spec) (type : Expr) : Array Json :=
         nats ++ spec.nats.filterMap fun nat => if nat == 0 then none else some (.num (.fromInt (-nat)))
       else if name == ``Bool then #[.bool false, .bool true]
       else if name == ``String then spec.strings.map .str
+      else if spec.machine && name == spec.module ++ `State then commandLists all
       else inner all
-    | _ => inner all
+    | type =>
+      if spec.machine && type.isAppOf ``List && type.appArg!.isConstOf (spec.module ++ `Command) then
+        commandLists all
+      else inner all
   let found := found.filter (spec.allows ·)
   if spec.search == .small then found.filter isSmall else found
 where
   inner (all : Array Json) : Array Json :=
-    let texts := (all.extract 0 300).flatMap parts
-    (texts.foldl (init := (({} : Std.HashSet String), #[])) fun (seen, found) json =>
-      let text := json.compress
-      if seen.contains text then (seen, found) else (seen.insert text, found.push json)).2
+    distinct ((all.extract 0 300).flatMap parts)
 
 /-- The values of the variables for sample `index`. With several variables the first samples take
 the first values of each, which are the scenarios, and the later ones are spread over all. -/
 def sample (pools : Array (Array Json)) (index : Nat) : Array Json := Id.run do
   if pools.size == 1 then return #[pools[0]![index]!]
-  let near := 30
-  let mut rest := if index < near * near then index else (index * 2654435761 + 12345) % 4294967296
+  -- The most values of each variable with at most 900 combinations.
+  let near := ((List.range 31).reverse.find? (· ^ pools.size ≤ 900)).getD 1
+  let first := near ^ pools.size
+  let mut rest := if index < first then index else (index * 2654435761 + 12345) % 4294967296
   let mut values := #[]
   for pool in pools do
-    let width := if index < near * near then min near pool.size else pool.size
+    let width := if index < first then min near pool.size else pool.size
     values := values.push pool[rest % width]!
     rest := rest / width
   return values
@@ -521,6 +544,16 @@ def refutes (watch : Watch) (state : Command.State) (name : Name) (written : Lis
   let step ← step (Parser.mkInputContext text "<prove>") state {} (some (watch, tacticLimit))
   return step.errors.isEmpty && !step.usesSorry
 
+/-- The values to try for each variable. A value of another type would only take the place of one that
+Lean can read. -/
+unsafe def pools (spec : Spec) (options : Options) (state : Command.State) (types : Array Expr) :
+    IO (Array (Array Json)) :=
+  types.mapM fun type => do
+    let found := pool spec type
+    match ← inScope state options (decodes spec.machine? type) with
+    | .ok check => return found.filter check
+    | .error _ => return found
+
 /-- What the search says about a theorem. -/
 inductive Searched where
   | false (fields : List (String × Json))
@@ -530,18 +563,20 @@ inductive Searched where
 unsafe def searchFor (watch : Watch) (spec : Spec) (options : Options) (state : Command.State)
     (name : Name) (type : Expr) : IO Searched := do
   if spec.search == .none then return .impossible "the model did not finish in time"
-  let compiled ← inScope state options (compile type).run
+  let compiled ← inScope state options (compile spec.machine? type).run
   let (check, types) ← match compiled with
     | .ok (.ok compiled) => pure compiled
     | .ok (.error reason) | .error reason => return .impossible reason
-  let (found, tried, matched) ← search watch spec check (types.map (pool spec))
+  let (found, tried, matched) ← search watch spec check (← pools spec options state types)
   let some values := found
     | return if tried == 0 then .impossible "it has no values to try" else .nothing tried matched
-  let (failing?, written) ← match ← inScope state options (explain type values).run with
+  let (failing?, written) ← match ← inScope state options (explain spec.machine? type values).run with
     | .ok (.ok explained) => pure explained
     | _ => pure (none, [])
+  let isState (type : Expr) := spec.machine && type.isConstOf (spec.module ++ `State)
   let isInput (type : Expr) := type.isConstOf (spec.module ++ `SpecInput)
-  let mut fields : List (String × Json) := [("values", .arr values), ("tried", tried), ("matched", matched)]
+  let mut fields : List (String × Json) := [("values", .arr values), ("tried", tried), ("matched", matched),
+    ("reached", types.any isState)]
   if let some index := types.findIdx? isInput then
     fields := ("input", values[index]!) :: fields
     if let .ok (some model) ← inScope state options (model? spec.module) then
@@ -570,7 +605,7 @@ private def reasonFor? (name : Name) (line : String) : Option String := do
 /-- Runs `check` of the vacuity check of `verify`, which prints what it refuses, and returns the lines.
 `lemmas` are the theorems before this one in the file that have a proof. -/
 def refusals (state : Command.State) (options : Options) (isProject : Environment → Name → Bool)
-    (module : Name) (lemmas : Array Name) (check : Vacuity.Context → MetaM Unit) :
+    (spec : Spec) (lemmas : Array Name) (check : Vacuity.Context → MetaM Unit) :
     IO (Except String (List String)) := do
   let env := state.env
   let said ← IO.mkRef ({} : IO.FS.Stream.Buffer)
@@ -578,8 +613,8 @@ def refusals (state : Command.State) (options : Options) (isProject : Environmen
   let ended ← try
       inScope state options <| withTheReader Core.Context
           ({ · with maxHeartbeats := 0, currNamespace := .anonymous, openDecls := [] }) do
-        let some context ← Vacuity.Context.new module (fun name => env.contains name && isProject env name)
-          | throwError "no arbitrary function can take the place of `evaluate`"
+        let some context ← Vacuity.Context.new spec.module (fun name => env.contains name && isProject env name) spec.machine
+          | throwError "no arbitrary function can take the place of the model"
         -- An imported theorem without a proof is no reason for anything.
         let imported ← context.lemmas.filterM fun name => return !(← axiomsOf env name).contains ``sorryAx
         check { context with lemmas := imported ++ lemmas }
@@ -664,7 +699,7 @@ def Reader.judge (reader : Reader) (state : Command.State) (lemmas : Array Name)
   let unknown (reason : String) := Judgement.unknown s!"Bluffproof could not check what it says: {reason}"
   if spec.unjudged.contains name then return unknown "the memory limit was reached"
   reader.begin name "meaning"
-  match ← refusals state options isProject spec.module lemmas (·.checkTheorem name info.type) with
+  match ← refusals state options isProject spec lemmas (·.checkTheorem name info.type) with
   | .error reason => return unknown reason
   | .ok lines => return match lines.findSome? (reasonFor? name) with
     | some reason => .empty reason
@@ -678,8 +713,8 @@ unsafe def Reader.conditions (reader : Reader) (state : Command.State) (name : N
   if spec.search == .none then return []
   unless (← inScope state options (wantsInput type)) matches .ok true do return []
   reader.begin name "search"
-  let .ok (.ok (check, types)) ← inScope state options (compile type).run | return []
-  let (_, tried, matched) ← search watch spec check (types.map (pool spec)) (untilMet := true)
+  let .ok (.ok (check, types)) ← inScope state options (compile spec.machine? type).run | return []
+  let (_, tried, matched) ← search watch spec check (← pools spec options state types) (untilMet := true)
   return if tried == 0 then [] else [("tried", tried), ("matched", matched)]
 
 private def Judgement.fields : Judgement → List (String × Json)
@@ -714,7 +749,7 @@ def Reader.settle (reader : Reader) (state : Command.State) (lemmas : Array Name
     if late.any (·.2 ≥ count) then
       if let .empty reason ← reader.judge state lemmas name then refuse name reason
   let rules := spec.rules.filter fun name => state.env.contains name && !spec.unstated.contains name
-  if let .ok lines ← refusals state options isProject spec.module #[] (·.checkRules rules) then
+  if let .ok lines ← refusals state options isProject spec #[] (·.checkRules rules) then
     for name in rules do
       if let some reason := lines.findSome? (reasonFor? name) then refuse name reason
 

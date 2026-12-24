@@ -91,6 +91,10 @@ For each feature that the suite covers:
 | Only booleans, enums and objects of those, with at most 1,000 combinations | One per combination, plus one per scenario row | Every combination and every scenario row. A repeated input cannot stand in for a missing one. |
 | Anything else | 1,000 generated, plus one per scenario row, saved failing input and [guided input](#which-inputs-are-compared) | Every scenario row, every saved failing input, every guided input, and at least 200 distinct inputs |
 
+- A `@stateful` feature needs the second row, with whole sequences as inputs. The sequences must also
+  hold every command, every pair of commands one after the other for up to 16 commands, and at least
+  100 of them must have 10 commands or more. Only an adapter can compare them, so report lines of
+  the suite do not count.
 - Each kind counts on its own, so many guided inputs do not make up for generated ones that are
   missing.
 - There must be as many non-error oracle replies to requests that name the full slug, such as
@@ -236,6 +240,11 @@ A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run.
 [adapter](#adapters) failed, the next run on the same computer uses the seed again and says so in a
 warning, but not with `--fresh` or when `CI` is set.
 
+For a `@stateful` feature, `verify` builds
+[sequences of commands](../guides/stateful.md#5-verify) instead. The constants from the code go into
+the setup and the arguments of the scenarios, and a number up to 256 also says how often a command is
+repeated.
+
 ## Mistakes parity can miss
 
 A passing run means that no compared input showed a difference. We measure what that is worth
@@ -267,7 +276,8 @@ These kinds can still pass, so look for them in review:
   shows the mistake earlier
 - constants that `verify` cannot read as a number, for example one computed from an input
 - anything outside the result of `evaluate`: time, files, network, other threads, state kept
-  between calls, and how much time or memory the code takes
+  between calls, and how much time or memory the code takes. Describe state between calls as a
+  [sequence of commands](../guides/stateful.md)
 - code that is written to deceive the test. It runs in the test's process, so it can ask the
   oracle itself and copy the answers. The record that a test finished stops accidents and
   simple tricks, not that.
@@ -294,6 +304,9 @@ These are the faults:
 | Part of the model | Fault |
 |---|---|
 | `≤`, `<`, `≥`, `>`, `=`, `≠`, `==`, `!=` | The neighbouring or opposite comparison |
+| `compare a b` and other functions that give an `Ordering` | Equal values count as less, or as greater |
+| `isLE`, `isGE`, `Nat.ble` and the like | The neighbouring or opposite one |
+| `Ordering.then`, `Ordering.swap` | The first value alone |
 | `∧`, `∨`, `&&`, `\|\|`, `List.any`, `List.all` | The other one |
 | A condition | Always true, always false |
 | `+`, `-`, `*`, `/`, `%`, `min`, `max` | Another operation |
@@ -303,9 +316,12 @@ These are the faults:
 | A case of a `match` | The result of another case, with simple values for variables that only that case has |
 
 Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
-not what a `deriving` clause writes. A number that is part of a type, such as the 3 in `Vector Nat 3`,
-is not changed, because no program can get it wrong. A condition of the project such as `Good n` is
-changed where the model decides it. Up to 100 faults are tried for each spec, spread evenly over
+not what a `deriving` clause writes. For a `@stateful` feature these are `init`, `observe`, the
+functions of the commands and what they use, but not `step`, `runFrom` and `evaluate`, which
+`compile` writes. An input is then a whole sequence. Where a type has `≤` and no `<`, the neighbour of
+`a ≤ b` is `a ≤ b ∧ ¬b ≤ a`. A number that is part of a type, such as the 3 in
+`Vector Nat 3`, is not changed, because no program can get it wrong. A condition of the project such
+as `Good n` is changed where the model decides it. Up to 100 faults are tried for each spec, spread evenly over
 the model.
 
 A change can break a proof next to it, as in `if h : n < 5 then ...`. `verify` runs such a copy
@@ -410,14 +426,24 @@ a mistake there. A part is any expression that faults change: a condition, arith
   argument `n + 1`.
 - Two parts that say the same, here or in another definition, count as one.
 
-The message names the part. Put it in a definition of its own, and call that instead. For a
-condition, that is one that returns `Bool`:
+The message names the part and what to do about it:
 
-```lean
-def isFree (total : Nat) : Bool := decide (total ≥ 300)
-```
+- For a condition, call a definition of its own that returns `Bool`:
 
-Without a threshold, the JSON report names such parts in `untestedParts`.
+  ```lean
+  def isFree (total : Nat) : Bool := decide (total ≥ 300)
+  ```
+
+- For a value, give it a name and use that in the types, too:
+
+  ```lean
+  def slotCount (days : Nat) : Nat := days * 2
+  def slots (days : Nat) : Vector Nat (slotCount days) := Vector.ofFn fun day => day.val
+  ```
+
+- For a case of a `match` whose type says which case it is, there is no such way. No result of another
+  case fits there. Write the `match` so that all cases give the same type, or leave out
+  `min_percent`. A list that has its length in its type is an example.
 
 With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
 cause: there is no score, no suite compared the spec, or no fault was decided. The message names the
@@ -428,6 +454,55 @@ know which of them come again. The same code could pass once and fail once. So `
 `min_percent` with exit code 2 when a hand-written spec is among the selected ones. In a project with
 both kinds, put the threshold in a second configuration file and check the features with it, for
 example `bluffproof verify --config ci/strength.toml --spec Shipping`.
+
+### Limits that no input reaches
+
+A model can refuse after 300 calls while no tested sequence is that long. Then an implementation
+without the limit passes, and the faults around it are only undecided, like those that change
+nothing. So `verify` also looks whether an input gets to each place of the model: whether each
+condition was true and false, and each case of a `match` was taken. The report names a fixed limit
+that no input reached:
+
+```text
+  Not tested by any input: `300 ≤ state.hits` was never true
+    in Specs.Quota.onHit, formal/Specs/Quota.lean:52
+```
+
+With a threshold this is a `BP306` too. Add a scenario or a saved input that gets there, or make the
+limit a value of the input or the setup, so that a scenario can choose a small one. A condition that
+no input can meet at all does not belong in the model.
+
+This counts for a comparison with a number that does not depend on the input. The number is above 1, and
+the comparison is in a stateful model, or in `evaluate` and not about the result of another definition.
+Every other place that no input reached can be right, such as the case of an empty list that never comes
+up. The report names it, but it fails nothing. Only the inputs that every run compares count, and those
+that `verify` finds from them.
+
+### What the score says nothing about
+
+`verify` changes operators, comparisons, conditions, cases, constants and the like. It has no fault
+for most functions of Lean, such as `Nat.gcd a b`. If no fault inside or around such a call was
+compared, the report names it. This is information and fails nothing:
+
+```text
+  Not changed: `Nat.gcd input.a input.b`
+    in Specs.Fee.evaluate, formal/Specs/Fee.lean:21
+  Not reached, which can be right: `items.isEmpty` was never true
+    in Specs.Fee.total, formal/Specs/Fee.lean:14
+```
+
+One call stands for all calls of the same function in a definition. Constructors, conversions between
+types of numbers and lists, instances and `pure` are not in the list, because they only pass values on.
+
+These limits remain, and the report shows them only as undecided faults or not at all:
+
+- A compared fault around a call can be a coarse one. For `if isOlder a b then`, with a function of
+  Lean that `verify` has no fault for, always true and always false are the only faults.
+- A fault at the exact limit can be undecided while other faults of the same condition were noticed.
+  Then nothing compared the two sides of the limit. Look at the undecided faults of a condition
+  before you rely on a high percentage.
+- A fault that does not fit is in the report. It fails a threshold only if no other fault of the same
+  part was compared.
 
 ### When there is no score
 
@@ -552,7 +627,16 @@ never as another result, and the report says so:
   Not checked whether the rules of Specs.Parking exclude 3 faults: the time ran out. Another run may check them.
 ```
 
-This is a warning. It fails no run, is not part of `min_percent`, and changes neither the evidence nor
+The check does not look at the rules of a [`@stateful`](../guides/stateful.md) feature. They are about
+each state that commands can lead to, and most of a state shows in no answer. So a fault that breaks a
+rule only through the state could look as if no rule excluded it. The report has one line for each such
+feature, and never a warning:
+
+```text
+  Not checked whether the rules of Specs.Lease exclude the faults: this check does not look at the rules of a @stateful feature
+```
+
+The result of the check is a warning. It fails no run, is not part of `min_percent`, and changes neither the evidence nor
 the proof cache. `[strength] enabled = false` turns it off together with the score. A fault that
 ends the program costs only itself. When a statement does so for the proven model, or faults of
 the spec end more than 10 processes in the score and this check together, the score stays and the

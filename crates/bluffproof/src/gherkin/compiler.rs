@@ -2116,9 +2116,14 @@ fn checked_features(
         let rules = check_rules(&source, &feature.module, &feature.rules)
             .map_err(|err| format!("formal/Specs/{}.lean: {err}", feature.module))
             .map_err(failed(Code::RuleMissing))?;
-        let found = GeneratedBlocks::find(&source, feature.scenarios.len(), rules)
-            .ok_or_else(|| out_of_sync(&spec_path(root, &feature)))
-            .map_err(failed(Code::OutOfSync))?;
+        let found = GeneratedBlocks::find(
+            &source,
+            feature.scenarios.len(),
+            rules,
+            feature.machine.is_some(),
+        )
+        .ok_or_else(|| out_of_sync(&spec_path(root, &feature)))
+        .map_err(failed(Code::OutOfSync))?;
         blocks.insert(format!("Specs.{}", feature.module), found);
         features.push(feature);
     }
@@ -6099,6 +6104,8 @@ pub(crate) struct GeneratedBlocks {
     examples: (usize, usize),
     /// The full name of the theorem of each rule.
     rules: Vec<String>,
+    /// Whether the feature is `@stateful`.
+    machine: bool,
     /// How many scenarios the examples block states.
     #[serde(skip)]
     pub(crate) scenarios: usize,
@@ -6122,7 +6129,12 @@ impl GeneratedBlocks {
             .any(|&(first, last)| (first..=last).contains(&line))
     }
 
-    pub(crate) fn find(source: &str, scenarios: usize, rules: Vec<String>) -> Option<Self> {
+    pub(crate) fn find(
+        source: &str,
+        scenarios: usize,
+        rules: Vec<String>,
+        machine: bool,
+    ) -> Option<Self> {
         let [types, wire, examples] = regions(source)?.map(|region| {
             let start = source[..region.start].lines().count() + 1;
             (start, start + source[region].lines().count() - 1)
@@ -6132,6 +6144,7 @@ impl GeneratedBlocks {
             wire,
             examples,
             rules,
+            machine,
             scenarios,
         })
     }
@@ -6444,7 +6457,11 @@ fn append_rules(feature: &FeatureSpec, tail: &str, existing: &str) -> Result<Str
         if covered.contains(&index) {
             continue;
         }
-        let _ = write!(stubs, "\n{}", placeholder::rule_stub(index, title, &name));
+        let _ = write!(
+            stubs,
+            "\n{}",
+            placeholder::rule_stub(feature, index, title, &name)
+        );
     }
     if stubs.is_empty() {
         return Ok(tail.to_owned());
@@ -8043,7 +8060,7 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn lean_string(value: &str) -> String {
+pub(super) fn lean_string(value: &str) -> String {
     let mut text = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -8088,7 +8105,7 @@ pub(super) fn describe_type(ty: &KnownWireType) -> String {
     }
 }
 
-fn describe_fields(fields: &Fields) -> String {
+pub(super) fn describe_fields(fields: &Fields) -> String {
     let fields: Vec<_> = fields
         .iter()
         .map(|(name, ty)| format!("{name}: {}", describe_type(ty)))
@@ -8111,7 +8128,7 @@ pub(super) fn type_name(ty: &KnownWireType) -> String {
     }
 }
 
-fn render_declarations(out: &mut String, ty: &KnownWireType) {
+pub(super) fn render_declarations(out: &mut String, ty: &KnownWireType) {
     match ty {
         KnownWireType::Enum { name, variants } => {
             let _ = writeln!(out, "inductive {name} where");
@@ -8126,11 +8143,8 @@ fn render_declarations(out: &mut String, ty: &KnownWireType) {
             for field in fields.values() {
                 render_declarations(out, field);
             }
-            let _ = writeln!(out, "structure {name} where");
-            for (field, ty) in fields {
-                let field = lean_field_name(field);
-                let _ = writeln!(out, "  {field} : {}", type_name(ty));
-            }
+            render_structure(out, name, fields);
+            return;
         }
         KnownWireType::Array(element) | KnownWireType::Option(element) => {
             render_declarations(out, element);
@@ -8138,10 +8152,27 @@ fn render_declarations(out: &mut String, ty: &KnownWireType) {
         }
         _ => return,
     }
-    out.push_str("  deriving Repr, DecidableEq, FromJson, ToJson\n\n");
+    out.push_str(DERIVING);
+}
+
+const DERIVING: &str = "  deriving Repr, DecidableEq, FromJson, ToJson\n\n";
+
+pub(super) fn render_structure(out: &mut String, name: &str, fields: &Fields) {
+    let _ = writeln!(out, "structure {name} where");
+    for (field, ty) in fields {
+        let field = lean_field_name(field);
+        let _ = writeln!(out, "  {field} : {}", type_name(ty));
+    }
+    out.push_str(DERIVING);
 }
 
 pub(super) fn render_types(feature: &FeatureSpec) -> String {
+    if let Some(machine) = &feature.machine {
+        return format!(
+            "{TYPES_BEGIN}\n{}{TYPES_END}\n",
+            super::machine::lean::types(machine)
+        );
+    }
     let mut out = format!("{TYPES_BEGIN}\n");
     for (name, fields) in [
         ("SpecInput", &feature.input),
@@ -8161,6 +8192,12 @@ pub(super) fn render_types(feature: &FeatureSpec) -> String {
 }
 
 fn render_wire(feature: &FeatureSpec) -> String {
+    if let Some(machine) = &feature.machine {
+        return format!(
+            "{WIRE_BEGIN}\n{}\n{WIRE_END}\n",
+            super::machine::lean::wire(feature, machine)
+        );
+    }
     let mut out =
         format!("{WIRE_BEGIN}\n\ndef evalWireJson (j : Json) : Except String Json := do\n");
     validate_object(&mut out, &feature.input, "j", "payload", 4);
@@ -8174,7 +8211,13 @@ fn render_wire(feature: &FeatureSpec) -> String {
     out
 }
 
-fn validate_object(out: &mut String, fields: &Fields, expr: &str, context: &str, spaces: usize) {
+pub(super) fn validate_object(
+    out: &mut String,
+    fields: &Fields,
+    expr: &str,
+    context: &str,
+    spaces: usize,
+) {
     let keys = fields
         .keys()
         .map(|key| lean_string(key))
@@ -8259,7 +8302,25 @@ fn validate_node(out: &mut String, ty: &KnownWireType, expr: &str, context: &str
     }
 }
 
-fn render_object(fields: &Fields, value: &super::Bindings, name: &str) -> Result<String, String> {
+/// Words that end the statement of an `example`, unless brackets stand around them. They are not in
+/// Lean's token table.
+pub(crate) const CONTRACT_WORDS: [&str; 4] = ["given", "requires", "ensures", "throws"];
+
+/// Where a value is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Inside brackets.
+    Inner,
+    /// In the statement of an `example`, without brackets around it.
+    Statement,
+}
+
+pub(super) fn render_object(
+    fields: &Fields,
+    value: &super::Bindings,
+    name: &str,
+    place: Place,
+) -> Result<String, String> {
     if fields.is_empty() {
         return Ok(format!("{name}.mk"));
     }
@@ -8269,18 +8330,19 @@ fn render_object(fields: &Fields, value: &super::Bindings, name: &str) -> Result
             let value = value
                 .get(key)
                 .ok_or_else(|| format!("missing field {key:?} in {name}"))?;
-            Ok(format!(
-                "{} := {}",
-                lean_field_name(key),
-                render_value(ty, value)?
-            ))
+            let field = if place == Place::Statement && CONTRACT_WORDS.contains(&key.as_str()) {
+                format!("«{key}»")
+            } else {
+                lean_field_name(key)
+            };
+            Ok(format!("{field} := {}", render_value(ty, value, place)?))
         })
         .collect::<Result<Vec<_>, String>>()?
         .join(", ");
     Ok(format!("{{ {assignments} : {name} }}"))
 }
 
-fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
+fn render_value(ty: &KnownWireType, value: &Value, place: Place) -> Result<String, String> {
     Ok(match (ty, value) {
         (
             KnownWireType::Nat
@@ -8291,7 +8353,7 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
         ) => value.to_string(),
         (KnownWireType::Option(_), Value::Null) => "none".into(),
         (KnownWireType::Option(inner), _) => {
-            let value = render_value(inner, value)?;
+            let value = render_value(inner, value, Place::Inner)?;
             if value.starts_with('-') {
                 format!("(some ({value}))")
             } else {
@@ -8301,12 +8363,12 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
         (KnownWireType::String, Value::String(s)) => lean_string(s),
         (KnownWireType::Enum { name, .. }, Value::String(s)) => format!("{name}.«{s}»"),
         (KnownWireType::Object { type_name, fields }, Value::Object(object)) => {
-            render_object(fields, object, type_name)?
+            render_object(fields, object, type_name, place)?
         }
         (KnownWireType::Array(element), Value::Array(values)) => {
             let values = values
                 .iter()
-                .map(|value| render_value(element, value))
+                .map(|value| render_value(element, value, place))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
             format!("[{values}]")
@@ -8316,17 +8378,30 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
 }
 
 pub(super) fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
+    if let Some(machine) = &feature.machine {
+        return Ok(super::machine::lean::stub(machine));
+    }
     let mut out = String::from("\n  def evaluate (input : SpecInput) : SpecOutput :=\n");
     let (fallback, cases) = feature
         .scenarios
         .split_last()
         .ok_or("feature has no scenarios")?;
     for scenario in cases {
-        let input = render_object(&feature.input, &scenario.input, "SpecInput")?;
-        let output = render_object(&feature.output, &scenario.output, "SpecOutput")?;
+        let input = render_object(&feature.input, &scenario.input, "SpecInput", Place::Inner)?;
+        let output = render_object(
+            &feature.output,
+            &scenario.output,
+            "SpecOutput",
+            Place::Statement,
+        )?;
         let _ = writeln!(out, "    if input = ({input}) then {output} else");
     }
-    let output = render_object(&feature.output, &fallback.output, "SpecOutput")?;
+    let output = render_object(
+        &feature.output,
+        &fallback.output,
+        "SpecOutput",
+        Place::Statement,
+    )?;
     if cases.is_empty() {
         out = out.replace("(input :", "(_input :");
     }
@@ -8334,14 +8409,30 @@ pub(super) fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
     Ok(out)
 }
 
+const EXAMPLE_PROOF: &str = "first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)";
+
 pub(super) fn render_examples(feature: &FeatureSpec) -> Result<String, String> {
     let mut out = format!("{EXAMPLES_BEGIN}\n");
+    let proof = feature.machine.as_ref().map_or_else(
+        || EXAMPLE_PROOF.to_owned(),
+        super::machine::lean::example_proof,
+    );
     for scenario in &feature.scenarios {
-        let input = render_object(&feature.input, &scenario.input, "SpecInput")?;
-        let output = render_object(&feature.output, &scenario.output, "SpecOutput")?;
+        let (input, output) = match &feature.machine {
+            Some(machine) => super::machine::lean::example(machine, scenario)?,
+            None => (
+                render_object(&feature.input, &scenario.input, "SpecInput", Place::Inner)?,
+                render_object(
+                    &feature.output,
+                    &scenario.output,
+                    "SpecOutput",
+                    Place::Statement,
+                )?,
+            ),
+        };
         let _ = write!(
             out,
-            "-- Scenario: {}\nexample : evaluate ({input}) = {output} := by\n  first | decide | (simp [evaluate]; done) | rfl | decide +kernel | (simp [evaluate]; decide +kernel)\n\n",
+            "-- Scenario: {}\nexample : evaluate ({input}) = {output} := by\n  {proof}\n\n",
             scenario.title
         );
     }

@@ -22,29 +22,77 @@ private def ok (result value : Expr) : Expr :=
 private def decidable? (prop : Expr) : MetaM (Option Expr) := do
   try synthInstance? (mkApp (mkConst ``Decidable) prop) catch _ => return none
 
+/-! A machine has states that no JSON holds. The value of a variable for one is a list of commands,
+and stands for the state after them. `machine?` is the module of such a model. -/
+
+/-- The type of the JSON values for a variable of type `type`. -/
+def valueType (machine? : Option Name) (type : Expr) : Expr :=
+  match machine? with
+  | some module =>
+    if type.consumeMData.isConstOf (module ++ `State) then
+      mkApp (mkConst ``List [.zero]) (mkConst (module ++ `Command))
+    else type
+  | none => type
+
+/-- The setup that a condition `Reachable setup state` in `body` gives the variable `state`, or
+otherwise the first one among the earlier variables. -/
+private def setupOf (module : Name) (vars : Array Expr) (state body : Expr) : EvalM (Array Expr) := do
+  let given ← forallTelescope body fun later _ => do
+    for var in later do
+      let type := (← inferType var).consumeMData
+      if type.isAppOf (module ++ `Reachable) && type.appArg! == state then
+        let setup := type.getAppArgs.pop
+        if setup.all fun arg => later.all fun var => !arg.containsFVar var.fvarId! then
+          return some setup
+    return none
+  if let some setup := given then return setup
+  unless (← getEnv).contains (module ++ `Setup) do return #[]
+  let some setup ← vars.findM? fun var => return (← inferType var).consumeMData.isConstOf (module ++ `Setup)
+    | refuse "a state needs the setup of its commands"
+  return #[setup]
+
+/-- A function from a list of commands to the state after them. -/
+private def runner (module : Name) (setup : Array Expr) (commands state : Expr) : MetaM Expr := do
+  let next ← withLocalDeclD `state state fun before =>
+    withLocalDeclD `command (mkConst (module ++ `Command)) fun command => do
+      let after ← mkAppM ``Prod.fst #[mkAppN (mkConst (module ++ `step)) (setup ++ #[before, command])]
+      mkLambdaFVars #[before, command] after
+  withLocalDeclD `commands commands fun list => do
+    let after ← mkAppM ``List.foldl #[next, mkAppN (mkConst (module ++ `init)) setup, list]
+    mkLambdaFVars #[list] after
+
 /-- A term that reads the variables of the statement `type` from the array `values`, returns `skip`
 when a condition does not hold, and otherwise what `leaf` makes of the conclusion. Also returns the
 types of the variables. -/
-partial def reader (values result skip : Expr) (type : Expr) (leaf : Array Expr → Expr → EvalM Expr) :
-    EvalM (Expr × Array Expr) := do
-  let rec go (type : Expr) (vars types : Array Expr) : EvalM (Expr × Array Expr) := do
+partial def reader (machine? : Option Name) (values result skip : Expr) (type : Expr)
+    (leaf : Array Expr → Expr → EvalM Expr) : EvalM (Expr × Array Expr) := do
+  -- `reached` holds the variables for states, each with the setup of its commands.
+  let rec go (type : Expr) (vars types : Array Expr) (reached : Array (Expr × Array Expr)) :
+      EvalM (Expr × Array Expr) := do
     let type := type.consumeMData
     let .forallE name domain body _ := type | return (← leaf vars type, types)
     let name := name.eraseMacroScopes
     if ← isProp domain then
+      if let some module := machine? then
+        let condition := domain.consumeMData
+        if condition.isAppOf (module ++ `Reachable) && !body.hasLooseBVar 0
+            && reached.contains (condition.appArg!, condition.getAppArgs.pop) then
+          -- It holds for each state that commands make.
+          return ← go (body.lowerLooseBVars 1 1) vars types reached
       let some inst ← decidable? domain
         | refuse s!"Lean has no way to decide the condition `{← ppExpr domain}`"
       let (yes, types) ← withLocalDeclD name domain fun condition => do
-        let (body, types) ← go (body.instantiate1 condition) vars types
+        let (body, types) ← go (body.instantiate1 condition) vars types reached
         return (← mkLambdaFVars #[condition] body, types)
       let no := .lam `_ (mkNot domain) (ok result skip) .default
       return (mkApp5 (mkConst ``dite [.succ .zero]) (outcome result) domain inst yes no, types)
     -- A bounded quantifier in the conclusion, as in `∀ x ∈ list, ...`, is decided as a whole.
     if !vars.isEmpty && (← isProp type) && (← decidable? type).isSome then
       return (← leaf vars type, types)
+    let source := valueType machine? domain
     let decoder? ← try
         if (← getEnv).contains ``FromJson && (← getLevel domain) == .succ .zero then
-          synthInstance? (mkApp (mkConst ``FromJson [.zero]) domain)
+          synthInstance? (mkApp (mkConst ``FromJson [.zero]) source)
         else pure none
       catch _ => pure none
     if !(← getEnv).contains ``FromJson then
@@ -52,13 +100,27 @@ partial def reader (values result skip : Expr) (type : Expr) (leaf : Array Expr 
     let some decoder := decoder?
       | refuse s!"it cannot make values of the type `{← ppExpr domain}` of `{name}`"
     withLocalDeclD name domain fun var => do
-      let (body, types) ← go (body.instantiate1 var) (vars.push var) (types.push domain)
+      let next := body.instantiate1 var
+      let run? ← match machine? with
+        | some module =>
+          if source == domain then pure none
+          else pure (some (module, ← setupOf module vars var next))
+        | none => pure none
+      let reached := match run? with
+        | some (_, setup) => reached.push (var, setup)
+        | none => reached
+      let (body, types) ← go next (vars.push var) (types.push domain) reached
       let value := mkApp4 (mkConst ``Array.getD [.zero]) (mkConst ``Json) values
         (mkRawNatLit vars.size) (mkConst ``Json.null)
-      let read := mkApp3 (mkConst ``fromJson? [.zero]) domain decoder value
+      let read := mkApp3 (mkConst ``fromJson? [.zero]) source decoder value
+      let read ← match run? with
+        | some (module, setup) =>
+          pure (mkApp5 (mkConst ``Except.map [.zero, .zero, .zero]) (mkConst ``String) source domain
+            (← runner module setup source domain) read)
+        | none => pure read
       return (mkApp5 (mkConst ``Except.bind [.zero, .zero, .zero]) (mkConst ``String) domain result read
         (← mkLambdaFVars #[var] body), types)
-  go type #[] #[]
+  go type #[] #[] #[]
 
 /-- What an input does to a statement. -/
 inductive Verdict where
@@ -66,10 +128,10 @@ inductive Verdict where
   deriving BEq
 
 /-- Whether a statement holds for given values, and the types of its variables. -/
-unsafe def compile (type : Expr) : EvalM ((Array Json → Verdict) × Array Expr) := do
+unsafe def compile (machine? : Option Name) (type : Expr) : EvalM ((Array Json → Verdict) × Array Expr) := do
   let nat := mkConst ``Nat
   let (code, types) ← withLocalDeclD `values jsonArray fun values => do
-    let (body, types) ← reader values nat (mkRawNatLit 0) type fun _ conclusion => do
+    let (body, types) ← reader machine? values nat (mkRawNatLit 0) type fun _ conclusion => do
       let some inst ← decidable? conclusion
         | refuse s!"Lean has no way to decide `{← ppExpr conclusion}`"
       return ok nat (mkApp5 (mkConst ``ite [.succ .zero]) nat conclusion inst
@@ -83,6 +145,15 @@ unsafe def compile (type : Expr) : EvalM ((Array Json → Verdict) × Array Expr
     | .ok 0 => .excluded
     | .ok 1 => .holds
     | .ok _ => .fails, types)
+
+/-- Whether JSON is a value for a variable of type `type`. -/
+unsafe def decodes (machine? : Option Name) (type : Expr) : MetaM (Json → Bool) := do
+  let source := valueType machine? type
+  let json := mkConst ``Json
+  let code ← withLocalDeclD `json json fun value => do
+    let read ← mkAppOptM ``fromJson? #[source, none, value]
+    mkLambdaFVars #[value] (← mkAppM ``Except.toBool #[read])
+  evalExpr (Json → Bool) (← mkArrow json (mkConst ``Bool)) code (checkMeta := false)
 
 /-- The parts of `a ∧ b ∧ c`. -/
 partial def conjuncts (prop : Expr) : List Expr :=
@@ -116,7 +187,7 @@ structure Failing where
   right : String
 
 /-- Explains why the statement fails for `values`. Also returns the values as Lean writes them. -/
-unsafe def explain (type : Expr) (values : Array Json) : EvalM (Option Failing × List String) := do
+unsafe def explain (machine? : Option Name) (type : Expr) (values : Array Json) : EvalM (Option Failing × List String) := do
   let row := mkApp2 (mkConst ``Prod [.zero, .zero]) (mkConst ``Bool)
     (mkApp (mkConst ``List [.zero]) (mkConst ``String))
   let rows := mkApp (mkConst ``List [.zero]) row
@@ -124,7 +195,7 @@ unsafe def explain (type : Expr) (values : Array Json) : EvalM (Option Failing �
   let strings (terms : List Expr) : MetaM Expr := mkListLit (mkConst ``String) terms
   let code ← withLocalDeclD `values jsonArray fun array => do
     let skip := mkApp (mkConst ``List.nil [.zero]) row
-    let (body, _) ← reader array rows skip type fun vars conclusion => do
+    let (body, _) ← reader machine? array rows skip type fun vars conclusion => do
       let mut terms := [mkApp4 (mkConst ``Prod.mk [.zero, .zero]) (mkConst ``Bool)
         (mkApp (mkConst ``List [.zero]) (mkConst ``String)) (boolTerm true)
         (← strings (← vars.toList.mapM (printed ·)))]

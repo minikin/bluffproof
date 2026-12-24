@@ -1,0 +1,107 @@
+// BEGIN GENERATED PARITY HARNESS
+import { connect, type Socket } from 'node:net';
+@imports@
+
+const SLUG = '@slug@';
+const SCHEMA = '@schema@';
+
+@types@
+/** Stands in for your code until Adapter calls it. */
+function notConnected(..._given: unknown[]): never {
+  throw new Error('Adapter does not call your code yet');
+}
+void notConnected;
+// END GENERATED PARITY HARNESS
+
+@adapter@
+// BEGIN GENERATED PARITY TESTS
+type Command = { name: string; args: unknown };
+type Message = {
+  type: string;
+  id: number;
+  input: { setup: unknown; commands: Command[] };
+  passed: boolean;
+  message: string;
+};
+
+/** The value as it is now, because a later command can change the object. */
+function kept(value: unknown): unknown {
+  // JSON would write null for these, and nothing for the content of a Map or Set.
+  function checked(this: Record<string, unknown>, field: string, item: unknown): unknown {
+    const lost =
+      (typeof item === 'number' && !Number.isFinite(item)) ||
+      (item === null && this[field] !== null) ||
+      (Array.isArray(this) && ['undefined', 'function', 'symbol'].includes(typeof item)) ||
+      item instanceof Map ||
+      item instanceof Set;
+    if (lost) throw new Error(`${field || 'the answer'} is ${String(this[field])}, which JSON cannot hold`);
+    return item;
+  }
+  const text = JSON.stringify(value, checked) as string | undefined;
+  return text === undefined ? undefined : JSON.parse(text);
+}
+
+/** Runs one sequence of commands on a new adapter. `place` names the step that runs. */
+async function runSequence(input: Message['input'], place: { step: string }): Promise<unknown> {
+  const adapter = @start@;
+  const steps: unknown[] = [];
+  for (const [index, { name, args }] of input.commands.entries()) {
+    place.step = `command ${index + 1} (${name})`;
+    let result: unknown;
+    switch (name) {
+@commands@      default:
+        throw new Error(`the feature has no such command, with ${JSON.stringify(args)}`);
+    }
+    steps.push(@step@);
+  }
+  return { steps };
+}
+
+async function answer(message: Message): Promise<string> {
+  const place = { step: 'start' };
+  try {
+    const output = await runSequence(message.input, place);
+    return JSON.stringify({ type: 'result', id: message.id, output });
+  } catch (error) {
+    const text = `${place.step}: ${String(error)}`;
+    return JSON.stringify({ type: 'panic', id: message.id, message: text });
+  }
+}
+
+/** Splits only at a line feed. A string can hold the other characters that end a line. */
+async function* linesOf(socket: Socket): AsyncGenerator<string> {
+  let rest = '';
+  socket.setEncoding('utf8');
+  for await (const chunk of socket) {
+    const lines = (rest + String(chunk)).split('\n');
+    rest = lines.pop() ?? '';
+    yield* lines;
+  }
+}
+
+// Runs the sequences that `bluffproof verify` sends, and returns what Adapter answers.
+// Bluffproof compares the answers with the proven model.
+test('agrees with the model', async () => {
+  const address = process.env.BLUFFPROOF_ADAPTER_SOCKET;
+  if (!address) return;
+  const socket = connect(address);
+  const send = (line: string): boolean => socket.write(line + '\n');
+  const token = process.env.BLUFFPROOF_ADAPTER_TOKEN;
+  const hello = { type: 'hello', protocols: [1], token, adapter: 'typescript', spec: SLUG, schema: SCHEMA };
+  send(JSON.stringify(hello));
+  for await (const line of linesOf(socket)) {
+    const message = JSON.parse(line) as Message;
+    if (message.type === 'case') {
+      send(await answer(message));
+    } else if (message.type === 'done') {
+      if (!message.passed) throw new Error(message.message);
+      return;
+    } else if (message.type === 'skip') {
+      return;
+    } else if (message.type !== 'welcome') {
+      throw new Error(`bluffproof verify refused this test: ${message.message}`);
+    }
+  }
+  throw new Error('bluffproof verify closed the connection');
+}@timeout@);
+// END GENERATED PARITY TESTS

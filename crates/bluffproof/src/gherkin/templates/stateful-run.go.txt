@@ -1,0 +1,39 @@
+
+// parityRun runs one sequence of commands on a new adapter. place names the step that runs.
+func parityRun(message json.RawMessage, place *string) (any, error) {
+	var input struct {
+		Setup    Setup `json:"setup"`
+		Commands []struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+		} `json:"commands"`
+	}
+	if err := json.Unmarshal(message, &input); err != nil {
+		panic(fmt.Sprintf("cannot read the input: %v", err))
+	}
+	adapter := start(@setup@)
+	steps := []any{}
+	for index, command := range input.Commands {
+		*place = fmt.Sprintf("command %d (%s)", index+1, command.Name)
+		var result any = struct{}{}
+		switch command.Name {
+@commands@		default:
+			panic("the feature has no such command")
+		}
+		plain, err := parityPlain(reflect.ValueOf(result), *place)
+		if err != nil {
+			return nil, err
+		}
+		step := map[string]any{"result": plain}
+@state@		steps = append(steps, step)
+	}
+	return map[string]any{"steps": steps}, nil
+}
+
+func parityArgs[T any](message json.RawMessage) T {
+	var args T
+	if err := json.Unmarshal(message, &args); err != nil {
+		panic(fmt.Sprintf("cannot read the arguments: %v", err))
+	}
+	return args
+}

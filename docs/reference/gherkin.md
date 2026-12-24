@@ -18,6 +18,7 @@ Every error names the file and line, for example
 | `@int(<field>, <field>)` | Before `Feature:`. Makes the fields signed integers. See [Signed integers](#signed-integers). |
 | `@optional(<field>, <field>[])` | Before `Feature:`. Lets a field, or the elements of an array, be `null`. See [Optional values](#optional-values). |
 | `@range(<field>, <min>..<max>)` | Before `Feature:`. The numbers the field can hold, both ends included. See [Number ranges](#number-ranges). |
+| `@stateful` | Before `Feature:`. Scenarios are sequences of commands. See [Sequences of commands](#sequences-of-commands). |
 | `Feature: <title>` | Required. Lines up to the first keyword are a description. |
 | `Background:` | Steps added to every scenario in its scope. One before the first scenario of the feature, and one at the top of each `Rule:`. |
 | `Rule: <title>` | A rule to prove. Its theorem stub is `rule_<n>_<title in snake_case>`. Lines up to the first keyword are a description. |
@@ -74,7 +75,8 @@ An array can hold the same key twice and has an order, so say in a rule what a r
 means, and sort the entries in the output.
 
 This feature uses every construct except [`@int`](#signed-integers),
-[`@optional`](#optional-values) and [`@range`](#number-ranges):
+[`@optional`](#optional-values), [`@range`](#number-ranges) and
+[`@stateful`](#sequences-of-commands):
 
 ```gherkin
 # Prices follow the 2026 carrier contract.
@@ -249,6 +251,45 @@ The Lean types stay `Nat` and `Int`, and each theorem still has to hold for ever
 therefore cannot make a false rule provable. If a rule holds only inside the range, say so in the
 rule and give its theorem the condition, as in `(h : input.minutes ≤ 525600)`.
 
+## Sequences of commands
+
+With `@stateful`, a scenario is a setup and a sequence of commands instead of one input and one
+output. [Test a sequence of commands](../guides/stateful.md) is the guide.
+
+```gherkin
+@slug(04-attempts) @stateful
+Feature: Login attempts
+
+  Rule: The account locks when the limit is reached
+
+    Scenario: Two wrong passwords
+      Given limit is 2
+      When login: correct is false
+      Then allowed is false
+      And state: locked is false
+      When login: correct is false
+      Then allowed is false
+      And state: locked is true
+      When unlock
+      Then state: locked is false
+```
+
+| Step | Meaning |
+|---|---|
+| `Given <values>` | The setup. It comes before the first `When`, and a `Background:` holds nothing else. |
+| `When <command>: <values>` | One command and its arguments. With a DataTable or a DocString, the values go there: `When login:` |
+| `When <command>` | A command without arguments |
+| `Then <values>` | What the command before it returned. A command that returns nothing has no such step. |
+| `Then state: <values>`, `And state: <values>` | What the state shows after the command. When one command has such a step, every command needs one. |
+
+A command has the same arguments and the same results everywhere, and so does the state. Its name is
+written like a key, in `camelCase`, and cannot be `state`. Any other text after `When` is an error,
+because it would not run. Two fields with the same name share their `@enum`, `@int`, `@optional`
+or `@range` tag, also in different commands.
+
+`compile` generates one Lean structure for the arguments and one for the results of each command, such
+as `LoginArgs` and `LoginResult`, and also `Setup` and `Observed`.
+
 ## Where Lean arithmetic differs
 
 The model is the reference, so parity fails when the implementation uses its language's own
@@ -283,7 +324,7 @@ keyword is a heading, every step is a list item, and a paragraph under `# Featur
 
 | Classic Gherkin | Cucumber Markdown |
 |---|---|
-| `@slug(<slug>)`, `@enum(<field>: <a>, <b>)`, `@int(<field>)`, `@optional(<field>)`, `@range(<field>, <min>..<max>)` | The tag in inline code on its own line above `# Feature:`, such as `` `@slug(02-shipping-quote)` ``. A bare tag line there works too. |
+| `@slug(<slug>)`, `@enum(<field>: <a>, <b>)`, `@int(<field>)`, `@optional(<field>)`, `@range(<field>, <min>..<max>)`, `@stateful` | The tag in inline code on its own line above `# Feature:`, such as `` `@slug(02-shipping-quote)` ``. A bare tag line there works too. |
 | `Feature: <title>` | `# Feature: <title>` |
 | `Rule: <title>` | `## Rule: <title>` |
 | `Background:` | `### Background:` |

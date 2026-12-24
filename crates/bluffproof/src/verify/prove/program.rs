@@ -146,6 +146,9 @@ pub(super) struct Theorem {
     pub(super) model: Option<Value>,
     /// The values of all variables.
     pub(super) values: Option<Vec<Value>>,
+    /// Whether one of them is a state, given as the commands that lead to it.
+    #[serde(default)]
+    pub(super) reached: bool,
     pub(super) part: Option<String>,
     pub(super) left: Option<String>,
     pub(super) right: Option<String>,
@@ -359,6 +362,7 @@ impl<'a> Job<'a> {
             "unstated": target.unstated,
             "unmodeled": target.unmodeled,
             "compiled": target.blocks.is_some(),
+            "machine": target.is_machine(),
             "rules": (target.blocks.as_ref()).map_or(&[][..], |blocks| blocks.rules()),
             "unjudged": self.unjudged,
             "search": self.search.name(),

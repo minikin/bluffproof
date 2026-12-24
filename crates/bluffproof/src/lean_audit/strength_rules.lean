@@ -1381,8 +1381,13 @@ private unsafe def Rules.judgeFault (rules : Rules) (fault : Shown)
 
 /-- Checks the rules of one spec. Returns how many threads wait after their last step. -/
 private unsafe def checkRules (scored : Scored) : IO Nat := do
-  let id := scored.scoring.spec.id
+  let { id, generated, .. } := scored.scoring.spec
   print "rules" [("spec", id)]
+  -- Only a stateful feature has such definitions. Its rules are about each state that commands can lead to,
+  -- most of which no answer shows. A sequence that shows a fault does not say what they mean for it.
+  unless generated.isEmpty do
+    print "unruled" [("spec", id), ("reason", "this check does not look at the rules of a @stateful feature")]
+    return 0
   let clock : Clock := { stop := (← IO.monoMsNow) + maxTotal, stopped := ← IO.mkRef 0, isLate := ← IO.mkRef false }
   match ← readRules scored clock with
   | .error reason => print "unruled" [("spec", id), ("reason", .str reason)]

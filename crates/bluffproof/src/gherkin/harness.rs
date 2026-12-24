@@ -11,12 +11,17 @@ use super::compiler::{
     block_offsets, exists_or_symlink, generated_markers, out_of_sync, read_optional,
 };
 use super::inputs::Constants;
+use super::machine::{self, stateful};
 use super::ranges::end_inputs;
 use super::{FeatureSpec, Fields, KnownWireType, catch_all, go};
 use crate::digest::{Algorithm, Digest};
 use crate::verify::{InitLanguage, canonical_target};
 
-const RUST: &str = include_str!("templates/parity.rs.txt");
+const RUST: &str = concat!(
+    include_str!("templates/parity.rs.txt"),
+    include_str!("templates/parity-json.rs.txt"),
+    include_str!("templates/parity-end.rs.txt")
+);
 const PYTHON: &str = include_str!("templates/parity.py.txt");
 const TYPESCRIPT: &str = include_str!("templates/parity.ts.txt");
 const RUST_SAMPLER: &str = include_str!("templates/parity-sampler.rs.txt");
@@ -227,8 +232,20 @@ pub(crate) fn has_go_tests(root: &Path) -> bool {
             == super::compiler::SpecsDirState::HasRegularFeatures
 }
 
-/// The directory with the Go test of `feature`, relative to `root`, when there is one.
+/// Where the generated adapter of `feature` is, relative to `root`, when there is one: the
+/// directory of the Go test, or for a stateful feature the test in any language.
 pub(crate) fn adapter_directory(root: &Path, feature: &FeatureSpec) -> Option<String> {
+    if feature.machine.is_some() {
+        let mut paths = (existing_active_languages(root, feature).into_iter())
+            .map(|language| path(root, feature, language));
+        let path = paths.next()?;
+        return Some(
+            path.strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string(),
+        );
+    }
     let test = go::generated_path(root, &feature.slug);
     test.is_file().then(|| go::directory(&feature.slug))
 }
@@ -470,6 +487,9 @@ pub(super) fn plan_with_fallback(
                 return Err(missing_markers(&path));
             }
             let generated = generated();
+            if stateful::is_stateful_test(source) != feature.machine.is_some() {
+                return Err(stateful::changed_kind(&path, feature.machine.is_some()));
+            }
             let [new_header, new_footer] =
                 regions(&generated, language).ok_or("invalid generated parity template")?;
             format!(
@@ -562,7 +582,8 @@ fn check_production_adapter(
     let source =
         fs::read_to_string(path).map_err(|err| format!("reading {}: {err}", path.display()))?;
     let [header, footer] = regions(&source, language).ok_or_else(|| missing_markers(path))?;
-    if let Some(problem) = scaffold_use(&source, &header, &footer, language) {
+    let unconnected = stateful::unconnected(feature, language);
+    if let Some(problem) = scaffold_use(&source, &header, &footer, language, unconnected) {
         return Err(format!("{} {problem}", path.display()));
     }
     let line = catch_all_line(&source, &header, &footer, language);
@@ -618,6 +639,7 @@ fn scaffold_use(
     header: &Range<usize>,
     footer: &Range<usize>,
     language: InitLanguage,
+    unconnected: Option<&str>,
 ) -> Option<&'static str> {
     let code = erase_comments_and_literals(source, language);
     let with_line_comments = erase_code_spans_bytes(source.as_bytes(), language, false);
@@ -641,6 +663,12 @@ fn scaffold_use(
         header.end..footer.start,
         footer.end..source.len(),
     ];
+    let is_unconnected = |name: &str| outside.iter().any(|part| has_token(part, name.as_bytes()));
+    if unconnected.is_some_and(is_unconnected) {
+        return Some(
+            "has an Adapter that is not connected yet, so it does not test your code. Let every method of Adapter call the production implementation.",
+        );
+    }
     if outside.iter().any(|part| has_token(part, b"SCENARIOS")) {
         return Some(
             "uses the scaffolded SCENARIOS lookup. Replace it in evaluate with a call to the production implementation.",
@@ -662,6 +690,9 @@ pub(crate) fn generated_case_count(feature: &FeatureSpec) -> usize {
 /// optional values of those, when that domain has between 1 and 1,000 values. `None` keeps
 /// sampling.
 pub(crate) fn exhaustive_inputs(feature: &FeatureSpec) -> Option<Vec<Value>> {
+    if feature.machine.is_some() {
+        return None;
+    }
     let count = finite_input_count(&feature.input)?;
     let cells = enumerate_fields(&feature.input);
     (cells.len() == count).then_some(cells)
@@ -730,7 +761,7 @@ fn enumerate_type(ty: &KnownWireType) -> Vec<Value> {
 
 /// The number of values in a sampled domain, counted up to twice the distinct-input floor.
 /// Arrays are sampled up to 15 elements long.
-fn sampled_domain_size(fields: &Fields) -> usize {
+pub(super) fn sampled_domain_size(fields: &Fields) -> usize {
     fields.values().fold(1, |size, field| {
         size.saturating_mul(sampled_type_size(field))
             .min(2 * DISTINCT_FLOOR)
@@ -766,6 +797,9 @@ fn sampled_distinct_floor(fields: &Fields) -> usize {
 }
 
 pub(crate) fn min_distinct_bdd_inputs(feature: &FeatureSpec) -> usize {
+    if let Some(machine) = &feature.machine {
+        return machine::sequences::distinct_floor(machine);
+    }
     exhaustive_inputs(feature).map_or_else(
         || sampled_distinct_floor(&feature.input),
         |cells| cells.len(),
@@ -967,7 +1001,7 @@ fn regions(source: &str, language: InitLanguage) -> Option<[Range<usize>; 2]> {
 /// `@no-option@`, which keeps it when the feature has none. `@range@` and `@no-range@` do the same
 /// for a number with a range. Generated tests of features without these types so hold no code
 /// for them.
-fn typed_lines(feature: &FeatureSpec, template: &str) -> String {
+pub(super) fn typed_lines(feature: &FeatureSpec, template: &str) -> String {
     let (int, option) = (feature.uses_int(), feature.uses_option());
     let ranged = feature.uses(|ty| matches!(ty, KnownWireType::Ranged { .. }));
     let marks = [
@@ -994,6 +1028,11 @@ fn typed_lines(feature: &FeatureSpec, template: &str) -> String {
 }
 
 fn render(root: &Path, feature: &FeatureSpec, language: InitLanguage) -> String {
+    if let Some(machine) = feature.machine.as_ref()
+        && language != InitLanguage::Go
+    {
+        return stateful::render(root, feature, machine, language);
+    }
     let language = match language {
         InitLanguage::Rust => Embedded::Rust,
         InitLanguage::TypeScript => Embedded::TypeScript,
@@ -1243,7 +1282,7 @@ fn random_fixture(
     }
 }
 
-fn typescript_imports(root: &Path, framework: bool) -> &'static str {
+pub(super) fn typescript_imports(root: &Path, framework: bool) -> &'static str {
     match (npm_has_dependency(root, "vitest"), framework) {
         (true, true) => "import { test } from 'vitest';\nimport * as fc from 'fast-check';",
         (true, false) => "import { test } from 'vitest';",
@@ -1316,11 +1355,19 @@ pub(super) fn substitute(template: &str, replacements: &[(&str, &str)]) -> Strin
 
 /// Names the fields and types of `feature`, so that an adapter made for others is noticed.
 pub(crate) fn schema_hash(feature: &FeatureSpec) -> String {
-    let schema = json!({
-        "slug": feature.slug,
-        "input": shape_object(&feature.input),
-        "output": shape_object(&feature.output),
-    });
+    let schema = if let Some(machine) = &feature.machine {
+        let groups = machine.groups();
+        let groups = groups
+            .iter()
+            .map(|(name, fields)| (name.clone(), shape_object(fields)));
+        json!({"slug": feature.slug, "machine": groups.collect::<serde_json::Map<_, _>>()})
+    } else {
+        json!({
+            "slug": feature.slug,
+            "input": shape_object(&feature.input),
+            "output": shape_object(&feature.output),
+        })
+    };
     let mut digest = Digest::new(Algorithm::Sha256);
     digest.update(schema.to_string().as_bytes());
     format!("sha256:{}", digest.hex())
@@ -1401,6 +1448,9 @@ fn rust_scenarios(scenarios: &[Value]) -> String {
 }
 
 pub(crate) fn invalid_inputs(feature: &FeatureSpec) -> Vec<String> {
+    if let Some(machine) = &feature.machine {
+        return machine::sequences::invalid(feature, machine);
+    }
     let input = &feature.scenarios[0].input;
     let mut invalid = vec![String::from("[]")];
     let mut extra = input.clone();
@@ -1419,7 +1469,7 @@ pub(crate) fn invalid_inputs(feature: &FeatureSpec) -> Vec<String> {
     invalid
 }
 
-fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
+pub(super) fn wrong_values(ty: &KnownWireType) -> Vec<Value> {
     match ty {
         KnownWireType::Nat => vec![
             json!(true),
@@ -1774,7 +1824,7 @@ mod tests {
                     "{before}\n{comment} BEGIN GENERATED PARITY HARNESS\nSCENARIOS Oracle\n{comment} END GENERATED PARITY HARNESS\n{between}\n{comment} BEGIN GENERATED PARITY TESTS\nSCENARIOS Oracle\n{comment} END GENERATED PARITY TESTS\n{after}\n"
                 );
                 let [header, footer] = regions(&source, language).expect("generated blocks");
-                scaffold_use(&source, &header, &footer, language)
+                scaffold_use(&source, &header, &footer, language, None)
             };
             let connected =
                 format!("evaluate(input) {comment} not SCENARIOS, Oracle or BLUFFPROOF_ORACLE_BIN");
@@ -1909,9 +1959,11 @@ mod tests {
                 title: "Sample".into(),
                 input: scenario_input,
                 output,
+                commands: Vec::new(),
             }],
             input,
             output: Fields::new(),
+            machine: None,
             lines: super::super::SourceLines::default(),
             declared: std::collections::BTreeMap::new(),
             ranges: std::collections::BTreeMap::new(),

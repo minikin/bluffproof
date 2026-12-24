@@ -1,0 +1,139 @@
+#[rustfmt::skip]
+#[allow(clippy::panic, dead_code, reason = "a feature can use any subset of the values")]
+impl Json {
+    /// An object with these fields.
+    fn object<const N: usize>(fields: [(&str, Self); N]) -> Self {
+        Self::Object(fields.map(|(key, value)| (key.to_owned(), value)).into())
+    }
+
+    /// The value of a field.
+    fn get(&self, key: &str) -> &Self {
+        match self {
+            Self::Object(fields) if fields.contains_key(key) => &fields[key],
+            _ => panic!("no field {key:?} in {}", self.encode()),
+        }
+    }
+
+    fn nat(&self, key: &str) -> u64 {
+        match self.get(key) {
+            Self::Nat(value) => *value,
+            other => panic!("{key:?} is not a Nat: {}", other.encode()),
+        }
+    }
+
+@int@    fn int(&self, key: &str) -> i64 {
+@int@        match self.get(key) {
+@int@            Self::Int(value) => *value,
+@int@            Self::Nat(value) => i64::try_from(*value).expect("a Nat is below 2^53"),
+@int@            other => panic!("{key:?} is not an Int: {}", other.encode()),
+@int@        }
+@int@    }
+@int@
+    fn flag(&self, key: &str) -> bool {
+        match self.get(key) {
+            Self::Bool(value) => *value,
+            other => panic!("{key:?} is not a Bool: {}", other.encode()),
+        }
+    }
+
+    /// A String, or the name of an enum value.
+    fn text(&self, key: &str) -> &str {
+        match self.get(key) {
+            Self::String(value) => value,
+            other => panic!("{key:?} is not a String: {}", other.encode()),
+        }
+    }
+
+    fn list(&self, key: &str) -> &[Self] {
+        match self.get(key) {
+            Self::Array(items) => items,
+            other => panic!("{key:?} is not a list: {}", other.encode()),
+        }
+    }
+}
+
+#[rustfmt::skip]
+#[allow(dead_code, reason = "unused once Adapter calls your code")]
+#[allow(clippy::panic)]
+/// Stands in for your code until `Adapter` calls it.
+fn not_connected<A, T>(_: A) -> T {
+    panic!("Adapter does not call your code yet")
+}
+// END GENERATED PARITY HARNESS
+
+@adapter@
+// BEGIN GENERATED PARITY TESTS
+#[rustfmt::skip]
+#[allow(clippy::panic)]
+/// Runs one sequence of commands on a new adapter. `place` names the step that runs.
+fn run(input: &Json, place: &mut String) -> Json {
+@start@    let mut steps = Vec::new();
+    for (index, command) in input.list("commands").iter().enumerate() {
+        let name = command.text("name");
+        *place = format!("command {} ({name})", index + 1);
+@args@        let result = match name {
+@commands@            _ => panic!("the feature has no such command"),
+        };
+        steps.push(@step@);
+    }
+    Json::object([("steps", Json::Array(steps))])
+}
+
+#[rustfmt::skip]
+fn panic_text(cause: &(dyn std::any::Any + Send)) -> String {
+    let text = cause.downcast_ref::<String>().map(String::as_str);
+    let text = text.or_else(|| cause.downcast_ref::<&str>().copied());
+    text.unwrap_or("no panic message").to_owned()
+}
+
+#[rustfmt::skip]
+fn answer(message: &Json) -> String {
+    let id = message.get("id").encode();
+    let mut place = String::from("start");
+    match catch_unwind(AssertUnwindSafe(|| run(message.get("input"), &mut place).encode())) {
+        Ok(output) => format!("{{\"type\":\"result\",\"id\":{id},\"output\":{output}}}\n"),
+        Err(cause) => {
+            let text = quote(&format!("{place}: {}", panic_text(cause.as_ref())));
+            format!("{{\"type\":\"panic\",\"id\":{id},\"message\":{text}}}\n")
+        }
+    }
+}
+
+/// Runs the sequences that `bluffproof verify` sends, and returns what `Adapter` answers.
+/// Bluffproof compares the answers with the proven model.
+#[cfg(unix)]
+#[test]
+#[rustfmt::skip]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+fn agrees_with_the_model() {
+    let Some(address) = std::env::var_os("BLUFFPROOF_ADAPTER_SOCKET") else {
+        return;
+    };
+    let mut socket = std::os::unix::net::UnixStream::connect(address)
+        .expect("connect to bluffproof verify");
+    let reader = BufReader::new(socket.try_clone().expect("read from bluffproof verify"));
+    let token = quote(&std::env::var("BLUFFPROOF_ADAPTER_TOKEN").unwrap_or_default());
+    let hello = format!(
+        "{{\"type\":\"hello\",\"protocols\":[1],\"token\":{token},\"adapter\":\"rust\",\"spec\":\"{SLUG}\",\"schema\":\"{SCHEMA}\"}}\n"
+    );
+    socket.write_all(hello.as_bytes()).expect("write to bluffproof verify");
+    for line in reader.lines() {
+        let line = line.expect("read from bluffproof verify");
+        let message = Json::parse(&line).expect("a message of bluffproof verify");
+        match message.text("type") {
+            "welcome" => {}
+            "case" => {
+                let answer = answer(&message);
+                socket.write_all(answer.as_bytes()).expect("write to bluffproof verify");
+            }
+            "done" => {
+                assert!(message.flag("passed"), "{}", message.text("message"));
+                return;
+            }
+            "skip" => return,
+            _ => panic!("bluffproof verify refused this test: {}", message.text("message")),
+        }
+    }
+    panic!("bluffproof verify closed the connection");
+}
+// END GENERATED PARITY TESTS

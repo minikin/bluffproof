@@ -71,6 +71,11 @@ are booleans, enums or numbers with a small range and there are at most 1,000 co
 
 [Parity evidence](../reference/evidence.md) has the minimums and the full input rules.
 
+For a `@stateful` feature, one input is a setup and a sequence of commands, and the answer is what
+each command returned and what can be seen of the state after it. The project's test then starts no
+oracle: `verify` chooses the sequences, asks the oracle, sends each sequence to the test and compares
+the answers. [Test a sequence of commands](../guides/stateful.md#5-verify) says which sequences it tries.
+
 ## How much the inputs would notice
 
 A pass says that no compared input showed a difference. It does not say whether the inputs could
@@ -83,8 +88,6 @@ so it fails no run unless you set a threshold.
 The same faults test the rules. When no theorem and no scenario is false for a broken model, the
 rules leave its answer open, and `verify` shows
 [the answer and the rule](../reference/evidence.md#answers-that-the-rules-leave-open).
-
-<!-- pending: stateful testing -->
 
 ## One oracle process per suite
 

@@ -73,6 +73,9 @@ struct Counterexample {
     /// `kernel` when Lean proved that the statement is false for these values, otherwise
     /// `evaluation`.
     confirmed_by: &'static str,
+    /// Whether a value is the commands that lead to a state.
+    #[serde(skip)]
+    reached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +128,19 @@ struct Spec {
     missing: Vec<String>,
     /// Whether the model is still the one `compile` wrote.
     placeholder_model: bool,
+    #[serde(skip)]
+    machine: bool,
+}
+
+impl Spec {
+    /// What a person writes as the model.
+    fn model(&self) -> &'static str {
+        if self.machine {
+            "the functions of the commands"
+        } else {
+            "`evaluate`"
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -234,6 +250,7 @@ fn counterexample(found: &Theorem) -> Option<Counterexample> {
         left: text(&found.left).map(|left| clip(&left)),
         right: text(&found.right).map(|right| clip(&right)),
         confirmed_by: if found.kernel { "kernel" } else { "evaluation" },
+        reached: found.reached,
     })
 }
 
@@ -308,6 +325,7 @@ fn spec(target: &Target, found: &Found, kept: &BTreeSet<String>, wrote: bool) ->
         problems: Vec::new(),
         missing: target.missing.clone(),
         placeholder_model: target.unmodeled,
+        machine: target.is_machine(),
     };
     let mut examples = Vec::new();
     for record in &found.records {
@@ -447,6 +465,9 @@ impl<'a> Live<'a> {
 
 fn scenario_lines(target: &Target, mismatches: &[Mismatch]) -> String {
     let total = (target.feature.as_ref()).map_or(0, |feature| feature.scenarios.len());
+    if target.unmodeled && target.is_machine() {
+        return format!("  scenarios  {total}, and no model to compare them with yet\n");
+    }
     if target.unmodeled {
         return format!(
             "  scenarios  {total} in the model that `compile` wrote, which only looks them up\n"
@@ -490,6 +511,9 @@ fn rule_lines(rule: &Rule) -> String {
             Some(input) if found.values.len() == 1 => line("Input:  ", &input.to_string()),
             _ => line("Values: ", &json!(found.values).to_string()),
         }
+        if found.reached {
+            line("", "A state is given as the commands that lead to it.");
+        }
         if let Some(model) = &found.model {
             line("Model:  ", &model.to_string());
         }
@@ -519,12 +543,17 @@ fn rule_lines(rule: &Rule) -> String {
 fn next_action(specs: &[Spec]) -> (i32, String) {
     let unproved = Code::RuleUnproved.exit_code();
     if let Some(spec) = specs.iter().find(|spec| spec.placeholder_model) {
-        let text = format!("Write `evaluate` in {}. Then state each rule.", spec.file);
+        let text = format!(
+            "Write {} in {}. Then state each rule.",
+            spec.model(),
+            spec.file
+        );
         return (unproved, text);
     }
     if let Some(spec) = specs.iter().find(|spec| !spec.mismatches.is_empty()) {
         let text = format!(
-            "Correct `evaluate` in {}, or ask the user about the scenario.",
+            "Correct {} in {}, or ask the user about the scenario.",
+            spec.model(),
             spec.file
         );
         return (Code::Scenario.exit_code(), text);
@@ -570,7 +599,10 @@ fn next_rule(specs: &[Spec], status: Status) -> Option<String> {
     let name = format!("{} ({}:{})", short(&rule.theorem), spec.file, rule.line);
     Some(match status {
         Status::False => format!("Fix the model, or ask the user about the rule: {name} is false."),
-        Status::Unstated => format!("State the rule in {name} for every input."),
+        Status::Unstated => {
+            let every = if spec.machine { "state" } else { "input" };
+            format!("State the rule in {name} for every {every}.")
+        }
         Status::Empty => {
             let helper = if rule.title.is_none() {
                 " If it only helps another proof, write `private theorem`."
@@ -578,7 +610,8 @@ fn next_rule(specs: &[Spec], status: Status) -> Option<String> {
                 ""
             };
             format!(
-                "Say in {name} what the rule promises about `evaluate`, or ask the user about the rule.{helper}"
+                "Say in {name} what the rule promises about {}, or ask the user about the rule.{helper}",
+                spec.model()
             )
         }
         Status::NotExamined => format!("Run `bluffproof prove` again for {name}."),

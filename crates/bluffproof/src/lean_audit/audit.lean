@@ -27,6 +27,29 @@ private def hasReservedSuffix (name : Name) : Bool :=
     | .str _ part => reservedSuffixes.any (·.isPrefixOf part)
     | _ => false
 
+/-- Whether `name` is the function that Lean derives to compare two values of a type with many
+constructors. Lean makes it again here, and the type and the value have to be the same. -/
+private def isSameCtorMatch (env : Environment) (name : Name) : IO Bool := do
+  let .str type "match_on_same_ctor" := name.eraseMacroScopes | return false
+  let some (.inductInfo _) := env.find? type | return false
+  let again := `bluffproof ++ type
+  let part := `het
+  let made ← try
+      let make : MetaM Environment := do
+        mkCasesOnSameCtor again type
+        getEnv
+      let (made, _, _) ← make.toIO { fileName := "", fileMap := default } { env }
+      pure made
+    catch _ => return false
+  return [(name, again), (name ++ part, again ++ part)].all fun (found, again_) =>
+    match env.find? found, made.find? again_ with
+    | some (.defnInfo found), some (.defnInfo made) =>
+      let value := made.value.replace fun
+        | .const used levels => if used == again ++ part then some (.const (name ++ part) levels) else none
+        | _ => none
+      found.levelParams == made.levelParams && found.type == made.type && found.value == value
+    | _, _ => false
+
 private structure ModuleAudit where
   env : Environment
   fromToolchain : Array Bool
@@ -62,7 +85,7 @@ private def ModuleAudit.extensions (audit : ModuleAudit) (data : ModuleData) : I
     let derived := isAuxRecursor env name || match env.find? name.getPrefix with
       | some (.inductInfo _) | some (.ctorInfo _) => true
       | _ => false
-    unless derived do reject "attribute" name
+    unless derived || (← isSameCtorMatch env name) do reject "attribute" name
   let checked := [``Lean.Elab.Term.elabAsElim, ``Lean.Compiler.implementedByAttr, ``Lean.externAttr, ``Lean.exportAttr,
     ``Lean.regularInitAttr, ``Lean.builtinInitAttr, ``Lean.Elab.macroAttribute]
   for (extension, entries) in data.entries do

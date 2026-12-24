@@ -65,6 +65,22 @@ which also covers decimals, maps and
 [where Lean arithmetic differs](../reference/gherkin.md#where-lean-arithmetic-differs) from your
 language.
 
+For a [sequence of commands](stateful.md), write `` `@stateful` `` on a line of its own in the Purpose.
+Each `**WHEN**` is then one command with its values, and a `**THEN**` step holds its result or the
+state after it:
+
+```markdown
+#### Scenario: A second client waits
+
+- **GIVEN** ttl is 30
+- **WHEN** acquire: client is "a" and now is 0
+- **THEN** granted is true
+- **AND** state: held is true
+- **WHEN** acquire: client is "b" and now is 29
+- **THEN** granted is false
+- **AND** state: held is true
+```
+
 ## 3. Compile, prove and verify
 
 Run `bluffproof compile`, then write the model, the proofs and the parity adapter as

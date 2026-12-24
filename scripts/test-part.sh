@@ -6,7 +6,7 @@
 #
 #   system  what depends on the operating system: files, paths, links and processes
 #   parity  the slow test files that compare real code with a model, and those of `prove`
-#   proofs  the slow test files about the proof checks and the strength score
+#   proofs  the slow test files about the proof checks, the strength score and stateful features
 #   rest    every test that `parity` and `proofs` leave out, new files included
 #
 # `parity`, `proofs` and `rest` together are all tests. `system` repeats some of them for a quick answer.
@@ -16,7 +16,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 system=" check_approved compile_snapshot compile_transaction docs feature_reading guard_and_cli
  json_report output plan spec_diff supply_chain untrusted_project "
 parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs prove typed_fields "
-proofs=" proof_audit proof_cache ranges strength "
+proofs=" proof_audit proof_cache ranges stateful_audit stateful_parity strength "
 
 part="${1:-}"
 coverage="${2:-}"

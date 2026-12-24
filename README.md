@@ -107,7 +107,8 @@ tested and trusted, and what an author who wants to cheat could do. The
 
 ## When not to use it
 
-- The behavior depends on time, network, files or threads that you cannot pass in as input.
+- The behavior depends on time, network, files or threads that you cannot pass in as input. State that
+  changes from call to call works, as a [sequence of commands](docs/guides/stateful.md).
 - The inputs or outputs are decimals, or integers above 2^53 - 1. Amounts work as whole minor units,
   such as cents. Negative numbers and `null` work, [with a tag](docs/reference/gherkin.md#signed-integers).
 - You cannot state the rules more simply than the code. Then the model only repeats the code.
@@ -217,9 +218,10 @@ shows how to run `main`.
 
 ## Examples and spec library
 
-[examples/](examples) holds seven standalone projects. Three start from a Gherkin feature
+[examples/](examples) holds eight standalone projects. Four start from a Gherkin feature
 ([bdd-access](examples/bdd-access), [bdd-rate-limit](examples/bdd-rate-limit),
-[go-rate-limit](examples/go-rate-limit)), one from an
+[go-rate-limit](examples/go-rate-limit), and [python-lease](examples/python-lease), which describes a
+sequence of commands), one from an
 OpenSpec capability ([openspec-shipping](examples/openspec-shipping)), and three check a
 published package against a hand-written spec
 ([typescript-lru-cache](examples/typescript-lru-cache),

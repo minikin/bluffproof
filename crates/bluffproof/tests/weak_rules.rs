@@ -591,6 +591,86 @@ fn a_rule_about_each_place_of_a_list_is_tried_with_all_places() {
     }
 }
 
+const PAYMENTS: &str = "`@stateful`
+
+# Feature: Parking
+
+## Rule: From 100 paid in all there is no bonus
+
+### Scenario: The payments add up
+
+* When pay: amount is 40
+* Then bonus is 7
+* When pay: amount is 60
+* Then bonus is 0
+";
+
+/// No answer shows the sum of the payments, only the bonus.
+const PAYMENTS_MODEL: &str = "structure State where
+  total : Nat
+  deriving Repr, DecidableEq
+
+def init : State := { total := 0 }
+
+def onPay (state : State) (args : PayArgs) : State × PayResult :=
+  let total := state.total + args.amount
+  ({ total }, { bonus := if total ≥ 100 then 0 else 7 })";
+
+/// A fault can break the first rule only through the state, so nothing may call it weak. The second one is
+/// weak, but nothing says so about the first one.
+#[test]
+fn the_rules_of_a_stateful_feature_are_not_judged_and_the_report_says_so() {
+    let Some(project) = Project::with(PAYMENTS) else {
+        return;
+    };
+    let module = project.path("formal/Specs/Parking.lean");
+    let types = "-- END GENERATED TYPES\n";
+    let model = format!("{types}\n{PAYMENTS_MODEL}");
+    splice(&module, types, "-- BEGIN GENERATED WIRE", &model);
+    splice(
+        &project.path("tests/test_01_parking_oracle.py"),
+        "class Adapter",
+        "# BEGIN GENERATED PARITY TESTS",
+        "class Adapter:
+    def __init__(self):
+        self.total = 0
+
+    def pay(self, args):
+        self.total += args[\"amount\"]
+        return {\"bonus\": 0 if self.total >= 100 else 7}
+
+",
+    );
+    let complete = "(onPay state args).1.total = state.total + args.amount ∧
+    (onPay state args).2.bonus = if state.total + args.amount ≥ 100 then 0 else 7 := by
+  simp [onPay]";
+    let weak = "(onPay state args).2.bonus ≤ 7 := by
+  simp only [onPay]
+  split <;> simp";
+    for conclusion in [complete, weak] {
+        let rule = format!(
+            "theorem rule_1_from_100_paid_in_all_there_is_no_bonus (state : State)
+    (_h : Reachable state) (args : PayArgs) :
+    {conclusion}"
+        );
+        splice(&module, "theorem rule_1", "end Specs.Parking", &rule);
+        let spec = project.strength();
+        assert_eq!(spec["status"], "scored", "{spec:#}");
+        let rules = &spec["rules"];
+        let reason = "this check does not look at the rules of a @stateful feature";
+        assert_eq!(rules["reason"], reason, "{rules:#}");
+        assert_eq!(rules["gaps"], json!([]), "{rules:#}");
+        for field in ["accepted", "contradicted", "unclear", "untried"] {
+            assert_eq!(count(rules, field), 0, "{field}: {rules:#}");
+        }
+        let text = project.text();
+        let line =
+            format!("Not checked whether the rules of Specs.Parking exclude the faults: {reason}");
+        assert_eq!(text.matches(&line).count(), 1, "{text}");
+        assert!(!text.contains("No rule or scenario excludes"), "{text}");
+    }
+}
+
 /// What the check has to find out about the rules of a small spec.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Expected {

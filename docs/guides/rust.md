@@ -20,7 +20,8 @@ cargo add --dev proptest serde_json
 
 `verify` runs `cargo test --locked --workspace`, and `--locked` refuses to create a missing
 `Cargo.lock`. `cargo add` writes one. A crate that has never resolved its dependencies needs
-`cargo generate-lockfile` once.
+`cargo generate-lockfile` once. When your own suite command starts `cargo` without `--locked`, `verify`
+writes a missing `Cargo.lock` before it starts.
 
 `init` writes `tests/01_clamp_oracle.rs`, a starter test that pipes 100 fixed values, 0 to
 98 and `9007199254740991`, through one oracle process. A file name that starts with a digit is a valid test target.

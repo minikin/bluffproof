@@ -379,4 +379,5 @@ process of its own, and changes neither the evidence nor the proof cache. When i
 computed, the result of the run stays as it was and the report says why there is no score. The one
 way it can fail a run is `[strength] min_percent`: the stage is then `Strength`, the exit code 13, and
 no verification stamp is written. The code is `BP305` for a score that is too low and `BP306` for a
-spec without one, or with a part of the model that no compared fault changes. [Threshold](evidence.md#threshold) has the details.
+spec without one, with a part of the model that no compared fault changes, or with a limit that no
+input reaches. [Threshold](evidence.md#threshold) has the details.

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::compiler::{exists_or_symlink, read_optional};
 use super::harness::{live_code, schema_hash, substitute};
+use super::machine::stateful_go;
 use super::{FeatureSpec, Fields, KnownWireType, catch_all};
 use crate::verify::{InitLanguage, to_pascal_case};
 
@@ -63,14 +64,55 @@ pub(super) fn module_file(root: &Path) -> String {
 pub(super) fn render(feature: &FeatureSpec) -> String {
     let schema = schema_hash(feature);
     let types = Types::render(feature);
+    let parts = feature
+        .machine
+        .as_ref()
+        .map_or_else(Parts::stateless, stateful_go::parts);
     substitute(
         TEMPLATE,
         &[
             ("@slug@", &feature.slug),
             ("@schema@", &schema),
             ("@types@", &types),
+            ("@connect@", &parts.connect),
+            ("@subject@", parts.subject),
+            ("@place@", parts.place),
+            ("@cause@", parts.cause),
+            ("@exit@", parts.exit),
+            ("@call@", parts.call),
+            ("@run@", &parts.run),
         ],
     )
+}
+
+/// What the generated test calls and how it reports it.
+pub(super) struct Parts {
+    pub(super) connect: String,
+    pub(super) subject: &'static str,
+    pub(super) place: &'static str,
+    pub(super) cause: &'static str,
+    pub(super) exit: &'static str,
+    pub(super) call: &'static str,
+    pub(super) run: String,
+}
+
+impl Parts {
+    fn stateless() -> Self {
+        Self {
+            connect: "// notConnected stands in for your code until evaluate in adapter_test.go calls it.\nfunc notConnected(Input) Output {\n\tpanic(\"evaluate in adapter_test.go does not call your code yet\")\n}\n\n// TestParity gives evaluate the inputs that bluffproof verify sends, and returns what it computes.\n".into(),
+            subject: "evaluate",
+            place: "",
+            cause: "\t\t\t\tanswer.Message = fmt.Sprintf(\"%v%s\", cause, parityOrigin())\n",
+            exit: "\t\t\t\tanswer.Message = \"evaluate called runtime.Goexit\"\n",
+            call: "\t\tvar input Input\n\t\tif err := json.Unmarshal(message.Input, &input); err != nil {\n\t\t\tpanic(fmt.Sprintf(\"cannot read the input: %v\", err))\n\t\t}\n\t\toutput := evaluate(input)\n\t\treturned = true\n\t\tplain, err := parityPlain(reflect.ValueOf(output), \"output\")\n",
+            run: String::new(),
+        }
+    }
+}
+
+/// The adapter that compile writes for `feature`.
+fn scaffold(feature: &FeatureSpec) -> String {
+    (feature.machine.as_ref()).map_or_else(|| ADAPTER.into(), stateful_go::scaffold)
 }
 
 /// The adapter file to write for `feature`: a new one, or the one of the slug it had before.
@@ -83,7 +125,7 @@ pub(super) fn plan_adapter(
 ) -> Result<Option<(PathBuf, String)>, String> {
     let path = adapter_path(root, &feature.slug);
     if force {
-        return Ok(Some((path, ADAPTER.into())));
+        return Ok(Some((path, scaffold(feature))));
     }
     if exists_or_symlink(&path) {
         return Ok(None);
@@ -95,7 +137,7 @@ pub(super) fn plan_adapter(
         }
         None => None,
     };
-    Ok(Some((path, moved.unwrap_or_else(|| ADAPTER.into()))))
+    Ok(Some((path, moved.unwrap_or_else(|| scaffold(feature)))))
 }
 
 /// Where the adapter file goes and where it was, when it moves. Its mode moves with it.
@@ -184,6 +226,7 @@ struct Types<'a> {
     /// The Go name of each named type, by its Lean name.
     names: BTreeMap<&'a str, String>,
     taken: BTreeSet<String>,
+    declared: BTreeSet<String>,
     out: String,
 }
 
@@ -192,8 +235,21 @@ impl<'a> Types<'a> {
         let mut types = Types {
             names: BTreeMap::new(),
             taken: BTreeSet::from(["Input".into(), "Output".into(), "TestParity".into()]),
+            declared: BTreeSet::new(),
             out: String::new(),
         };
+        if let Some(machine) = &feature.machine {
+            let groups = machine.groups();
+            types.taken = groups.iter().map(|(name, _)| name.clone()).collect();
+            types.taken.insert("TestParity".into());
+            for (_, fields) in &groups {
+                types.name_all(fields);
+            }
+            for (name, fields) in &groups {
+                types.object(name, fields);
+            }
+            return types.out;
+        }
         types.name_all(&feature.input);
         types.name_all(&feature.output);
         types.object("Input", &feature.input);
@@ -217,6 +273,8 @@ impl<'a> Types<'a> {
 
     fn name(&mut self, ty: &'a KnownWireType) {
         match ty {
+            // Fields of the same name share a type in a stateful feature.
+            KnownWireType::Enum { name, .. } if self.names.contains_key(name.as_str()) => {}
             KnownWireType::Enum { name, .. } => {
                 let short = name.strip_suffix("_Enum").unwrap_or(name);
                 let go = self.claim(type_name(short));
@@ -280,7 +338,9 @@ impl<'a> Types<'a> {
         match ty {
             KnownWireType::Enum { name, variants } => {
                 let name = self.names[name.as_str()].clone();
-                self.enumeration(&name, variants);
+                if self.declared.insert(name.clone()) {
+                    self.enumeration(&name, variants);
+                }
             }
             KnownWireType::Object {
                 type_name: name,

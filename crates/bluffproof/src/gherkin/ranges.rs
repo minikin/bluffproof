@@ -63,6 +63,13 @@ impl NumberRange {
         (self.min..=self.max).map(Value::from)
     }
 
+    /// The number `steps` after `start`, which goes on at the smallest one after the largest.
+    pub(super) fn after(self, start: i64, steps: u64) -> i64 {
+        let place = i128::from(start.max(self.min) - self.min) + i128::from(steps);
+        let size = i128::from(self.max - self.min) + 1;
+        self.min + i64::try_from(place % size).unwrap_or(0)
+    }
+
     /// Whether every number of `other` is in this range.
     pub(crate) fn covers(self, other: Self) -> bool {
         self.min <= other.min && other.max <= self.max
@@ -167,16 +174,16 @@ impl DeclaredRange {
 /// Each `@range` of a feature by field name.
 pub(super) fn declared(
     ranges: &BTreeMap<&str, NumberRange>,
-    input: &Fields,
-    output: &Fields,
+    inputs: &[&Fields],
+    outputs: &[&Fields],
 ) -> BTreeMap<String, DeclaredRange> {
     ranges
         .iter()
         .map(|(field, range)| {
             let found = DeclaredRange {
                 range: *range,
-                input: has_range(input, field),
-                output: has_range(output, field),
+                input: inputs.iter().any(|fields| has_range(fields, field)),
+                output: outputs.iter().any(|fields| has_range(fields, field)),
             };
             ((*field).to_owned(), found)
         })
@@ -213,7 +220,8 @@ pub(super) fn end_inputs(feature: &FeatureSpec) -> Vec<Value> {
     })
 }
 
-fn ends_of_fields(fields: &Fields, base: &Value) -> Vec<Value> {
+/// `base`, an object with `fields`, with each number that has a range at the two ends of it.
+pub(super) fn ends_of_fields(fields: &Fields, base: &Value) -> Vec<Value> {
     let mut found = Vec::new();
     for (key, ty) in fields {
         let old = base.get(key).cloned().unwrap_or_else(|| sample_value(ty));
