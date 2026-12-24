@@ -289,6 +289,8 @@ Files and toolchain:
   default, it ran `lake build` before `verify`. A Lean file could run code there and replace itself
   with an honest one, so that `verify` passed. If your own workflow runs `lake build` before
   `bluffproof verify`, use the new `bluffproof verify --build-only` instead.
+- A shortened failure report always names the input that failed. It could leave out that line and
+  keep the seed.
 - The Stop hook ignores a verification stamp that Git tracks. A commit could bring one for sources
   that were never verified.
 - `verify` refuses a module of the project that shares its first name with one of Lean, such as
