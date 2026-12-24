@@ -73,6 +73,9 @@ struct Counterexample {
     /// `kernel` when Lean proved that the statement is false for these values, otherwise
     /// `evaluation`.
     confirmed_by: &'static str,
+    /// Whether a value is the commands that lead to a state.
+    #[serde(skip)]
+    reached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -247,6 +250,7 @@ fn counterexample(found: &Theorem) -> Option<Counterexample> {
         left: text(&found.left).map(|left| clip(&left)),
         right: text(&found.right).map(|right| clip(&right)),
         confirmed_by: if found.kernel { "kernel" } else { "evaluation" },
+        reached: found.reached,
     })
 }
 
@@ -506,6 +510,9 @@ fn rule_lines(rule: &Rule) -> String {
         match &found.input {
             Some(input) if found.values.len() == 1 => line("Input:  ", &input.to_string()),
             _ => line("Values: ", &json!(found.values).to_string()),
+        }
+        if found.reached {
+            line("", "A state is given as the commands that lead to it.");
         }
         if let Some(model) = &found.model {
             line("Model:  ", &model.to_string());

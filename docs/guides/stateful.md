@@ -93,8 +93,8 @@ some sequence of commands leads to `state`.
 ## 3. Prove the rules
 
 Leave a proof as `sorry` and run [`bluffproof prove`](../reference/cli.md#prove) first. It writes the
-simple proofs that it finds. For a rule about a `State` it does not look for an example that breaks
-the rule.
+simple proofs that it finds, or shows commands that break the rule. It tries at most a few thousand
+sequences, most of them short, so finding none is no evidence that the rule holds.
 
 State a rule for every reachable state, so that it holds after any sequence:
 
@@ -134,8 +134,8 @@ when an `∨` or an `if` in it holds for most sequences. The
 compared sequences, not the rules. So read what each rule promises, and when.
 
 `verify` does not notice a rule whose condition no reachable state meets. For example, a rule that
-assumes `state.count > setup.limit` says nothing when the count never passes the limit. To check a
-rule, add a scenario that meets its condition: if you cannot write one, the rule is probably empty.
+assumes `state.count > setup.limit` says nothing when the count never passes the limit. `prove` says
+so when none of the states that it tried meets the condition. To check a rule yourself, add a scenario that meets its condition: if you cannot write one, the rule is probably empty.
 
 ## 4. Connect your code
 
