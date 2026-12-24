@@ -191,6 +191,10 @@ in another way: a declaration under another name than its own, a quotient type b
 and what an inductive type says about its indices and its recursion. Each could make a false
 statement provable, so the Axiom Audit compares them.
 
+A commit cannot bring such files along: `verify` refuses a build directory in which Git tracks
+anything. It cannot tell where the files came from when you unpack the project from an archive
+without `.git`, or when a CI cache restores them.
+
 When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
 builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).
 

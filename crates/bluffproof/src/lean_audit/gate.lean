@@ -47,7 +47,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       unless isModuleName module do
         let place := (file.header.«syntax».find? (·.getId == module)).bind (·.getPos?)
         refuse (file.header.input.fileMap.toPosition (place.getD 0)).line
-          { construct := s!"import {module}", fix := "Import a module by its name. This is a path, so Lean would read a compiled file that nothing checks." }
+          { construct := s!"import {module}", fix := "Import a module by its name. Through this one, Lean or its checker could read a compiled file that nothing checks." }
     let imports := toolchainImports files toolchain.contains file
     let key := toString (imports.toList.map toString)
     let env ← match environments[key]? with
