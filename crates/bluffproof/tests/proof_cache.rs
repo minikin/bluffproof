@@ -391,6 +391,8 @@ fn cached_proofs_do_not_hide_a_build_that_is_refused() {
     fs::create_dir(&clash).expect("create directory");
     refused("module root `std`");
     fs::remove_dir(&clash).expect("remove directory");
+    // The refused run removed the oracle, which every build links again.
+    assert!(reused(project.proofs(&[])) > 0);
     hit("local", project.proofs(&[]));
 
     let module = "formal/.lake/build/lib/lean/Specs/Access.olean";
