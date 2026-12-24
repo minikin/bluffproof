@@ -502,6 +502,40 @@ print(test.run_sequence(json.loads(sys.argv[1]), ['']))";
     assert_eq!(steps["steps"][0]["result"], json!({"all": ["a", "extra"]}));
 }
 
+/// JSON writes `null` for a number like `NaN`, which would agree with a model without an answer.
+#[test]
+fn a_typescript_answer_that_json_cannot_hold_is_refused() {
+    let template = include_str!("../src/gherkin/templates/stateful.ts.txt");
+    let start = template.find("function kept(").expect("function");
+    let length = template[start..].find("\n}\n").expect("end") + 3;
+    let script = format!(
+        "{}
+const refused = [NaN, Infinity, {{ a: -Infinity }}, {{ a: [1, NaN] }}, [undefined], [() => 1],
+  new Date(NaN), {{ a: new Map([[1, 2]]) }}, {{ a: new Set() }}];
+for (const value of refused) {{
+  let message = '';
+  try {{ kept(value); }} catch (error) {{ message = String(error); }}
+  if (!message.includes('which JSON cannot hold')) throw new Error(`accepted: ${{String(value)}}`);
+}}
+class Line {{ item = 'a'; note = undefined; }}
+const answer = {{ a: null, b: [null, 1.5, 'x', [true]], c: new Line(), d: undefined, e: new Date(0) }};
+const text = JSON.stringify(kept(answer));
+if (text !== JSON.stringify(answer)) throw new Error(text);
+if (kept(undefined) !== undefined || kept(null) !== null) throw new Error('no answer');
+",
+        &template[start..start + length]
+    );
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("kept.ts");
+    write(&path, &script);
+    let output = Command::new("node")
+        .args(["--experimental-strip-types", "--no-warnings"])
+        .arg(&path)
+        .output()
+        .expect("node");
+    assert!(output.status.success(), "{output:?}");
+}
+
 const TRIES: &str = "@slug(01-tries) @stateful @range(limit, 1..2) @range(size, 1..1)
 Feature: Tries
   Rule: The limit stops the tries

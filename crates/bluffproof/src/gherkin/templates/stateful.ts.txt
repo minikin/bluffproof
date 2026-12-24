@@ -26,7 +26,18 @@ type Message = {
 
 /** The value as it is now, because a later command can change the object. */
 function kept(value: unknown): unknown {
-  const text = JSON.stringify(value) as string | undefined;
+  // JSON would write null for these, and nothing for the content of a Map or Set.
+  function checked(this: Record<string, unknown>, field: string, item: unknown): unknown {
+    const lost =
+      (typeof item === 'number' && !Number.isFinite(item)) ||
+      (item === null && this[field] !== null) ||
+      (Array.isArray(this) && ['undefined', 'function', 'symbol'].includes(typeof item)) ||
+      item instanceof Map ||
+      item instanceof Set;
+    if (lost) throw new Error(`${field || 'the answer'} is ${String(this[field])}, which JSON cannot hold`);
+    return item;
+  }
+  const text = JSON.stringify(value, checked) as string | undefined;
   return text === undefined ? undefined : JSON.parse(text);
 }
 

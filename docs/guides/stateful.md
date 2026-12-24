@@ -168,6 +168,10 @@ its state in a global variable or a database, clear it at the start. `verify` ru
 twice, and fails when an earlier one left something behind, or when the clock or a random number
 changes an answer. A sequence that fails only by chance does not go into `specs/corpus/`.
 
+Return plain values: numbers, text, lists and objects. JSON cannot hold `NaN` or an infinite number,
+and the tests in Python, TypeScript and Go refuse them. In Rust, `serde_json` turns them into `null`
+before the test sees them, so check an `f64` yourself before you build the answer.
+
 ## 5. Verify
 
 `bluffproof verify --require-suites` compares every step of every sequence. A failure shows the
