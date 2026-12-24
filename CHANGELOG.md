@@ -294,6 +294,9 @@ Files and toolchain:
 - `verify` deletes the compiled file of a module that Lake no longer builds, because its source is
   gone or no target holds it any more. Lean still found that file, so a proof could pass with what
   an older source said.
+- `verify` refuses an imported module that no library holds, or that more than one does. Lake does
+  not build an import from the root of an executable, so Lean could take an older compiled file. If
+  the message names a module of yours, add it to a `[[lean_lib]]`.
 - A shortened failure report always names the input that failed. It could leave out that line and
   keep the seed.
 - The Stop hook ignores a verification stamp that Git tracks. A commit could bring one for sources

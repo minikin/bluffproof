@@ -50,7 +50,7 @@ use crate::{agents, gherkin, lake_policy, proof_cache};
 
 use cached::{ProofCache, SpecAxioms};
 use lake_outputs::{
-    LibraryModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
+    LibraryModules, TargetModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
     snapshot_excluding_lake_outputs, source_dir,
 };
 #[cfg(test)]
@@ -2812,6 +2812,7 @@ fn run_proof_checks(
             let output = tools.audit(check.specs, check.entry)?;
             let records = parse_audit(&output, check.specs.len())?;
             sources.cover(&records.modules)?;
+            source_check::one_library_each(&records.modules, check.packages, check.entry)?;
             sources.list_theorems(check.specs)?;
             Ok((tools, records))
         });
@@ -3356,7 +3357,7 @@ fn push_unique_target(targets: &mut Vec<String>, target: &str) {
 /// be the file the source checks read.
 fn one_source_per_module(package_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
     let mut sources: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
-    for (dir, modules) in target_modules(package_dir, lakefile)? {
+    for TargetModules { dir, modules, .. } in target_modules(package_dir, lakefile)? {
         for module in modules.under(&dir)? {
             let shown = module.join(".");
             if let Some(other) = sources.insert(module, dir.clone())
@@ -3373,11 +3374,11 @@ fn one_source_per_module(package_dir: &Path, lakefile: &toml::Table) -> Result<(
     Ok(())
 }
 
-/// The source directory and the modules of each target.
+/// The modules of each target of a package, and where their sources are.
 fn target_modules(
     package_dir: &Path,
     lakefile: &toml::Table,
-) -> Result<Vec<(PathBuf, LibraryModules)>, String> {
+) -> Result<Vec<TargetModules>, String> {
     let package = toml::Value::Table(lakefile.clone());
     let base = source_dir(package_dir, &package, "the package")?;
     let modules = |(kind, target)| {
@@ -3390,7 +3391,11 @@ fn target_modules(
             LibraryModules::of_executable(&config_text(target, "root", &raw, &owner)?)
         };
         let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
-        Ok((dir, modules))
+        Ok(TargetModules {
+            library: kind == "lean_lib",
+            dir,
+            modules,
+        })
     };
     all_lake_targets(lakefile).map(modules).collect()
 }
