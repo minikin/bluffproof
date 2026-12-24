@@ -413,14 +413,21 @@ impl Run {
         match kind {
             "searched" => {}
             "search" | "start" | "drawn" | "limit" | "spec" => self.prepare(kind, record)?,
+            "fault" | "partly" | "result" => self.note_fault(kind, record)?,
+            "unreached" => self.unreached.push(parse(record)?),
+            _ => self.outcome = outcome(kind, &record),
+        }
+        Ok(())
+    }
+
+    fn note_fault(&mut self, kind: &str, record: Value) -> Result<(), String> {
+        match kind {
             "fault" => {
                 self.partly = None;
                 self.step = Step::Fault(Box::new(parse(record)?));
             }
             "partly" => self.partly = verdict(record)?,
-            "result" => self.result(record)?,
-            "unreached" => self.unreached.push(parse(record)?),
-            _ => self.outcome = outcome(kind, &record),
+            _ => self.result(record)?,
         }
         Ok(())
     }
