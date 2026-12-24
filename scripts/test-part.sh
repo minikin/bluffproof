@@ -1,49 +1,73 @@
 #!/usr/bin/env bash
-# Runs a part of the Rust tests, for a runner that needs too long for all of them.
+# Runs a part of the Rust tests, so that several machines can share them.
+#
+# Usage: scripts/test-part.sh PART [LCOV_FILE]
+# With a file, the tests run with cargo-llvm-cov, which writes their coverage there.
 #
 #   system  what depends on the operating system: files, paths, links and processes
-#   parity  the slow test files listed below
-#   rest    every test that `parity` leaves out, new files included
+#   parity  the slow test files that compare real code with a model
+#   proofs  the slow test files about the proof checks and the strength score
+#   rest    every test that `parity` and `proofs` leave out, new files included
 #
-# `parity` and `rest` together are all tests. `system` repeats some of them for a quick answer.
+# `parity`, `proofs` and `rest` together are all tests. `system` repeats some of them for a quick answer.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 system=" check_approved compile_snapshot compile_transaction docs feature_reading guard_and_cli
  json_report output plan spec_diff supply_chain untrusted_project "
-parity=" oracle_parity_layouts parity_bugs parity_evidence parity_inputs proof_cache typed_fields "
+parity=" oracle_parity_layouts parity_bugs parity_evidence parity_inputs typed_fields "
+proofs=" proof_audit proof_cache ranges strength "
 
 part="${1:-}"
+coverage="${2:-}"
 case "$part" in
-    system | parity | rest) ;;
+    system | parity | proofs | rest) ;;
     *)
-        echo "usage: $0 system|parity|rest" >&2
+        echo "usage: $0 system|parity|proofs|rest [LCOV_FILE]" >&2
         exit 2
         ;;
 esac
 
+run=(cargo test)
+if [[ -n "$coverage" ]]; then
+    run=(cargo llvm-cov --no-report)
+    cargo llvm-cov clean --workspace
+fi
+
+listed_in() {
+    [[ "$1" == *[[:space:]]"$2"[[:space:]]* ]]
+}
+
 targets=()
 for file in crates/bluffproof/tests/*.rs; do
     name=$(basename "$file" .rs)
-    in_system=false
-    in_parity=false
-    if [[ "$system" == *[[:space:]]"$name"[[:space:]]* ]]; then in_system=true; fi
-    if [[ "$parity" == *[[:space:]]"$name"[[:space:]]* ]]; then in_parity=true; fi
-    case "$part:$in_system:$in_parity" in
-        system:true:* | parity:*:true | rest:*:false) targets+=(--test "$name") ;;
+    case "$part" in
+        system) listed_in "$system" "$name" || continue ;;
+        parity) listed_in "$parity" "$name" || continue ;;
+        proofs) listed_in "$proofs" "$name" || continue ;;
+        rest) if listed_in "$parity$proofs" "$name"; then continue; fi ;;
     esac
+    targets+=(--test "$name")
 done
 
 status=0
-if [[ "$part" != parity ]]; then
+if [[ "$part" == system || "$part" == rest ]]; then
     targets+=(--bins)
 fi
 if [[ "$part" == rest ]]; then
-    cargo test --locked --no-fail-fast -p bluffproof-specs || status=$?
+    "${run[@]}" --locked --no-fail-fast -p bluffproof-specs || status=$?
 fi
-cargo test --locked --no-fail-fast -p bluffproof "${targets[@]}" || status=$?
+"${run[@]}" --locked --no-fail-fast -p bluffproof "${targets[@]}" || status=$?
 if [[ "$part" == system ]]; then
-    cargo test --locked --no-fail-fast -p bluffproof --test bdd_and_hooks hook_ || status=$?
-    cargo test --locked --no-fail-fast -p bluffproof --test oracle_parity_layouts a_fresh_run || status=$?
+    "${run[@]}" --locked --no-fail-fast -p bluffproof --test bdd_and_hooks hook_ || status=$?
+    "${run[@]}" --locked --no-fail-fast -p bluffproof --test oracle_parity_layouts a_fresh_run || status=$?
+fi
+if [[ -n "$coverage" ]]; then
+    # Without --workspace, the report holds only the package in the root directory.
+    cargo llvm-cov report --workspace --lcov --output-path "$coverage" || status=$?
+    if ! grep -q '^SF:.*crates/bluffproof/src/main.rs$' "$coverage"; then
+        echo "error: $coverage has no coverage of the bluffproof crate" >&2
+        exit 1
+    fi
 fi
 exit "$status"
