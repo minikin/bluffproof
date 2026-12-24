@@ -45,7 +45,7 @@ time does not know the token. A suite in a container cannot reach the socket.
 
 ### hello
 
-The first message. Send it within 10 seconds of connecting.
+The first message. Send it within 30 seconds of connecting.
 
 | Field | Value |
 |---|---|
@@ -104,7 +104,7 @@ Send it as well when the output cannot be written as JSON. Do not turn an except
 | `type` | Fields | What to do |
 |---|---|---|
 | `welcome` | `protocol`: the version to use | Wait for the next message |
-| `case` | `id`, and `input`: a JSON object with every input field | Call your code and answer within 10 seconds |
+| `case` | `id`, and `input`: a JSON object with every input field | Call your code and answer within 30 seconds |
 | `done` | `passed`, `message` | Close the connection. Pass the test if `passed` is true, or else fail it with `message`. |
 | `skip` | `message` | This run does not compare the spec, for example because of `--spec`. Close the connection and skip the test. |
 | `refuse` | `message` | `verify` cannot use this adapter. Close the connection and fail the test with `message`. |

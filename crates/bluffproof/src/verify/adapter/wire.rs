@@ -31,7 +31,9 @@ pub(super) struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        let limit = Duration::from_secs(10);
+        // A busy computer can stand still for more than 10 seconds, and correct code must not fail
+        // for that.
+        let limit = Duration::from_secs(30);
         Self {
             hello: limit,
             answer: limit,

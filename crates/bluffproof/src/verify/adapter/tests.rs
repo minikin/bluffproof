@@ -389,8 +389,8 @@ fn an_oracle_that_accepts_invalid_inputs_compares_nothing() {
 }
 
 #[test]
-fn an_adapter_has_ten_seconds_for_an_answer() {
-    assert_eq!(LIMITS.get().answer, Duration::from_secs(10));
+fn an_adapter_has_thirty_seconds_for_an_answer() {
+    assert_eq!(LIMITS.get().answer, Duration::from_secs(30));
     let project = Project::new("adapter-slow", &[SHIP]);
     let (entry, _) = project.run(
         "wait = [4]
