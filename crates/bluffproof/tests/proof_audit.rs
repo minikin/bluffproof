@@ -582,6 +582,8 @@ fn an_import_that_is_a_path_is_refused_before_anything_loads_it() {
         format!("Init.«{up}{data}/Evil»"),
         "Init.«..».Init.Core".to_owned(),
         "«».Init".to_owned(),
+        // Lean prints this name without quotes, like that of another module.
+        "Low.«A.B»._inaccessible".to_owned(),
     ] {
         write(
             &root.join("formal/Specs/Basic.lean"),
@@ -594,6 +596,45 @@ fn an_import_that_is_a_path_is_refused_before_anything_loads_it() {
         );
         assert!(!ran.exists(), "{import} ran the initializer");
     }
+}
+
+#[test]
+fn build_output_that_a_commit_brought_is_not_used() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.current_dir(root).args(args);
+        succeeds(git);
+    };
+    git(&["init", "-q"]);
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "build output that Git does not track: {json:#}");
+
+    git(&["add", "-f", "formal/.lake/build/lib/lean/Specs/Basic.olean"]);
+    let expected = ["Git tracks formal/.lake/build/", "git rm -r --cached"];
+    // The proof cache holds a result for these files.
+    assert_rejected(root, "forbiddenScan", &expected);
+    let mut fresh = bluffproof(root).expect("a toolchain");
+    let fresh = fresh.args(["verify", "--proof-only", "--fresh", "--format", "json"]);
+    let output = fresh.output().expect("run verify");
+    assert!(output.status.success(), "{:#}", report(&output));
+    git(&["rm", "-rq", "--cached", "formal/.lake"]);
+
+    let build = root.join("formal/out/lib/lean/Lake");
+    std::fs::create_dir_all(&build).expect("create the build directory");
+    write(&build.join("Version.olean"), "");
+    write(
+        &root.join("formal/lakefile.toml"),
+        &format!("buildDir = \"out\"\n{LAKEFILE}"),
+    );
+    // Lean would load this file in place of its own during the build.
+    assert_rejected(root, "lakeBuild", &["module root `Lake`"]);
+    write(&build.join("Version.olean"), "");
+    git(&["add", "-f", "formal/out"]);
+    assert_rejected(root, "forbiddenScan", &["Git tracks formal/out/"]);
 }
 
 #[test]

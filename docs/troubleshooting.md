@@ -103,6 +103,11 @@ not write such files, so find out what did. Then run `lake clean` in `formal/`, 
 Something other than Lean changed the compiled module. Find out what did, then run `lake clean` in
 `formal/`, or `bluffproof verify --fresh`.
 
+**`Git tracks formal/.lake/<file>, which is in a build directory of Lake`**
+Someone committed compiled files. Lake uses them again without a look at your sources, so whoever
+wrote the commit could have put another proof there. Run `git rm -r --cached formal/.lake`, or name
+the `buildDir` in the message instead, delete the directory, and add it to `.gitignore`.
+
 **`theorem 'Specs.Foo.bar' uses disallowed axiom 'Lean.ofReduceBool'`.** Only `propext`,
 `Classical.choice` and `Quot.sound` are allowed. `Lean.ofReduceBool` is the axiom behind
 `native_decide`. The scan forbids `native_decide`, so this appears only when something else
