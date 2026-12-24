@@ -43,13 +43,22 @@ pub(super) struct Progress(Option<(Arc<Shared>, Option<JoinHandle<()>>)>);
 
 impl Progress {
     pub(super) fn new(wanted: bool) -> Self {
-        if !wanted || !output::is_terminal() {
+        Self::on(wanted && output::is_terminal(), output::replace_line, width)
+    }
+
+    /// `replace` shows a text in place of the last one, and `width` gives the columns there are.
+    fn on(
+        shown: bool,
+        replace: impl Fn(&str) + Send + 'static,
+        width: impl Fn() -> usize + Send + 'static,
+    ) -> Self {
+        if !shown {
             return Self(None);
         }
         let shared = Arc::new(Shared::default());
         let drawer = {
             let shared = Arc::clone(&shared);
-            thread::spawn(move || draw(&shared))
+            thread::spawn(move || draw(&shared, replace, width))
         };
         Self(Some((shared, Some(drawer))))
     }
@@ -91,7 +100,7 @@ impl Drop for Progress {
     }
 }
 
-fn draw(shared: &Shared) {
+fn draw(shared: &Shared, replace: impl Fn(&str), width: impl Fn() -> usize) {
     let mut state = shared.lock();
     while !state.ended {
         if let Some(step) = &state.step {
@@ -101,13 +110,13 @@ fn draw(shared: &Shared) {
                 built(step).as_ref(),
                 width(),
             );
-            output::replace_line(&line);
+            replace(&line);
         }
         state = (shared.changed.wait_timeout(state, REDRAW))
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
-    output::replace_line("");
+    replace("");
 }
 
 /// How many modules Lake has written since the step began, and the last one.
@@ -170,6 +179,9 @@ fn line(text: &str, elapsed: Duration, built: Option<&(usize, String)>, width: u
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+
     use super::*;
 
     #[test]
@@ -202,8 +214,56 @@ mod tests {
 
     #[test]
     fn output_that_is_no_terminal_gets_nothing() {
-        let progress = Progress::new(false);
+        let (sender, lines) = mpsc::channel();
+        let progress = Progress::on(
+            false,
+            move |line| sender.send(line.to_owned()).expect("a reader"),
+            || WIDTH,
+        );
         progress.step("Starting Lean");
-        assert!(!progress.is_shown());
+        progress.build("Building", Vec::new());
+        assert!(!progress.is_shown() && !Progress::new(false).is_shown());
+        drop(progress);
+        assert_eq!(lines.iter().count(), 0);
+    }
+
+    #[test]
+    fn a_terminal_sees_each_step_and_the_modules_that_were_built() {
+        let build = tempfile::tempdir().expect("build directory");
+        let now = SystemTime::now();
+        let minute = Duration::from_secs(60);
+        let touch = |name: &str, time: SystemTime| {
+            let path = build.path().join(name);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            let file = fs::File::create(&path).expect("create file");
+            file.set_modified(time).expect("set the time");
+        };
+        touch("Specs/Earlier.olean", now - minute);
+        touch("Specs/Deep/Last.olean", now + 3 * minute);
+        touch("Specs/First.olean", now + 2 * minute);
+        touch("Specs/Deep/Last.trace", now + 4 * minute);
+
+        let (sender, lines) = mpsc::channel();
+        let progress = Progress::on(
+            true,
+            move |line| sender.send(line.to_owned()).expect("a reader"),
+            || WIDTH,
+        );
+        assert!(progress.is_shown());
+        // The line is drawn again and again, so the time in it can differ.
+        let wait_for = |start: &str| {
+            let is_wanted = |line: &String| line.starts_with(start) && line.ends_with(" s)");
+            let mut next = std::iter::from_fn(|| lines.recv_timeout(minute).ok());
+            assert!(next.any(|line| is_wanted(&line)), "no line {start:?}");
+        };
+        progress.step("Checking the Lean sources");
+        wait_for("Checking the Lean sources (");
+        let missing = build.path().join("missing");
+        progress.build("Building", vec![missing.clone(), build.path().to_owned()]);
+        wait_for("Building, 2 built, last Specs.Deep.Last (");
+        progress.build("Building", vec![missing]);
+        wait_for("Building (");
+        drop(progress);
+        assert_eq!(lines.iter().last().as_deref(), Some(""));
     }
 }
