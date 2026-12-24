@@ -365,6 +365,41 @@ fn a_replaced_oracle_or_module_is_never_accepted_from_the_cache() {
     assert_eq!(json["proofCache"]["used"], false, "{json:#}");
 }
 
+/// A cached result skips the build, but not what is checked before it.
+#[test]
+fn cached_proofs_do_not_hide_a_build_that_is_refused() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let root = project.root();
+    git(&root, &["init", "-q", "-b", "main"]);
+    write(&root.join(".gitignore"), ".lake/\n");
+    commit(&root);
+    let (ok, json) = project.proofs(&[]);
+    assert!(ok, "{json:#}");
+    hit("local", project.proofs(&[]));
+    let refused = |reason: &str| {
+        let (ok, json) = project.proofs(&[]);
+        assert!(!ok, "{json:#}");
+        assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+        let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+        assert!(excerpt.contains(reason), "{json:#}");
+    };
+
+    // On a file system that ignores letter case, Lean would take it for its own `Std`.
+    let clash = root.join("formal/.lake/build/lib/lean/std");
+    fs::create_dir(&clash).expect("create directory");
+    refused("module root `std`");
+    fs::remove_dir(&clash).expect("remove directory");
+    hit("local", project.proofs(&[]));
+
+    let module = "formal/.lake/build/lib/lean/Specs/Access.olean";
+    git(&root, &["add", "-f", module]);
+    refused("Git tracks formal/.lake/build/");
+    git(&root, &["rm", "-q", "--cached", module]);
+    hit("local", project.proofs(&[]));
+}
+
 #[test]
 fn saved_proofs_replace_the_build_only_where_they_are_named() {
     let Some(project) = Project::new() else {

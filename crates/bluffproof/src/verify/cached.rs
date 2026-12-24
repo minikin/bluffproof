@@ -199,6 +199,8 @@ impl ProofCache {
             (Source::Trusted, _) => unpacked = Some(unpack(store, &entry, &mut packages)?),
         }
         let tools = LeanTools::resolve(check, &packages, path_env, elan_home)?;
+        // The build is skipped, and with it this check.
+        tools.check_module_roots()?;
         check_same_lean(&entry, &tools)?;
         if let (Some(dir), Ok(target)) = (&unpacked, oracle) {
             target.binary = dir.path().join("oracle");

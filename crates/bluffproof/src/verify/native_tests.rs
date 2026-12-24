@@ -412,7 +412,7 @@ fn a_compiled_program_gives_the_same_answer_as_an_interpreted_one() {
     for tools in [&native, &interpreted] {
         let (code, _, error) = answer(tools, &CONSTANTS, &[path]);
         assert_eq!(code, Some(1));
-        assert!(error.contains("no module name but a path"), "{error}");
+        assert!(error.contains("can stand for another file"), "{error}");
     }
     assert!(!native_was_interpreted(&native));
     for name in ["source", "audit", "constants"] {
