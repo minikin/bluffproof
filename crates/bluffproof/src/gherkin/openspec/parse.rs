@@ -430,7 +430,7 @@ impl Lookalike {
                 "a delta heading belongs only in openspec/changes/<change>/specs/; a main spec uses `## Requirements`"
             }
             Self::Tag => {
-                "write `@enum(field: first, second)`, `@int(field)`, `@optional(field)` or `@range(field, 0..100)` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
+                "write `@enum(field: first, second)`, `@int(field)`, `@optional(field)`, `@range(field, 0..100)` or `@stateful` on its own line, in backticks, in the Purpose or in a requirement's text before its first scenario; the capability path replaces @slug"
             }
         }
     }
@@ -465,7 +465,8 @@ fn looks_like(text: &str) -> Option<Lookalike> {
         rest = next;
     }
     let lower = rest.to_lowercase();
-    if lower.starts_with("@enum") || TAG_CALLS.iter().any(|tag| lower.starts_with(tag)) {
+    let mut tags = ["@enum", "@stateful"].iter().chain(&TAG_CALLS);
+    if tags.any(|tag| lower.starts_with(tag)) {
         return Some(Lookalike::Tag);
     }
     if hashes > 0
@@ -1248,7 +1249,12 @@ enum Previous {
     Other,
 }
 
-fn read_scenario(header: &Line, title: &str, body: &[Line]) -> Result<Scenario, String> {
+fn read_scenario(
+    header: &Line,
+    title: &str,
+    body: &[Line],
+    stateful: bool,
+) -> Result<Scenario, String> {
     let mut reader = BulletReader {
         bullets: Vec::new(),
         previous: Previous::Other,
@@ -1261,7 +1267,11 @@ fn read_scenario(header: &Line, title: &str, body: &[Line]) -> Result<Scenario, 
         title: title.to_owned(),
         bullets: reader.bullets,
     };
-    check_values(&mut scenario)?;
+    if stateful {
+        check_sequence(&scenario)?;
+    } else {
+        check_values(&mut scenario)?;
+    }
     Ok(scenario)
 }
 
@@ -1423,6 +1433,30 @@ fn read_fence(bullets: &mut [Bullet], line: &Line, fence: &Fence) -> Result<(), 
     Ok(())
 }
 
+/// Checks what only `OpenSpec` files can get wrong in a sequence of commands. The steps
+/// themselves are read as in a feature file.
+fn check_sequence(scenario: &Scenario) -> Result<(), String> {
+    let mut tables = scenario.bullets.iter().filter(|b| !b.table.is_empty());
+    tables.try_for_each(|bullet| check_table(&bullet.table))?;
+    for (clause, missing) in [
+        (Clause::When, "WHEN step, so it runs no command"),
+        (Clause::Then, "THEN step, so it checks nothing"),
+    ] {
+        if scenario
+            .bullets
+            .iter()
+            .all(|bullet| bullet.clause != clause)
+        {
+            let title = &scenario.title;
+            return Err(error(
+                scenario.at,
+                format!("scenario {title:?} has no {missing}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_values(scenario: &mut Scenario) -> Result<(), String> {
     for bullet in &mut scenario.bullets {
         check_bullet(bullet)?;
@@ -1547,6 +1581,7 @@ fn check_table(rows: &[(usize, String)]) -> Result<(), String> {
 fn read_requirement(
     requirement: &Requirement,
     tags: &mut Vec<Line>,
+    stateful: bool,
 ) -> Result<Vec<Scenario>, String> {
     let lines = &requirement.lines[1..];
     let mut headers = Vec::new();
@@ -1599,7 +1634,7 @@ fn read_requirement(
         .enumerate()
         .map(|(nth, &(start, title))| {
             let end = headers.get(nth + 1).map_or(lines.len(), |&(next, _)| next);
-            read_scenario(&lines[start], title, &lines[start + 1..end])
+            read_scenario(&lines[start], title, &lines[start + 1..end], stateful)
         })
         .collect()
 }
@@ -1619,9 +1654,19 @@ pub(super) fn to_feature(
 
 fn build(id: &str, slug: &str, spec: &Spec) -> Result<FeatureSpec, String> {
     let mut tags = spec.tags.clone();
+    let is_stateful = |tag: &Line| tag.text.contains("@stateful");
+    let stateful = tags.iter().any(is_stateful);
+    let purpose = tags.len();
     let mut rules = Vec::new();
     for requirement in &spec.requirements {
-        rules.push((requirement, read_requirement(requirement, &mut tags)?));
+        let scenarios = read_requirement(requirement, &mut tags, stateful)?;
+        rules.push((requirement, scenarios));
+    }
+    if let Some(tag) = tags[purpose..].iter().find(|tag| is_stateful(tag)) {
+        return Err(error(
+            tag.at,
+            "`@stateful` changes how every requirement is read, so write it in the Purpose",
+        ));
     }
     let mut feature = Feature {
         slug: Some(slug),

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::compiler::{PlannedCompile, describe_type, exists_or_symlink, read_optional, spec_path};
+use super::compiler::{
+    PlannedCompile, describe_fields, describe_type, exists_or_symlink, read_optional, spec_path,
+};
+use super::machine::Machine;
 use super::placeholder;
 use super::{FeatureSpec, Fields};
 use crate::diagnostics::{Code, CommandReport, Failure, Stage};
@@ -14,6 +17,8 @@ use crate::diagnostics::{Code, CommandReport, Failure, Stage};
 struct Types {
     slug: String,
     module: String,
+    /// The fields of each part of a stateful feature, as in `acquire(client: String)`.
+    machine: Option<Vec<(String, String)>>,
     input: Vec<(String, String)>,
     output: Vec<(String, String)>,
 }
@@ -29,6 +34,7 @@ impl Types {
         Self {
             slug: feature.slug.clone(),
             module: feature.module.clone(),
+            machine: feature.machine.as_ref().map(machine_parts),
             input: describe(&feature.input),
             output: describe(&feature.output),
         }
@@ -42,6 +48,13 @@ impl Types {
                 .collect();
             fields.join(", ")
         };
+        if let Some(parts) = &self.machine {
+            let parts: Vec<_> = parts
+                .iter()
+                .map(|(name, text)| format!("{name}{text}"))
+                .collect();
+            return format!("{}: {}", self.module, parts.join("; "));
+        }
         format!(
             "{}: {} => {}",
             self.module,
@@ -57,6 +70,16 @@ impl Types {
                 .map(|(name, ty)| (name.clone(), json!(ty)))
                 .collect()
         };
+        if let Some(parts) = &self.machine {
+            let parts = parts
+                .iter()
+                .map(|(name, text)| json!(format!("{name}{text}")));
+            return json!({
+                "slug": self.slug,
+                "module": self.module,
+                "stateful": parts.collect::<Vec<_>>(),
+            });
+        }
         json!({
             "slug": self.slug,
             "module": self.module,
@@ -64,6 +87,27 @@ impl Types {
             "output": object(&self.output),
         })
     }
+}
+
+/// What a stateful feature declares: the setup, each command with its result, and the state.
+fn machine_parts(machine: &Machine) -> Vec<(String, String)> {
+    let list = |fields: &Fields| describe_fields(fields);
+    let mut parts = Vec::new();
+    if machine.has_setup() {
+        parts.push(("setup".into(), format!("({})", list(&machine.setup))));
+    }
+    for (name, command) in &machine.commands {
+        let mut text = format!("({})", list(&command.args));
+        if !command.result.is_empty() {
+            text.push_str(" => ");
+            text.push_str(&list(&command.result));
+        }
+        parts.push((name.clone(), text));
+    }
+    if let Some(state) = &machine.state {
+        parts.push(("state".into(), format!("({})", list(state))));
+    }
+    parts
 }
 
 /// The result of a run. The default, for `compile --check`, prints nothing.
@@ -133,6 +177,8 @@ impl Outcome {
         self.stale = placeholder::stale_edits(root, features)?;
         self.features = features.iter().map(Types::new).collect();
         let mut unfinished = Vec::new();
+        let one = features.iter().any(|feature| feature.machine.is_none());
+        let what = if one { "evaluate" } else { "the model" };
         for feature in features {
             let path = spec_path(root, feature);
             if let Some(source) = read_optional(&path)?
@@ -144,10 +190,10 @@ impl Outcome {
         self.next = Some(match unfinished.as_slice() {
             [] => "Next: run `bluffproof verify --require-suites`.".into(),
             [(path, module)] => format!(
-                "Next: write evaluate and prove the rules in {path}. Check it with `bluffproof verify --proof-only --spec {module}`, connect your code in the parity test, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step."
+                "Next: write {what} and prove the rules in {path}. Check it with `bluffproof verify --proof-only --spec {module}`, connect your code in the parity test, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step."
             ),
             _ => format!(
-                "Next: write evaluate and prove the rules in:\n{}\nCheck one with `bluffproof verify --proof-only --spec <Name>`, connect your code in the parity tests, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step.",
+                "Next: write {what} and prove the rules in:\n{}\nCheck one with `bluffproof verify --proof-only --spec <Name>`, connect your code in the parity tests, then run `bluffproof verify --require-suites`. `bluffproof guide` explains each step.",
                 unfinished
                     .iter()
                     .map(|(path, _)| format!("  {path}"))

@@ -24,7 +24,7 @@ use serde_json::json;
 use super::TempDirGuard;
 use super::parity::{AdapterResults, ParityRequirements, TrustedOracle};
 use super::suite_process;
-use crate::gherkin::harness;
+use crate::gherkin::{FeatureSpec, harness};
 use plan::{Plans, plan_all};
 use session::{OUTLIVED, Session, Verdict};
 use wire::{Connection, Hello, Limits, Lost, PROTOCOL, SuiteState};
@@ -129,12 +129,13 @@ impl Adapters<'_, '_> {
             token,
             state: SuiteState::new(limits, timeout),
             plans: OnceLock::new(),
+            others: OnceLock::new(),
             claimed: Mutex::default(),
             results: Mutex::default(),
         };
         let output = thread::scope(|scope| {
             if self.eager {
-                scope.spawn(|| host.plans());
+                scope.spawn(|| host.plans(true));
             }
             scope.spawn(|| host.accept(&listener.socket, scope));
             let output = suite_process::output_until(cmd, timeout, &host.state.stop);
@@ -156,16 +157,27 @@ struct Host<'r, 'a> {
     suite: &'r Adapters<'r, 'a>,
     token: String,
     state: SuiteState,
+    /// The inputs of the features with a generated adapter.
     plans: OnceLock<Result<Plans<'a>, String>>,
+    /// The inputs of the rest, for adapters that a project wrote itself.
+    others: OnceLock<Result<Plans<'a>, String>>,
     claimed: Mutex<BTreeSet<String>>,
     results: Mutex<AdapterResults>,
 }
 
 impl<'a> Host<'_, 'a> {
-    fn plans(&self) -> &Result<Plans<'a>, String> {
+    fn plans(&self, generated: bool) -> &Result<Plans<'a>, String> {
         let suite = self.suite;
-        self.plans
-            .get_or_init(|| plan_all(suite.requirements, suite.oracle, suite.seed))
+        let plans = if generated { &self.plans } else { &self.others };
+        plans.get_or_init(|| {
+            let targets = suite.requirements.targets.iter().copied();
+            let targets = targets.filter(|feature| self.has_generated(feature) == generated);
+            plan_all(targets, suite.requirements, suite.oracle, suite.seed)
+        })
+    }
+
+    fn has_generated(&self, feature: &FeatureSpec) -> bool {
+        harness::adapter_directory(&self.suite.oracle.cwd, feature).is_some()
     }
 
     /// Serves connections until the suite has ended and none is left.
@@ -242,7 +254,7 @@ impl<'a> Host<'_, 'a> {
                 hello.adapter, hello.spec
             ));
         }
-        self.compare(connection, &hello);
+        self.compare(connection, &hello, self.has_generated(feature));
     }
 
     fn refuse(&self, connection: &mut Connection<'_>, problem: &str) {
@@ -266,11 +278,11 @@ impl<'a> Host<'_, 'a> {
         )
     }
 
-    fn compare(&self, mut connection: Connection<'_>, hello: &Hello) {
+    fn compare(&self, mut connection: Connection<'_>, hello: &Hello, generated: bool) {
         let welcome = json!({"type": "welcome", "protocol": PROTOCOL}).to_string();
         // A connection that is gone shows with the first input.
         let _ = connection.send(&welcome, self.state.limits.answer);
-        let plan = match self.plans() {
+        let plan = match self.plans(generated) {
             Ok(plans) => &plans[hello.spec.as_str()],
             Err(err) => {
                 let message = json!({"type": "done", "passed": false, "message": err}).to_string();
@@ -298,12 +310,15 @@ impl<'a> Host<'_, 'a> {
             }
             Verdict::Counterexample {
                 input,
+                kept,
                 before,
                 detail,
             } => {
                 let slug = || hello.spec.clone();
-                results.failing.push((slug(), input));
-                results.before.extend(before.map(|input| (slug(), input)));
+                if kept {
+                    results.failing.push((slug(), input));
+                    results.before.extend(before.map(|input| (slug(), input)));
+                }
                 results.seeds.insert(slug(), (plan.seed, false));
                 results.problems.push(detail);
             }

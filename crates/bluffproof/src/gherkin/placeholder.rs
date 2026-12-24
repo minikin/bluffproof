@@ -9,6 +9,7 @@ use std::path::Path;
 
 use super::FeatureSpec;
 use super::compiler::{model_and_blocks, read_optional, render_examples, render_types, spec_path};
+use super::machine::lean;
 use crate::lean_audit::{bdd_rules, line_offsets, strip_lean_comments_and_literals};
 
 const HEADER: &str = "\n  def evaluate (input : SpecInput) : SpecOutput :=\n";
@@ -18,8 +19,28 @@ const STUB_BODY: &str =
 /// How many changed scenarios a note names.
 const LISTED: usize = 5;
 
-pub(super) fn rule_stub(index: usize, title: &str, name: &str) -> String {
-    format!("-- Rule {index}: {title}\ntheorem {name}{STUB_BODY}")
+pub(super) fn rule_stub(feature: &FeatureSpec, index: usize, title: &str, name: &str) -> String {
+    stub_with(&stub_body(feature), index, title, name)
+}
+
+fn stub_with(body: &str, index: usize, title: &str, name: &str) -> String {
+    format!("-- Rule {index}: {title}\ntheorem {name}{body}")
+}
+
+fn stub_body(feature: &FeatureSpec) -> String {
+    (feature.machine.as_ref()).map_or_else(
+        || STUB_BODY.to_owned(),
+        |machine| lean::stub_statement(machine.has_setup()),
+    )
+}
+
+/// The stub of every kind of feature, because a tag can change the kind.
+fn stub_bodies() -> [String; 3] {
+    [
+        STUB_BODY.to_owned(),
+        lean::stub_statement(true),
+        lean::stub_statement(false),
+    ]
 }
 
 /// A generated example as `(title, input and output)`, the second as `<input>) = <output>`.
@@ -193,7 +214,7 @@ fn lookup_lines(model: &str) -> Option<Vec<&str>> {
 /// Whether `model` is the placeholder `compile` wrote for the examples in the same file. A
 /// deleted definition counts too, so deleting one asks for a new placeholder.
 pub(super) fn is_untouched_model(examples: &str, model: &str) -> bool {
-    if model.trim().is_empty() {
+    if lean::is_untouched(model) {
         return true;
     }
     let rows = example_rows(examples);
@@ -248,8 +269,8 @@ struct RuleTheorem<'s> {
     index: usize,
     title: &'s str,
     name: String,
-    /// The stub's length, when nobody has edited it.
-    stub: Option<usize>,
+    /// The stub's text, when nobody has edited it.
+    stub: Option<String>,
 }
 
 fn rule_theorems<'s>(source: &'s str, code: &str) -> Vec<RuleTheorem<'s>> {
@@ -269,16 +290,21 @@ fn rule_theorems<'s>(source: &'s str, code: &str) -> Vec<RuleTheorem<'s>> {
             {
                 return None;
             }
-            let stub = rule_stub(index, title, &name);
-            let untouched = source[offset..]
-                .strip_prefix(&stub)
-                .is_some_and(|after| after.is_empty() || after.starts_with('\n'));
+            let untouched = |stub: &String| {
+                source[offset..]
+                    .strip_prefix(stub.as_str())
+                    .is_some_and(|after| after.is_empty() || after.starts_with('\n'))
+            };
+            let stub = stub_bodies()
+                .map(|body| stub_with(&body, index, title, &name))
+                .into_iter()
+                .find(untouched);
             Some(RuleTheorem {
                 offset,
                 index,
                 title,
                 name,
-                stub: untouched.then_some(stub.len()),
+                stub,
             })
         })
         .collect()
@@ -290,20 +316,20 @@ fn is_current(feature: &FeatureSpec, theorem: &RuleTheorem<'_>) -> bool {
     })
 }
 
-/// Removes the stubs of rules the feature no longer has. `live` is `tail` without comments and
-/// literals.
+/// Removes the stubs of rules the feature no longer has, and those for another kind of model.
+/// `live` is `tail` without comments and literals.
 pub(super) fn drop_stale_stubs(feature: &FeatureSpec, tail: &str, live: &str) -> String {
     let mut out = String::with_capacity(tail.len());
     let mut kept = 0;
     for theorem in rule_theorems(tail, live) {
-        let Some(len) = theorem.stub else { continue };
-        if is_current(feature, &theorem) {
+        let Some(stub) = &theorem.stub else { continue };
+        if is_current(feature, &theorem) && stub.ends_with(&stub_body(feature)) {
             continue;
         }
         // The blank line `compile` writes before each stub goes with it.
         let start = theorem.offset - usize::from(tail[..theorem.offset].ends_with("\n\n"));
         out.push_str(&tail[kept..start]);
-        kept = theorem.offset + len;
+        kept = theorem.offset + stub.len();
     }
     out.push_str(&tail[kept..]);
     out
@@ -338,13 +364,23 @@ pub(super) fn stale_edits(root: &Path, features: &[FeatureSpec]) -> Result<Vec<S
                     place(start)
                 ));
             }
-            for (offset, field) in unknown_input_fields(feature, &live, model) {
-                let fields: Vec<_> = feature.input.keys().map(String::as_str).collect();
-                stale.push(format!(
+            if let Some(machine) = &feature.machine {
+                let missing = lean::missing(machine, &live, model);
+                stale.extend(missing.iter().map(|signature| {
+                    format!(
+                        "{}: the model lacks a function that the feature needs. Add `{signature}` above the generated block.",
+                        place(start)
+                    )
+                }));
+            } else {
+                for (offset, field) in unknown_input_fields(feature, &live, model) {
+                    let fields: Vec<_> = feature.input.keys().map(String::as_str).collect();
+                    stale.push(format!(
                     "{}: the model reads input.{field}, but the feature has no input field {field:?}. Its input fields are: {}.",
                     place(offset),
                     fields.join(", ")
                 ));
+                }
             }
         }
         for theorem in rule_theorems(&source, &live) {
@@ -354,15 +390,7 @@ pub(super) fn stale_edits(root: &Path, features: &[FeatureSpec]) -> Result<Vec<S
             let RuleTheorem {
                 index, title, name, ..
             } = &theorem;
-            let moved = bdd_rules(&feature.rules).find(|(_, other, _)| other == title);
-            let advice = match moved
-                .or_else(|| bdd_rules(&feature.rules).find(|(other, _, _)| other == index))
-            {
-                Some((index, title, stub)) => format!(
-                    "If it proves Rule {index}, change its comment to `-- Rule {index}: {title}` and delete the stub {stub}. Otherwise delete the theorem."
-                ),
-                None => "Delete the theorem.".into(),
-            };
+            let advice = theorem_advice(feature, &theorem);
             stale.push(format!(
                 "{}: theorem {name} is for \"Rule {index}: {title}\", which the feature no longer has. {advice}",
                 place(theorem.offset)
@@ -370,6 +398,20 @@ pub(super) fn stale_edits(root: &Path, features: &[FeatureSpec]) -> Result<Vec<S
         }
     }
     Ok(stale)
+}
+
+/// What to do with a theorem for a rule that the feature no longer has. A rule with the same title,
+/// or else the same number, is probably the one that it proves now.
+fn theorem_advice(feature: &FeatureSpec, theorem: &RuleTheorem<'_>) -> String {
+    let moved = bdd_rules(&feature.rules)
+        .find(|(_, title, _)| *title == theorem.title)
+        .or_else(|| bdd_rules(&feature.rules).find(|(index, _, _)| *index == theorem.index));
+    match moved {
+        Some((index, title, stub)) => format!(
+            "If it proves Rule {index}, change its comment to `-- Rule {index}: {title}` and delete the stub {stub}. Otherwise delete the theorem."
+        ),
+        None => "Delete the theorem.".into(),
+    }
 }
 
 /// The first use of each `input.<field>` in the model that names no field. A model that binds

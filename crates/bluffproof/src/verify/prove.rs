@@ -84,6 +84,13 @@ struct Target {
     samples: Samples,
 }
 
+impl Target {
+    /// Whether the model runs commands, as that of a `@stateful` feature does.
+    fn is_machine(&self) -> bool {
+        (self.feature.as_ref()).is_some_and(|feature| feature.machine.is_some())
+    }
+}
+
 /// The project after every check that has to pass before its code runs.
 struct Project {
     packages: Vec<LakePackage>,

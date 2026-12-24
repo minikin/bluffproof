@@ -21,13 +21,14 @@ use super::native::STRENGTH;
 use super::parity::{TrustedOracle, canonical_json};
 use super::suite_process::{Ending, Limits, available_memory, watched};
 use super::{ParityFeatures, TempDirGuard, lake_name, route_module, run_in_order};
+use crate::gherkin::FeatureSpec;
 use crate::gherkin::harness::exhaustive_inputs;
 use crate::gherkin::inputs::corpus_file;
 use crate::lean_audit::strip_lean_comments;
 use crate::report::VerifyReport;
 use crate::strength::{
-    Catching, FaultReport, FaultStatus, SpecStrength, StrengthStatus, SuiteStrength, Undecided,
-    UntestedPart,
+    Catching, FaultReport, FaultStatus, PartKind, SpecStrength, StrengthStatus, SuiteStrength,
+    Undecided, Untested, UntestedPart,
 };
 
 /// Lean itself needs about 700 MB of the memory. It maps its library and its modules, up to 1.6 GB.
@@ -60,6 +61,8 @@ pub(super) struct Job {
     pub(super) suites: Vec<String>,
     /// Whether the inputs are all that exist.
     pub(super) complete: bool,
+    /// The definitions of the model that `compile` writes.
+    pub(super) generated: Vec<String>,
     pub(super) inputs: BTreeMap<String, Compared>,
     /// The inputs that every run compares, or `None` when that is not known or all of them.
     fixed: Option<BTreeSet<String>>,
@@ -166,11 +169,15 @@ impl Job {
         let feature = specs.selected.iter().find(|feature| feature.slug == route);
         let complete = feature.is_some_and(|feature| exhaustive_inputs(feature).is_some());
         let sampled = feature.filter(|_| !complete);
+        let generated = feature.map_or(&[][..], FeatureSpec::generated_definitions);
+        let generated = generated.iter().map(|name| format!("{module}.{name}"));
+        let generated = generated.collect();
         Self {
             module,
             route: route.to_owned(),
             suites: Vec::new(),
             complete,
+            generated,
             inputs: BTreeMap::new(),
             // A generated test draws a part of its inputs anew in each run.
             fixed: sampled.map(|feature| {
@@ -235,7 +242,11 @@ struct Run {
     /// The faults that change no answer.
     harmless: usize,
     harmless_parts: Vec<usize>,
+    /// The faults of `faults` that an input showed, and those that change no answer.
+    compared: BTreeSet<usize>,
     parts: Parts,
+    /// The places of the model that no input reached.
+    unreached: Vec<Unreached>,
     faults: Vec<(FaultRecord, Verdict)>,
     outcome: Option<Result<(), String>>,
 }
@@ -287,10 +298,26 @@ struct Parts {
     all: Vec<Part>,
     #[serde(default)]
     unfit: Vec<Unfit>,
+    #[serde(default)]
+    calls: Vec<Call>,
+}
+
+/// A call of a function of Lean that has no fault of its own.
+#[derive(Deserialize)]
+struct Call {
+    function: String,
+    before: String,
+    /// The faults inside of it and around it.
+    faults: Vec<usize>,
+    /// The other calls around it, by position in the list.
+    inside: Vec<usize>,
+    #[serde(flatten)]
+    site: Site,
 }
 
 #[derive(Deserialize)]
 struct Part {
+    kind: PartKind,
     text: String,
     /// The parts that say the same, here or in another definition.
     same: Vec<usize>,
@@ -301,6 +328,40 @@ struct Unfit {
     parts: Vec<usize>,
     #[serde(flatten)]
     site: Site,
+}
+
+#[derive(Deserialize)]
+struct Unreached {
+    /// Whether it is at a fixed limit, which a longer test could reach.
+    #[serde(rename = "isLimit")]
+    is_limit: bool,
+    change: Untested,
+    before: String,
+    #[serde(default)]
+    subject: Option<String>,
+    case: Option<usize>,
+    cases: Option<usize>,
+    #[serde(flatten)]
+    site: Site,
+}
+
+impl Unreached {
+    /// The reason, and the condition or the case.
+    fn describe(&self) -> (Untested, PartKind, String) {
+        let reason = self.change;
+        match (self.case, self.cases) {
+            (Some(case), Some(cases)) => {
+                let subject = one_line(self.subject.as_deref().unwrap_or_default());
+                let part = format!("case {case} of {cases} of the `match` on `{subject}`");
+                (reason, PartKind::Case, part)
+            }
+            _ => (reason, PartKind::Condition, one_line(&self.before)),
+        }
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Deserialize)]
@@ -338,7 +399,9 @@ impl Run {
             kept: 0,
             harmless: 0,
             harmless_parts: Vec::new(),
+            compared: BTreeSet::new(),
             parts: Parts::default(),
+            unreached: Vec::new(),
             faults: Vec::new(),
             outcome: too_many.then(|| Err(format!("more than {MAX_SUITES} suites compare it"))),
         }
@@ -356,6 +419,7 @@ impl Run {
             }
             "partly" => self.partly = verdict(record)?,
             "result" => self.result(record)?,
+            "unreached" => self.unreached.push(parse(record)?),
             _ => self.outcome = outcome(kind, &record),
         }
         Ok(())
@@ -389,6 +453,9 @@ impl Run {
         if verdict.is_none() {
             self.harmless += 1;
             self.harmless_parts.extend(&fault.parts);
+        }
+        if matches!(verdict, None | Some(Verdict::Found(_))) {
+            self.compared.insert(fault.index);
         }
         self.faults.extend(verdict.map(|verdict| (*fault, verdict)));
         Ok(())
@@ -431,6 +498,8 @@ impl Run {
                 self.next_fault = fault.index;
                 self.skip.push(condition);
             }
+            // It looks for the places that no input reaches, after all faults.
+            (Step::Preparing, Some(condition)) => self.skip.push(condition),
             (step, _) => self.after_step(step, ending, errors, started_at),
         }
     }
@@ -464,6 +533,9 @@ impl Run {
         match (step, self.partly.take()) {
             (Step::Fault(fault), Some(verdict)) => {
                 self.next_fault = fault.index + 1;
+                if matches!(verdict, Verdict::Found(_)) {
+                    self.compared.insert(fault.index);
+                }
                 self.faults.push((*fault, verdict));
                 self.drawn_endings += 1;
                 self.uses_drawn = !too_long && self.drawn_endings < MAX_DRAWN_ENDINGS;
@@ -616,10 +688,11 @@ fn write_input(
 fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()> {
     write!(
         file,
-        "{{\"id\":{},\"module\":{},\"suites\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"skip\":{},\"compared\":[",
+        "{{\"id\":{},\"module\":{},\"suites\":{},\"generated\":{},\"complete\":{},\"known\":{},\"nextFault\":{},\"nextLimit\":{},\"skip\":{},\"compared\":[",
         run.id,
         json!(job.module),
         job.suites.len(),
+        json!(job.generated),
         job.complete,
         job.knows_fixed(),
         run.next_fault,
@@ -646,6 +719,7 @@ fn write_spec(file: &mut impl Write, run: &Run, job: &Job) -> std::io::Result<()
 /// Turns the records of a job into its score.
 fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, String> {
     let untested_parts = untested(context, &run);
+    let not_covered = not_covered(context, &run);
     run.outcome.unwrap_or(Ok(()))?;
     let all = (1_u64 << job.suites.len()) - 1;
     let missed = |found: &FoundRecord| found.noticed & all != all;
@@ -726,28 +800,76 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
         untried: run.found - run.kept.min(run.found),
         min_percent: None,
         untested_parts,
+        not_covered,
         faults,
     }
     .counted()
 }
 
 /// The parts of the model with a fault that `verify` could not run, and with none that it compared.
+/// So are the fixed limits that no input reached.
 fn untested(context: &Context<'_>, run: &Run) -> Vec<UntestedPart> {
-    let mut named = BTreeSet::new();
-    let mut found = Vec::new();
-    for (part, site) in open_parts(run) {
-        if !named.insert((&site.definition, &part.text)) {
-            continue;
-        }
-        let (file, line) = place(context, site, &part.text).unzip();
-        found.push(UntestedPart {
-            part: part.text.clone(),
-            definition: site.definition.clone(),
-            file,
-            line: line.flatten(),
-        });
+    let open = open_parts(run).into_iter().map(|(part, site)| {
+        let what = (Untested::NoFault, part.kind, part.text.clone());
+        report_part(context, what, &part.text, site)
+    });
+    let limits = run.unreached.iter().filter(|place| place.is_limit);
+    let limits =
+        limits.map(|place| report_part(context, place.describe(), &place.before, &place.site));
+    each_once(open.chain(limits))
+}
+
+/// What the score says nothing about, although nothing went wrong.
+fn not_covered(context: &Context<'_>, run: &Run) -> Vec<UntestedPart> {
+    let open = open_calls(run).into_iter().map(|call| {
+        let part = one_line(&call.before);
+        let what = (Untested::NotChanged, PartKind::Call, part);
+        report_part(context, what, &call.before, &call.site)
+    });
+    let places = run.unreached.iter().filter(|place| !place.is_limit);
+    let places =
+        places.map(|place| report_part(context, place.describe(), &place.before, &place.site));
+    each_once(open.chain(places))
+}
+
+/// The calls without a compared fault inside of them or around them. One stands for all calls of the
+/// same function in a definition.
+fn open_calls(run: &Run) -> Vec<&Call> {
+    let calls = &run.parts.calls;
+    let is_open = |call: &Call| !call.faults.iter().any(|fault| run.compared.contains(fault));
+    // The text of a call shows those inside of it.
+    let is_shown = |&outer: &usize| calls.get(outer).is_some_and(is_open);
+    let mut functions = BTreeSet::new();
+    calls
+        .iter()
+        .filter(|call| is_open(call) && !call.inside.iter().any(is_shown))
+        .filter(|call| functions.insert((&call.site.definition, &call.function)))
+        .collect()
+}
+
+/// `text` is what the source has of the part.
+fn report_part(
+    context: &Context<'_>,
+    (reason, kind, part): (Untested, PartKind, String),
+    text: &str,
+    site: &Site,
+) -> UntestedPart {
+    let (file, line) = place(context, site, text).unzip();
+    UntestedPart {
+        reason,
+        kind,
+        part,
+        definition: site.definition.clone(),
+        file,
+        line: line.flatten(),
     }
-    found
+}
+
+fn each_once(parts: impl Iterator<Item = UntestedPart>) -> Vec<UntestedPart> {
+    let mut named = BTreeSet::new();
+    parts
+        .filter(|part| named.insert((part.definition.clone(), part.reason, part.part.clone())))
+        .collect()
 }
 
 /// The part of each fault that did not run, unless another fault of the same part was compared. The
@@ -943,6 +1065,7 @@ mod tests {
             route: "fee".into(),
             suites: vec!["Rust".into()],
             complete: false,
+            generated: Vec::new(),
             inputs: BTreeMap::new(),
             fixed: None,
             saved_inputs: None,
@@ -1178,9 +1301,9 @@ mod tests {
         let run = |status: Value, parts: &[usize]| {
             let mut run = Run::new(0, &job());
             let list = json!({"found": 2, "kept": 2, "unfit": [with(json!({"parts": [0]}))], "parts": [
-                {"text": "n + 1", "same": [0, 2]},
-                {"text": "n", "same": [1]},
-                {"text": "x + 1", "same": [2]},
+                {"kind": "value", "text": "n + 1", "same": [0, 2]},
+                {"kind": "value", "text": "n", "same": [1]},
+                {"kind": "value", "text": "x + 1", "same": [2]},
             ]});
             run.note("spec", list).expect("spec");
             let fault = with(json!({"index": 0, "parts": parts}));
@@ -1206,6 +1329,43 @@ mod tests {
             assert_eq!(run(undecided(reason), &[0]), ["n + 1"], "{reason}");
         }
         assert_eq!(run(undecided("crashed"), &[1]), ["n + 1", "n"]);
+    }
+
+    #[test]
+    fn only_a_call_without_a_compared_fault_is_named() {
+        let site = json!({"module": "Specs.A", "definition": "Specs.A.top", "lines": null});
+        let with = |mut value: Value| {
+            let fields = value.as_object_mut().expect("record");
+            fields.extend(site.as_object().expect("site").clone());
+            value
+        };
+        let call = |name: &str, faults: &[usize], inside: &[usize]| {
+            with(
+                json!({"function": name, "before": format!("{name} a\n  b"), "faults": faults, "inside": inside}),
+            )
+        };
+        let mut run = Run::new(0, &job());
+        let calls = [
+            call("compared", &[0], &[]),
+            call("undecided", &[1], &[]),
+            call("inner", &[], &[1]),
+            call("in_compared", &[], &[0]),
+            call("in_compared", &[1], &[]),
+        ];
+        run.note("spec", json!({"found": 2, "kept": 2, "calls": calls}))
+            .expect("spec");
+        let found = json!({"status": "found", "noticed": 0, "everyRun": 0, "repeatable": true,
+                           "input": 1, "model": 1, "fault": 2});
+        let undecided = json!({"status": "undecided", "reason": "noInput"});
+        for (index, status) in [(0, found), (1, undecided)] {
+            run.note("fault", with(json!({"index": index})))
+                .expect("fault");
+            run.note("result", status).expect("result");
+        }
+        let open = open_calls(&run)
+            .into_iter()
+            .map(|call| call.function.as_str());
+        assert_eq!(open.collect::<Vec<_>>(), ["undecided", "in_compared"]);
     }
 
     #[test]

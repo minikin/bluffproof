@@ -193,7 +193,7 @@ one counts.
 | `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
 | `BP305` | 13 | The inputs that a suite compares notice fewer faults than `min_percent` asks for |
-| `BP306` | 13 | `min_percent` is set, but a spec has no strength score, or a part of the model without a fault that was compared |
+| `BP306` | 13 | `min_percent` is set, but a spec has no strength score, a part of the model without a fault that was compared, or a limit that no input reached |
 | `BP307` | 13 | The model's result for a compared input is too large for the interface to carry |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
 | `BP402` | 15 | `check-approved` found a protected file that differs |
@@ -242,7 +242,8 @@ compared. It is left out when the score is off or the run failed before it.
 | `leftOut` | How many of the undecided faults do not fit the types around them: `doesNotFit`. They are not in the percentage. |
 | `harmless` | How many faults change no answer. `verify` knows it only where a suite compares all inputs. |
 | `notRun` | How many of the undecided faults `verify` could not test: `rejected`, `notBuilt` and `crashed`. They count as not noticed for `min_percent`. The other undecided faults are not in the percentage. |
-| `untestedParts` | The parts of the model with a fault that does not fit or could not be tested, and without one that was compared. Each has its `part`, `definition`, `file` and `line`. With a threshold they fail the run. Left out when there are none. |
+| `untestedParts` | The parts of the model that fail a threshold, because nothing tested them. Each has its `reason`, `kind`, `part`, `definition`, `file` and `line`. `noFault`: a fault of the part does not fit or could not be tested, and no other one was compared. `neverTrue`, `neverFalse` and `neverTaken`: a [limit that no input reached](evidence.md#limits-that-no-input-reaches). The `kind` is `condition`, `case`, `value` or `call`. Left out when there are none. |
+| `notCovered` | [What the score says nothing about](evidence.md#what-the-score-says-nothing-about), with the same fields. This is information and fails nothing. `notChanged`: a call that `verify` has no fault for. The other reasons are those of a place that no input reached and that may be out of reach. Left out when there is nothing. |
 | `minPercent` | The threshold of the project. Only in a run where every spec reaches it. |
 | `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |
 | `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |

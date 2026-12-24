@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use self::files::Sources;
 use self::tokens::Token;
 use super::super::harness::{adapter_source, existing_active_languages, path};
+use super::super::machine::sequences::REPEATS;
 use super::super::{FeatureSpec, MAX_SAFE_INT};
 use super::Constants;
 use super::guided::{Planted, fits};
@@ -72,13 +73,15 @@ impl CodeReader {
             spec: feature.module.clone(),
             ..CodeConstants::default()
         };
+        let groups = feature.input_groups();
         let mut numbers = Nearest::new(known.nats.clone(), MAX_NUMBERS, |nat| {
-            fits(&feature.input, Planted::Number(*nat))
+            (groups.iter()).any(|fields| fits(fields, Planted::Number(*nat)))
+                || feature.machine.is_some() && REPEATS.contains(nat)
         });
         let mut near = Literals::default();
         let mut others = Literals::default();
         let mut texts = Nearest::new(known.strings.clone(), MAX_TEXTS, |text: &String| {
-            fits(&feature.input, Planted::Text(text))
+            (groups.iter()).any(|fields| fits(fields, Planted::Text(text)))
         });
         let languages = existing_active_languages(root, feature);
         // The packages behind a Go test are not looked up.

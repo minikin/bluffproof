@@ -7,6 +7,8 @@ dcba0625fc38a9b2 bdd-access plain formal/lake-manifest.json
 0fd45f0149644f07 bdd-access plain formal/lakefile.toml
 af5cf57d0ffdaa8b bdd-access plain tests/01_access.oracle.test.ts
 8b0fd2fc1358e805 bdd-access plain tests/01_access_oracle.rs
+3c334763b231852a bdd-access plain tests/01_access_oracle/adapter_test.go
+2777956a747eb9dc bdd-access plain tests/01_access_oracle/bluffproof_test.go
 6f66d29587f2c7c2 bdd-access plain tests/test_01_access_oracle.py
 4e1fa7589332dd17 bdd-access libraries formal/Main.lean
 c05893340b44c2bb bdd-access libraries formal/Specs.lean
@@ -17,6 +19,8 @@ dcba0625fc38a9b2 bdd-access libraries formal/lake-manifest.json
 0fd45f0149644f07 bdd-access libraries formal/lakefile.toml
 82365e197c680587 bdd-access libraries tests/01_access.oracle.test.ts
 8b0fd2fc1358e805 bdd-access libraries tests/01_access_oracle.rs
+3c334763b231852a bdd-access libraries tests/01_access_oracle/adapter_test.go
+2777956a747eb9dc bdd-access libraries tests/01_access_oracle/bluffproof_test.go
 6f66d29587f2c7c2 bdd-access libraries tests/test_01_access_oracle.py
 87501d7d9000eb57 bdd-rate-limit plain formal/Main.lean
 389bd5c308653723 bdd-rate-limit plain formal/Specs.lean
@@ -27,6 +31,8 @@ dcba0625fc38a9b2 bdd-rate-limit plain formal/lake-manifest.json
 0fd45f0149644f07 bdd-rate-limit plain formal/lakefile.toml
 edd17ef5f3533f0a bdd-rate-limit plain tests/01_rate_limit.oracle.test.ts
 1845134989532f34 bdd-rate-limit plain tests/01_rate_limit_oracle.rs
+3c334763b231852a bdd-rate-limit plain tests/01_rate_limit_oracle/adapter_test.go
+e8cf1f2dd4efa084 bdd-rate-limit plain tests/01_rate_limit_oracle/bluffproof_test.go
 544fdadf32314bb7 bdd-rate-limit plain tests/test_01_rate_limit_oracle.py
 87501d7d9000eb57 bdd-rate-limit libraries formal/Main.lean
 389bd5c308653723 bdd-rate-limit libraries formal/Specs.lean
@@ -37,6 +43,8 @@ dcba0625fc38a9b2 bdd-rate-limit libraries formal/lake-manifest.json
 0fd45f0149644f07 bdd-rate-limit libraries formal/lakefile.toml
 4d40e9e79ba2e925 bdd-rate-limit libraries tests/01_rate_limit.oracle.test.ts
 33c3a100a6009701 bdd-rate-limit libraries tests/01_rate_limit_oracle.rs
+3c334763b231852a bdd-rate-limit libraries tests/01_rate_limit_oracle/adapter_test.go
+e8cf1f2dd4efa084 bdd-rate-limit libraries tests/01_rate_limit_oracle/bluffproof_test.go
 2f234c788a4bc451 bdd-rate-limit libraries tests/test_01_rate_limit_oracle.py
 8d1adf6151eb5fa6 openspec-shipping plain formal/Main.lean
 bac81a86d0ea2839 openspec-shipping plain formal/Specs.lean
@@ -47,6 +55,8 @@ dcba0625fc38a9b2 openspec-shipping plain formal/lake-manifest.json
 0fd45f0149644f07 openspec-shipping plain formal/lakefile.toml
 6215bd71a1db7802 openspec-shipping plain tests/shipping_quote.oracle.test.ts
 984eca8214249184 openspec-shipping plain tests/shipping_quote_oracle.rs
+3c334763b231852a openspec-shipping plain tests/shipping_quote_oracle/adapter_test.go
+2aa03f68dc197fa9 openspec-shipping plain tests/shipping_quote_oracle/bluffproof_test.go
 ca617849ca007e31 openspec-shipping plain tests/test_shipping_quote_oracle.py
 8d1adf6151eb5fa6 openspec-shipping libraries formal/Main.lean
 bac81a86d0ea2839 openspec-shipping libraries formal/Specs.lean
@@ -57,6 +67,8 @@ dcba0625fc38a9b2 openspec-shipping libraries formal/lake-manifest.json
 0fd45f0149644f07 openspec-shipping libraries formal/lakefile.toml
 423fad62e1dd3835 openspec-shipping libraries tests/shipping_quote.oracle.test.ts
 5ac87519036ade31 openspec-shipping libraries tests/shipping_quote_oracle.rs
+3c334763b231852a openspec-shipping libraries tests/shipping_quote_oracle/adapter_test.go
+2aa03f68dc197fa9 openspec-shipping libraries tests/shipping_quote_oracle/bluffproof_test.go
 87282f0b11dcc8d3 openspec-shipping libraries tests/test_shipping_quote_oracle.py
 9140c74b4793b7c3 every-type plain formal/Main.lean
 3337133bbd5c2213 every-type plain formal/Specs.lean
@@ -67,6 +79,8 @@ dcba0625fc38a9b2 every-type plain formal/lake-manifest.json
 0fd45f0149644f07 every-type plain formal/lakefile.toml
 3d2724482668af4b every-type plain tests/every_type.oracle.test.ts
 f927d1d001d898f6 every-type plain tests/every_type_oracle.rs
+3c334763b231852a every-type plain tests/every_type_oracle/adapter_test.go
+4e929f461ec67262 every-type plain tests/every_type_oracle/bluffproof_test.go
 ecce774999b18f6c every-type plain tests/test_every_type_oracle.py
 9140c74b4793b7c3 every-type libraries formal/Main.lean
 3337133bbd5c2213 every-type libraries formal/Specs.lean
@@ -77,6 +91,8 @@ dcba0625fc38a9b2 every-type libraries formal/lake-manifest.json
 0fd45f0149644f07 every-type libraries formal/lakefile.toml
 d955607d07816f5e every-type libraries tests/every_type.oracle.test.ts
 3c3119e5e38c8bfb every-type libraries tests/every_type_oracle.rs
+3c334763b231852a every-type libraries tests/every_type_oracle/adapter_test.go
+4e929f461ec67262 every-type libraries tests/every_type_oracle/bluffproof_test.go
 7153d5fb48b6912a every-type libraries tests/test_every_type_oracle.py
 8ee4f7e94e8fae0a nested plain formal/Main.lean
 62ffb7938499ac0b nested plain formal/Specs.lean
@@ -87,6 +103,8 @@ dcba0625fc38a9b2 nested plain formal/lake-manifest.json
 0fd45f0149644f07 nested plain formal/lakefile.toml
 f3500f6153ad9fd2 nested plain tests/nested.oracle.test.ts
 1917491da920516b nested plain tests/nested_oracle.rs
+3c334763b231852a nested plain tests/nested_oracle/adapter_test.go
+307c34d866becad0 nested plain tests/nested_oracle/bluffproof_test.go
 4cfcb520206e38bf nested plain tests/test_nested_oracle.py
 8ee4f7e94e8fae0a nested libraries formal/Main.lean
 62ffb7938499ac0b nested libraries formal/Specs.lean
@@ -97,6 +115,8 @@ dcba0625fc38a9b2 nested libraries formal/lake-manifest.json
 0fd45f0149644f07 nested libraries formal/lakefile.toml
 77168607b825a019 nested libraries tests/nested.oracle.test.ts
 bd6d180a4b6e9b72 nested libraries tests/nested_oracle.rs
+3c334763b231852a nested libraries tests/nested_oracle/adapter_test.go
+307c34d866becad0 nested libraries tests/nested_oracle/bluffproof_test.go
 e5d1c29ad9613231 nested libraries tests/test_nested_oracle.py
 edd3947566954df6 finite plain formal/Main.lean
 520433ef5de75083 finite plain formal/Specs.lean
@@ -107,6 +127,8 @@ dcba0625fc38a9b2 finite plain formal/lake-manifest.json
 0fd45f0149644f07 finite plain formal/lakefile.toml
 dfc3751c6e42f1e4 finite plain tests/finite.oracle.test.ts
 8136df74b82742dc finite plain tests/finite_oracle.rs
+3c334763b231852a finite plain tests/finite_oracle/adapter_test.go
+d1fc6406a6cc46ce finite plain tests/finite_oracle/bluffproof_test.go
 79c081886784c3e7 finite plain tests/test_finite_oracle.py
 edd3947566954df6 finite libraries formal/Main.lean
 520433ef5de75083 finite libraries formal/Specs.lean
@@ -117,4 +139,6 @@ dcba0625fc38a9b2 finite libraries formal/lake-manifest.json
 0fd45f0149644f07 finite libraries formal/lakefile.toml
 6fb9906822cea28a finite libraries tests/finite.oracle.test.ts
 8136df74b82742dc finite libraries tests/finite_oracle.rs
+3c334763b231852a finite libraries tests/finite_oracle/adapter_test.go
+d1fc6406a6cc46ce finite libraries tests/finite_oracle/bluffproof_test.go
 79c081886784c3e7 finite libraries tests/test_finite_oracle.py

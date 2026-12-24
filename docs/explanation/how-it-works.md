@@ -71,6 +71,11 @@ are booleans, enums or numbers with a small range and there are at most 1,000 co
 
 [Parity evidence](../reference/evidence.md) has the minimums and the full input rules.
 
+For a `@stateful` feature, one input is a setup and a sequence of commands, and the answer is what
+each command returned and what can be seen of the state after it. The project's test then starts no
+oracle: `verify` chooses the sequences, asks the oracle, sends each sequence to the test and compares
+the answers. [Test a sequence of commands](../guides/stateful.md#5-verify) says which sequences it tries.
+
 ## How much the inputs would notice
 
 A pass says that no compared input showed a difference. It does not say whether the inputs could
@@ -79,8 +84,6 @@ and counts how many of these faults the compared inputs notice. For each one the
 change and an input that would catch it. This says something about the tests, not about your code,
 so it fails no run unless you set a threshold.
 [Strength score](../reference/evidence.md#strength-score) has the details.
-
-<!-- pending: stateful testing -->
 
 ## One oracle process per suite
 

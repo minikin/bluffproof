@@ -16,6 +16,7 @@ use crate::gherkin::{self, FeatureSpec, Scenario};
 use crate::lean_audit::bdd_rules;
 use crate::proof_cache::BUILD_CHANGED;
 use crate::report::{self, SuiteReportEntry, VerifyReport, clip_line, is_shell_safe, strip_ansi};
+use crate::sequence_text;
 use crate::verify::{STOPPED, UNREADABLE, strip_numeric_prefix};
 
 /// What the Axiom Audit says about each compiled file that Lean would not have written.
@@ -122,7 +123,7 @@ codes! {
         "Prove the theorem, and correct the model if the rule does not hold for it";
     RuleMissing "BP204" exit 11:
         "A rule has no theorem of its own, or a theorem says nothing",
-        "State the rule as a theorem about `evaluate`, or run `bluffproof compile` for a stub";
+        "State the rule as a theorem about the model, or run `bluffproof compile` for a stub";
     Kernel "BP205" exit 11:
         "The Lean kernel rejected a module",
         "Fix the module it names";
@@ -160,7 +161,7 @@ codes! {
         "The inputs that a suite compares notice fewer faults than `min_percent` asks for",
         "Add the inputs that the report names, as scenarios or in specs/corpus";
     Unscored "BP306" exit 13:
-        "`min_percent` is set, but a spec has no strength score, or a part of the model without a fault that was compared",
+        "`min_percent` is set, but a spec has no strength score, a part of the model without a fault that was compared, or a limit that no input reached",
         "Fix the cause in the message, or take `min_percent` out of the configuration";
     Range "BP307" exit 13:
         "The model's result for a compared input is too large for the interface to carry",
@@ -333,6 +334,10 @@ pub(crate) struct Counterexample {
     pub(crate) suite: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) seed: Option<u64>,
+    /// The steps of a sequence of commands, for the human report. They are made before the values
+    /// are clipped.
+    #[serde(skip)]
+    pub(crate) steps: Option<String>,
 }
 
 /// One entry of `diagnostics` in the JSON report.
@@ -417,6 +422,7 @@ impl Diagnostic {
             for value in [&mut found.input, &mut found.expected, &mut found.actual] {
                 *value = clip_value(std::mem::take(value), max);
             }
+            found.steps = None;
             if let Some(suite) = &mut found.suite {
                 *suite = clip_line(suite, max);
             }
@@ -456,7 +462,7 @@ fn empty_theorem_hint(message: &str) -> Option<String> {
         ),
         (
             "missing model reference",
-            "State the theorem about `evaluate input`",
+            "State the theorem about `evaluate input`, or in a `@stateful` feature about what a command returns",
         ),
         (
             "missing universal input parameter",
@@ -468,7 +474,7 @@ fn empty_theorem_hint(message: &str) -> Option<String> {
         ),
         (
             "tautological conclusion",
-            "State what the rule promises about `evaluate input`: this holds for any model",
+            "State what the rule promises about `evaluate input`, or about what a command returns: this holds for any model",
         ),
         (
             "proves nothing",
@@ -695,9 +701,18 @@ impl<'a> Index<'a> {
     fn model_place(&self, feature: &FeatureSpec) -> Option<Location> {
         let file = format!("formal/Specs/{}.lean", feature.module);
         let source = fs::read_to_string(self.root.join(&file)).ok()?;
-        let line = source
-            .lines()
-            .position(|line| line.trim_start().starts_with("def evaluate "));
+        // `evaluate` is generated for a sequence of commands, and the model starts at `init`.
+        let start = if feature.machine.is_some() {
+            "init"
+        } else {
+            "evaluate"
+        };
+        let defines = |line: &str| {
+            let rest = line.trim_start().strip_prefix("def ");
+            let rest = rest.and_then(|rest| rest.trim_start().strip_prefix(start));
+            rest.is_some_and(|rest| rest.starts_with([' ', '(', '{', '[', ':']))
+        };
+        let line = source.lines().position(defines);
         Some(Location {
             file,
             line: line.map(|line| line + 1),
@@ -777,6 +792,7 @@ impl<'a> Index<'a> {
                     actual: clip_value(value.clone(), VALUE_BYTES),
                     suite: None,
                     seed: None,
+                    steps: None,
                 });
                 found
             }
@@ -870,6 +886,7 @@ impl<'a> Index<'a> {
                     actual: parse_value(actual.lines().next().unwrap_or_default()),
                     suite: None,
                     seed: None,
+                    steps: None,
                 });
                 break;
             }
@@ -993,17 +1010,26 @@ impl<'a> Index<'a> {
             // A line of a diff can end with the comma of a longer object.
             clip_line(text.replace('\n', " ").trim_end_matches(','), 160)
         };
+        let one_input = || {
+            let [input, expected, actual] =
+                [&witness.input, &witness.expected, &witness.actual].map(shown);
+            (format!("for {input}"), input, expected, actual)
+        };
+        let mut sequence = None;
+        let (at, place, expected, actual) =
+            sequence_text::Difference::of(&witness).map_or_else(one_input, |steps| {
+                let (place, expected, actual) = steps.summary();
+                sequence = Some(steps.shown(&witness.input["setup"]));
+                (format!("at {place}"), place, expected, actual)
+            });
         let mut found = Diagnostic::new(
             stage,
             Code::Mismatch,
             format!(
-                "the {name} suite disagrees with the model for {}: expected {}, got {}",
-                shown(&witness.input),
-                shown(&witness.expected),
-                shown(&witness.actual)
+                "the {name} suite disagrees with the model {at}: expected {expected}, got {actual}"
             ),
         );
-        found.hint = mismatch_hint(&text, &witness, shown);
+        found.hint = mismatch_hint(&text, &witness, (&place, &expected), shown);
         let only = match self.features.as_slice() {
             [only] => Some(only),
             _ => None,
@@ -1036,15 +1062,24 @@ impl<'a> Index<'a> {
         ] {
             *value = clip_value(std::mem::take(value), VALUE_BYTES);
         }
+        witness.steps = sequence;
         found.counterexample = Some(witness);
         found
     }
 }
 
 /// What to do about `witness`, which `text` describes.
-fn mismatch_hint(text: &str, witness: &Counterexample, shown: impl Fn(&Value) -> String) -> String {
+/// `place` is the input or the command that `expected` belongs to.
+fn mismatch_hint(
+    text: &str,
+    witness: &Counterexample,
+    (place, expected): (&str, &str),
+    shown: impl Fn(&Value) -> String,
+) -> String {
     let input = shown(&witness.input);
-    if text.contains(KEEPS_STATE) {
+    if text.contains(sequence_text::LEAKED) {
+        sequence_text::LEAKED.to_owned()
+    } else if text.contains(KEEPS_STATE) {
         format!(
             "Find what evaluate keeps between calls, such as a global variable or a cache. {input} got the first wrong answer. That input or one before it can have changed the state."
         )
@@ -1053,10 +1088,7 @@ fn mismatch_hint(text: &str, witness: &Counterexample, shown: impl Fn(&Value) ->
             "Find out why the process ended. The suite's output can tell. {input} was the last case, but an earlier one can be the cause."
         )
     } else {
-        format!(
-            "Fix the implementation so that {input} gives {}.",
-            shown(&witness.expected)
-        )
+        format!("Fix the implementation so that {place} gives {expected}.")
     }
 }
 
@@ -1069,11 +1101,9 @@ pub(crate) const PROCESS_ENDED: &str = "The process ended during this case, so n
 impl Index<'_> {
     /// The model's own result does not fit the interface, so the code is not to blame.
     fn explain_range(found: &mut Diagnostic, witness: &Counterexample) {
-        let expected = witness.expected.to_string();
-        let Some((_, rest)) = expected.split_once("field 'result.") else {
-            return;
-        };
-        let Some((field, _)) = rest.split_once("' exceeds MAX_SAFE_INT") else {
+        let Some((field, _)) =
+            refused_result(witness).filter(|(_, rest)| rest.starts_with("exceeds MAX_SAFE_INT"))
+        else {
             return;
         };
         let input = clip_line(&compact(&witness.input), 160);
@@ -1082,7 +1112,7 @@ impl Index<'_> {
             "the {} suite compared input {input}, for which the model's own result {field:?} has a magnitude above 9007199254740991, the largest that JSON carries exactly. This says nothing about your code.",
             witness.suite.as_deref().unwrap_or_default()
         );
-        found.hint = "Ask the user to add a rule and a scenario to the feature that say what happens for large inputs, such as a cap, then follow it in `evaluate` and in your code.".into();
+        found.hint = "Ask the user to add a rule and a scenario to the feature that say what happens for large inputs, such as a cap, then follow it in the model and in your code.".into();
     }
 
     /// An output with other keys than the model's is a matter of the names the adapter returns.
@@ -1279,10 +1309,8 @@ fn proved_with_warning(found: &mut Diagnostic, lean: &str) {
 
 /// The model's own result is outside a `@range` of the output, so the code is not to blame.
 fn explain_output_range(found: &mut Diagnostic, witness: &Counterexample) {
-    let refused = (witness.expected.get("error"))
-        .and_then(Value::as_str)
-        .and_then(|error| error.strip_prefix("field 'result."))
-        .and_then(|error| error.split_once("' is "))
+    let refused = refused_result(witness)
+        .and_then(|(field, rest)| Some((field, rest.strip_prefix("is ")?)))
         .filter(|(_, rest)| rest.contains(", outside its range "));
     let Some((field, rest)) = refused else {
         return;
@@ -1291,9 +1319,33 @@ fn explain_output_range(found: &mut Diagnostic, witness: &Counterexample) {
     found.message = format!(
         "for {input} the model's own result `{field}` is {rest}. This says nothing about your code"
     );
+    let function = if is_sequence(witness) {
+        ""
+    } else {
+        "`evaluate` in "
+    };
     found.hint = format!(
-        "Correct `evaluate` in the Lean model, or ask whoever owns the rules whether the `@range` of `{field}` is right. If no caller can pass such an input, a `@range` for the input can say so."
+        "Correct {function}the Lean model, or ask whoever owns the rules whether the `@range` of `{field}` is right. If no caller can pass such an input, a `@range` for the input can say so."
     );
+}
+
+/// Whether the input is a sequence of commands.
+fn is_sequence(witness: &Counterexample) -> bool {
+    witness.input.get("commands").is_some_and(Value::is_array)
+}
+
+/// The field of the model's own result that the oracle refused, and why. A command of a sequence has
+/// fields such as `next.result.ticket`, and `state.held` for the state after it.
+fn refused_result(witness: &Counterexample) -> Option<(&str, &str)> {
+    let error = witness.expected.get("error")?.as_str()?;
+    let (field, rest) = error.strip_prefix("field '")?.split_once("' ")?;
+    if is_sequence(witness) {
+        let is_result = field.starts_with("state.") || field.contains(".result.");
+        if is_result {
+            return Some((field, rest));
+        }
+    }
+    Some((field.strip_prefix("result.")?, rest))
 }
 
 /// Starts the error of a suite whose log of oracle replies is not what the oracle answers.
@@ -2165,6 +2217,30 @@ end Specs.Shipping
         );
     }
 
+    /// The oracle refuses the whole sequence, and only the command that made the number is named.
+    #[test]
+    fn a_sequence_that_the_model_cannot_answer_does_not_blame_the_code() {
+        let failure = |error: &str| {
+            suite_failure(&format!(
+                "counterexample input: {{\"setup\":{{}},\"commands\":[{{\"name\":\"add\",\"args\":{{\"count\":9}}}}]}}\nexpected: {{\"error\":\"{error}\"}}\nactual: {{\"steps\":[{{\"result\":{{\"total\":9}}}}]}}"
+            ))
+        };
+        let large = "exceeds MAX_SAFE_INT (9007199254740991)";
+        for field in ["add.result.total", "state.total"] {
+            let found = failure(&format!("field '{field}' {large}"));
+            assert_eq!(found.code, Code::Range, "{found:?}");
+            assert!(found.message.contains(field), "{found:?}");
+            assert!(found.hint.starts_with("Ask the user"), "{found:?}");
+        }
+        let found = failure("field 'add.result.total' is 9, outside its range 0..5");
+        let own = "the model's own result `add.result.total` is 9, outside its range 0..5";
+        assert!(found.message.contains(own), "{found:?}");
+        assert!(
+            found.hint.starts_with("Correct the Lean model"),
+            "{found:?}"
+        );
+    }
+
     #[test]
     fn a_module_that_node_cannot_find_is_the_headline() {
         let project = tempfile::tempdir().expect("project");
@@ -2353,6 +2429,7 @@ end Specs.Shipping
             actual: json!(long),
             suite: Some(long.clone()),
             seed: Some(1),
+            steps: Some(long.clone()),
         });
         let suite = SuiteReportEntry {
             language: long.clone(),

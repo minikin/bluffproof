@@ -10,6 +10,7 @@
 
 - [Install](install.md)
 - [Write a spec](guides/writing-a-spec.md)
+- [Sequences of commands](guides/stateful.md)
 - [Go](guides/go.md)
 - [Hand-written specs](guides/handwritten-specs.md)
   - [TypeScript](guides/typescript.md)

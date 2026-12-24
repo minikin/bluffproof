@@ -19,6 +19,7 @@ mod proof_cache;
 mod proof_key;
 mod report;
 mod repository;
+mod sequence_text;
 mod spec_diff;
 mod strength;
 mod verify;

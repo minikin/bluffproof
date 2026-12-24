@@ -7,6 +7,7 @@ use std::ops::Range;
 use serde_json::{Map, Value, json};
 
 use super::harness::sample_value;
+use super::machine::sequences;
 use super::ranges::NumberRange;
 use super::{FeatureSpec, Fields, KnownWireType};
 
@@ -23,7 +24,7 @@ pub(crate) struct Favourites {
 
 /// Draws one input. `nats` and `strings` hold the values already placed in it, so fields can
 /// equal each other, differ by one, or add up to one another.
-struct Sampler<'a> {
+pub(super) struct Sampler<'a> {
     state: u64,
     favourites: &'a Favourites,
     nats: Vec<u64>,
@@ -32,13 +33,10 @@ struct Sampler<'a> {
 
 /// The input of `feature` that `seed` stands for.
 pub(crate) fn sample_input(feature: &FeatureSpec, favourites: &Favourites, seed: u64) -> Value {
-    let mut sampler = Sampler {
-        state: seed,
-        favourites,
-        nats: Vec::new(),
-        strings: Vec::new(),
-    };
-    sampler.object(&feature.input)
+    if let Some(machine) = &feature.machine {
+        return sequences::sample(feature, machine, favourites, seed);
+    }
+    Sampler::new(favourites, seed).object(&feature.input)
 }
 
 /// The inputs one step simpler than `input`, the largest steps first. They are made one at a
@@ -47,15 +45,35 @@ pub(crate) fn simpler_inputs<'a>(
     feature: &'a FeatureSpec,
     input: &'a Value,
 ) -> Box<dyn Iterator<Item = Value> + 'a> {
+    if let Some(machine) = &feature.machine {
+        return sequences::simpler(machine, input);
+    }
     match input {
         Value::Object(object) => simpler_objects(&feature.input, object),
         _ => Box::new(iter::empty()),
     }
 }
 
+impl<'a> Sampler<'a> {
+    pub(super) fn new(favourites: &'a Favourites, seed: u64) -> Self {
+        Self {
+            state: seed,
+            favourites,
+            nats: Vec::new(),
+            strings: Vec::new(),
+        }
+    }
+}
+
 impl Sampler<'_> {
+    /// Lets the values drawn next relate to `value`.
+    pub(super) fn place(&mut self, value: &Value) {
+        self.nats.extend(value.as_u64());
+        self.strings.extend(value.as_str().map(str::to_owned));
+    }
+
     /// The splitmix64 generator.
-    fn below(&mut self, limit: u64) -> u64 {
+    pub(super) fn below(&mut self, limit: u64) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut value = self.state;
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -63,7 +81,7 @@ impl Sampler<'_> {
         (value ^ (value >> 31)) % limit.max(1)
     }
 
-    fn index(&mut self, length: usize) -> usize {
+    pub(super) fn index(&mut self, length: usize) -> usize {
         usize::try_from(self.below(length as u64)).unwrap_or(0)
     }
 
@@ -79,7 +97,7 @@ impl Sampler<'_> {
     }
 
     /// `base`, or a number next to it.
-    fn near(&mut self, base: u64) -> u64 {
+    pub(super) fn near(&mut self, base: u64) -> u64 {
         (base + self.below(3)).saturating_sub(1).min(MAX_SAFE_NAT)
     }
 
@@ -177,7 +195,7 @@ impl Sampler<'_> {
         )
     }
 
-    fn value(&mut self, ty: &KnownWireType) -> Value {
+    pub(super) fn value(&mut self, ty: &KnownWireType) -> Value {
         match ty {
             KnownWireType::Nat => json!(self.placed_nat()),
             KnownWireType::Int => json!(self.integer()),
@@ -216,7 +234,7 @@ fn windows(length: usize) -> impl Iterator<Item = Range<usize>> {
 }
 
 /// `start`, its half, a quarter of it and so on, down to 1.
-fn halves<T: Copy + PartialOrd + From<u8> + std::ops::Div<Output = T>>(
+pub(super) fn halves<T: Copy + PartialOrd + From<u8> + std::ops::Div<Output = T>>(
     start: T,
 ) -> impl Iterator<Item = T> {
     iter::successors(Some(start), |size| Some(*size / T::from(2)))
@@ -225,7 +243,7 @@ fn halves<T: Copy + PartialOrd + From<u8> + std::ops::Div<Output = T>>(
 
 /// `items` without one run of neighbours. A run equal to the one before it is left out, because
 /// the same items remain.
-fn shorter<T: Clone + PartialEq>(items: Vec<T>) -> impl Iterator<Item = Vec<T>> {
+pub(super) fn shorter<T: Clone + PartialEq>(items: Vec<T>) -> impl Iterator<Item = Vec<T>> {
     windows(items.len()).filter_map(move |run| {
         let before = run.start.checked_sub(run.len());
         let repeated = before.is_some_and(|start| items[start..run.start] == items[run.clone()]);
@@ -245,9 +263,12 @@ fn plainer<T: Clone + PartialEq>(items: Vec<T>, plain: T) -> impl Iterator<Item 
     })
 }
 
-type Simpler<'a> = Box<dyn Iterator<Item = Value> + 'a>;
+pub(super) type Simpler<'a> = Box<dyn Iterator<Item = Value> + 'a>;
 
-fn simpler_objects<'a>(fields: &'a Fields, object: &'a Map<String, Value>) -> Simpler<'a> {
+pub(super) fn simpler_objects<'a>(
+    fields: &'a Fields,
+    object: &'a Map<String, Value>,
+) -> Simpler<'a> {
     Box::new(fields.iter().flat_map(move |(key, ty)| {
         let old = object.get(key).into_iter();
         old.flat_map(move |old| simpler_values(ty, old))

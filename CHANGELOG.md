@@ -154,10 +154,15 @@ Files and toolchain:
   reports these suites have the `comparisonMode` `runner`.
 - When no suite is selected, `verify` names a manifest in a subfolder and the `[suites]` table that
   it needs.
+- `@stateful` features describe a sequence of commands, such as acquiring and releasing a lock. Lean
+  proves each rule for every state that commands can lead to, and `verify` compares 1,000 or more
+  sequences with Rust, TypeScript, Python and Go code. A failure shows the shortest sequence it
+  found, step by step. See [the guide](docs/guides/stateful.md) and
+  [examples/python-lease](examples/python-lease).
 - `@range(minutes, 0..525600)` in a feature or an OpenSpec capability gives the numbers that a field
-  can hold, both ends included. Parity tests stay inside and always try both ends, the oracle
-  refuses other numbers, and theorems still hold for every number. Nothing outside is compared, so
-  `verify` lists each range in its reports (`ranges` in JSON), and `diff` lists a new or narrower
+  can hold, both ends included, also in the setup and the commands of a `@stateful` feature. Parity
+  tests stay inside and always try both ends, the oracle refuses other numbers, and theorems still
+  hold for every number. Nothing outside is compared, so `verify` lists each range in its reports (`ranges` in JSON), and `diff` lists a new or narrower
   one as a possible weakening. See [Number ranges](docs/reference/gherkin.md#number-ranges).
 - `verify` reads the numbers and short strings in the Rust, TypeScript, JavaScript and Python code
   behind each parity adapter and compares the implementation at each of them, so a branch such as
@@ -174,8 +179,12 @@ Files and toolchain:
   threshold. The report also names up to five undecided faults, and says how many there are when a
   run reaches the threshold. An expression that a type repeats, as in `Fin (size n)`, is changed in all
   places together. If a part of the model has a fault that does not fit and none that was compared, a
-  run with a threshold fails with `BP306`, names the part and says how to write it. The JSON
-  report has a count for every fault of the model. `[strength] enabled = false` turns the score off.
+  run with a threshold fails with `BP306`, names the part and says what to do about it. The same goes
+  for a limit that no input reaches, such as a refusal after 300 calls when no tested sequence is that
+  long. The report names such a limit without a threshold, too. For information it also names calls of
+  Lean's functions that no fault says anything about, and other places that no input reached. The
+  JSON report has a count for every fault of the model. `[strength] enabled = false` turns the score
+  off.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a
@@ -351,6 +360,10 @@ Files and toolchain:
 
 ### Fixed
 
+- The first `verify` of a Rust project without a `Cargo.lock` no longer fails with BP003 when its suite
+  runs `cargo test` without `--locked`. `verify` lets Cargo write the file before it records the inputs.
+- A type with ten constructors or more can derive `DecidableEq`, `BEq` and `Ord` in a model. The
+  Axiom Audit refused the function that Lean adds for them.
 - Ctrl-C and SIGTERM remove the temporary directories of `verify`.
 - Error messages name the cause and the next step. Outside a project, `verify` and `doctor` say
   that there is none (new code `BP017`, exit 2) instead of failing to read `formal/`, and

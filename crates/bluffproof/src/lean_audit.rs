@@ -2480,7 +2480,7 @@ mod tests {
             )
         };
         let source = ["TYPES", "WIRE", "EXAMPLES"].map(block).concat();
-        GeneratedBlocks::find(&source, 0, Vec::new()).expect("three blocks")
+        GeneratedBlocks::find(&source, 0, Vec::new(), false).expect("three blocks")
     }
 
     fn demo_specs(theorems: &[&str]) -> Vec<DiscoveredSpec> {

@@ -16,6 +16,46 @@ private def wireDeclarationRange (name : Name) : MetaM (Option DeclarationRanges
   return none
 
 open Lean Meta in
+/-- Refuses a machine whose hand-written functions have another type than the generated text around
+them expects. An implicit argument or a coercion would not be visible where they are used. -/
+private def auditMachine (model : Name) : MetaM Bool := do
+  let env ← getEnv
+  let named (name : Name) : Expr := mkConst (model ++ name)
+  let setup := if env.contains (model ++ `Setup) then #[(`setup, named `Setup)] else #[]
+  let arrow (params : Array (Name × Expr)) (result : Expr) : Expr :=
+    params.foldr (fun (name, type) body => mkForall name .default type body) result
+  let state := (`state, named `State)
+  let field? (type command : Name) : Option Expr :=
+    match env.find? (model ++ type ++ .mkSimple command.getString!) with
+    | some (.ctorInfo info) => if info.numFields == 1 then some info.type.bindingDomain! else none
+    | _ => none
+  let some (.inductInfo commands) := env.find? (model ++ `Command)
+    | reject "INVALID_WIRE" model "the generated type `Command` is missing"; return false
+  let mut expected := #[(model ++ `State, mkSort 1), (model ++ `init, arrow setup state.2)]
+  for command in commands.ctors do
+    let params := setup.push state ++ (field? `Command command).toArray.map ((`args, ·))
+    let result := match field? `Result command with
+      | some type => mkApp2 (mkConst ``Prod [0, 0]) state.2 type
+      | none => state.2
+    expected := expected.push (model ++ .mkSimple s!"on{command.getString!.capitalize}", arrow params result)
+  if env.contains (model ++ `Step ++ `state) then
+    expected := expected.push (model ++ `observe, arrow (setup.push state) (named `Observed))
+  for (name, type) in expected do
+    let some info := env.find? name
+      | reject "INVALID_MODEL" name s!"the model must define it, with the type `{← ppExpr type}`"; return false
+    let rec isPlain : Expr → Bool
+      | .forallE _ _ body binder => binder.isExplicit && isPlain body
+      | _ => true
+    unless info.levelParams.isEmpty && isPlain info.type && info.type == type do
+      reject "INVALID_MODEL" name s!"its type must be exactly `{← ppExpr type}`, with no other argument"
+      return false
+  return true
+
+/-- The generated declarations of a machine besides the decoder. The rules and the oracle both rest
+on them. -/
+private def machineDeclarations : Array Name := #[`step, `runFrom, `evaluate, `Reachable]
+
+open Lean Meta in
 private def auditBddWire (fromToolchain : Array Bool) (model : Name) (blocks : Blocks) :
     MetaM Unit := do
   let env ← getEnv
@@ -23,8 +63,10 @@ private def auditBddWire (fromToolchain : Array Bool) (model : Name) (blocks : B
   let evaluate := model ++ `evaluate
   let some (.defnInfo wireInfo) := env.find? wire
     | reject "INVALID_WIRE" model "missing evalWireJson definition"
-  for (name, block) in [(wire, blocks.wire), (model ++ `SpecInput, blocks.types),
-      (model ++ `SpecOutput, blocks.types)] do
+  let own := if blocks.machine then machineDeclarations.map (model ++ ·) else #[]
+  let generated := #[(wire, blocks.wire), (model ++ `SpecInput, blocks.types),
+    (model ++ `SpecOutput, blocks.types)] ++ own.map ((·, blocks.wire))
+  for (name, block) in generated do
     unless (← findDeclarationRanges? name).any (block.contains ·.range.pos.line) do
       reject "INVALID_WIRE" model s!"{name} is not declared in its generated block"
       return
@@ -33,6 +75,10 @@ private def auditBddWire (fromToolchain : Array Bool) (model : Name) (blocks : B
   unless signature.any fun type => type == expected && type.binderInfo == .default do
     reject "INVALID_MODEL" evaluate "its type must be exactly `SpecInput → SpecOutput`, with no other argument"
     return
+  if blocks.machine then
+    unless ← auditMachine model do return
+  -- What a person writes. Everything else that the decoder uses is generated.
+  let handWritten := if blocks.machine then (machineFunctions env model).push (model ++ `State) else #[evaluate]
   let mut pending := wireInfo.value.getUsedConstants
   unless pending.contains evaluate do
     reject "INVALID_WIRE" model s!"evalWireJson does not reference {evaluate}"
@@ -40,7 +86,7 @@ private def auditBddWire (fromToolchain : Array Bool) (model : Name) (blocks : B
   let mut seen : Std.HashSet Name := {}
   while let some name := pending.back? do
     pending := pending.pop
-    if name == evaluate || name == wire || seen.contains name then
+    if handWritten.contains name || name == wire || seen.contains name then
       continue
     seen := seen.insert name
     let some idx := env.getModuleIdxFor? name | continue
@@ -52,8 +98,10 @@ private def auditBddWire (fromToolchain : Array Bool) (model : Name) (blocks : B
       reject "INVALID_WIRE" model s!"evalWireJson uses external declaration {userName}"
       return
     let ranges ← wireDeclarationRange name
-    unless ranges.any (fun ranges =>
-        blocks.types.contains ranges.range.pos.line) do
+    -- Lean reuses the `match` of an earlier definition when it has the same form.
+    let isShared := blocks.machine && (Match.Extension.getMatcherInfo? env name).isSome
+    unless isShared || ranges.any (fun ranges => blocks.types.contains ranges.range.pos.line
+        || (blocks.machine && blocks.wire.contains ranges.range.pos.line)) do
       reject "INVALID_WIRE" model s!"evalWireJson uses handwritten declaration {userName}"
       return
     match env.find? name with
@@ -225,6 +273,61 @@ private def checkWire (file : File) (state : Command.State) (command : Syntax) :
     unless same do
       reject "INVALID_WIRE" file.module "the compiled evalWireJson differs from its generated text"
 
+/-- `syntax` with the names that start with `own` starting with `copy`. -/
+private partial def renameUses (own copy : Name) (stx : Syntax) : Syntax :=
+  match stx with
+  | .ident info raw id resolved =>
+    if own.isPrefixOf id then .ident info raw (id.replacePrefix own copy) [] else .ident info raw id resolved
+  | .node info kind args => .node info kind (args.map (renameUses own copy))
+  | other => other
+
+/-- Whether `copy` declares in `env` what `own` does, apart from the name. -/
+private partial def isCopy (env : Environment) (options : Options) (own copy : Name) : IO Bool := do
+  -- Lean moves a `match` into a definition of its own, or takes an equal one from the same module.
+  -- One that `own` has no name for stays, and is compared by what it does.
+  let original? (name : Name) : Option Name := do
+    guard <| copy.isPrefixOf name
+    let name := name.replacePrefix copy own
+    guard <| env.contains name
+    return name
+  let original (expr : Expr) : Expr := expr.replace fun
+    | .const name levels => (original? name).map (.const · levels)
+    | _ => none
+  let same (one other : Option Expr) : IO Bool := match one, other with
+    | some one, some other => sameMeaning env options one (original other)
+    | none, none => return true
+    | _, _ => return false
+  let rec go (name : Name) : IO Bool := do
+    let some again := env.find? name | return false
+    let some compiled := env.find? (name.replacePrefix copy own) | return false
+    unless again.levelParams.length == compiled.levelParams.length do return false
+    let levels := compiled.levelParams.map mkLevelParam
+    unless ← same compiled.type (some (again.instantiateTypeLevelParams levels)) do return false
+    match compiled, again with
+    | .inductInfo compiled, .inductInfo again =>
+      if compiled.ctors.length != again.ctors.length then return false
+      again.ctors.allM go
+    | .ctorInfo _, .ctorInfo _ => return true
+    | .defnInfo info, .defnInfo again =>
+      let value := again.value.instantiateLevelParams again.levelParams levels
+      unless ← same info.value (some value) do return false
+      again.value.getUsedConstants.allM fun used =>
+        if (original? used).isSome && used != name then go used else return true
+    | _, _ => return false
+  go copy
+
+/-- Elaborates a generated declaration of a machine again and compares it with the compiled one. -/
+private def checkMachine (file : File) (state : Command.State) (command : Syntax) (name : Name) : IO Unit := do
+  let short := name.replacePrefix file.module .anonymous
+  let copy := `«copy of the machine»
+  let declaration := renameUses short copy (command[1].setArg 1 mkNullNode)
+  let declaration := declaration.setArg 1 (rename command[1][1] copy)
+  match ← elaborate file.header state (command.setArg 1 declaration) with
+  | .error text => reject "INVALID_WIRE" file.module s!"the generated `{short}` does not elaborate on its own: {text}"
+  | .ok env =>
+    unless ← isCopy env state.scopes.head!.opts name (file.module ++ copy) do
+      reject "INVALID_WIRE" file.module s!"the compiled `{short}` differs from its generated text"
+
 private def checkExample (file : File) (state : Command.State) (command : Syntax) : IO Unit := do
   if let .error text ← elaborate file.header state command then
     reject "EXAMPLE" file.module s!"the generated example on line {(lines file.header command).1} does not hold on its own: {text}"
@@ -247,6 +350,7 @@ def checkFile (env : Environment) (options : Options) (file : File) (scopes : IO
     (checkNames : Command.State → Syntax → Nat → IO Unit) : IO Unit := do
   let examples ← IO.mkRef 0
   let wires ← IO.mkRef 0
+  let machines ← IO.mkRef 0
   -- Private declarations of a file resolve in its own module only.
   let env := env.setMainModule file.module
   let error? ← Source.forCommands file.header env options fun state command => do
@@ -289,9 +393,17 @@ def checkFile (env : Environment) (options : Options) (file : File) (scopes : IO
           && Source.fullName scope declaration[1][0].getId == file.module ++ `evalWireJson then
         wires.modify (· + 1)
         checkWire file state command
+      let isMachine := [``Parser.Command.definition, ``Parser.Command.inductive].contains kind
+      if blocks.machine && isMachine && blocks.wire.contains line then
+        let name := Source.fullName scope declaration[1][0].getId
+        if machineDeclarations.any (file.module ++ · == name) then
+          machines.modify (· + 1)
+          checkMachine file state command name
   if let some (line, text) := error? then
     reject "SOURCE" file.module s!"line {line}: {text}"
-  if let some { blocks? := some _, module } := file.spec? then
+  if let some { blocks? := some blocks, module } := file.spec? then
+    unless (← machines.get) == (if blocks.machine then machineDeclarations.size else 0) do
+      reject "INVALID_WIRE" module "the generated block does not hold the machine"
     unless (← wires.get) == 1 do
       reject "INVALID_WIRE" module "the generated block holds no evalWireJson definition"
     emit "examples" [("module", jsonName module), ("count", ← examples.get)]
@@ -777,7 +889,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       return (name, info.type)
     -- The declarations about an arbitrary model serve all theorems of a spec.
     run <| withTheReader Core.Context ({ · with maxHeartbeats := 0 }) do
-      let some context ← Vacuity.Context.new module (owned true)
+      let some context ← Vacuity.Context.new module (owned true) blocks.machine
         | reject "INVALID_MODEL" (module ++ `evaluate) "no arbitrary function can take its place, so the theorems cannot be checked"
       for (name, type) in stated do context.checkTheorem name type
       context.checkRules blocks.rules

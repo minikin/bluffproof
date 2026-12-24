@@ -35,6 +35,8 @@ structure Spec where
   id : Nat
   module : Name
   suites : Nat
+  /-- Definitions that `compile` writes. A mistake in them is none that an implementation can have. -/
+  generated : Array Name
   /-- Whether `compared` holds every input there is. -/
   complete : Bool
   /-- Whether `everyRun` is known. If not, it is true for all inputs. -/
@@ -59,6 +61,7 @@ private def readSpec (json : Json) : Except String Spec := do
     id := ← nat "id"
     module := (← (← json.getObjVal? "module").getStr?).toName
     suites := ← nat "suites"
+    generated := ← (← (← json.getObjVal? "generated").getArr?).mapM fun name => return (← name.getStr?).toName
     complete := ← (← json.getObjVal? "complete").getBool?
     known := ← (← json.getObjVal? "known").getBool?
     nextFault := ← nat "nextFault"
@@ -209,7 +212,6 @@ private def Model.pathTo (model : Model) (site : Name) : Array Name := Id.run do
 
 private def stepName : Name := `Strength.step
 private def waitName : Name := `Strength.wait
-private def failName : Name := `Strength.fail
 /-- The lengths keep `a.b` and `a_b` apart. -/
 private def copyName (tag : String) (name : Name) : Name :=
   .str (.str `Strength tag) <| "_".intercalate <| name.components.map fun part =>
@@ -838,11 +840,11 @@ private def describe (space : Name) (fault : Fault) : MetaM (List (String × Jso
   inside space fault do
     let mut before ← shown fault.before
     let mut after ← shown fault.after
-    if before == after then
+    if before == after && fault.isChange then
       -- The difference is in a part that Lean does not print.
       let inFull (term : Expr) := withOptions (pp.all.set · true) (shown term)
       (before, after) := (← inFull fault.before, ← inFull fault.after)
-    if before == after then (before, after) := (toString fault.before, toString fault.after)
+    if before == after && fault.isChange then (before, after) := (toString fault.before, toString fault.after)
     if let some (wholeBefore, wholeAfter) := fault.around? then
       let (wholeBefore, wholeAfter) := (← shown wholeBefore, ← shown wholeAfter)
       if wholeBefore != wholeAfter && [wholeBefore, wholeAfter].all fun text => text.length ≤ 80 && !text.contains '\n' then
@@ -853,8 +855,12 @@ private def describe (space : Name) (fault : Fault) : MetaM (List (String × Jso
       | .alwaysFalse => "alwaysFalse"
       | .noUpdate => "noUpdate"
       | .wrongCase .. => "wrongCase"
+      | .seen true => "neverTrue"
+      | .seen false => "neverFalse"
+      | .seenCase .. => "neverTaken"
+      | .called => "notChanged"
     let cases := match fault.kind with
-      | .wrongCase number count => [("case", toJson number), ("cases", toJson count)]
+      | .wrongCase number count | .seenCase number count => [("case", toJson number), ("cases", toJson count)]
       | _ => []
     let subject ← fault.subject?.mapM shown
     return [("change", .str change), ("before", .str before), ("after", .str after),
@@ -1108,7 +1114,8 @@ private def withoutRepeated (faults : Array (Name × Fault × Expr)) : MetaM (Ar
 /-- The parts of the model with a fault, each once. -/
 private structure Parts where
   all : Array (Name × Part) := #[]
-  texts : Array String := #[]
+  /-- What each part is, and its text. -/
+  texts : Array (String × String) := #[]
   /-- For each part that has a fault which does not fit, those that say the same. -/
   same : Array (Array Nat) := #[]
 
@@ -1129,6 +1136,12 @@ private def Part.text (part : Part) (fault : Fault) : MetaM String := do
   if part.position?.isNone || (whole.length ≤ 80 && !whole.contains '\n') then return whole
   shown fault.before
 
+/-- What a person can do about a part without a compared fault depends on this. -/
+private def Fault.kindOfPart (fault : Fault) : String :=
+  if fault.kind matches .wrongCase .. then "case"
+  else if fault.own.position?.isNone && fault.swaps.any (·.isCondition) then "condition"
+  else "value"
+
 private def readParts (space : Name) (faults : Array (Name × Fault × Expr)) : MetaM Parts := do
   let mut all := #[]
   let mut texts := #[]
@@ -1140,7 +1153,7 @@ private def readParts (space : Name) (faults : Array (Name × Fault × Expr)) : 
       | some index => pure index
       | none => do
         all := all.push (site, part)
-        texts := texts.push (← inside space fault (part.text fault))
+        texts := texts.push (fault.kindOfPart, ← inside space fault (part.text fault))
         terms := terms.push (← closed fault part.term)
         pure (all.size - 1)
     unless fault.fits || unfit.contains index do unfit := unfit.push index
@@ -1151,6 +1164,103 @@ private def readParts (space : Name) (faults : Array (Name × Fault × Expr)) : 
       else if all[index]!.2.position? != all[other]!.2.position? then return false
       else isSameElsewhere terms[index]! terms[other]!
   return { all, texts, same }
+
+/-! ## Places that no input reaches
+
+A model can refuse after 300 calls, while no tried input has as many. Then no fault around that limit
+shows, and they are all undecided, like the faults that change nothing. To tell the two apart, the
+unchanged model runs with a flag at each place: where a condition holds, where it does not, and in each
+case of a `match` (`Fault.isMark`). If no input raises the flag, no suite has tested what the model
+says there. The inputs are those that every run compares and those found from them, so the result
+does not depend on what this run drew. -/
+
+/-- What tells one place from another in the same definition: the same for a mark and for the faults that
+only an input at this place can show. -/
+private def seenKey? (env : Environment) (site : Name) (fault : Fault) : IO (Option (Name × String × Expr × Expr)) := do
+  let some kind := (match fault.kind with
+    | .seen true | .alwaysFalse => some "holds"
+    | .seen false | .alwaysTrue => some "does not hold"
+    | .seenCase number _ | .wrongCase number _ => some (toString number)
+    | _ => none) | return none
+  let terms := return (← closed fault fault.before, ← fault.subject?.elim (pure (mkConst ``True)) (closed fault))
+  return (← inEnvironment env terms).toOption.map fun ((before, subject), _) => (site, kind, before, subject)
+
+/-- Whether an input raises the flag of `mark`. `none` when the marked model does not run. -/
+private unsafe def Scoring.isReached? (scoring : Scoring) (tag : String) (site : Name) (mark : Fault) (term : Expr) :
+    IO (Option Bool) := do
+  unless mark.fits do return none
+  let .done marked ← scoring.prepared.compile tag site term | return none
+  leavable do
+    if (← scan 1 0 marked (scoring.fixed.map fun (compared, probe) => ({ compared with suites := 1 }, probe))).witness?.isSome then
+      return true
+    return (← scoring.search site mark marked).witness?.isSome
+
+/-- Whether a longer input can be all that it takes to get to the limit in a place. That is so in a stateful
+model, where the state grows with each step, and where `evaluate` itself looks at its input. A limit
+of what another function computes can be out of reach, as `length > 8` is for the bytes of any number up to
+2 ^ 53, and then no test would help. -/
+private def canGrow (spec : Spec) (model : Model) (env : Environment) (key : Name × String × Expr × Expr) : IO Bool := do
+  let (site, _, condition, subject) := key
+  let isOwn (name : Name) := model.definitions.contains (sourceName name) && !env.isProjectionFn name
+  return !spec.generated.isEmpty ||
+    (site == model.evaluate && !(condition.getUsedConstants ++ subject.getUsedConstants).any isOwn)
+
+/-- Names each place that no input reaches. `shown` are those that a noticed or missed fault proves. -/
+private unsafe def Scoring.reportUnreached (scoring : Scoring) (env : Environment)
+    (marks : Array (Name × Fault × Expr)) (shown : Std.HashSet (Name × String × Expr × Expr)) : IO Unit := do
+  let mut reached := shown
+  let mut open' := #[]
+  for ((site, mark, term), index) in marks.zipIdx do
+    let some key ← seenKey? env site mark | continue
+    if reached.contains key then continue
+    -- The caller sees that the program goes on.
+    print "searched" [("spec", scoring.spec.id)]
+    let isReached? ← scoring.isReached? s!"mark{index}" site mark term
+    match isReached? with
+    | some true => reached := reached.insert key
+    | some false => unless open'.any (·.1 == key) do open' := open'.push (key, mark)
+    -- Where a mark does not fit, neither do the faults, and the part of those has no test.
+    | none => pure ()
+  for (key, mark) in open' do
+    if reached.contains key then continue
+    let isLimit ← if mark.isLimit then canGrow scoring.spec scoring.prepared.model env key else pure false
+    let texts := match ← inEnvironment env (describe scoring.spec.module mark) with
+      | .ok (texts, _) => texts
+      | .error _ => []
+    print "unreached" <| [("spec", toJson scoring.spec.id), ("isLimit", toJson isLimit)] ++ place scoring.spec env key.1 ++ texts
+
+/-! ## Calls that no fault says anything about
+
+The program changes operators, conditions, cases and constants. It does not know what a mistake looks
+like in most functions of Lean, such as `Nat.gcd a b`. If no fault inside or around such a call was compared, the
+caller names it, so that no part of the model is silent. -/
+
+/-- The calls that have no fault of their own, each with the faults that count for it: those inside of it,
+and those that change an expression around it. `inside` names the other calls around it. If the caller
+names one of those, that is enough. -/
+private def openCalls (spec : Spec) (env : Environment) (calls : Array (Name × Fault × Expr))
+    (all : Array (Name × Fault)) (tried : Array (Name × Fault)) : IO (Array Json) := do
+  let mut seen : Std.HashSet (Name × Expr) := {}
+  let mut found := #[]
+  for (site, call, _) in calls do
+    if seen.contains (site, call.before) then continue
+    seen := seen.insert (site, call.before)
+    -- Its own fault is in the counts, whatever became of it.
+    unless all.any fun (other, fault) => other == site && fault.before == call.before do
+      found := found.push (site, call)
+  let positions (test : Name × Fault → Bool) (list : Array (Name × Fault)) :=
+    (Array.range list.size).filter fun index => test list[index]!
+  found.mapM fun (site, call) => do
+    -- `Fault.parts` also goes through the functions that a term holds, unlike a look into the term.
+    let isIn (term : Expr) := call.parts.any (·.term == term) || copies call.before term > 0
+    let related := positions (fun (other, fault) =>
+      other == site && (isIn fault.before || fault.parts.any (·.term == call.before))) tried
+    let outer := positions (fun (other, outer) => other == site && outer.before != call.before && isIn outer.before) found
+    let function := (call.before.getAppFn.constName?.map toString).getD ""
+    let texts := match ← inEnvironment env (describe spec.module call) with
+      | .ok (texts, _) => texts
+      | .error _ => []
+    return Json.mkObj <| [("function", .str function), ("faults", toJson related), ("inside", toJson outer)] ++ place spec env site ++ texts
 
 /-! ## Callers of a definition with another type -/
 
@@ -1233,12 +1343,16 @@ private def withCallers (source : Environment) (model : Model) (body : Expr) (fa
     return ({ fault with alone? }, term)
 
 /-- The faults of the model, without those that change nothing and those that say the same. One that
-does not fit is in the list, too. -/
-private def listFaults (prepared : Prepared) : IO (Except String (Array (Name × Fault × Expr))) := do
+does not fit is in the list, too. `generated` are definitions that `compile` writes and `verify`
+compares with their text, so no person can get them wrong. The second list holds the marks and the
+calls of Lean's functions. -/
+private def listFaults (prepared : Prepared) (generated : Array Name) :
+    IO (Except String (Array (Name × Fault × Expr) × Array (Name × Fault × Expr))) := do
   let { source, model, .. } := prepared
   let mut found := #[]
+  let mut marks := #[]
   for site in model.definitions do
-    if isDerived source site then continue
+    if generated.contains site || isDerived source site then continue
     let some (info, body) := bodyOf source site | continue
     -- A type or a proposition is not computed.
     let faults := do
@@ -1247,6 +1361,9 @@ private def listFaults (prepared : Prepared) : IO (Except String (Array (Name ×
     match ← inEnvironment source faults (heartbeats := 400000) with
     | .error error => return .error s!"cannot read {site}: {error}"
     | .ok (faults, _) =>
+      let (own, faults) := faults.partition (!·.1.isChange)
+      -- What only repeats a type need not run.
+      marks := marks ++ (own.filter (!·.1.isImplicit)).map fun (mark, term) => (site, mark, term)
       let mut seen : Std.HashSet Expr := .ofArray #[body]
       for (fault, term) in faults do
         -- An implicit argument repeats what the type of another argument says.
@@ -1255,7 +1372,7 @@ private def listFaults (prepared : Prepared) : IO (Except String (Array (Name ×
         if isRepeated || (fault.fits && seen.contains term) then continue
         seen := seen.insert term
         found := found.push (site, fault, term)
-  return (← inEnvironment source (withoutRepeated found) (heartbeats := 400000)).map (·.1)
+  return (← inEnvironment source (withoutRepeated found) (heartbeats := 400000)).map fun (faults, _) => (faults, marks)
 
 /-- Checks that the copies compute what the oracle does. Without that a score would mean nothing. An
 input that the model cannot finish is left out, unless every run compares it. -/
@@ -1304,9 +1421,10 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
   let rest ← match ← checkCopies spec model drawn with
     | .ok probes => pure probes
     | .error reason => return ← unavailable reason
-  let faults ← match ← listFaults prepared with
-    | .ok faults => pure faults
+  let (faults, others) ← match ← listFaults prepared spec.generated with
+    | .ok found => pure found
     | .error error => return ← unavailable error
+  let (calls, marks) := others.partition (·.2.1.kind matches .called)
   let parts ← match ← inEnvironment env (readParts spec.module faults) (heartbeats := 400000) with
     | .ok (parts, _) => pure parts
     | .error error => return ← unavailable s!"cannot read the parts of the model: {error}"
@@ -1321,8 +1439,9 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
       chosen := chosen ++ tests.extract 0 maxTests
     return (chosen.qsort (· < ·)).toList.eraseReps.toArray.map (faults[·]!)
   print "spec" [("spec", spec.id), ("found", faults.size), ("kept", kept.size),
-    ("parts", .arr <| (parts.texts.zip parts.same).map fun (text, same) =>
-      Json.mkObj [("text", text), ("same", toJson same)]),
+    ("parts", .arr <| (parts.texts.zip parts.same).map fun ((kind, text), same) =>
+      Json.mkObj [("kind", kind), ("text", text), ("same", toJson same)]),
+    ("calls", .arr (← openCalls spec env calls (faults.map fun (site, fault, _) => (site, fault)) (kept.map fun (site, fault, _) => (site, fault)))),
     ("unfit", .arr <| unfit.map fun (site, _, _, own) => Json.mkObj <| ("parts", toJson own) :: place spec env site)]
   let inputs := fixed.map (·.2.input)
   let some limit ← findLimit spec model inputs
@@ -1340,6 +1459,7 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
     spec, prepared, model, fixed, rest, inputs, pool, conditions := searched
     variations := ← IO.mkRef none, edges := ← IO.mkRef {}, steps := ← IO.mkRef none : Scoring }
   let mut stopped := stopped
+  let mut shown := {}
   for index in [spec.nextFault:kept.size] do
     if stopped ≥ maxStopped then
       print "restart" [("spec", spec.id), ("index", index)]
@@ -1357,6 +1477,10 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
         if ← isWaiting then stopped := stopped + 1
         pure status
     printStatus "result" spec index status
+    if status matches .found .. then
+      if let some key ← seenKey? env site fault then shown := shown.insert key
+  -- With all inputs there are, a place that none reaches does not matter.
+  unless spec.complete do scoring.reportUnreached env marks shown
   print "done" [("spec", spec.id)]
   return stopped
 

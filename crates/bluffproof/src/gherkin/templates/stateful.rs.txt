@@ -1,0 +1,17 @@
+// BEGIN GENERATED PARITY HARNESS
+#[rustfmt::skip]
+use std::collections::BTreeMap;
+#[rustfmt::skip]
+use std::fmt::Write as _;
+#[rustfmt::skip]
+use std::io::{BufRead as _, BufReader, Write as _};
+#[rustfmt::skip]
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+#[rustfmt::skip]
+const SLUG: &str = "@slug@";
+#[rustfmt::skip]
+const SCHEMA: &str = "@schema@";
+#[rustfmt::skip]
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+

@@ -359,6 +359,7 @@ impl<'a> Job<'a> {
             "unstated": target.unstated,
             "unmodeled": target.unmodeled,
             "compiled": target.blocks.is_some(),
+            "machine": target.is_machine(),
             "rules": (target.blocks.as_ref()).map_or(&[][..], |blocks| blocks.rules()),
             "unjudged": self.unjudged,
             "search": self.search.name(),

@@ -16,8 +16,9 @@ It finds disagreements. It does not prove the real code correct.
 
 Say so and stop when:
 
-- the result depends on time, network, files, randomness or shared state, and you cannot pass
-  that in as a value and get the result back as a value
+- the result depends on time, network, files or randomness that you cannot pass in as a value. For
+  state that changes between calls, use
+  [`@stateful`](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/stateful.md)
 - the inputs or outputs are decimals. Money in cents and percentages as whole numbers are fine
 - the rules cannot be stated more simply than the code, or nobody can approve them
 - the code is not Rust, TypeScript, JavaScript, Python or Go, or runs on Windows without WSL2

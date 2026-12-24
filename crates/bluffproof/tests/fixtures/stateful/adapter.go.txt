@@ -1,0 +1,21 @@
+package oracle
+
+import "example.com/planted/lease"
+
+type adapter struct{ lease *lease.Lease }
+
+func start(setup Setup) *adapter {
+	return &adapter{lease.New(setup.Ttl)}
+}
+
+func (a *adapter) Acquire(args AcquireArgs) AcquireResult {
+	return AcquireResult{Granted: a.lease.Acquire(args.Client, args.Now)}
+}
+
+func (a *adapter) Release(args ReleaseArgs) ReleaseResult {
+	return ReleaseResult{Released: a.lease.Release(args.Client)}
+}
+
+func (a *adapter) observe() Observed {
+	return Observed{Held: a.lease.Held()}
+}

@@ -1286,6 +1286,9 @@ fn diff_capability(
 
 /// Requirements with their text, scenarios with their values, `@enum` variants, and the fields
 /// that `@int` and `@optional` give a type.
+/// Stands for the field whose type `@stateful` is.
+const SEQUENCE: &str = "commands";
+
 fn openspec_items(capability: &Capability) -> Items {
     let mut items = Items::new();
     let mut add = |kind, name: &str, text: String| {
@@ -1299,6 +1302,9 @@ fn openspec_items(capability: &Capability) -> Items {
     }
     for (field, tags) in &capability.feature.declared {
         add("type", field, tags.clone());
+    }
+    if capability.feature.machine.is_some() {
+        add("type", SEQUENCE, "@stateful".to_owned());
     }
     for scenario in &capability.feature.scenarios {
         add("scenario", &scenario.title, scenario_values(scenario));
@@ -1623,6 +1629,9 @@ fn feature_items(source: &str, feature: &FeatureSpec) -> ParsedFeature {
     }
     for (field, tags) in &feature.declared {
         add("type", field, tags.clone());
+    }
+    if feature.machine.is_some() {
+        add("type", SEQUENCE, "@stateful".to_owned());
     }
     for (_, body) in &sections {
         for tag in body.split("@enum(").skip(1) {

@@ -45,11 +45,15 @@ pub(crate) struct SpecStrength {
     /// The percentage that the project asks for, when all specs of the run reach it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) min_percent: Option<u8>,
-    /// The parts of the model with a fault that does not fit and without one that was compared.
-    /// Nobody knows whether a suite would notice a mistake in them, so the spec does not reach any
-    /// `min_percent`.
+    /// The parts of the model with a fault that does not fit and without one that was compared, and
+    /// the limits that no input reached. Nobody knows whether a suite would notice a mistake in
+    /// them, so the spec does not reach any `min_percent`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) untested_parts: Vec<UntestedPart>,
+    /// What the score says nothing about, for information only: calls that no fault changes, and
+    /// places that no input reached and that may be out of reach for all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) not_covered: Vec<UntestedPart>,
     /// The faults that a suite missed or that are undecided.
     pub(crate) faults: Vec<FaultReport>,
 }
@@ -57,12 +61,59 @@ pub(crate) struct SpecStrength {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct UntestedPart {
+    pub(crate) reason: Untested,
+    pub(crate) kind: PartKind,
     pub(crate) part: String,
     pub(crate) definition: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) line: Option<usize>,
+}
+
+/// What a part of the model is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PartKind {
+    Condition,
+    /// The result of a case of a `match`.
+    Case,
+    Value,
+    /// A call of a function of Lean.
+    Call,
+}
+
+/// Why nothing tested a part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Untested {
+    /// A fault of it does not fit or could not run, and no other one was compared.
+    NoFault,
+    /// The condition held for no tried input.
+    NeverTrue,
+    /// The condition held for every tried input.
+    NeverFalse,
+    /// No tried input came to this case of a `match`.
+    NeverTaken,
+    /// `verify` has no fault for a call of this function, and compared none inside or around it.
+    NotChanged,
+}
+
+impl UntestedPart {
+    fn place(&self) -> String {
+        place(&self.definition, self.file.as_deref(), self.line)
+    }
+
+    /// What no tried input did, or `None` when the inputs are not the reason.
+    fn unreached(&self) -> Option<String> {
+        let part = clip_line(&self.part, VALUE);
+        Some(match self.reason {
+            Untested::NoFault | Untested::NotChanged => return None,
+            Untested::NeverTrue => format!("`{part}` was never true"),
+            Untested::NeverFalse => format!("`{part}` was never false"),
+            Untested::NeverTaken => format!("{part} was never taken"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +248,7 @@ impl SpecStrength {
             untried: 0,
             min_percent: None,
             untested_parts: Vec::new(),
+            not_covered: Vec::new(),
             faults: Vec::new(),
         }
     }
@@ -207,10 +259,12 @@ impl SpecStrength {
             *reason = clip_line(reason, bytes);
         }
         self.suites.truncate(items);
-        self.untested_parts.truncate(items);
-        for untested in &mut self.untested_parts {
-            untested.part = clip_line(&untested.part, bytes);
-            untested.definition = clip_line(&untested.definition, bytes);
+        for parts in [&mut self.untested_parts, &mut self.not_covered] {
+            parts.truncate(items);
+            for untested in parts {
+                untested.part = clip_line(&untested.part, bytes);
+                untested.definition = clip_line(&untested.definition, bytes);
+            }
         }
         self.faults.truncate(items);
         for fault in &mut self.faults {
@@ -315,7 +369,9 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
         lines.extend(threshold_line(specs));
         missed_lines(specs, &mut lines);
         not_run_lines(specs, &mut lines);
+        unreached_lines(specs, &mut lines);
         undecided_lines(specs, &mut lines);
+        not_covered_lines(specs, &mut lines);
     } else if specs
         .iter()
         .any(|spec| spec.status == StrengthStatus::NoFaults)
@@ -395,6 +451,36 @@ fn not_run_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
     lines.extend(more(
         all.max(not_run.len()),
         "faults that were not tested",
+        "  ",
+    ));
+}
+
+/// The limits that no tried input reached. Without them a full score could hide the most important rule.
+fn unreached_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
+    let parts = specs.iter().flat_map(|spec| &spec.untested_parts);
+    let unreached: Vec<_> = parts
+        .filter_map(|part| Some((part, part.unreached()?)))
+        .collect();
+    for (part, what) in unreached.iter().take(LISTED) {
+        lines.push(format!("  Not tested by any input: {what}"));
+        lines.push(format!("    in {}", clip_line(&part.place(), VALUE)));
+    }
+    lines.extend(more(unreached.len(), "places that no input reached", "  "));
+}
+
+/// What the score says nothing about. Not a failure, because nobody knows whether it matters.
+fn not_covered_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
+    let parts: Vec<_> = specs.iter().flat_map(|spec| &spec.not_covered).collect();
+    for part in parts.iter().take(LISTED) {
+        lines.push(match part.unreached() {
+            Some(what) => format!("  Not reached, which can be right: {what}"),
+            None => format!("  Not changed: `{}`", clip_line(&part.part, VALUE)),
+        });
+        lines.push(format!("    in {}", clip_line(&part.place(), VALUE)));
+    }
+    lines.extend(more(
+        parts.len(),
+        "calls and places that the score says nothing about",
         "  ",
     ));
 }
@@ -484,13 +570,25 @@ pub(crate) fn shortfall(
 }
 
 fn no_test(untested: &UntestedPart, min_percent: u8) -> String {
-    let place = place(
-        &untested.definition,
-        untested.file.as_deref(),
-        untested.line,
-    );
+    let place = untested.place();
+    if let Some(what) = untested.unreached() {
+        return format!(
+            "No tested input reaches a place in the model: {what}. So nothing says whether a suite would notice a mistake there (`min_percent = {min_percent}`). It is in {place}. Add a scenario or a saved input that gets there. If that takes too many steps, make the limit a value of the input, so that a test can choose a small one"
+        );
+    }
+    let advice = match untested.kind {
+        PartKind::Condition => {
+            "A type or a proof there depends on it. Put it in a definition of its own that returns `Bool`, such as `def isFree (total : Nat) : Bool := decide (total ≥ 300)`, and call that instead"
+        }
+        PartKind::Case => {
+            "A type or a proof depends on the case, so no other result fits there, and `verify` cannot test it. Write the `match` so that all cases give the same type, or leave out `min_percent`"
+        }
+        PartKind::Value | PartKind::Call => {
+            "A type or a proof there depends on it. Give it a name, such as `def slotCount (days : Nat) : Nat := days * 2`, and use that name in the types too, as in `def slots (days : Nat) : Vector Nat (slotCount days)`. If a proof still needs the exact value, write that part without the proof, or leave out `min_percent`"
+        }
+    };
     format!(
-        "No fault in `{}` could be compared, so nothing says whether a suite would notice a mistake in it (`min_percent = {min_percent}`). It is in {place}. A type or a proof there depends on it. Put it in a definition of its own and call that instead. For a condition that is one that returns `Bool`, such as `def isFree (total : Nat) : Bool := decide (total ≥ 300)`",
+        "No fault in `{}` could be compared, so nothing says whether a suite would notice a mistake in it (`min_percent = {min_percent}`). It is in {place}. {advice}",
         clip_line(&untested.part, VALUE)
     )
 }
@@ -585,6 +683,7 @@ mod tests {
             untried: 0,
             min_percent: None,
             untested_parts: Vec::new(),
+            not_covered: Vec::new(),
             faults,
         }
     }
@@ -758,6 +857,8 @@ mod tests {
             undecided: 15,
             left_out: 13,
             untested_parts: vec![UntestedPart {
+                reason: Untested::NoFault,
+                kind: PartKind::Condition,
                 part: "n ≥ 300".into(),
                 definition: "Specs.Fee.top".into(),
                 file: Some("formal/Specs/Fee.lean".into()),
@@ -777,9 +878,112 @@ mod tests {
         assert!(
             message.starts_with("No fault in `n ≥ 300` could be compared")
                 && message.contains("Specs.Fee.top, formal/Specs/Fee.lean:19")
-                && message.contains("one that returns `Bool`"),
+                && message.contains("that returns `Bool`"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_limit_that_no_input_reaches_is_named_with_and_without_a_threshold() {
+        let part = |reason, part: &str| UntestedPart {
+            reason,
+            kind: PartKind::Condition,
+            part: part.into(),
+            definition: "Specs.Quota.onHit".into(),
+            file: Some("formal/Specs/Quota.lean".into()),
+            line: Some(52),
+        };
+        let spec = SpecStrength {
+            untested_parts: vec![
+                part(Untested::NeverTrue, "300 ≤ state.hits"),
+                part(Untested::NeverFalse, "a"),
+                part(Untested::NeverTaken, "case 1 of 2 of the `match` on `n`"),
+            ],
+            ..scored(vec![suite("Rust", 2, 0, 2)], Vec::new())
+        };
+        assert_eq!(
+            lines(std::slice::from_ref(&spec))[1..],
+            [
+                "  Not tested by any input: `300 ≤ state.hits` was never true",
+                "    in Specs.Quota.onHit, formal/Specs/Quota.lean:52",
+                "  Not tested by any input: `a` was never false",
+                "    in Specs.Quota.onHit, formal/Specs/Quota.lean:52",
+                "  Not tested by any input: case 1 of 2 of the `match` on `n` was never taken",
+                "    in Specs.Quota.onHit, formal/Specs/Quota.lean:52",
+            ]
+        );
+        let found = check(spec, 1);
+        assert_eq!(found.unscored.len(), 3);
+        assert!(
+            found.unscored[0].starts_with(
+                "No tested input reaches a place in the model: `300 ≤ state.hits` was never true."
+            ) && found.unscored[0].contains("Quota.lean:52. Add a scenario or a saved input"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn what_the_score_says_nothing_about_is_named_and_fails_nothing() {
+        let part = |reason, kind, part: &str| UntestedPart {
+            reason,
+            kind,
+            part: part.into(),
+            definition: "Specs.Fee.evaluate".into(),
+            file: None,
+            line: None,
+        };
+        let spec = SpecStrength {
+            not_covered: vec![
+                part(Untested::NotChanged, PartKind::Call, "Nat.gcd a b"),
+                part(Untested::NeverTrue, PartKind::Condition, "xs.isEmpty"),
+            ],
+            ..scored(vec![suite("Rust", 2, 0, 2)], Vec::new())
+        };
+        assert_eq!(
+            lines(std::slice::from_ref(&spec))[1..],
+            [
+                "  Not changed: `Nat.gcd a b`",
+                "    in Specs.Fee.evaluate",
+                "  Not reached, which can be right: `xs.isEmpty` was never true",
+                "    in Specs.Fee.evaluate",
+            ]
+        );
+        assert_eq!(check(spec, 100), Shortfall::default());
+    }
+
+    #[test]
+    fn the_advice_fits_the_part() {
+        let advice = |kind| {
+            let part = UntestedPart {
+                reason: Untested::NoFault,
+                kind,
+                part: "x".into(),
+                definition: "Specs.Fee.evaluate".into(),
+                file: None,
+                line: None,
+            };
+            no_test(&part, 90)
+        };
+        for (kind, own, others) in [
+            (
+                PartKind::Condition,
+                "returns `Bool`",
+                ["leave out", "slotCount"],
+            ),
+            (PartKind::Case, "leave out", ["returns `Bool`", "slotCount"]),
+            (
+                PartKind::Value,
+                "slotCount",
+                ["returns `Bool`", "same type"],
+            ),
+        ] {
+            let message = advice(kind);
+            assert!(message.contains(own), "{message}");
+            assert!(
+                !others.iter().any(|other| message.contains(other)),
+                "{message}"
+            );
+        }
     }
 
     fn check(mut spec: SpecStrength, min_percent: u8) -> Shortfall {

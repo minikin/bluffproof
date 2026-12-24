@@ -21,6 +21,7 @@ use super::{
 };
 use crate::diagnostics::DISTRUSTED_REPLY;
 use crate::gherkin::inputs::ParityInputs;
+use crate::gherkin::machine::sequences;
 use crate::gherkin::{self, FeatureSpec};
 use crate::report::{SuiteReportEntry, VerifyReport};
 
@@ -162,7 +163,7 @@ impl ParityRequirements<'_> {
 /// The oracle binary as it was before the suites ran.
 pub(super) struct TrustedOracle {
     binary: PathBuf,
-    cwd: PathBuf,
+    pub(super) cwd: PathBuf,
     identity: OracleIdentity,
 }
 
@@ -977,8 +978,10 @@ fn run_with_adapters(
         const SEED: &str = "BLUFFPROOF_PARITY_SEED";
         let seed = suite.env.get(SEED).cloned();
         let seed = seed.or_else(|| std::env::var(SEED).ok());
-        // Only `go test` is sure to start an adapter. Elsewhere the inputs wait for one.
-        let eager = suite.program().file_name() == Some(OsStr::new("go"));
+        // `go test` and a stateful feature are sure to start an adapter. Elsewhere the inputs wait
+        // for one.
+        let stateful = (requirements.targets.iter()).any(|feature| feature.machine.is_some());
+        let eager = stateful || suite.program().file_name() == Some(OsStr::new("go"));
         super::adapter::Adapters {
             requirements,
             oracle,
@@ -1087,7 +1090,16 @@ fn check_evidence(
     }
     for feature in &rest {
         let tests = gherkin::harness::adapter_directory(&oracle.cwd, feature);
-        if let Some(tests) = tests.filter(|_| !driven.is_empty() || !logs.has_replies()) {
+        // Only an adapter can compare sequences, so nothing else that the suite wrote counts.
+        if feature.machine.is_some() && tests.is_none() {
+            return Err(format!(
+                "no adapter connected for spec {:?}, and a @stateful feature is compared only through one. Run `bluffproof compile` to write the test, connect its adapter, and let the command of the suite run it.",
+                feature.slug
+            ));
+        }
+        let stateful = feature.machine.is_some();
+        let tests = tests.filter(|_| stateful || !driven.is_empty() || !logs.has_replies());
+        if let Some(tests) = tests {
             return Err(adapters.missing(feature, &tests));
         }
     }
@@ -1361,6 +1373,12 @@ fn check_feature_comparisons(
         return Err(format!(
             "spec {slug:?} has no comparison for the guided input {missing}. A suite must compare every input listed for its spec in the file BLUFFPROOF_PARITY_INPUTS names. Run `bluffproof compile` to update a generated parity test."
         ));
+    }
+    if let Some(machine) = &feature.machine {
+        let inputs = evidence.inputs.keys().map(String::as_str);
+        if let Some(gap) = sequences::gap(machine, inputs) {
+            return Err(format!("the comparison of spec {slug:?} has a gap: {gap}"));
+        }
     }
     let minimum = gherkin::harness::min_distinct_bdd_inputs(feature);
     if evidence.inputs.len() < minimum {

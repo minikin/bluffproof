@@ -18,6 +18,8 @@ structure Blocks where
   examples : LineRange
   /-- The theorem of each rule, in the order of the feature. -/
   rules : Array Name
+  /-- Whether the model is a machine that runs commands. -/
+  machine : Bool
 
 structure AuditSpec where
   module : Name
@@ -50,7 +52,8 @@ private def readSpec (json : Json) : Except String AuditSpec := do
         types := ← readRange blocks "types"
         wire := ← readRange blocks "wire"
         examples := ← readRange blocks "examples"
-        rules := ← (← (← blocks.getObjVal? "rules").getArr?).mapM readName })
+        rules := ← (← (← blocks.getObjVal? "rules").getArr?).mapM readName
+        machine := ← (← blocks.getObjVal? "machine").getBool? })
   return { module := ← readName (← json.getObjVal? "module"), blocks? }
 
 def readInput (path : System.FilePath) : IO AuditInput := do
@@ -100,6 +103,16 @@ def loadModules (input : AuditInput) (modules : Array Name) (loadExts : Bool) :
     requireModuleName module
     return (← SearchPath.findModuleWithExt [input.toolchainLib] "olean" module).isSome
   return (env, fromToolchain)
+
+/-- The functions of a machine that a person writes: the first state, one function for each
+command, and what the state shows. `Command` and `Step` are generated types. -/
+def machineFunctions (env : Environment) (model : Name) : Array Name :=
+  let commands := match env.find? (model ++ `Command) with
+    | some (.inductInfo info) => info.ctors.toArray
+    | _ => #[]
+  let handlers := commands.map fun command => model ++ .mkSimple s!"on{command.getString!.capitalize}"
+  let shown := if env.contains (model ++ `Step ++ `state) then #[model ++ `observe] else #[]
+  #[model ++ `init] ++ handlers ++ shown
 
 def emit (kind : String) (fields : List (String × Json)) : IO Unit :=
   IO.println (Json.mkObj (("kind", .str kind) :: fields)).compress

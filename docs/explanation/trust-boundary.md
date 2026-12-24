@@ -44,6 +44,10 @@ A bug in one of these checks could let a false pass through. They are ordinary c
   capabilities, a theorem fails if it never applies the model, speaks only about inputs that are
   written out, assumes something impossible, would hold for any model at all, or repeats the
   statement of another rule. [Below](#empty-theorems-a-reviewer-must-find) is what this does not find.
+- **Rules about more than a few states, as far as the check finds that.** In a `@stateful` feature,
+  a theorem must be about a variable state or about command sequences that can go on. `verify` accepts the
+  [forms that it knows](../guides/stateful.md#3-prove-the-rules). A rule of such a form can still say
+  little. The strength score does not show that, because it measures the compared inputs, not the rules.
 - **Oracle routing.** The oracle must send each spec name to that spec's own model.
 
 ### Empty theorems a reviewer must find
@@ -79,6 +83,9 @@ them when you read the statements:
   next to conditions under which the model accepts. The conclusion can then be anything.
 - **An assumption that no real input meets**, such as a limit above 2^53 - 1, or a value that your
   system never sends. No scenario of the rule meets such an assumption, so compare the two.
+- **An assumption that no reachable state meets**, in a `@stateful` feature. `verify` does not notice a
+  rule whose condition no reachable state meets, such as `state.count > setup.limit` when the count
+  never passes the limit. To check a rule, add a scenario that meets its condition.
 - **A fixed value for each field** in place of a condition, or inputs from a list that a function
   computes.
 - **A copy of the model**, such as `evaluate input = compute input` where `evaluate` is defined as
@@ -104,6 +111,10 @@ by their form, such as `x = x`. Everything in this section is up to the reviewer
 - **All combinations** are compared when the inputs are only booleans, enums and numbers with
   a small range, with at most 1,000 combinations. Only then does no untried input remain.
 
+- **Sequences of commands**, for a `@stateful` feature: the scenarios, the saved failing sequences,
+  every command and pair of commands for up to 16 commands, repeated commands, and 1,000 random
+  sequences of up to 50 commands. A mistake that needs a longer sequence, two objects at the same
+  time, or two threads can pass.
 - **Nothing outside a [`@range`](../reference/gherkin.md#number-ranges)** is compared, also when all
   combinations are. The report lists every range. The theorems still hold for every number.
 
@@ -130,6 +141,7 @@ review.
 | The rules, scenarios and theorem statements | You prove the wrong thing |
 | The command of each suite | It decides which adapter answers. With a filter such as `-run`, that can be another test than the generated one, which calls other code |
 | The adapter in the parity test | It can report answers that your production code never gave, or repeat the oracle's own |
+| The start of the adapter in a `@stateful` feature, which has to create or clear all state | Something left of one sequence can hide or cause a difference in another. `verify` repeats only some sequences to find that |
 | JSON decoding and routing in `OracleWire.lean` and `Main.lean`, beyond the replayed scenarios | The oracle answers a different question |
 | Lean's kernel, compiler, runtime, `leanchecker`, Lake and the C toolchain | A proof or the oracle is wrong |
 | The `bluffproof` binary, the GitHub Action, elan and the Lean download | Any result |

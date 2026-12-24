@@ -343,8 +343,66 @@ struct Parts<'a> {
     feature: &'a str,
     model: &'a str,
     rule: &'a str,
-    /// The body of the Python function `evaluate(value)`.
+    /// The body of the Python function `evaluate(value)`, or the class of a stateful feature.
     adapter: &'a str,
+}
+
+impl Parts<'_> {
+    /// Writes the feature `name` of `compile`.
+    fn write_feature(&self, root: &Path, number: usize, name: &str) {
+        let slug = name.to_lowercase();
+        let text = self
+            .feature
+            .replace("Feature: Bonus", &format!("Feature: {name}"));
+        write(
+            &root.join(format!("specs/{number:02}-{slug}.feature.md")),
+            &text,
+        );
+    }
+
+    /// Puts the model, the proof and the adapter into the files that `compile` wrote for it.
+    fn fill(&self, root: &Path, number: usize, name: &str) {
+        let module = root.join(format!("formal/Specs/{name}.lean"));
+        let types = "-- END GENERATED TYPES\n";
+        splice(
+            &module,
+            types,
+            "-- BEGIN GENERATED WIRE",
+            &format!("{types}\n{}", self.model),
+        );
+        let end = format!("end Specs.{name}");
+        splice(&module, "theorem rule_1", &end, self.rule);
+        self.connect(root, number, name);
+    }
+
+    fn connect(&self, root: &Path, number: usize, name: &str) {
+        let harness = "# END GENERATED PARITY HARNESS\n";
+        let adapter = if self.adapter.starts_with("class ") {
+            self.adapter.to_owned()
+        } else {
+            format!("def evaluate(value):\n    {}", self.adapter)
+        };
+        splice(
+            &root.join(format!(
+                "tests/test_{number:02}_{}_oracle.py",
+                name.to_lowercase()
+            )),
+            harness,
+            "# BEGIN GENERATED PARITY TESTS\n",
+            &format!("{harness}\n\n{adapter}\n"),
+        );
+    }
+}
+
+/// Replaces the text of a generated file from `begin` up to `end`.
+fn splice(path: &Path, begin: &str, end: &str, text: &str) {
+    let mut source = fs::read_to_string(path).expect("generated file");
+    let (start, end) = (
+        source.find(begin).expect(begin),
+        source.find(end).expect(end),
+    );
+    source.replace_range(start..end, &format!("{text}\n\n"));
+    write(path, &source);
 }
 
 impl Feature {
@@ -358,6 +416,12 @@ impl Feature {
     }
 
     fn with(parts: &Parts<'_>) -> Option<Self> {
+        Self::several(&[("Bonus", parts)])
+    }
+
+    /// A project with one feature for each name. One run of `verify` for all costs little more than
+    /// one for a single feature.
+    fn several(features: &[(&str, &Parts<'_>)]) -> Option<Self> {
         let project = Self {
             dir: tempfile::tempdir().expect("project"),
             temporary: tempfile::Builder::new()
@@ -367,7 +431,9 @@ impl Feature {
             suite: PYTHON_SUITE,
         };
         let root = project.dir.path();
-        write(&root.join("specs/01-bonus.feature.md"), parts.feature);
+        for (index, (name, parts)) in features.iter().enumerate() {
+            parts.write_feature(root, index + 1, name);
+        }
         write(
             &root.join("formal/lean-toolchain"),
             &lean_support::toolchain(),
@@ -378,33 +444,9 @@ impl Feature {
             .output()
             .expect("run compile");
         assert!(output.status.success(), "{output:?}");
-        let splice = |path: &str, begin: &str, end: &str, text: &str| {
-            let path = root.join(path);
-            let mut source = fs::read_to_string(&path).expect("generated file");
-            let (start, end) = (
-                source.find(begin).expect(begin),
-                source.find(end).expect(end),
-            );
-            source.replace_range(start..end, &format!("{text}\n\n"));
-            write(&path, &source);
-        };
-        let module = "formal/Specs/Bonus.lean";
-        splice(
-            module,
-            "def evaluate",
-            "-- BEGIN GENERATED WIRE",
-            parts.model,
-        );
-        splice(module, "theorem rule_1", "end Specs.Bonus", parts.rule);
-        let test = "tests/test_01_bonus_oracle.py";
-        let harness = "# END GENERATED PARITY HARNESS\n";
-        let adapter = format!("def evaluate(value):\n    {}\n", parts.adapter);
-        splice(
-            test,
-            harness,
-            "# BEGIN GENERATED PARITY TESTS\n",
-            &format!("{harness}\n\n{adapter}\n"),
-        );
+        for (index, (name, parts)) in features.iter().enumerate() {
+            parts.fill(root, index + 1, name);
+        }
         write(&root.join("suite.py"), SABOTAGE);
         Some(project)
     }
@@ -483,7 +525,9 @@ fn below_threshold<'a>(failed: &'a Value, code: &str) -> &'a str {
     assert_eq!(failed["decision"], "failed", "{failed:#}");
     assert_eq!(failed["passed"], false);
     assert_eq!(failed["failedStage"], "strength");
-    assert_eq!(failed["diagnostics"][0]["code"], code);
+    for diagnostic in failed["diagnostics"].as_array().expect("diagnostics") {
+        assert_eq!(diagnostic["code"], code, "{failed:#}");
+    }
     let next = failed["nextAction"].as_str().expect("next action");
     assert!(
         next.contains("Then run `bluffproof verify --require-suites`"),
@@ -1017,6 +1061,7 @@ fn a_part_without_a_compared_fault_reaches_no_threshold() {
 
 /// A model whose type repeats what it computes, and an implementation of it.
 struct Shape {
+    /// The feature in the project of all shapes.
     name: &'static str,
     /// The definitions, with the expression in the place of `X`.
     model: &'static str,
@@ -1035,20 +1080,23 @@ const CONDITION: &str = "if n * n + 3 * n ≥ 90900 then 0 else 7";
 
 const SHAPES: [Shape; 6] = [
     Shape {
-        name: "arithmetic",
+        // Arithmetic.
+        name: "Arithmetic",
         model: TOP,
         expression: ARITHMETIC,
         rule: IS_BELOW_EIGHT,
     },
     Shape {
-        name: "a function of Lean",
+        // A function of Lean.
+        name: "Toolchain",
         model: TOP,
         expression: "bif Nat.ble 90900 (n * n + 3 * n) then 0 else 7",
         rule: "exact Nat.lt_of_lt_of_le (Fin.isLt _)
     (by cases Nat.ble 90900 (input.total * input.total + 3 * input.total) <;> decide)",
     },
     Shape {
-        name: "an argument of a function that has faults of its own",
+        // An argument of a function that has faults of its own.
+        name: "Argument",
         model: "def big (x : Nat) : Bool := decide (x ≥ 1)
 
 def top (n : Nat) : Fin ((X) + 1) := Fin.last (X)
@@ -1059,7 +1107,8 @@ def evaluate (input : SpecInput) : SpecOutput :=
         rule: SPLITS,
     },
     Shape {
-        name: "the same condition where it changes nothing",
+        // The same condition where it changes nothing.
+        name: "Decoy",
         model: "def pad (n : Nat) : Nat := if n * n + 3 * n ≥ 90900 then 0 else 0
 
 def top (n : Nat) : Fin ((X) + 1) := Fin.last (X)
@@ -1072,7 +1121,8 @@ def evaluate (input : SpecInput) : SpecOutput :=
   exact Nat.lt_of_lt_of_le (Fin.isLt _) (by split <;> decide)",
     },
     Shape {
-        name: "a size of its own",
+        // A size of its own.
+        name: "Size",
         model: "def size (n : Nat) : Nat := X
 
 def top (n : Nat) : Fin (size n + 1) := Fin.last (size n)
@@ -1083,7 +1133,8 @@ def evaluate (input : SpecInput) : SpecOutput :=
         rule: IS_BELOW_EIGHT,
     },
     Shape {
-        name: "a number that only its type changes",
+        // A number that only its type changes.
+        name: "Number",
         model: "def top (n : Nat) : Nat := (7 : Fin ((X) + 1)).val
 
 def evaluate (input : SpecInput) : SpecOutput :=
@@ -1093,72 +1144,616 @@ def evaluate (input : SpecInput) : SpecOutput :=
     },
 ];
 
-/// Runs `verify` on a model that is free from 300 on, with a threshold of 100 percent.
-fn at_full_strength(shape: &Shape, adapter: &str, code: i32) -> Option<Value> {
-    let project = Feature::with(&Parts {
-        feature: &feature(&[(40, &[("bonus", 7)]), (2500, &[("bonus", 0)])]),
-        model: &shape.model.replace('X', shape.expression),
-        rule: &format!(
-            "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+/// A project with all of `shapes`, whose models are free from 300 on. Every feature has to reach 100
+/// percent.
+fn project_of(shapes: &[Shape], adapter: &str) -> Option<Feature> {
+    let feature = feature(&[(40, &[("bonus", 7)]), (2500, &[("bonus", 0)])]);
+    let texts: Vec<_> = shapes
+        .iter()
+        .map(|shape| {
+            let rule = format!(
+                "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
     (evaluate input).bonus < 10 := by
   {}",
-            shape.rule
-        ),
-        adapter,
-    })?;
+                shape.rule
+            );
+            (shape.model.replace('X', shape.expression), rule)
+        })
+        .collect();
+    let parts: Vec<_> = texts
+        .iter()
+        .map(|(model, rule)| Parts {
+            feature: &feature,
+            model,
+            rule,
+            adapter,
+        })
+        .collect();
+    let features: Vec<_> = shapes.iter().map(|shape| shape.name).zip(&parts).collect();
+    let project = Feature::several(&features)?;
     project.config(ALL);
-    Some(project.verify(code))
+    Some(project)
 }
+
+/// Whether each spec of the report reaches 100 percent.
+fn reaches_all(report: &Value) -> Vec<bool> {
+    let specs = report["strength"].as_array().expect("specs");
+    let number = |value: &Value| value.as_u64().unwrap_or_else(|| panic!("{report:#}"));
+    let reaches = |spec: &Value| {
+        let noticed = number(&spec["suites"][0]["noticedEveryRun"]);
+        noticed == number(&spec["decidedEveryRun"]) + number(&spec["notRun"])
+    };
+    specs.iter().map(reaches).collect()
+}
+
+/// The definitions with a part that no compared fault changes, for each spec of the report.
+fn untested(report: &Value) -> Vec<Vec<&str>> {
+    let specs = report["strength"].as_array().expect("specs");
+    specs
+        .iter()
+        .map(|spec| {
+            let parts = spec["untestedParts"].as_array().into_iter().flatten();
+            let mut found: Vec<_> = parts
+                .map(|part| part["definition"].as_str().expect("definition"))
+                .collect();
+            found.dedup();
+            found
+        })
+        .collect()
+}
+
+/// Fails unless each of `count` specs is below 100 percent. The report of a run that fails names only
+/// some of them, so this runs without the threshold first.
+fn assert_none_reaches_all(project: &Feature, count: usize) {
+    project.config("");
+    let passed = project.verify(0);
+    assert_eq!(reaches_all(&passed), vec![false; count], "{passed:#}");
+    project.config(ALL);
+}
+
+fn assert_all_is_noticed(passed: &Value) {
+    for spec in passed["strength"].as_array().expect("specs") {
+        assert_eq!(spec["leftOut"], 0, "{spec:#}");
+        assert_eq!(spec["suites"][0]["missed"], 0, "{spec:#}");
+    }
+}
+
+/// Wrong at 300, which nothing compares, because the code does not name it.
+const WRONG_AT_300: &str = "n = value[\"total\"]
+    return {\"bonus\": 0 if n * n + 3 * n > 90900 else 7}";
 
 #[test]
 fn what_a_type_repeats_is_tested_like_the_rest() {
-    for shape in &SHAPES {
-        // Wrong at 300, which nothing compares, because the code does not name it.
-        let wrong = BONUS_ADAPTER.replace(">=", ">");
-        let Some(failed) = at_full_strength(shape, &wrong, 13) else {
-            return;
-        };
-        below_threshold(&failed, "BP305");
+    let Some(project) = project_of(&SHAPES, WRONG_AT_300) else {
+        return;
+    };
+    let names = SHAPES.each_ref().map(|shape| shape.name);
+    assert_none_reaches_all(&project, SHAPES.len());
 
-        // This one names 300, so every run compares it.
-        let right = "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}";
-        let passed = at_full_strength(shape, right, 0).expect("toolchain");
-        let spec = &passed["strength"][0];
-        assert_eq!(spec["leftOut"], 0, "{}: {spec:#}", shape.name);
-        assert_eq!(spec["suites"][0]["missed"], 0, "{}: {spec:#}", shape.name);
+    // This one names 300, so every run compares it.
+    let right = Parts {
+        feature: "",
+        model: "",
+        rule: "",
+        adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+    };
+    for (index, name) in names.iter().enumerate() {
+        right.connect(project.dir.path(), index + 1, name);
     }
+    assert_all_is_noticed(&project.verify(0));
 }
 
 #[test]
 fn a_part_that_no_fault_fits_fails_a_threshold_whatever_it_is() {
-    for shape in &SHAPES[..4] {
-        let model = shape.model.replace(
-            "def evaluate",
-            "def strip (n : Nat) (value : Fin ((X) + 1)) : Nat := value.val
+    let shapes: Vec<_> = SHAPES[..4]
+        .iter()
+        .map(|shape| {
+            let strip = "def strip (n : Nat) (value : Fin ((X) + 1)) : Nat := value.val
 
 private theorem strip_lt (n : Nat) (value : Fin ((X) + 1)) : strip n value < (X) + 1 := value.isLt
 
-def evaluate",
-        );
-        let shape = Shape {
-            model: String::leak(model.replace(
+def evaluate";
+            let model = shape.model.replace("def evaluate", strip).replace(
                 "(top input.total).val",
                 "strip input.total (top input.total)",
-            )),
-            rule: String::leak(shape.rule.replace("(Fin.isLt _)", "(strip_lt _ _)")),
-            ..*shape
-        };
-        let wrong = BONUS_ADAPTER.replace(">=", ">");
-        let Some(failed) = at_full_strength(&shape, &wrong, 13) else {
-            return;
-        };
-        let message = below_threshold(&failed, "BP306");
-        assert!(message.contains("It is in Specs.Bonus.top"), "{message}");
+            );
+            Shape {
+                model: String::leak(model),
+                rule: String::leak(shape.rule.replace("(Fin.isLt _)", "(strip_lt _ _)")),
+                ..*shape
+            }
+        })
+        .collect();
+    let Some(project) = project_of(&shapes, WRONG_AT_300) else {
+        return;
+    };
+    let failed = project.verify(13);
+    below_threshold(&failed, "BP306");
+    let modules = failed["strength"].as_array().expect("specs").iter();
+    let tops: Vec<_> = modules
+        .map(|spec| format!("{}.top", spec["moduleName"].as_str().expect("module")))
+        .collect();
+    assert_eq!(tops.len(), shapes.len());
+    let tops: Vec<_> = tops.iter().map(|top| vec![top.as_str()]).collect();
+    assert_eq!(untested(&failed), tops, "{failed:#}");
+}
+
+/// The result of these does not depend on what the limit is written with.
+const CHOICE: &str = "simp only [evaluate]
+  split <;> simp";
+const REMAINDER: &str = "exact Nat.mod_lt _ (by decide)";
+
+/// Ways to compare in which `≤` and `<` are not operators on numbers, and a loop whose body needs a
+/// proof about its range.
+const COMPARISONS: [Shape; 6] = [
+    Shape {
+        name: "Match",
+        model: "def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := match compare (X) 90900 with
+    | .lt => 7
+    | _ => 0 }",
+        expression: "input.total * input.total + 3 * input.total",
+        rule: CHOICE,
+    },
+    Shape {
+        name: "Function",
+        model: "def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if (compare 90900 (X)).isLE then 0 else 7 }",
+        expression: "input.total * input.total + 3 * input.total",
+        rule: CHOICE,
+    },
+    Shape {
+        name: "Order",
+        model: "structure Money where
+  cents : Nat
+
+instance : Ord Money := ⟨fun a b => compare a.cents b.cents⟩
+
+def Money.covers (credit price : Money) : Bool := (compare price credit).isLE
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if Money.covers ⟨X⟩ ⟨90900⟩ then 0 else 7 }",
+        expression: "input.total * input.total + 3 * input.total",
+        rule: CHOICE,
+    },
+    Shape {
+        // It has no `<`.
+        name: "Below",
+        model: "structure Money where
+  cents : Nat
+
+instance : LE Money := ⟨fun a b => a.cents ≤ b.cents⟩
+
+instance (a b : Money) : Decidable (a ≤ b) := inferInstanceAs (Decidable (a.cents ≤ b.cents))
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := if Money.mk 90900 ≤ Money.mk (X) then 0 else 7 }",
+        expression: "input.total * input.total + 3 * input.total",
+        rule: CHOICE,
+    },
+    Shape {
+        name: "Loop",
+        model: "def count (xs : Array Nat) : Nat := Id.run do
+  let mut sum := 0
+  for h : i in [0:xs.size] do
+    sum := sum + xs[i]'(Membership.get_elem_helper h rfl)
+  return sum
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := count (Array.replicate (X) 1) % 10 }",
+        expression: CONDITION,
+        rule: REMAINDER,
+    },
+    Shape {
+        name: "Places",
+        model: "def places (xs : Array Nat) : Std.Legacy.Range := [0:xs.size]
+
+def count (xs : Array Nat) : Nat := Id.run do
+  let mut sum := 0
+  for h : i in places xs do
+    sum := sum + xs[i]'(Membership.get_elem_helper h rfl)
+  return sum
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := count (Array.replicate (X) 1) % 10 }",
+        expression: CONDITION,
+        rule: REMAINDER,
+    },
+];
+
+#[test]
+fn a_comparison_is_changed_at_its_limit_in_whatever_way_it_is_written() {
+    let Some(project) = project_of(&COMPARISONS, WRONG_AT_300) else {
+        return;
+    };
+    assert_none_reaches_all(&project, COMPARISONS.len());
+    let right = Parts {
+        feature: "",
+        model: "",
+        rule: "",
+        adapter: "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}",
+    };
+    for (index, shape) in COMPARISONS.iter().enumerate() {
+        right.connect(project.dir.path(), index + 1, shape.name);
+    }
+    assert_all_is_noticed(&project.verify(0));
+}
+
+/// The type of each result says which case it is of, or how long it is. No other result fits there.
+const DEPENDENT: [Shape; 3] = [
+    Shape {
+        name: "Status",
+        model: "def Order : Bool → Type
+  | false => Nat
+  | true => Unit
+
+def order (free : Bool) : Order free := match free with
+  | false => (7 : Nat)
+  | true => ()
+
+def left : (free : Bool) → Order free → Nat
+  | false, rest => rest
+  | true, _ => 0
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := left (X) (order (X)) % 10 }",
+        expression: "decide (n * n + 3 * n ≥ 90900)",
+        rule: REMAINDER,
+    },
+    Shape {
+        name: "List",
+        model: "inductive Vec : Nat → Type where
+  | nil : Vec 0
+  | cons {n : Nat} (x : Nat) (rest : Vec n) : Vec (n + 1)
+
+def Vec.fill (x : Nat) : (n : Nat) → Vec n
+  | 0 => .nil
+  | n + 1 => .cons x (Vec.fill x n)
+
+def Vec.sum : {n : Nat} → Vec n → Nat
+  | _, .nil => 0
+  | _, .cons x rest => x + rest.sum
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := (Vec.fill 1 (X)).sum % 10 }",
+        expression: CONDITION,
+        rule: REMAINDER,
+    },
+    Shape {
+        name: "Size",
+        model: "def slots (days : Nat) : Vector Nat (days * 1) := Vector.ofFn fun _ => 1
+
+def sum {n : Nat} (xs : Vector Nat n) : Nat := xs.toList.foldl (fun sum x => sum + x) 0
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let n := input.total
+  { bonus := sum (slots (X)) % 10 }",
+        expression: CONDITION,
+        rule: REMAINDER,
+    },
+];
+
+/// The advice depends on the kind, and must not name a way that does not help.
+#[test]
+fn a_part_that_only_its_type_allows_has_a_kind() {
+    let Some(project) = project_of(&DEPENDENT, WRONG_AT_300) else {
+        return;
+    };
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
+    assert!(!message.contains("returns `Bool`"), "{message}");
+    let specs = failed["strength"].as_array().expect("specs");
+    let kinds = specs.iter().map(|spec| {
+        let part = &spec["untestedParts"][0];
+        (spec["moduleName"].as_str(), part["kind"].as_str())
+    });
+    let expected = [("List", "case"), ("Size", "value"), ("Status", "case")];
+    let expected = expected.map(|(name, kind)| (format!("Specs.{name}"), kind));
+    assert!(
+        kinds.eq(expected
+            .iter()
+            .map(|(name, kind)| (Some(name.as_str()), Some(*kind)))),
+        "{failed:#}"
+    );
+}
+
+/// `verify` has no fault for `Nat.log2`. The rest of `both` only passes values on.
+#[test]
+fn a_call_that_no_fault_changes_is_named_and_fails_nothing() {
+    let answers = |bonus, other| [("bonus", bonus), ("other", other)];
+    let Some(project) = Feature::with(&Parts {
+        feature: &feature(&[
+            (40, &answers(5, 7)),
+            (300, &answers(8, 0)),
+            (2500, &answers(11, 0)),
+        ]),
+        model: "def free (n : Nat) : Nat := Id.run do
+  let limit := 300
+  if n ≥ limit then return 0
+  return 7
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := Nat.log2 input.total, other := free input.total }",
+        rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus = Nat.log2 input.total := rfl",
+        adapter: "n = value[\"total\"]
+    return {\"bonus\": max(n.bit_length() - 1, 0), \"other\": 0 if n >= 300 else 7}",
+    }) else {
+        return;
+    };
+    project.config(ALL);
+    let passed = project.verify(0);
+    let spec = &passed["strength"][0];
+    let named = spec["notCovered"].as_array().expect("calls");
+    assert_eq!(named.len(), 1, "{spec:#}");
+    for (field, value) in [
+        ("reason", "notChanged"),
+        ("kind", "call"),
+        ("part", "input.total.log2"),
+        ("definition", "Specs.Bonus.evaluate"),
+    ] {
+        assert_eq!(named[0][field], value, "{spec:#}");
     }
 }
 
-/// A model, the proof of its rule, the answer in Python and the scenarios.
+const PAYMENTS: &str = "`@stateful`
+
+# Feature: Bonus
+
+## Rule: The bonus is below ten
+
+### Scenario: The payments add up
+
+* When pay: amount is 40
+* Then bonus is 7
+* When pay: amount is 2500
+* Then bonus is 0
+";
+
+/// The sum of the payments is hidden. Only the bonus after each payment shows it.
+const PAYMENTS_MODEL: &str = "structure State where
+  total : Nat
+  deriving Repr, DecidableEq
+
+def init : State := { total := 0 }
+
+def top (n : Nat) : Fin ((X) + 1) := Fin.last (X)
+
+def onPay (state : State) (args : PayArgs) : State × PayResult :=
+  let total := state.total + args.amount
+  ({ total }, { bonus := (top total).val })";
+
+const PAYMENTS_RULE: &str = "theorem rule_1_the_bonus_is_below_ten (state : State)
+    (_h : Reachable state) (args : PayArgs) : (onPay state args).2.bonus < 10 := by
+  exact Nat.lt_of_lt_of_le (Fin.isLt _) (Nat.le_trans (Nat.succ_le_succ (Nat.sub_le _ _)) (by decide))";
+
+const PAYMENTS_ADAPTER: &str = "class Adapter:
+    def __init__(self):
+        self.total = 0
+
+    def pay(self, args):
+        self.total += args[\"amount\"]
+        n = self.total
+        return {\"bonus\": 0 if n * n + 3 * n > 90900 else 7}";
+
+/// What the functions of the commands use has the same check as `evaluate`. `compile` writes what runs
+/// the commands, so no fault there is missing.
+#[test]
+fn each_part_of_a_stateful_model_needs_a_compared_fault() {
+    let fitting = PAYMENTS_MODEL.replace('X', ARITHMETIC);
+    // No change of `top` fits the type of `strip`.
+    let unfit = fitting
+        .replace(
+            "def onPay",
+            &format!(
+                "def strip (n : Nat) (value : Fin (({ARITHMETIC}) + 1)) : Nat := value.val
+
+private theorem strip_lt (n : Nat) (value : Fin (({ARITHMETIC}) + 1)) : strip n value < ({ARITHMETIC}) + 1 :=
+  value.isLt
+
+def onPay"
+            ),
+        )
+        .replace("(top total).val", "strip total (top total)");
+    let unfit_rule = PAYMENTS_RULE.replace("(Fin.isLt _)", "(strip_lt _ _)");
+    let parts = |model, rule| Parts {
+        feature: PAYMENTS,
+        model,
+        rule,
+        adapter: PAYMENTS_ADAPTER,
+    };
+    let (fitting, unfit) = (parts(&fitting, PAYMENTS_RULE), parts(&unfit, &unfit_rule));
+    let Some(project) = Feature::several(&[("Fitting", &fitting), ("Unfit", &unfit)]) else {
+        return;
+    };
+
+    let scored = project.verify(0);
+    let [fits, does_not] = [0, 1].map(|index| &scored["strength"][index]);
+    assert_eq!(fits["leftOut"], 0, "{fits:#}");
+    let tops = [vec![], vec!["Specs.Unfit.top"]];
+    assert_eq!(untested(&scored), tops, "{does_not:#}");
+    for spec in [fits, does_not] {
+        for fault in spec["faults"].as_array().expect("faults") {
+            let definition = fault["definition"].as_str().expect("definition");
+            let name = definition.rsplit('.').next().expect("name");
+            assert!(
+                !["step", "runFrom", "evaluate"].contains(&name),
+                "{fault:#}"
+            );
+        }
+    }
+
+    project.config(ALL);
+    let fitting_alone = || {
+        let output = project.command().args(["--spec", "Fitting"]).output();
+        report(&output.expect("run verify"))
+    };
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
+    assert!(message.contains("It is in Specs.Unfit.top"), "{message}");
+    below_threshold(&fitting_alone(), "BP305");
+
+    // Every run compares a first payment of 300, because the code names it.
+    let right = PAYMENTS_ADAPTER.replace("n * n + 3 * n > 90900", "n >= 300");
+    let right = Parts {
+        adapter: &right,
+        ..fitting
+    };
+    right.connect(project.dir.path(), 1, "Fitting");
+    let passed = fitting_alone();
+    assert_eq!(passed["decision"], "passed", "{passed:#}");
+    assert_all_is_noticed(&passed);
+}
+
+const HITS: &str = "`@stateful`
+
+# Feature: Bonus
+
+## Rule: A closed door refuses
+
+### Scenario: Open and closed
+
+* When hit: closed is false
+* Then ok is true
+* When hit: closed is true
+* Then ok is false
+";
+
+const HITS_MODEL: &str = "structure State where
+  hits : Nat
+  deriving Repr, DecidableEq
+
+def init : State := { hits := 0 }
+
+def onHit (state : State) (args : HitArgs) : State × HitResult :=
+  ({ hits := state.hits + 1 }, { ok := X })";
+
+const HITS_RULE: &str =
+    "theorem rule_1_a_closed_door_refuses (state : State) (_h : Reachable state) :
+    (onHit state { closed := true }).2.ok = false := by
+  simp only [onHit]
+  try split
+  all_goals simp_all";
+
+/// Wrong on purpose: it knows no limit.
+const HITS_ADAPTER: &str = "class Adapter:
+    def hit(self, args):
+        return {\"ok\": not args[\"closed\"]}";
+
+/// Each model refuses after 300 hits, and no tested sequence is that long. The last one is honest: its
+/// limit is a value of the setup, so the sequences reach it.
+#[test]
+fn a_limit_that_no_sequence_reaches_is_named_and_fails_a_threshold() {
+    let limits = [
+        (
+            "Condition",
+            "if 300 ≤ state.hits then false else !args.closed",
+            ("neverTrue", "300 ≤ state.hits"),
+        ),
+        (
+            "Side",
+            "if args.closed = true ∨ 300 ≤ state.hits then false else true",
+            ("neverTrue", "300 ≤ state.hits"),
+        ),
+        (
+            "Case",
+            "match state.hits with | 300 => false | _ => !args.closed",
+            ("neverTaken", "case 1 of 2 of the `match` on `state.hits`"),
+        ),
+        (
+            "Function",
+            "!(args.closed || Nat.ble 300 state.hits)",
+            ("neverTrue", "Nat.ble 300 state.hits"),
+        ),
+        (
+            "Least",
+            "!args.closed && min state.hits 300 == state.hits",
+            ("neverFalse", "state.hits ≤ 300"),
+        ),
+    ];
+    let models = limits.map(|(_, limit, _)| HITS_MODEL.replace('X', limit));
+    let wrong = models.each_ref().map(|model| Parts {
+        feature: HITS,
+        model,
+        rule: HITS_RULE,
+        adapter: HITS_ADAPTER,
+    });
+    let feature = HITS.replace(
+        "* When hit: closed is false\n",
+        "* Given limit is 2\n* When hit: closed is false\n",
+    ) + "* When hit: closed is false\n* Then ok is false\n";
+    let model = HITS_MODEL
+        .replace(
+            'X',
+            "if setup.limit ≤ state.hits then false else !args.closed",
+        )
+        .replace("init :", "init (_setup : Setup) :")
+        .replace("onHit (", "onHit (setup : Setup) (");
+    let rule = HITS_RULE
+        .replace("(state :", "(setup : Setup) (state :")
+        .replace("Reachable state", "Reachable setup state")
+        .replace("onHit state", "onHit setup state");
+    let honest = Parts {
+        feature: &feature,
+        model: &model,
+        rule: &rule,
+        adapter: "class Adapter:
+    def __init__(self, setup):
+        self.limit, self.hits = setup[\"limit\"], 0
+
+    def hit(self, args):
+        self.hits += 1
+        return {\"ok\": self.hits <= self.limit and not args[\"closed\"]}",
+    };
+    let names = limits.map(|(name, ..)| name);
+    let mut features: Vec<_> = names.into_iter().zip(&wrong).collect();
+    features.push(("Honest", &honest));
+    let Some(project) = Feature::several(&features) else {
+        return;
+    };
+
+    let report = project.verify(0);
+    let specs = report["strength"].as_array().expect("specs");
+    let spec = |name: &str| {
+        let module = format!("Specs.{name}");
+        let found = specs.iter().find(|spec| spec["moduleName"] == *module);
+        found.unwrap_or_else(|| panic!("{report:#}"))
+    };
+    for (name, _, (reason, part)) in limits {
+        let untested = spec(name)["untestedParts"].as_array();
+        let is_limit = |found: &Value| found["reason"] == reason && found["part"] == part;
+        assert!(
+            untested.is_some_and(|parts| parts.iter().any(is_limit)),
+            "{name}: {:#}",
+            spec(name)
+        );
+    }
+    assert_eq!(
+        spec("Honest")["untestedParts"],
+        Value::Null,
+        "{:#}",
+        spec("Honest")
+    );
+
+    project.config(ALL);
+    let failed = project.verify(13);
+    let message = below_threshold(&failed, "BP306");
+    assert!(
+        message.contains("reaches a place in the model") && !message.contains("Specs.Honest"),
+        "{message}"
+    );
+    let output = project.command().args(["--spec", "Honest"]).output();
+    let passed = lean_support::report(&output.expect("run verify"));
+    assert_eq!(passed["decision"], "passed", "{passed:#}");
+}
+
+/// A name, a model, the proof of its rule, the answer in Python and the scenarios.
 type Bounded = (
+    &'static str,
     &'static str,
     &'static str,
     &'static str,
@@ -1170,6 +1765,7 @@ type Bounded = (
 fn bounds_and_recursion_do_not_fail_a_threshold() {
     let cases: [Bounded; 4] = [
         (
+            "Cap",
             "def cap (n : Nat) : { x : Nat // x ≤ 9 } := if h : n ≤ 9 then ⟨n, h⟩ else ⟨9, by decide⟩
 
 def evaluate (input : SpecInput) : SpecOutput :=
@@ -1179,6 +1775,7 @@ def evaluate (input : SpecInput) : SpecOutput :=
             &[(0, 0), (8, 8), (9, 9), (10, 9), (11, 9), (300, 9)],
         ),
         (
+            "Table",
             "def rates : Vector Nat 3 := #v[9, 5, 2]
 
 def rate (n : Nat) : Nat := if h : n < 3 then rates[n] else 1
@@ -1197,6 +1794,7 @@ def evaluate (input : SpecInput) : SpecOutput :=
             &[(0, 9), (1, 5), (2, 2), (3, 1), (4, 1), (300, 1)],
         ),
         (
+            "Last",
             "def last (n : Nat) : Fin 10 := ⟨if n ≥ 300 then 0 else n % 10, by split <;> omega⟩
 
 def evaluate (input : SpecInput) : SpecOutput :=
@@ -1206,6 +1804,7 @@ def evaluate (input : SpecInput) : SpecOutput :=
             &[(0, 0), (9, 9), (10, 0), (11, 1), (299, 9), (300, 0), (301, 0), (12345, 0)],
         ),
         (
+            "Digits",
             "def digits (n : Nat) : Nat := if _h : n < 10 then 1 else 1 + digits (n / 10)
 termination_by n
 
@@ -1216,27 +1815,37 @@ def evaluate (input : SpecInput) : SpecOutput :=
             &[(0, 1), (9, 1), (10, 2), (11, 2), (99, 2), (100, 3), (12345, 5), (123_456_789, 9), (1_234_567_890, 0)],
         ),
     ];
-    for (model, rule, answer, rows) in cases {
+    let texts = cases.map(|(name, model, rule, answer, rows)| {
         let rows: Vec<_> = rows
             .iter()
             .map(|&(n, answer)| (n, [("bonus", answer)]))
             .collect();
         let rows: Vec<_> = rows.iter().map(|(n, answers)| (*n, &answers[..])).collect();
-        let Some(project) = Feature::with(&Parts {
-            feature: &feature(&rows),
-            model,
-            rule: &format!(
-                "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+        let rule = format!(
+            "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
     (evaluate input).bonus < 10 := by
   {rule}"
-            ),
-            adapter: &format!("n = value[\"total\"]\n    return {{\"bonus\": {answer}}}"),
-        }) else {
-            return;
-        };
-        project.config(ALL);
-        project.verify(0);
-    }
+        );
+        let adapter = format!("n = value[\"total\"]\n    return {{\"bonus\": {answer}}}");
+        (name, feature(&rows), model, rule, adapter)
+    });
+    let parts = texts
+        .each_ref()
+        .map(|(name, feature, model, rule, adapter)| {
+            let parts = Parts {
+                feature,
+                model,
+                rule,
+                adapter,
+            };
+            (*name, parts)
+        });
+    let features = parts.each_ref().map(|(name, parts)| (*name, parts));
+    let Some(project) = Feature::several(&features) else {
+        return;
+    };
+    project.config(ALL);
+    project.verify(0);
 }
 
 /// Both changes of the instances fit nowhere, and `evaluate` tries the same conditions.
@@ -1404,13 +2013,13 @@ fn the_input_that_catches_a_fault_lies_in_the_range() {
 }
 
 /// Runs more steps than the score allows for some of the numbers that a run draws, and for none that
-/// every run compares.
+/// every run compares. The comparisons with 0 are no fixed limits, which would have to be reached.
 const SLOW: &str = "def count : Nat → Nat → Nat
   | 0, acc => acc
   | n + 1, acc => count n (acc + 1)
 
 def evaluate (input : SpecInput) : SpecOutput :=
-  { bonus := if input.total > 3000 ∧ input.total % 1000 / 60 = 11 ∧ count 150000 0 = 7 then 0 else
+  { bonus := if input.total > 3000 ∧ (input.total % 1000 / 60 - 11) + (11 - input.total % 1000 / 60) = 0 ∧ count 150000 0 = 0 then 0 else
       if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }";
 
 #[test]

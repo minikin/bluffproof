@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{Constants, FeatureSpec, exhaustive_inputs, guided, numbers_in, read_corpus};
+use super::{Constants, FeatureSpec, exhaustive_inputs, guided_for, numbers_in, read_corpus};
 use crate::verify::canonical_json;
 
 /// How many inputs are mixed at random from the others.
@@ -38,8 +38,10 @@ pub(crate) fn samples(
     let mut inputs = Vec::new();
     if let Some(feature) = feature {
         inputs = read_corpus(root, feature)?;
+        let mut every = Constants::of_feature(feature);
+        every.merge(&constants);
         inputs.extend(exhaustive_inputs(feature).unwrap_or_else(|| {
-            let mut found = guided::guided_inputs(feature, &constants);
+            let mut found = guided_for(feature, &constants, &every);
             found.retain(|input| input.to_string().len() <= MAX_INPUT);
             found.truncate(MAX_INPUTS - MIXED);
             let bases = feature.scenarios.iter().map(|scenario| &scenario.input);
@@ -48,7 +50,7 @@ pub(crate) fn samples(
             found.extend(mixed(&all));
             found
         }));
-        constants.merge(&Constants::of_feature(feature));
+        constants = every;
     }
     let mut nats: BTreeSet<u64> = (0..=10).collect();
     nats.extend(constants.boundaries());

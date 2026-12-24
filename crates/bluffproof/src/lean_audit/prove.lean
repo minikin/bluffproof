@@ -49,6 +49,8 @@ structure Spec where
   /-- Whether `compile` made the spec, so that each of its theorems has to say something about
   `evaluate`. -/
   compiled : Bool
+  /-- Whether the model is a machine that runs commands. -/
+  machine : Bool
   /-- The theorem of each rule, in the order of the feature. -/
   rules : Array Name
   search : Search
@@ -102,6 +104,7 @@ private def readSpec (json : Json) : Except String Spec := do
     limited := ← pairs json "limited" readSearch
     known := ← pairs json "known" fun proof => return proof.getStr?.toOption
     compiled := ← (← json.getObjVal? "compiled").getBool?
+    machine := ← (← json.getObjVal? "machine").getBool?
     rules := ← names json "rules"
     unjudged := ← names json "unjudged" }
 
@@ -570,7 +573,7 @@ private def reasonFor? (name : Name) (line : String) : Option String := do
 /-- Runs `check` of the vacuity check of `verify`, which prints what it refuses, and returns the lines.
 `lemmas` are the theorems before this one in the file that have a proof. -/
 def refusals (state : Command.State) (options : Options) (isProject : Environment → Name → Bool)
-    (module : Name) (lemmas : Array Name) (check : Vacuity.Context → MetaM Unit) :
+    (spec : Spec) (lemmas : Array Name) (check : Vacuity.Context → MetaM Unit) :
     IO (Except String (List String)) := do
   let env := state.env
   let said ← IO.mkRef ({} : IO.FS.Stream.Buffer)
@@ -578,8 +581,8 @@ def refusals (state : Command.State) (options : Options) (isProject : Environmen
   let ended ← try
       inScope state options <| withTheReader Core.Context
           ({ · with maxHeartbeats := 0, currNamespace := .anonymous, openDecls := [] }) do
-        let some context ← Vacuity.Context.new module (fun name => env.contains name && isProject env name)
-          | throwError "no arbitrary function can take the place of `evaluate`"
+        let some context ← Vacuity.Context.new spec.module (fun name => env.contains name && isProject env name) spec.machine
+          | throwError "no arbitrary function can take the place of the model"
         -- An imported theorem without a proof is no reason for anything.
         let imported ← context.lemmas.filterM fun name => return !(← axiomsOf env name).contains ``sorryAx
         check { context with lemmas := imported ++ lemmas }
@@ -664,7 +667,7 @@ def Reader.judge (reader : Reader) (state : Command.State) (lemmas : Array Name)
   let unknown (reason : String) := Judgement.unknown s!"Bluffproof could not check what it says: {reason}"
   if spec.unjudged.contains name then return unknown "the memory limit was reached"
   reader.begin name "meaning"
-  match ← refusals state options isProject spec.module lemmas (·.checkTheorem name info.type) with
+  match ← refusals state options isProject spec lemmas (·.checkTheorem name info.type) with
   | .error reason => return unknown reason
   | .ok lines => return match lines.findSome? (reasonFor? name) with
     | some reason => .empty reason
@@ -714,7 +717,7 @@ def Reader.settle (reader : Reader) (state : Command.State) (lemmas : Array Name
     if late.any (·.2 ≥ count) then
       if let .empty reason ← reader.judge state lemmas name then refuse name reason
   let rules := spec.rules.filter fun name => state.env.contains name && !spec.unstated.contains name
-  if let .ok lines ← refusals state options isProject spec.module #[] (·.checkRules rules) then
+  if let .ok lines ← refusals state options isProject spec #[] (·.checkRules rules) then
     for name in rules do
       if let some reason := lines.findSome? (reasonFor? name) then refuse name reason
 

@@ -245,6 +245,21 @@ Do not start with `init --bdd`, because it creates a Rust project when it finds 
 6. Run `bluffproof verify --require-suites`. It refuses the adapter and prints the schema. Copy that
    into the adapter, and run the command again. It passes.
 
+## Sequences of commands
+
+For a [`@stateful` feature](../guides/stateful.md), one case is a whole sequence. Start with a new
+object for each case, run the commands in order, and answer with one step for each:
+
+```text
+<- {"type":"case","id":71,"input":{"setup":{"ttl":30},"commands":[{"name":"acquire","args":{"client":"a","now":0}},{"name":"reset","args":{}}]}}
+-> {"type":"result","id":71,"output":{"steps":[{"result":{"granted":true},"state":{"held":true}},{"result":{},"state":{"held":false}}]}}
+```
+
+- `setup` and `args` are objects, `{}` when the feature gives them no values. So is `result`.
+- `state` holds what the `state:` steps name. Leave the field out when the feature has none.
+- Start the message of a `panic` with `command 2 (reset): ` when the second command failed, so that the
+  report shows it at that step.
+
 ## What verify sends
 
 First every scenario, then every input saved in `specs/corpus/`, then the

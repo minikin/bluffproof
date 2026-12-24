@@ -4,6 +4,7 @@
 pub(crate) mod code;
 mod guided;
 mod search;
+pub(super) use guided::{near, planted_inputs};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 
 use self::code::{CodeConstants, CodeReader};
 use super::harness::exhaustive_inputs;
+use super::machine::sequences;
 use super::ranges::NumberRange;
 use super::sampler::Favourites;
 use super::{FeatureSpec, Fields, KnownWireType};
@@ -31,6 +33,14 @@ pub(crate) struct Constants {
 }
 
 impl Constants {
+    #[cfg(test)]
+    pub(super) fn for_tests(nats: &[u64]) -> Self {
+        Self {
+            nats: nats.iter().copied().collect(),
+            ..Self::default()
+        }
+    }
+
     /// The numbers in the rule titles.
     fn of_rules(feature: &FeatureSpec) -> Self {
         let nats = feature.rules.iter().flat_map(|rule| numbers_in(rule));
@@ -44,11 +54,33 @@ impl Constants {
     pub(super) fn of_feature(feature: &FeatureSpec) -> Self {
         let mut found = Self::of_rules(feature);
         for scenario in &feature.scenarios {
+            if feature.machine.is_some() {
+                found.add_sequence(scenario);
+                continue;
+            }
             for value in scenario.input.values().chain(scenario.output.values()) {
                 found.add(value);
             }
         }
         found
+    }
+
+    /// The numbers and texts of a sequence, without the names of its commands.
+    fn add_sequence(&mut self, scenario: &super::Scenario) {
+        let list = |values: &serde_json::Map<String, Value>, key: &str| {
+            values
+                .get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        self.add(&scenario.input["setup"]);
+        for command in list(&scenario.input, "commands") {
+            self.add(&command["args"]);
+        }
+        for step in list(&scenario.output, "steps") {
+            self.add(&step);
+        }
     }
 
     fn add(&mut self, value: &Value) {
@@ -66,13 +98,13 @@ impl Constants {
         }
     }
 
-    fn merge(&mut self, other: &Self) {
+    pub(super) fn merge(&mut self, other: &Self) {
         self.nats.extend(&other.nats);
         self.strings.extend(other.strings.iter().cloned());
     }
 
     /// Every constant is kept as its magnitude, and an Int field tries both signs. Each one with the numbers on both sides of it.
-    fn boundaries(&self) -> BTreeSet<u64> {
+    pub(super) fn boundaries(&self) -> BTreeSet<u64> {
         self.nats
             .iter()
             .flat_map(|&nat| [nat.checked_sub(1), Some(nat), nat.checked_add(1)])
@@ -154,9 +186,14 @@ impl ParityInputs {
             let mut constants = Constants::of_feature(feature);
             constants.merge(model);
             let mut inputs = saved.remove(feature.slug.as_str()).unwrap_or_default();
-            inputs.extend(guided::guided_inputs(feature, model));
+            inputs.extend(guided_for(feature, model, &constants));
             let (code, mut report) = reader.read(root, feature, &constants);
-            inputs.extend(guided::code_inputs(feature, &code, &inputs, &mut report));
+            inputs.extend(match &feature.machine {
+                Some(machine) => {
+                    sequences::from_code(feature, machine, &code, &inputs, &mut report)
+                }
+                None => guided::code_inputs(feature, &code, &inputs, &mut report),
+            });
             // Without a file to read, as for a feature that only Go tests, there is nothing to say.
             if report.files + report.skipped_files > 0 {
                 planned.code.push(report);
@@ -213,13 +250,7 @@ impl ParityInputs {
             own = Constants::of_feature(feature).guide(&[]);
             &own
         };
-        let list = |key: &str| guide[key].as_array().into_iter().flatten();
-        Favourites {
-            nats: list("nats").filter_map(Value::as_u64).collect(),
-            strings: list("strings")
-                .filter_map(|text| text.as_str().map(str::to_owned))
-                .collect(),
-        }
+        favourites(guide)
     }
 
     #[cfg(test)]
@@ -233,7 +264,33 @@ impl ParityInputs {
 
     #[cfg(test)]
     pub(super) fn check(feature: &FeatureSpec, input: &Value) -> Result<(), String> {
-        check_object(&feature.input, input, "input")
+        check_input(feature, input)
+    }
+}
+
+/// Inputs, or sequences of commands, at the constants of the model. `all` holds those of the feature
+/// too.
+fn guided_for(feature: &FeatureSpec, model: &Constants, all: &Constants) -> Vec<Value> {
+    match &feature.machine {
+        Some(machine) => sequences::guided(feature, machine, model, &favourites(&all.guide(&[]))),
+        None => guided::guided_inputs(feature, model),
+    }
+}
+
+pub(super) fn favourites(guide: &Value) -> Favourites {
+    let list = |key: &str| guide[key].as_array().into_iter().flatten();
+    Favourites {
+        nats: list("nats").filter_map(Value::as_u64).collect(),
+        strings: list("strings")
+            .filter_map(|text| text.as_str().map(str::to_owned))
+            .collect(),
+    }
+}
+
+fn check_input(feature: &FeatureSpec, input: &Value) -> Result<(), String> {
+    match &feature.machine {
+        Some(machine) => sequences::check(machine, input),
+        None => check_object(&feature.input, input, "input"),
     }
 }
 
@@ -339,7 +396,7 @@ fn read_corpus(root: &Path, feature: &FeatureSpec) -> Result<Vec<Value>, String>
         }
         let input = serde_json::from_str(line)
             .map_err(|err| err.to_string())
-            .and_then(|input| check_object(&feature.input, &input, "input").map(|()| input))
+            .and_then(|input| check_input(feature, &input).map(|()| input))
             .map_err(|err| {
                 format!(
                     "{name} line {} is not an input of this feature: {err}. Correct the line, or delete it if the feature no longer accepts it.",
@@ -351,7 +408,7 @@ fn read_corpus(root: &Path, feature: &FeatureSpec) -> Result<Vec<Value>, String>
     Ok(inputs)
 }
 
-fn check_object(fields: &Fields, value: &Value, at: &str) -> Result<(), String> {
+pub(super) fn check_object(fields: &Fields, value: &Value, at: &str) -> Result<(), String> {
     let Value::Object(object) = value else {
         return Err(format!("{at} is not an object"));
     };
@@ -388,7 +445,7 @@ fn check_range(range: NumberRange, value: &Value, at: &str) -> Result<(), String
     ))
 }
 
-fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String> {
+pub(super) fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String> {
     let (matches, wanted) = match ty {
         KnownWireType::Nat => (
             value.as_u64().is_some_and(|nat| nat <= MAX_SAFE_NAT),
@@ -471,7 +528,7 @@ pub(crate) fn save_failing_inputs(
         .collect();
     let mut added = String::new();
     for input in inputs {
-        check_object(&feature.input, input, "input")?;
+        check_input(feature, input)?;
         let line = canonical_json(input);
         if known.insert(line.clone()) {
             let _ = writeln!(added, "{line}");
