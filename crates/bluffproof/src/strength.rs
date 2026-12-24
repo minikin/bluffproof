@@ -14,6 +14,8 @@ use crate::spec_diff::sanitize;
 
 const LISTED: usize = 5;
 const VALUE: usize = 300;
+/// With fewer decided faults, a report says that the score of a spec means little.
+const FEW: usize = 3;
 
 /// The score of one spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +255,7 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
         missed_lines(specs, &mut lines);
         not_run_lines(specs, &mut lines);
         undecided_lines(specs, &mut lines);
+        few_lines(specs, &mut lines);
         lines.extend(rules::lines(specs));
     } else if specs
         .iter()
@@ -278,6 +281,32 @@ pub(crate) fn lines(specs: &[SpecStrength]) -> Vec<String> {
 
 fn more(count: usize, what: &str, indent: &str) -> Option<String> {
     (count > LISTED).then(|| format!("{indent}and {} more {what}", group_digits(count - LISTED)))
+}
+
+/// The specs whose score rests on few faults or on none. It is no warning, but without it a full
+/// score would look like a good result.
+fn few_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
+    let decided = |spec: &SpecStrength| match (spec.status, spec.suites.first()) {
+        (StrengthStatus::NoFaults, _) => Some(0),
+        (StrengthStatus::Scored, Some(suite)) => Some(suite.noticed + suite.missed),
+        _ => None,
+    };
+    let few: Vec<_> = specs
+        .iter()
+        .filter_map(|spec| Some((spec, decided(spec).filter(|&count| count < FEW)?)))
+        .collect();
+    for (spec, count) in few.iter().take(LISTED) {
+        let module = clip_line(&spec.module_name, 80);
+        let (changes, says) = match count {
+            0 => ("0 faults change".to_owned(), "nothing"),
+            1 => ("Only 1 fault changes".to_owned(), "little"),
+            _ => (format!("Only {count} faults change"), "little"),
+        };
+        lines.push(format!(
+            "  {changes} an answer of {module}: the score says {says} about this spec"
+        ));
+    }
+    lines.extend(more(few.len(), "specs with few faults", "  "));
 }
 
 fn missed_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
@@ -506,6 +535,21 @@ mod tests {
             faults,
             rules: None,
         }
+    }
+
+    #[test]
+    fn a_spec_with_few_faults_says_how_little_its_score_means() {
+        let none = scored(vec![suite("Rust", 0, 0, 0)], Vec::new());
+        let one = scored(vec![suite("Rust", 1, 0, 1)], Vec::new());
+        let enough = scored(vec![suite("Rust", 3, 0, 3)], Vec::new());
+        assert_eq!(
+            lines(&[none, one, enough]),
+            [
+                "Strength: 4 of 4 faults noticed",
+                "  0 faults change an answer of Specs.Fee: the score says nothing about this spec",
+                "  Only 1 fault changes an answer of Specs.Fee: the score says little about this spec",
+            ]
+        );
     }
 
     #[test]

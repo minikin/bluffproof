@@ -1,0 +1,24 @@
+# Feature: Exi
+
+## Rule: The fee is two per full hundred
+
+### Scenario: Case 1
+
+* Given total is 0
+* Then fee is 0
+
+### Scenario: Case 2
+
+* Given total is 1250
+* Then fee is 24
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := input.total / 100 * 2 }
+=== rules
+-- Rule 1: The fee is two per full hundred
+theorem rule_1_the_fee_is_two_per_full_hundred (input : SpecInput) :
+    ∃ k, (evaluate input).fee = 2 * k := by
+  exact ⟨input.total / 100, by simp only [evaluate]; omega⟩
+=== code
+def evaluate(v):
+    return {'fee': v['total']//100*2}

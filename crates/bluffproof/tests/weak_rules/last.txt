@@ -1,0 +1,80 @@
+# Feature: Last
+
+## Rule: An empty order is free
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"items": []}
+```
+
+* Then the answer is
+
+```json
+{"fee": 0}
+```
+
+## Rule: A single item is free from three hundred on
+
+### Scenario: Case 2
+
+* Given the order
+
+```json
+{"items": [5, 7]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 12}
+```
+
+## Rule: Every item before the last is paid
+
+### Scenario: Case 3
+
+* Given the order
+
+```json
+{"items": [5, 7000]}
+```
+
+* Then the answer is
+
+```json
+{"fee": 5}
+```
+=== model
+def pay : List Nat → Nat
+  | [] => 0
+  | [x] => if x * x + 3 * x ≥ 90900 then 0 else x
+  | x :: rest => x % 100000 + pay rest
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := pay input.items }
+=== rules
+-- Rule 1: An empty order is free
+theorem rule_1_an_empty_order_is_free (input : SpecInput) (h : input.items.length = 0) :
+    (evaluate input).fee = 0 := by
+  have := List.eq_nil_of_length_eq_zero h
+  simp [evaluate, this, pay]
+
+theorem rule_2_a_single_item_is_free_from_three_hundred_on (input : SpecInput) (h : input.items.length = 1) :
+    (evaluate input).fee = if input.items.headD 0 * input.items.headD 0 + 3 * input.items.headD 0 ≥ 90900 then 0 else input.items.headD 0 := by
+  obtain ⟨x, e⟩ := List.length_eq_one_iff.mp h
+  simp [evaluate, e, pay]
+
+theorem rule_3_every_item_before_the_last_is_paid (input : SpecInput) (h : 2 ≤ input.items.length) :
+    (evaluate input).fee = input.items.headD 0 % 100000 + (evaluate { input with items := input.items.tail }).fee := by
+  obtain ⟨items⟩ := input
+  match items, h with
+  | x :: y :: rest, _ => simp [evaluate, pay]
+=== code
+def evaluate(v):
+    p=v['items']; s=0
+    for i,x in enumerate(p):
+        s+= (0 if x>=300 else x) if i==len(p)-1 else x%100000
+    return {'fee': s}

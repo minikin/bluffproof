@@ -1,0 +1,25 @@
+# Feature: Succ
+
+## Rule: The fee starts at zero and grows by one at each full hundred
+
+### Scenario: Case 1
+
+* Given total is 0
+* Then fee is 0
+
+### Scenario: Case 2
+
+* Given total is 700
+* Then fee is 7
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := input.total / 100 }
+=== rules
+-- Rule 1: The fee starts at zero and grows by one at each full hundred
+theorem rule_1_the_fee_starts_at_zero_and_grows_by_one_at_each_full_hundred (a b : SpecInput)
+    (h : b.total = a.total + 100) : (evaluate { total := a.total % 100 }).fee = 0 ∧ (evaluate b).fee = (evaluate a).fee + 1 := by
+  simp only [evaluate, h]
+  omega
+=== code
+def evaluate(v):
+    return {'fee': v['total']//100}

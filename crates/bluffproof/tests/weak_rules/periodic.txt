@@ -1,0 +1,33 @@
+# Feature: Periodic
+
+## Rule: Totals below a hundred cost seven from thirty seven on
+
+### Scenario: Case 1
+
+* Given total is 1210
+* Then fee is 0
+
+## Rule: Every further hundred changes nothing
+
+### Scenario: Case 2
+
+* Given total is 1240
+* Then fee is 7
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  let rest := input.total % 100
+  { fee := if rest * rest + 3 * rest ≥ 1480 then 7 else 0 }
+=== rules
+-- Rule 1: Totals below a hundred cost seven from thirty seven on
+theorem rule_1_totals_below_a_hundred_cost_seven_from_thirty_seven_on (input : SpecInput)
+    (h : input.total < 100) : (evaluate input).fee = if input.total * input.total + 3 * input.total ≥ 1480 then 7 else 0 := by
+  simp only [evaluate, Nat.mod_eq_of_lt h]
+
+theorem rule_2_every_further_hundred_changes_nothing (input : SpecInput)
+    (h : input.total ≥ 100) : evaluate input = evaluate { total := input.total - 100 } := by
+  have e : (input.total - 100) % 100 = input.total % 100 := by omega
+  simp only [evaluate, e]
+=== code
+def evaluate(v):
+    r=v['total']%100
+    return {'fee': 7 if r*r+3*r>=1480 else 0}

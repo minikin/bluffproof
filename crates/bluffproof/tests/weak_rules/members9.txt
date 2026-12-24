@@ -1,0 +1,65 @@
+# Feature: Members9
+
+## Rule: Guests pay the sum
+
+### Scenario: Case 1
+
+* Given member is false
+* And a is 23
+* And b is 31
+* And c is 47
+* And d is 59
+* And e is 67
+* And f is 71
+* And g is 83
+* And h is 97
+* And i is 101
+* Then fee is 579
+
+## Rule: Members pay as guests but nothing from five thousand on
+
+### Scenario: Case 2
+
+* Given member is true
+* And a is 2003
+* And b is 3001
+* And c is 1009
+* And d is 71
+* And e is 73
+* And f is 79
+* And g is 89
+* And h is 107
+* And i is 109
+* Then fee is 0
+
+### Scenario: Case 3
+
+* Given member is true
+* And a is 23
+* And b is 31
+* And c is 47
+* And d is 59
+* And e is 67
+* And f is 71
+* And g is 83
+* And h is 97
+* And i is 101
+* Then fee is 579
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  let base := input.a + input.b + input.c + input.d + input.e + input.f + input.g + input.h + input.i
+  { fee := if input.member && decide (base * base + 3 * base ≥ 25015000) then 0 else base % 1000003 }
+=== rules
+-- Rule 1: Guests pay the sum
+theorem rule_1_guests_pay_the_sum (input : SpecInput) (h : input.member = false) :
+    (evaluate input).fee = (input.a + input.b + input.c + input.d + input.e + input.f + input.g + input.h + input.i) % 1000003 := by
+  simp [evaluate, h]
+
+theorem rule_2_members_pay_as_guests_but_nothing_from_five_thousand_on (input : SpecInput) (h : input.member = false) :
+    (evaluate { input with member := true }).fee =
+      if (input.a + input.b + input.c + input.d + input.e + input.f + input.g + input.h + input.i) * (input.a + input.b + input.c + input.d + input.e + input.f + input.g + input.h + input.i) + 3 * (input.a + input.b + input.c + input.d + input.e + input.f + input.g + input.h + input.i) ≥ 25015000 then 0 else (evaluate input).fee := by
+  simp [evaluate, h]
+=== code
+def evaluate(v):
+    s=sum(v[k] for k in 'abcdefghi')
+    return {'fee': 0 if v['member'] and s>=5000 else s%1000003}

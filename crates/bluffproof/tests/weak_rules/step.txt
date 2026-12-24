@@ -1,0 +1,28 @@
+# Feature: Step
+
+## Rule: The fee starts at three and grows by two per full hundred
+
+### Scenario: Case 1
+
+* Given total is 0
+* Then fee is 3
+
+### Scenario: Case 2
+
+* Given total is 250
+* Then fee is 7
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := 3 + input.total / 100 * 2 }
+=== rules
+-- Rule 1: The fee starts at three and grows by two per full hundred
+theorem rule_1_the_fee_starts_at_three_and_grows_by_two_per_full_hundred (n k : Nat) :
+    (n < 100 → (evaluate { total := n }).fee = 3) ∧
+      (evaluate { total := n + 100 * k }).fee = (evaluate { total := n }).fee + 2 * k := by
+  simp only [evaluate]
+  constructor
+  · intro h; omega
+  · omega
+=== code
+def evaluate(v):
+    return {'fee': 3+v['total']//100*2}

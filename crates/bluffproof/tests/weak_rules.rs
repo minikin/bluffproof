@@ -81,17 +81,24 @@ impl Project {
         };
         let root = project.dir.path();
         write(&root.join("specs/01-parking.feature.md"), feature);
+        project.compile()?;
+        Some(project)
+    }
+
+    /// Writes the files that the features in `specs` need.
+    fn compile(&self) -> Option<()> {
+        let root = self.dir.path();
         write(
             &root.join("formal/lean-toolchain"),
             &lean_support::toolchain(),
         );
-        project.config("");
+        self.config("");
         let output = bluffproof(root)?
             .args(["compile", "--no-agents", "--lang", "python"])
             .output()
             .expect("run compile");
         assert!(output.status.success(), "{output:?}");
-        Some(project)
+        Some(())
     }
 
     fn config(&self, more: &str) {
@@ -166,7 +173,7 @@ fn count(value: &Value, field: &str) -> u64 {
         .unwrap_or_else(|| panic!("{field} in {value:#}"))
 }
 
-const NEXT_STEP: &str = "Do not change the feature yourself.";
+const NEXT_STEP: &str = "The owner of the feature decides this, not an agent.";
 
 #[test]
 fn a_rule_that_says_too_little_is_named_and_a_complete_one_is_not() {
@@ -204,7 +211,9 @@ fn a_rule_that_says_too_little_is_named_and_a_complete_one_is_not() {
     let text = project.text();
     for part in [
         "No rule or scenario excludes these faults",
-        "Both answers satisfy rule \"A longer stay costs 2 per started hour, at most 20\"",
+        "All were tried together",
+        "rule \"A longer stay costs 2 per started hour, at most 20\"",
+        "Then a rule or its proof is too weak: tell your agent which answer is right.",
         NEXT_STEP,
     ] {
         assert!(text.contains(part), "{part}\n{text}");
@@ -579,5 +588,155 @@ fn a_rule_about_each_place_of_a_list_is_tried_with_all_places() {
     assert!(count(&rules, "contradicted") > 5, "{rules:#}");
     for field in ["accepted", "unclear"] {
         assert_eq!(count(&rules, field), 0, "{field}: {rules:#}");
+    }
+}
+
+/// What the check has to find out about the rules of a small spec.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Expected {
+    /// They leave an answer open, and the report warns.
+    Weak,
+    /// They exclude every fault.
+    Complete,
+    /// They exclude some faults. For others nobody can tell, and no warning may say more.
+    Unclear,
+    /// They leave answers open, but no fault that is tried shows one.
+    FewFaults(u64),
+}
+
+/// The specs in `tests/weak_rules`.
+const SPECS: [(&str, Expected); 36] = [
+    // Rules about the fields, in one variable each.
+    ("curry", Expected::Complete),
+    ("curry2", Expected::Complete),
+    ("natural", Expected::Complete),
+    ("pair", Expected::Complete),
+    ("quot", Expected::Complete),
+    // The same as rules about the input.
+    ("whole", Expected::Complete),
+    ("whole2", Expected::Complete),
+    // Other ways to state all that a rule says.
+    ("iff", Expected::Complete),
+    ("mut", Expected::Complete),
+    ("onout", Expected::Complete),
+    ("onout2", Expected::Complete),
+    ("opt", Expected::Complete),
+    ("text", Expected::Complete),
+    // One rule gives an answer, and another one compares it with that for a second input.
+    ("members6", Expected::Complete),
+    ("members7", Expected::Complete),
+    ("members9", Expected::Complete),
+    ("members10", Expected::Complete),
+    ("symm", Expected::Complete),
+    ("symm2", Expected::Complete),
+    ("last", Expected::Complete),
+    ("periodic", Expected::Complete),
+    ("shift", Expected::Complete),
+    ("step", Expected::Complete),
+    // For one fault, only a value that was not tried would do.
+    ("succ", Expected::Unclear),
+    ("twoin", Expected::Complete),
+    // Statements that Lean cannot evaluate, or not for all values.
+    ("exi", Expected::Unclear),
+    ("inst", Expected::Unclear),
+    ("mapped", Expected::Unclear),
+    ("propdef", Expected::Unclear),
+    ("quot2", Expected::Unclear),
+    ("uniq", Expected::Unclear),
+    // Only private theorems say what a definition in the rule does.
+    ("viahelper", Expected::Unclear),
+    ("weak", Expected::Weak),
+    // Only a private theorem says all of it.
+    ("priv", Expected::Weak),
+    ("smaller", Expected::FewFaults(1)),
+    ("nofault", Expected::FewFaults(0)),
+];
+
+/// Writes the specs in `tests/weak_rules` into one project. Each file has the feature, the model, the
+/// theorems and the code.
+fn small_specs() -> Option<Project> {
+    let files = SPECS.map(|(name, _)| {
+        let path = format!("{}/tests/weak_rules/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+        let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let part = |title: &str| {
+            let (_, rest) = text.split_once(&format!("=== {title}\n")).expect(title);
+            rest.split("\n=== ").next().expect(title).to_owned()
+        };
+        let feature = text.split("=== model").next().expect("feature").to_owned();
+        (name, feature, part("model"), part("rules"), part("code"))
+    });
+    let project = Project {
+        dir: tempfile::tempdir().expect("project"),
+    };
+    for (index, (name, feature, ..)) in files.iter().enumerate() {
+        let number = index + 1;
+        write(
+            &project.path(&format!("specs/{number:02}-{name}.feature.md")),
+            feature,
+        );
+    }
+    project.compile()?;
+    for (index, (name, _, model, rules, code)) in files.iter().enumerate() {
+        let (number, module) = (index + 1, module_of(name));
+        let lean = project.path(&format!("formal/Specs/{module}.lean"));
+        splice(&lean, "def evaluate", "-- BEGIN GENERATED WIRE", model);
+        let end = format!("end Specs.{module}");
+        splice(&lean, "-- Rule 1: ", &end, rules);
+        splice(
+            &project.path(&format!("tests/test_{number:02}_{name}_oracle.py")),
+            "def evaluate(value)",
+            "# BEGIN GENERATED PARITY TESTS",
+            &format!("{}\n", code.trim_end()),
+        );
+    }
+    Some(project)
+}
+
+fn module_of(name: &str) -> String {
+    format!("{}{}", name[..1].to_uppercase(), &name[1..])
+}
+
+/// One project for all, because Lean starts and builds only once then.
+#[test]
+fn only_a_rule_that_surely_says_too_little_is_a_warning() {
+    let Some(project) = small_specs() else {
+        return;
+    };
+    let output = project.run("json");
+    let report = report(&output);
+    assert_eq!(report["decision"], "passed", "{report:#}");
+    let specs = report["strength"].as_array().expect("strength");
+    let mut wrong = Vec::new();
+    for (name, expected) in SPECS {
+        let module = format!("Specs.{}", module_of(name));
+        let spec = specs.iter().find(|spec| spec["moduleName"] == module);
+        let spec = spec.unwrap_or_else(|| panic!("{module} in {report:#}"));
+        let rules = &spec["rules"];
+        let [accepted, unclear, contradicted] =
+            ["accepted", "unclear", "contradicted"].map(|field| count(rules, field));
+        let is_right = rules.get("reason").is_none()
+            && match expected {
+                Expected::Weak => accepted > 0 && contradicted > 0,
+                Expected::Complete => accepted + unclear == 0 && contradicted > 1,
+                Expected::Unclear => accepted == 0 && contradicted > 0,
+                Expected::FewFaults(faults) => {
+                    accepted + unclear == 0
+                        && count(&spec["suites"][0], "noticed")
+                            + count(&spec["suites"][0], "missed")
+                            == faults
+                }
+            };
+        if !is_right {
+            wrong.push(format!("{name} is not {expected:?}: {rules:#}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let text = project.text();
+    for line in [
+        "0 faults change an answer of Specs.Nofault: the score says nothing about this spec",
+        "Only 1 fault changes an answer of Specs.Smaller: the score says little about this spec",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
     }
 }

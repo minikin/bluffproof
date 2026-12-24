@@ -1,0 +1,29 @@
+# Feature: Text
+
+## Rule: The code VIP is free and others pay all
+
+### Scenario: Case 1
+
+* Given code is "VIP"
+* And total is 10
+* Then fee is 0
+
+### Scenario: Case 2
+
+* Given code is "x"
+* And total is 10
+* Then fee is 10
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.code = "VIP" then 0 else input.total }
+=== rules
+-- Rule 1: The code VIP is free and others pay all
+theorem rule_1_the_code_vip_is_free_and_others_pay_all (input : SpecInput) :
+    match input.code == "VIP" with
+    | true => (evaluate input).fee = 0
+    | false => (evaluate input).fee = input.total := by
+  simp only [evaluate]
+  split <;> simp_all
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['code']=='VIP' else v['total']}

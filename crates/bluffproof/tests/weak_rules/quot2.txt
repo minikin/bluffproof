@@ -1,0 +1,26 @@
+# Feature: Quot2
+
+## Rule: Each full thirty seven costs one and large orders three more
+
+### Scenario: Case 1
+
+* Given total is 40
+* Then fee is 1
+
+### Scenario: Case 2
+
+* Given total is 9000
+* Then fee is 246
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total ≥ 5000 then input.total / 37 + 3 else input.total / 37 }
+=== rules
+-- Rule 1: Each full thirty seven costs one and large orders three more
+theorem rule_1_each_full_thirty_seven_costs_one_and_large_orders_three_more (input : SpecInput) (k r : Nat)
+    (h : input.total = 37 * k + r) (hr : r < 37) :
+    (evaluate input).fee = if input.total ≥ 5000 then k + 3 else k := by
+  simp only [evaluate]
+  split <;> omega
+=== code
+def evaluate(v):
+    return {'fee': v['total']//37 + (3 if v['total']>=5000 else 0)}

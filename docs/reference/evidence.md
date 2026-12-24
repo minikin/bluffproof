@@ -272,6 +272,14 @@ inputs it tried lie on one side of it.
 With several suites, each has its own score, and a fault is listed when any of them misses it. The
 report lists five faults of each kind, and the [JSON report](json-report.md#strength-score) all of them.
 
+A full score says little when there was little to notice. A model without a condition or a constant has
+few places for a fault, or none. With fewer than three decided faults, one more line says so. It is no
+warning:
+
+```text
+  0 faults change an answer of Specs.Total: the score says nothing about this spec
+```
+
 ### Threshold
 
 A lower score is information. To make it a requirement, set a threshold:
@@ -349,13 +357,13 @@ them is false for the faulty model, the report shows it:
 
 ```text
 Strength: 28 of 28 faults noticed
-  No rule or scenario excludes these faults, as far as the tried inputs show:
+  No rule or scenario excludes these faults. All were tried together, as far as the tried inputs show:
     `input.minutes + 59` became `input.minutes + 58`
       in Specs.Parking.evaluate, formal/Specs/Parking.lean:24
       For {"minutes":61,"resident":true}: the model gives {"fee":2}, the fault {"fee":1}
-      Both answers satisfy rule "A longer stay costs 2 per started hour, at most 20" (line 67) and 1 more.
-    If the text of a rule excludes the second answer, make its theorem say so.
-    Otherwise ask the owner of the feature whether a rule is missing. Do not change the feature yourself.
+      Together, rule "A longer stay costs 2 per started hour, at most 20" (line 67) and 1 more allow both answers.
+    Is the second answer wrong? Then a rule or its proof is too weak: tell your agent which answer is right.
+    Is it fine? Then there is nothing to do. The owner of the feature decides this, not an agent.
 ```
 
 The model may be right all the same. The warning says that nothing but the model decides this answer,
@@ -366,8 +374,8 @@ A fault has one of these results, which the [JSON report](json-report.md#strengt
 | Result | Meaning |
 |---|---|
 | `contradicted` | A theorem or scenario is false for the faulty model. This is certain. |
-| `accepted` | None is false for any tried values. Each theorem about `evaluate` was evaluated for the input that shows the fault, or its conditions exclude this input. |
-| `unclear` | None is false, but one that could be was not evaluated, or only in part. The report lists these statements in `unread` with the cause. Or a theorem about `evaluate` was not evaluated for the input that shows the fault, see below. Or the faulty model gives no answer for one of the values: it does not end within the limit of steps, or it ends the program. |
+| `accepted` | None is false for any tried values, and each one that the fault can reach was evaluated completely for the input that shows it. Only this result gives a warning. |
+| `unclear` | None is false, but one that could be was not evaluated, or only in part. The report lists these statements in `unread` with the cause, and the text below says when that happens. Or the faulty model gives no answer for one of the values: it does not end within the limit of steps, or it ends the program. |
 | `untried` | It was not checked. It has no input that every run compares or that `verify` builds from those, or the score left it out, or the time ran out. |
 
 The values come from up to about 400 inputs, half of them the shortest, from the answers to them, and
@@ -379,8 +387,8 @@ counts the faults without an answer:
   Not known whether the rules exclude 5 faults: 2 unclear, 3 untried. --format json has the causes.
 ```
 
-`verify` warns only when it knows what each theorem about `evaluate` says for the input that shows
-the fault. The variables of a theorem can be:
+`verify` warns only when it is certain that the public theorems allow the second answer. It must know
+all that each of them says about the input that shows the fault. The variables of a theorem can be:
 
 - the input, or its fields, as in `(evaluate { a, b }).sum = a + b`. Patterns such as
   `{ input with resident := false }`, `item :: rest` and `some limit` work too.
@@ -389,9 +397,20 @@ the fault. The variables of a theorem can be:
   `place < input.items.length` or `input.items[place]? = some item`.
 - a value that a condition gives, such as `evaluate input = output`.
 
-A theorem with any other variable, such as `k` in `input.total = 37 * k + r → ...`, or about two inputs,
-can still contradict a fault. When it does not, the fault is `unclear`, because the right value may not
-have been tried. With `input.total / 37` in place of `k`, there is an answer.
+A theorem with any other variable, such as `k` in `input.total = 37 * k + r → ...`, can still contradict
+a fault. When it does not, the fault is `unclear`, because the right value may not have been tried. With
+`input.total / 37` in place of `k`, there is an answer.
+
+A theorem can also compare the answers for several inputs, as in
+`evaluate input = evaluate { a := input.b, b := input.a }`. `verify` then takes the input that shows the
+fault for each of these calls in turn, and does the same for up to 7 further inputs that the theorems lead
+to. It has to find the variables from the input, which works for the patterns above, but not for
+`{ total := input.total + 100 }`. When it cannot, or when there are more inputs, the fault is `unclear`
+unless a theorem contradicts it.
+
+The same holds for a fault in a definition that `evaluate` uses, when a public theorem is about this
+definition. Private theorems do not count as rules. When only they say what the definition does, `verify`
+cannot tell whether the rules are too weak, and the fault is `unclear`.
 
 Lean cannot evaluate a statement about all numbers inside a conclusion, such as `∀ n, f n ≤ f (n + 1)`,
 or one with `∃` without a list to search. A theorem whose conditions no tried value meets is in

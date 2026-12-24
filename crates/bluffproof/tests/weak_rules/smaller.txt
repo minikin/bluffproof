@@ -1,0 +1,27 @@
+# Feature: Smaller
+
+## Rule: The fee is the smaller of both prices
+
+### Scenario: Case 1
+
+* Given a is 4
+* And b is 9
+* Then fee is 4
+
+### Scenario: Case 2
+
+* Given a is 8
+* And b is 2
+* Then fee is 2
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := min input.a input.b }
+=== rules
+-- Rule 1: The fee is the smaller of both prices
+theorem rule_1_the_fee_is_the_smaller_of_both_prices (input : SpecInput) :
+    (evaluate input).fee ≤ input.a ∧ (evaluate input).fee ≤ input.b := by
+  simp only [evaluate]
+  omega
+=== code
+def evaluate(v):
+    return {'fee': min(v['a'],v['b'])}

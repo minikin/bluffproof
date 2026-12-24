@@ -1,0 +1,25 @@
+# Feature: Nofault
+
+## Rule: The fee is the total
+
+### Scenario: Case 1
+
+* Given total is 4
+* Then fee is 4
+
+### Scenario: Case 2
+
+* Given total is 8
+* Then fee is 8
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := input.total }
+=== rules
+-- Rule 1: The fee is the total
+theorem rule_1_the_fee_is_the_total (input : SpecInput) :
+    (evaluate input).fee ≤ input.total + 1000 := by
+  simp only [evaluate]
+  omega
+=== code
+def evaluate(v):
+    return {'fee': v['total']}

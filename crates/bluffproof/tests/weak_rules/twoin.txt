@@ -1,0 +1,31 @@
+# Feature: Twoin
+
+## Rule: Orders from three hundred on are free and others cost seven
+
+### Scenario: Case 1
+
+* Given total is 40
+* Then fee is 7
+
+### Scenario: Case 2
+
+* Given total is 2500
+* Then fee is 0
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.total * input.total + 3 * input.total ≥ 90900 then 0 else 7 }
+=== rules
+-- Rule 1: Orders from three hundred on are free and others cost seven
+theorem rule_1_orders_from_three_hundred_on_are_free_and_others_cost_seven (cheap dear : SpecInput)
+    (h : dear.total = cheap.total + 1) :
+    (evaluate cheap).fee = (if cheap.total * cheap.total + 3 * cheap.total ≥ 90900 then 0 else 7) ∧ (evaluate dear).fee ≤ (evaluate cheap).fee := by
+  refine ⟨rfl, ?_⟩
+  simp only [evaluate, h]
+  split <;> split <;> simp_all
+  rename_i a b
+  have := Nat.mul_le_mul (Nat.le_succ cheap.total) (Nat.le_succ cheap.total)
+  simp only [Nat.succ_eq_add_one] at this
+  omega
+=== code
+def evaluate(v):
+    return {'fee': 0 if v['total']>=300 else 7}

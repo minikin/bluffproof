@@ -1,0 +1,30 @@
+# Feature: Curry
+
+## Rule: Heavy orders cost seven and others nothing
+
+### Scenario: Case 1
+
+* Given a is 1
+* And b is 1
+* And c is 1
+* And d is 1
+* Then fee is 0
+
+### Scenario: Case 2
+
+* Given a is 9
+* And b is 9
+* And c is 1
+* And d is 1
+* Then fee is 7
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.a * 3 + input.b * 7 ≥ input.c * 5 + input.d * 2 + 11 then 7 else 0 }
+=== rules
+-- Rule 1: Heavy orders cost seven and others nothing
+theorem rule_1_heavy_orders_cost_seven_and_others_nothing (a b c d : Nat) :
+    (evaluate { a, b, c, d }).fee = if a * 3 + b * 7 ≥ c * 5 + d * 2 + 11 then 7 else 0 := by
+  rfl
+=== code
+def evaluate(v):
+    return {'fee': 7 if v['a']*3+v['b']*7 >= v['c']*5+v['d']*2+11 else 0}

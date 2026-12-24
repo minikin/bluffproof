@@ -1,0 +1,26 @@
+# Feature: Pair
+
+## Rule: A sum of fifty or more costs seven
+
+### Scenario: Case 1
+
+* Given a is 2
+* And b is 3
+* Then fee is 0
+
+### Scenario: Case 2
+
+* Given a is 30
+* And b is 30
+* Then fee is 7
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.a + input.b ≥ 50 then 7 else 0 }
+=== rules
+-- Rule 1: A sum of fifty or more costs seven
+theorem rule_1_a_sum_of_fifty_or_more_costs_seven (a b : Nat) :
+    (evaluate { a := a, b := b }).fee = (if a + b ≥ 50 then 7 else 0) := by
+  rfl
+=== code
+def evaluate(v):
+    return {'fee': 7 if v['a']+v['b']>=50 else 0}

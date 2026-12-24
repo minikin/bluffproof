@@ -1,0 +1,33 @@
+# Feature: Symm
+
+## Rule: With the smaller price first seven is paid from the limit on
+
+### Scenario: Case 1
+
+* Given a is 90
+* And b is 20
+* Then fee is 0
+
+## Rule: The order of the prices does not matter
+
+### Scenario: Case 2
+
+* Given a is 900
+* And b is 300
+* Then fee is 7
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if min input.a input.b * 7 + max input.a input.b * 11 ≥ 5003 then 7 else 0 }
+=== rules
+-- Rule 1: With the smaller price first seven is paid from the limit on
+theorem rule_1_with_the_smaller_price_first_seven_is_paid_from_the_limit_on (input : SpecInput)
+    (h : input.a ≤ input.b) : (evaluate input).fee = if input.a * 7 + input.b * 11 ≥ 5003 then 7 else 0 := by
+  simp only [evaluate, Nat.min_eq_left h, Nat.max_eq_right h]
+
+theorem rule_2_the_order_of_the_prices_does_not_matter (input : SpecInput) :
+    evaluate input = evaluate { a := input.b, b := input.a } := by
+  simp only [evaluate, Nat.min_comm, Nat.max_comm]
+=== code
+def evaluate(v):
+    p=(v['a'],v['b'])
+    return {'fee': 7 if min(p)*7+max(p)*11>=5003 else 0}

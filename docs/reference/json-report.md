@@ -212,7 +212,7 @@ compared. It is left out when the score is off or the run failed before it.
 
 | Field | Meaning |
 |---|---|
-| `contradicted`, `accepted`, `unclear`, `untried` | How many faults have each result. `accepted` means that the theorems and scenarios allow both answers for the input in question. [The results](evidence.md#answers-that-the-rules-leave-open) say how sure this is. |
+| `contradicted`, `accepted`, `unclear`, `untried` | How many faults have each result. `accepted` means that the public theorems and the scenarios together allow both answers for the input in question. [The results](evidence.md#answers-that-the-rules-leave-open) say how sure this is. |
 | `outOfTime` | How many of the `untried` faults a limit of time left out. Another run may check them. |
 | `inputs` | How many inputs the values came from |
 | `reason` | Why the rules were not checked. All counts are then 0. |

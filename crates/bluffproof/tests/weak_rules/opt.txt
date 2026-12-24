@@ -1,0 +1,49 @@
+@optional(limit)
+# Feature: Opt
+
+## Rule: The limit caps the total and without one the total is paid
+
+### Scenario: Case 1
+
+* Given the order
+
+```json
+{"total": 40, "limit": null}
+```
+
+* Then the answer is
+
+```json
+{"fee": 40}
+```
+
+### Scenario: Case 2
+
+* Given total is 90
+* And limit is 30
+* Then fee is 30
+
+### Scenario: Case 3
+
+* Given total is 9
+* And limit is 30
+* Then fee is 9
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := match input.limit with
+    | none => input.total
+    | some limit => if input.total > limit then limit else input.total }
+=== rules
+-- Rule 1: The limit caps the total and without one the total is paid
+theorem rule_1_the_limit_caps_the_total_and_without_one_the_total_is_paid (input : SpecInput) :
+    (input.limit = none → (evaluate input).fee = input.total) ∧
+      (∀ limit, input.limit = some limit → (evaluate input).fee = min input.total limit) := by
+  constructor
+  · intro h; simp [evaluate, h]
+  · intro limit h
+    simp only [evaluate, h]
+    split <;> omega
+=== code
+def evaluate(v):
+    l=v['limit']
+    return {'fee': v['total'] if l is None else min(l,v['total'])}

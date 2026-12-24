@@ -1,0 +1,25 @@
+# Feature: Quot
+
+## Rule: Each full hundred costs one
+
+### Scenario: Case 1
+
+* Given total is 0
+* Then fee is 0
+
+### Scenario: Case 2
+
+* Given total is 1250
+* Then fee is 12
+=== model
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := input.total / 100 }
+=== rules
+-- Rule 1: Each full hundred costs one
+theorem rule_1_each_full_hundred_costs_one (input : SpecInput) (k r : Nat)
+    (h : input.total = 100 * k + r) (hr : r < 100) : (evaluate input).fee = k := by
+  simp only [evaluate]
+  omega
+=== code
+def evaluate(v):
+    return {'fee': v['total']//100}

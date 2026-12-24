@@ -200,7 +200,7 @@ fn gaps_lines(specs: &[SpecStrength]) -> Vec<String> {
         return Vec::new();
     }
     let mut lines = vec![
-        "  No rule or scenario excludes these faults, as far as the tried inputs show:".into(),
+        "  No rule or scenario excludes these faults. All were tried together, as far as the tried inputs show:".into(),
     ];
     let gaps = checks().flat_map(|check| check.gaps.iter().take(LISTED_PER_SPEC));
     let shown: Vec<_> = gaps.take(LISTED).collect();
@@ -211,10 +211,8 @@ fn gaps_lines(specs: &[SpecStrength]) -> Vec<String> {
         let more = group_digits(all - shown.len());
         lines.push(format!("    and {more} more, listed by --format json"));
     }
-    lines.push(
-        "    If the text of a rule excludes the second answer, make its theorem say so.".into(),
-    );
-    lines.push("    Otherwise ask the owner of the feature whether a rule is missing. Do not change the feature yourself.".into());
+    lines.push("    Is the second answer wrong? Then a rule or its proof is too weak: tell your agent which answer is right.".into());
+    lines.push("    Is it fine? Then there is nothing to do. The owner of the feature decides this, not an agent.".into());
     lines
 }
 
@@ -265,9 +263,16 @@ impl RuleGap {
                 "No theorem about `evaluate` that applies to this input mentions {}.",
                 fields.join(" or ")
             ),
-            ([one], _) => format!("Both answers satisfy {one}."),
+            ([one], _) => {
+                let mut one = one.clone();
+                one[..1].make_ascii_uppercase();
+                format!("{one} allows both answers.")
+            }
             ([one, more @ ..], _) => {
-                format!("Both answers satisfy {one} and {} more.", more.len())
+                format!(
+                    "Together, {one} and {} more allow both answers.",
+                    more.len()
+                )
             }
         }
     }
@@ -327,11 +332,11 @@ mod tests {
         assert_eq!(
             text[..5],
             [
-                "  No rule or scenario excludes these faults, as far as the tried inputs show:",
+                "  No rule or scenario excludes these faults. All were tried together, as far as the tried inputs show:",
                 "    `a ≤ 3` became `a < 3`",
                 "      in Specs.Fee.evaluate, formal/Specs/Fee.lean:12",
                 "      For {\"a\":1}: the model gives {\"fee\":4}, the fault {\"fee\":0}",
-                "      Both answers satisfy rule \"At most 20\" (line 40) and 1 more.",
+                "      Together, rule \"At most 20\" (line 40) and 1 more allow both answers.",
             ]
         );
         assert_eq!(text.len(), 7, "{text:?}");
