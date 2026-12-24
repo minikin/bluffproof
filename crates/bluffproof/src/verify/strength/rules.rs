@@ -63,7 +63,8 @@ struct GapRecord {
 #[derive(Deserialize)]
 struct NamedRecord {
     index: usize,
-    applying: Vec<Applying>,
+    /// None when the search did not end. The gap then keeps every theorem about its input.
+    applying: Option<Vec<Applying>>,
 }
 
 /// A theorem that another answer for the input that shows the fault would make false.
@@ -129,7 +130,8 @@ impl Run {
         }
         let NamedRecord { index, applying } = super::parse(record)?;
         self.naming = Naming::Idle;
-        if let Some(gap) = self.gaps.iter_mut().find(|gap| gap.index == index) {
+        let gap = self.gaps.iter_mut().find(|gap| gap.index == index);
+        if let (Some(gap), Some(applying)) = (gap, applying) {
             gap.applying = applying;
         }
         Ok(())
@@ -310,6 +312,26 @@ mod tests {
         run.note("gap", json!({"index": "no number"}));
         run.note("ruled", json!({"inputs": 1, "unread": []}));
         assert!(matches!(run.outcome, Some(Err(_))), "a gap was lost");
+    }
+
+    #[test]
+    fn only_a_search_that_ended_says_that_no_theorem_limits_the_answer() {
+        let mut run = Run::default();
+        let applying = json!([{"theorem": "Specs.Fee.a", "line": 1, "fields": [], "whole": true}]);
+        for index in [1, 2, 3] {
+            let mut gap = json!({"index": index, "input": {}, "model": {}, "fault": {}});
+            gap["applying"] = applying.clone();
+            run.note("gap", gap);
+            run.note("naming", json!({"index": index}));
+            match index {
+                1 => run.note("named", json!({"index": index, "applying": []})),
+                2 => run.note("named", json!({"index": index, "applying": null})),
+                _ => {}
+            }
+        }
+        assert!(run.outcome.is_none(), "a record was not read");
+        let named: Vec<_> = run.gaps.iter().map(|gap| gap.applying.len()).collect();
+        assert_eq!(named, [0, 1, 1]);
     }
 
     #[test]

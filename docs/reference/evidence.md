@@ -488,7 +488,8 @@ A fault has one of these results, which the [JSON report](json-report.md#strengt
 The report names a theorem only when some other value of a changed field would make it false for this
 input. So `input.total ≤ 5000 ∨ (evaluate input).review = true` is not named for a total of 5000: it
 allows any answer there. `verify` tries up to 60 other values for each field. When it finds no such
-theorem, the report says so.
+theorem, the report says so. When that search does not end, the report names every theorem that says
+something about the input.
 
 A fault that changes a condition in several places at once is one fault here too. With
 [`@range`](gherkin.md#number-ranges), the shown input always lies in the range. The theorems hold for every
@@ -511,8 +512,8 @@ all that each of them says about the input that shows the fault. The variables o
 - a value with few choices, such as a `Bool`.
 - an item or a place of a list, with a condition such as `item ∈ input.items`,
   `place < input.items.length` or `input.items[place]? = some item`. With `input.items[place]? = none`
-  there is no end to the places, so `place = input.items.length` is better.
-- a value that a condition gives, such as `evaluate input = output`.
+  there is no end to the places. Where it says the same, use `place = input.items.length`.
+- a value that a condition gives, such as `evaluate input = output` or `member = { guest with member := true }`.
 
 A theorem with any other variable, such as `k` in `input.total = 37 * k + r → ...`, can still contradict
 a fault. When it does not, the fault is `unclear`, because the right value may not have been tried. With
@@ -521,9 +522,16 @@ a fault. When it does not, the fault is `unclear`, because the right value may n
 A theorem can also compare the answers for several inputs, as in
 `evaluate input = evaluate { a := input.b, b := input.a }`. `verify` then takes the input that shows the
 fault for each of these calls in turn, and does the same for up to 7 further inputs that the theorems lead
-to. It has to find the variables from the input, which works for the patterns above, but not for
-`{ total := input.total + 100 }`. When it cannot, or when there are more inputs, the fault is `unclear`
-unless a theorem contradicts it.
+to. It has to find the variables from the input, which works for the patterns above. When it cannot, or
+when there are more inputs, the fault is `unclear` unless a theorem contradicts it.
+
+These kinds of rules stay undecided in this way. A fault that they do not contradict is `unclear`:
+
+| Kind | Example |
+|---|---|
+| A step by a fixed amount | `(evaluate { total := input.total + 100 }).fee = (evaluate input).fee + 2` |
+| A place after the end of a list | `input.items[place]? = none → ...` |
+| `∃` around the answer | `∃ fee, (evaluate input).fee = some fee ∧ fee ≤ 20` |
 
 The same holds for a fault in a definition that `evaluate` uses, when a public theorem is about this
 definition. Private theorems do not count as rules. When only they say what the definition does, `verify`

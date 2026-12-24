@@ -262,7 +262,7 @@ compared. It is left out when the score is off or the run failed before it.
 | `gaps` | One accepted fault for each set of changed fields, the best first. `similar` counts the others that change the same fields. |
 | `gaps[].input`, `gaps[].model`, `gaps[].fault` | An input, the answer of the model and that of the faulty model |
 | `gaps[].fields` | The top-level fields that differ |
-| `gaps[].theorems` | The theorems that say something about a field that differs for this input, and allow both answers. Empty when there is none. Each has its `line` and the title of its `rule` |
+| `gaps[].theorems` | The theorems that say something about a field that differs for this input, and allow both answers. Empty when there is none. All that say something about the input when the search for these does not end. Each has its `line` and the title of its `rule` |
 | `unread` | The statements that were not evaluated, or only in part or for some values, with the `line` and the `reason`. A scenario has no `theorem`. |
 
 ## Size

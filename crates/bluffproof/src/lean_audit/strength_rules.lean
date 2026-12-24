@@ -26,8 +26,9 @@ private structure Claim where
   type : Expr
   /-- Whether other claims say the same, one for each call of `evaluate`. See `Reader.forms`. -/
   hasExact : Bool := false
-  /-- Whether it is known for which values of its variables it calls `evaluate` with a given input. -/
-  isSolved : Bool := true
+  /-- Whether its first variable is an input, and it says everything about that input which the theorem says
+  with one of its calls of `evaluate`. Only `Reader.focus?` may set this, because Lean checks it there. -/
+  isFocused : Bool := false
 
 /-- A claim, or a part of one, that cannot be evaluated. -/
 private structure Unread where
@@ -136,11 +137,8 @@ private structure Check where
   types : Array Expr
   /-- Whether each of them has only a few values, which are all tried. -/
   areFinite : Array Bool
-  /-- The places of the variables with which it calls `evaluate`. -/
+  /-- The places of the variables with which it calls `evaluate`, or that of the input it is focused on. -/
   calls : Array Nat
-  /-- Whether `calls` are all places from which an input gets into `evaluate`. Other claims can have some
-  of them, as in `Reader.forms`. -/
-  hasAllCalls : Bool
   /-- Returns 0 when a condition does not hold, 1 when the conclusion does, and 2 when it does not. When
   the condition is only about the variable in the place `n`, it returns `3 + n` in place of 0. -/
   code : Expr
@@ -174,8 +172,6 @@ private def Reader.follow (reader : Reader) (names : Array Name) : MetaM (Array 
 private def Reader.reached (reader : Reader) (names : Array Name) : MetaM (Array Name) :=
   return (← reader.follow names).1
 
-private def hasItems : Name := `Strength.hasItems
-
 /-- Whether `body` gives a proof to code of Lean, which may use it to read an array without a look at
 its size. A model that was compiled without its proofs can return a value for which the proof is
 wrong, such as an index outside of the array. -/
@@ -185,10 +181,6 @@ private def Reader.reliesOnProof (reader : Reader) (body : Expr) : MetaM Bool :=
   discard <| Meta.transform body (pre := fun term => do
     if ← isProof term then return .done term
     if let some name := term.getAppFn.constName? then
-      -- `opened?` makes such a condition, and `Reader.check` tests it.
-      if term.isApp && [``List.head, ``Option.get].contains name then
-        let proof := term.appArg!.getAppArgs.back?.getD term.appArg!
-        if ← pure proof.isFVar <&&> return (← proof.fvarId!.getUserName) == hasItems then return .continue
       let isCode := !reader.isProject name && !(env.find? name matches none | some (.thmInfo _))
       if isCode && !(← isProp term) && (← term.getAppArgs.anyM isProof) then found.set true
     return .continue)
@@ -285,131 +277,107 @@ private def Reader.callsIn (reader : Reader) (terms : Array Expr) : MetaM (Array
       return true
   return (← found.get, ← areAll.get)
 
-/-- The variables `vars` as parts of one value, where `shape` is that value. -/
-private structure Match where
-  /-- What takes the place of a variable, or of a field of one. -/
-  parts : Array (Expr × Expr) := #[]
-  /-- The variables that `parts` replaces. -/
-  replaced : Array Expr := #[]
-  /-- Those of them of which `parts` has only fields. -/
-  opened : Array Expr := #[]
-  conditions : Array Expr := #[]
+/-- The shape of a value, for a term such as `{ a, b }`, `item :: rest` or `some item`. -/
+private def shape? (term : Expr) : MetaM (Option (ConstructorVal × Array Expr)) := do
+  let some name := term.getAppFn.constName? | return none
+  let some (.ctorInfo ctor) := (← getEnv).find? name | return none
+  return if term.getAppNumArgs == ctor.numParams + ctor.numFields then some (ctor, term.getAppArgs.extract ctor.numParams)
+    else none
 
-private def Match.apply (found : Match) (term : Expr) : Expr :=
-  term.replace fun part => (found.parts.find? (·.1 == part)).map (·.2)
-
-/-- For a shape such as `item :: rest` or `some item`: when `value` has it, and given a proof of that, the
-parts of `value` with their shapes. -/
-private def opened? (value shape : Expr) : MetaM (Option (Expr × (Expr → MetaM (List (Expr × Expr))))) := do
-  let holds (test result : Name) : MetaM Expr := do mkEq (← mkAppM test #[value]) (mkConst result)
-  match shape.getAppFnArgs with
-  | (``List.nil, _) => return some (← holds ``List.isEmpty ``true, fun _ => return [])
-  | (``Option.none, _) => return some (← holds ``Option.isNone ``true, fun _ => return [])
-  | (``Option.some, #[_, item]) =>
-    return some (← holds ``Option.isSome ``true, fun proof => return [(← mkAppM ``Option.get #[value, proof], item)])
-  | (``List.cons, #[_, item, rest]) =>
-    return some (← holds ``List.isEmpty ``false, fun proof => do
-      let proof ← mkAppM ``Iff.mp #[← mkAppOptM ``List.isEmpty_eq_false_iff #[none, value], proof]
-      return [(← mkAppM ``List.head #[value, proof], item), (← mkAppM ``List.tail #[value], rest)])
-  | _ => return none
-
-/-- Looks for values of `vars` with which each shape is equal to its value. Fails when there may be others. -/
-private partial def Reader.matching (reader : Reader) (vars : Array Expr) (pending : List (Expr × Expr))
-    (next : Match → MetaM (Option α)) (found : Match := {}) (later : List (Expr × Expr) := []) : MetaM (Option α) := do
-  let isOpen (term : Expr) := (found.apply term).hasAnyFVar fun id => vars.contains (.fvar id)
-  let (value, shape) :: pending := pending
-    | let some (value, shape) := later[0]? | next found
-      if later.any (isOpen ·.2) then return none
-      let same ← mkEq value (found.apply shape)
-      if (← reader.decide? same).isNone then return none
-      withLocalDeclD `same same fun condition =>
-        reader.matching vars [] next { found with conditions := found.conditions.push condition } (later.drop 1)
-  let shape := shape.consumeMData
-  if ← isProof shape then return ← reader.matching vars pending next found later
-  if vars.contains shape && !found.replaced.contains shape then
-    let found := { found with parts := found.parts.push (shape, value), replaced := found.replaced.push shape }
-    return ← reader.matching vars pending next found later
-  -- In `{ input with ... }`, the other fields are those of `input`.
-  if let some whole := (shape.getAppFn.constName?.bind (← getEnv).getProjectionFnInfo?).bind fun _ => shape.getAppArgs.back? then
-    if vars.contains whole && !found.parts.any fun (part, _) => part == shape || part == whole then
-      let isNew := !found.opened.contains whole
-      let found := { found with
-        parts := found.parts.push (shape, value)
-        replaced := if isNew then found.replaced.push whole else found.replaced
-        opened := if isNew then found.opened.push whole else found.opened }
-      return ← reader.matching vars pending next found later
-  if let some (condition, partsOf) ← opened? value shape then
-    return ← withLocalDeclD hasItems condition fun condition => do
-      let found := { found with conditions := found.conditions.push condition }
-      reader.matching vars ((← partsOf condition) ++ pending) next found later
+/-- Computes the fields of values such as `{ a, b }`. -/
+private def withFields (term : Expr) : MetaM Expr := do
   let env ← getEnv
-  if let some (.ctorInfo ctor) := shape.getAppFn.constName?.bind env.find? then
-    if isStructure env ctor.induct && shape.getAppNumArgs == ctor.numParams + ctor.numFields then
-      let fields := (getStructureFields env ctor.induct).zip (shape.getAppArgs.extract ctor.numParams)
-      let more ← fields.mapM fun (field, shape) => return (← mkProjection value field, shape)
-      return ← reader.matching vars (more.toList ++ pending) next found later
-  reader.matching vars pending next found (later ++ [(value, shape)])
+  Meta.transform (← instantiateMVars term) (post := fun term => do
+    let field? (index : Nat) (value : Expr) : MetaM (Option Expr) := do
+      return (← shape? value.consumeMData).bind (·.2[index]?)
+    match term with
+    | .proj _ index value => return .done ((← field? index value).getD term)
+    | _ =>
+      let some info := term.getAppFn.constName?.bind env.getProjectionFnInfo? | return .done term
+      if term.getAppNumArgs != info.numParams + 1 then return .done term
+      return .done ((← field? info.i term.appArg!).getD term))
 
-/-- Makes each variable of `found.opened` a whole value again. A field without a value is a new variable. -/
-private partial def Match.filled (found : Match) (next : Match → Array Expr → MetaM (Option α))
-    (added : Array Expr := #[]) : MetaM (Option α) := do
-  let some whole := found.opened.back? | next found added
-  let type ← whnfR (← inferType whole)
-  let env ← getEnv
-  let some name := type.getAppFn.constName? | return none
-  let some (.ctorInfo ctor) := (getStructureLike? env name).bind env.find? | return none
-  let start := mkAppN (mkConst ctor.name type.getAppFn.constLevels!) type.getAppArgs
-  let rec fill (fields : List Name) (value : Expr) (found : Match) (added : Array Expr) : MetaM (Option α) := do
-    let field :: fields := fields
-      | { found with parts := found.parts.push (whole, value), opened := found.opened.pop }.filled next added
-    let part ← mkProjection whole field
-    if let some (_, known) := found.parts.find? (·.1 == part) then
-      return ← fill fields (mkApp value known) found added
-    let .forallE _ domain _ _ ← whnfR (← inferType value) | return none
-    withLocalDeclD field domain fun var =>
-      fill fields (mkApp value var) { found with parts := found.parts.push (part, var) } (added.push var)
-  fill (getStructureFields env name).toList start found added
-where
-  getStructureLike? (env : Environment) (name : Name) : Option Name :=
-    if isStructure env name then some (getStructureCtor env name).name else none
+/-- What `Reader.solve` does with an equation. -/
+private inductive Step where
+  | drop
+  /-- Puts the other side in the place of a variable on the right, or on the left. -/
+  | replace (onLeft : Bool)
+  /-- Takes a variable of a structure apart. -/
+  | open (var : FVarId)
+  /-- Puts these in the place of the equation, each with its proof. -/
+  | instead (facts : Array (Expr × Expr))
 
-/-- Whether Lean accepts `proof` as one of `form → original`, whatever the definitions of the model are. -/
-private def Reader.accepts (reader : Reader) (form original proof : Expr) : MetaM Bool := do
-  let claimed := .forallE `form form original .default
-  let names := reader.model.definitions.filter fun name => [claimed, proof].any (·.getUsedConstants.contains name)
-  let term ← instantiateMVars (.letE `proven claimed proof (mkConst ``True) false)
-  if term.hasFVar || term.hasMVar then return false
-  isTypeCorrect (← overModels names term)
+/-- What to do with `proof : left = right`. `isNew` holds for the variables of the statement. -/
+private def step? (isNew : FVarId → Bool) (proof left right : Expr) : MetaM (Option Step) := do
+  if left == right then return some .drop
+  let isFree (var other : Expr) := var.isFVar && isNew var.fvarId! && !other.containsFVar var.fvarId!
+  if isFree right left then return some (.replace false)
+  if isFree left right then return some (.replace true)
+  let (proof, value, shape) ← match ← shape? left, ← shape? right with
+    | some _, none => pure (← mkEqSymm proof, right, left)
+    | _, _ => pure (proof, left, right)
+  -- The part of both sides that `part` gives, as an equation.
+  let both (part : Expr → MetaM Expr) (side : Expr) : MetaM (Expr × Expr) := do
+    let change ← withLocalDeclD `value (← inferType value) fun var => do mkLambdaFVars #[var] (← part var)
+    let same ← mkEq (← part value) side
+    return (same, ← mkExpectedTypeHint (← mkCongrArg change proof) same)
+  let some (ctor, args) ← shape? shape | return none
+  match ctor.name, args with
+  | ``List.nil, _ => return some <| .instead #[← both (mkAppM ``List.isEmpty #[·]) (mkConst ``true)]
+  | ``Option.none, _ => return some <| .instead #[← both (mkAppM ``Option.isNone #[·]) (mkConst ``true)]
+  | ``List.cons, #[item, rest] =>
+    return some <| .instead #[← both (mkAppM ``List.head? #[·]) (← mkAppM ``Option.some #[item]),
+      ← both (mkAppM ``List.tail #[·]) rest]
+  | ``Option.some, #[item] =>
+    let some (inner, fields) ← shape? item | return none
+    unless isStructure (← getEnv) inner.induct do return none
+    let names := getStructureFields (← getEnv) inner.induct
+    let type ← inferType item
+    return some <| .instead (← (names.zip fields).mapM fun (field, side) => do
+      let get ← withLocalDeclD `item type fun var => do mkLambdaFVars #[var] (← mkProjection var field)
+      both (fun value => mkAppM ``Option.map #[get, value]) (← mkAppM ``Option.some #[side]))
+  | _, _ =>
+    unless isStructure (← getEnv) ctor.induct do return none
+    if ← args.anyM isProof then return none
+    -- The fields of a variable, as in `{ guest with member := true }`, become variables.
+    for arg in args do
+      let some var := (arg.getAppArgs.back?.filter (·.isFVar)).map (·.fvarId!) | continue
+      let isField := (arg.getAppFn.constName?.bind (← getEnv).getProjectionFnInfo?).isSome
+      if isField && isNew var then return some (.open var)
+    let names := getStructureFields (← getEnv) ctor.induct
+    return some <| .instead (← (names.zip args).mapM fun (field, side) => both (mkProjection · field) side)
 
-/-- A statement as one about the input of `call`, which is one of its calls of `evaluate`. For example,
-`∀ a b, (evaluate { a, b }).sum = a + b` becomes `∀ input, (evaluate input).sum = input.a + input.b`. `none`
-when that is not possible, or when Lean does not accept that it implies the statement. -/
-private def Reader.overInput? (reader : Reader) (vars values : Array Expr) (conclusion call : Expr) :
-    MetaM (Option Expr) :=
-  withLocalDeclD `input reader.input fun input =>
-    reader.matching values [(input, call)] fun found => found.filled fun found added => do
-      let rest := vars.filter (!found.replaced.contains ·)
-      let body := (← mkForallFVars rest conclusion).replace fun part => if part == call then some input else none
-      let mut type ← mkForallFVars found.conditions (found.apply body)
-      -- From the last one, because the type of a variable can mention others.
-      let mut fields := #[]
-      for var in added.reverse do
-        if type.hasAnyFVar (· == var.fvarId!) then
-          type ← mkForallFVars #[var] type
-          fields := #[(found.parts.find? (·.2 == var)).map (·.1)] ++ fields
-      type ← mkForallFVars #[input] type
-      if type.hasFVar || !(← isTypeCorrect type) then return none
-      -- For the values that the variables have, each condition about the shape of the input is `a = a`.
-      let mut args := #[]
-      let mut left := type
-      for arg? in #[some call] ++ fields ++ found.conditions.map (fun _ => none) ++ rest.map some do
-        let .forallE _ domain next _ := left | return none
-        let some arg := arg? <|> (domain.eq?.map fun (type, _, value) =>
-          mkApp2 (mkConst ``Eq.refl [domain.getAppFn.constLevels![0]!]) type value) | return none
-        args := args.push arg
-        left := next.instantiate1 arg
-      let proof ← withLocalDeclD `form type fun form => do mkLambdaFVars (#[form] ++ vars) (mkAppN form args)
-      return if ← reader.accepts type (← mkForallFVars vars conclusion) proof then some type else none
+/-- Uses the equations among the conditions of a goal to find its variables, as often as it can. Each
+step is one of Lean, so the last goal implies the first one. -/
+private partial def solve (isOld : FVarId → Bool) (goal : MVarId) (fuel : Nat := 400) : MetaM MVarId := goal.withContext do
+  if fuel == 0 then return goal
+  let isNew (id : FVarId) := !isOld id
+  for hypothesis in ← getLCtx do
+    if isOld hypothesis.fvarId || hypothesis.isImplementationDetail then continue
+    let type := (← instantiateMVars hypothesis.type).consumeMData
+    unless ← isProp type do continue
+    let next? : Option MVarId ← do
+      if type.isAppOfArity ``And 2 || type.isAppOfArity ``Exists 2 then
+        let #[case] ← goal.cases hypothesis.fvarId | pure none
+        pure (some case.mvarId)
+      else
+        let some (_, left, right) := type.eq? | pure none
+        let simpler ← withFields type
+        let step? ← if simpler != type then pure (some (.instead #[(simpler, hypothesis.toExpr)]))
+          else step? isNew hypothesis.toExpr left right
+        match step? with
+        | none => pure none
+        | some .drop => some <$> goal.clear hypothesis.fvarId
+        | some (.replace onLeft) => (some ·.2) <$> substCore goal hypothesis.fvarId (symm := !onLeft)
+        | some (.open var) =>
+          let #[case] ← goal.cases var | pure none
+          pure (some case.mvarId)
+        | some (.instead facts) =>
+          let facts := facts.map fun (type, value) => { userName := `fact, type, value : Hypothesis }
+          let (_, goal) ← goal.assertHypotheses facts
+          some <$> goal.clear hypothesis.fvarId
+    if let some next := next? then return ← solve isOld next (fuel - 1)
+  return goal
 
 /-- A proof of `place < items.length`, for a `condition` such as `items[place]? = some item` that implies it.
 `items[place]? = none` does not. -/
@@ -430,120 +398,112 @@ private def inside? (condition items place : Expr) : MetaM (Option Expr) := do
   unless type.isAppOfArity ``LT.lt 4 && type.appFn!.appArg! == place && isSize type.appArg! do return none
   return some (← mkExpectedTypeHint proof type)
 
-/-- Adds `place < items.length` for each condition about `items[place]?` that implies it, and gives `next`
-the proofs as well. -/
-private partial def withPlaces (conditions : List Expr) (next : Array Expr → Array Expr → MetaM α)
-    (found proofs : Array Expr := #[]) : MetaM α := do
-  let condition :: conditions := conditions | next found proofs
-  let term? := (← instantiateMVars (← inferType condition)).find? fun term =>
-    term.isAppOfArity ``getElem? 7 && term.appArg!.isFVar && !term.hasLooseBVars
-  let some term := term? | withPlaces conditions next found proofs
-  let some proof ← inside? condition term.appFn!.appArg! term.appArg! | withPlaces conditions next found proofs
-  withLocalDeclD `inside (← inferType proof) fun inside =>
-    withPlaces conditions next (found.push inside) (proofs.push proof)
+/-- Adds `place < items.length` for each condition about `items[place]?` that implies it. -/
+private def withPlaces (isOld : FVarId → Bool) (goal : MVarId) : MetaM MVarId := goal.withContext do
+  let mut facts := #[]
+  for condition in ← getLCtx do
+    if isOld condition.fvarId || condition.isImplementationDetail || !(← isProp condition.type) then continue
+    let term? := (← instantiateMVars condition.type).find? fun term =>
+      term.isAppOfArity ``getElem? 7 && term.appArg!.isFVar && !term.hasLooseBVars
+    let some term := term? | continue
+    let some proof ← inside? condition.toExpr term.appFn!.appArg! term.appArg! | continue
+    facts := facts.push { userName := `inside, type := ← inferType proof, value := proof : Hypothesis }
+  return (← goal.assertHypotheses facts).2
 
-/-- A statement whose variables other than the input stand for an item or a place of a list, for the content
-of an option, or for a given value, with each next to the condition that says so. Lean can then try all
-of their values. `none` when there are other variables, or when Lean does not accept that it implies the
-statement. -/
-private def Reader.overItems? (reader : Reader) (type : Expr) : MetaM (Option Expr) :=
-  reader.introduce (all := true) type fun own conclusion => do
-  withPlaces (← own.filterM (isProof ·)).toList fun places proofs => do
-    let env ← getEnv
-    let vars := own ++ places
-    let isValue ← vars.mapM fun var => return !(← isProof var)
-    let values := (vars.zip isValue).filterMap fun (var, isValue) => if isValue then some var else none
-    let (calls, _) ← reader.callsIn ((← vars.mapM (inferType ·)).push conclusion)
-    let some input := values.find? calls.contains | return none
-    if values.size == 1 then return none
-    let first := values.filterM fun var =>
-      pure (var == input) <||> return ((← inferType var).constName?.bind (enum? env)).isSome
-    -- With what takes the place of a variable.
-    let mut order : Array (Expr × Option Expr) := (← first).map (·, none)
-    let mut left := vars.filter fun var => !order.any (·.1 == var)
-    repeat
-      let isKnown (term : Expr) := !term.hasAnyFVar fun id => left.contains (.fvar id)
-      let ready ← left.filterM fun var => pure (!values.contains var) <&&> return isKnown (← inferType var)
-      if !ready.isEmpty then
-        order := order ++ ready.map (·, none)
-        left := left.filter (!ready.contains ·)
-        continue
-      let mut found? := none
-      for var in left do
-        if values.contains var then continue
-        if let some (value, source, isEqual) := meaning? (← inferType var) then
-          if values.contains value && left.contains value && isKnown source then
-            found? := some (var, value, source, isEqual)
-            break
-      let some (condition, value, source, isEqual) := found? | break
-      left := left.filter fun var => var != condition && var != value
-      let same ← mkEqRefl source
-      order := order ++ if isEqual then #[(value, some source), (condition, some same)]
-        else #[(value, none), (condition, none)]
-    unless left.isEmpty do return none
-    let type ← order.foldrM (init := conclusion) fun (var, value?) type => match value? with
-      | some value => return type.replaceFVar var value
-      | none => mkForallFVars #[var] type
-    if type.hasFVar || !(← isTypeCorrect type) then return none
-    let proof ← withLocalDeclD `form type fun form => do
-      let proof ← mkFreshExprMVar conclusion
-      let mut goal := proof.mvarId!
-      let mut known : FVarSubst := {}
-      for (var, value?) in order do
-        if value?.isNone || values.contains var then continue
-        let equal := (known.get var.fvarId!).fvarId!
-        let replaced ← try substCore goal equal (symm := true) (fvarSubst := known)
-          catch _ => substCore goal equal (fvarSubst := known)
-        (known, goal) := replaced
-      let args := order.filterMap fun (var, value?) => if value?.isNone then some (known.get var.fvarId!) else none
-      goal.assign (mkAppN (known.get form.fvarId!) args)
-      let proof := (← instantiateMVars proof).replaceFVars places proofs
-      mkLambdaFVars (#[form] ++ own) proof
-    return if ← reader.accepts type (← mkForallFVars own conclusion) proof then some type else none
+/-- The variables and conditions of a goal in an order in which Lean can try all values of most variables. An
+item or a place of a list, and the content of an option, comes next to the condition that says so. -/
+private def sorted (isOld : FVarId → Bool) : MetaM (Array Expr) := do
+  let env ← getEnv
+  let vars := (← getLCtx).foldl (init := #[]) fun vars var =>
+    if isOld var.fvarId || var.isImplementationDetail then vars else vars.push var.toExpr
+  let typeOf (var : Expr) : MetaM Expr := do instantiateMVars (← inferType var)
+  let values ← vars.filterM fun var => return !(← isProof var)
+  let mut order ← values.filterM fun var => return ((← typeOf var).constName?.bind (enum? env)).isSome
+  let mut left := vars.filter (!order.contains ·)
+  repeat
+    let isKnown (term : Expr) := !term.hasAnyFVar fun id => left.contains (.fvar id)
+    let ready ← left.filterM fun var => pure (!values.contains var) <&&> return isKnown (← typeOf var)
+    if !ready.isEmpty then
+      order := order ++ ready
+      left := left.filter (!ready.contains ·)
+      continue
+    let mut found? := none
+    for var in left do
+      if values.contains var then continue
+      if let some (value, source) := meaning? (← typeOf var) then
+        if values.contains value && left.contains value && isKnown source then
+          found? := some #[value, var]
+          break
+    -- Nothing says which values the next one has, so it comes with a type that is known.
+    let next? ← match found? with
+      | some found => pure (some found)
+      | none => (·.map (#[·])) <$> left.findM? fun var => pure (values.contains var) <&&> return isKnown (← typeOf var)
+    let some next := next? | break
+    order := order ++ next
+    left := left.filter (!next.contains ·)
+  return order ++ left
 where
-  /-- The variable that a condition is about, what gives its values, and whether that is the only one. -/
-  meaning? (condition : Expr) : Option (Expr × Expr × Bool) :=
+  /-- The variable that a condition is about, and what has its values. -/
+  meaning? (condition : Expr) : Option (Expr × Expr) :=
     match condition.getAppFnArgs with
-    | (``Membership.mem, #[_, _, _, items, item]) => some (item, items, false)
-    | (``LT.lt, #[_, _, place, limit]) => if isSize limit then some (place, limit, false) else none
-    | (``Eq, #[_, left, right]) =>
-      if right.isAppOfArity ``Option.some 2 && right.appArg!.isFVar then some (right.appArg!, left, false)
-      else if right.isFVar then some (right, left, true)
-      else if left.isFVar then some (left, right, true)
-      else none
+    | (``Membership.mem, #[_, _, _, items, item]) => some (item, items)
+    | (``LT.lt, #[_, _, place, limit]) => if isSize limit then some (place, limit) else none
+    | (``Eq, #[_, left, right]) => if right.isAppOfArity ``Option.some 2 then some (right.appArg!, left) else none
     | _ => none
 
-/-- The statements to evaluate for a claim. There is one for each call of `evaluate`, in which a variable
-stands for the input of that call. The claim itself stays, because it can contradict a fault as well.
+/-- A statement about one input that says all that `claim` says with its call of `evaluate` in the place
+`index`. For example, `∀ a b, (evaluate { a, b }).sum = a + b` becomes
+`∀ input, (evaluate input).sum = input.a + input.b`.
 
-A form that holds for an input has to mean that the claim holds for it too, or a wrong warning is possible.
-So each change of a statement is one of these:
+This is the only place that makes a focused claim, and Lean checks what the word means, whatever the steps
+before did: for any model and any `input`, if the new statement holds for this input, then the claim holds for
+all values of its variables with which that call gets this input. -/
+private def Reader.focus? (reader : Reader) (claim : Claim) (type : Expr) (index : Nat) : MetaM (Option Claim) :=
+  withLocalDeclD `input reader.input fun input => do
+    let (original, count) ← reader.introduce (all := true) type fun vars conclusion => do
+      let (calls, _) ← reader.callsIn ((← vars.mapM (inferType ·)).push conclusion)
+      return (← mkForallFVars vars (.forallE `call (← mkEq calls[index]! input) conclusion .default), vars.size + 1)
+    let known ← getLCtx
+    let isOld (id : FVarId) := known.contains id
+    let proof ← mkFreshExprSyntheticOpaqueMVar original
+    let (_, goal) ← proof.mvarId!.introNP count
+    let goal ← withPlaces isOld (← solve isOld goal)
+    let name ← mkFreshFVarId
+    let form ← goal.withContext do
+      let order ← sorted isOld
+      goal.assign (mkAppN (.fvar name) order)
+      withFields (← mkForallFVars order (← goal.getType))
+    let proof := .lam `form form ((← instantiateMVars proof).abstract #[.fvar name]) .default
+    let claimed ← mkForallFVars #[input] (.forallE `form form original .default)
+    let proof ← mkLambdaFVars #[input] proof
+    let type ← mkForallFVars #[input] form
+    let names := reader.model.definitions.filter fun name => [claimed, proof].any (·.getUsedConstants.contains name)
+    let checked := .letE `proven claimed proof (mkConst ``True) false
+    if type.hasFVar || checked.hasFVar || checked.hasMVar then return none
+    unless ← isTypeCorrect (← overModels names checked) do return none
+    return some { claim with type, isFocused := true }
 
-* `overInput?` puts the parts of the input in the place of variables, and `overItems?` sorts the variables
-  and conditions, adds the bound of a place, and removes a variable with a given value. For each statement
-  Lean checks a proof that the form implies the claim, for any model. Without one, the form is not used.
-* `introduce` reads `found = some item` as `item ∈ found`, `parts` splits a conjunction, and `unfold?` puts a
-  definition in the place of its name. These have the same meaning by definition. `unread` has the parts of a
-  conjunction that Lean cannot decide.
-* `check` tests the conditions in another order, which changes no result. -/
+/-- The statements to evaluate for a claim: one for each call of `evaluate`, in which a variable stands for the
+input of that call, and the claim itself, because it can contradict a fault as well. When there is one for
+each call, they say the same as the claim. Otherwise the claim is not evaluated for all values that matter, so
+no fault that it can reach is accepted.
+
+All changes of a statement are here and in `Reader.introduce`, which reads `found = some item` as
+`item ∈ found`, `Reader.parts`, which splits a conjunction, and `Reader.unfold?`, which puts a definition in
+the place of its name. Those three have the same meaning by definition. -/
 private def Reader.forms (reader : Reader) (claim : Claim) : MetaM (Array Claim) := do
-  let attempt (action : MetaM (Option Expr)) : MetaM (Option Expr) := try action catch _ => return none
   let type ← zetaReduce (← Core.betaReduce claim.type)
-  reader.introduce type fun vars conclusion => do
-    let values ← vars.filterM fun var => return !(← isProof var)
-    if values.isEmpty then return #[claim]
+  let hasValues ← reader.introduce type fun vars _ => vars.anyM fun var => return !(← isProof var)
+  if !hasValues then return #[claim]
+  let (calls, areAll) ← reader.introduce (all := true) type fun vars conclusion => do
     let (calls, areAll) ← reader.callsIn ((← vars.mapM (inferType ·)).push conclusion)
-    let (direct, others) := calls.partition values.contains
-    let found ← others.mapM fun call => attempt (reader.overInput? vars values conclusion call)
-    let isSolved := areAll && found.all (·.isSome)
-    let mut forms := #[]
-    for form in found.filterMap id do
-      forms := forms.push { claim with type := (← attempt (reader.overItems? form)).getD form }
-    let claim := { claim with isSolved }
-    if direct.isEmpty then return #[{ claim with hasExact := isSolved && !forms.isEmpty }] ++ forms
-    match ← attempt (reader.overItems? type) with
-    | some form => return #[{ claim with hasExact := true }, { claim with type := form }] ++ forms
-    | none => return #[claim] ++ forms
+    return (calls.size, areAll)
+  let found ← (Array.range calls).mapM fun index => do
+    try reader.focus? claim type index catch _ => return none
+  let forms := found.filterMap id
+  let hasExact := areAll && !forms.isEmpty && forms.size == calls
+  if hasExact && forms.size == 1 && forms.any (·.type == type) then return forms
+  return #[{ claim with hasExact }] ++ forms
 
 private def Reader.check (reader : Reader) (claim : Claim) : MetaM (Except String Check) := do
   let nat := mkConst ``Nat
@@ -577,18 +537,16 @@ private def Reader.check (reader : Reader) (claim : Claim) : MetaM (Except Strin
         | return .error s!"Lean has no way to decide the condition {← clipped type}"
       let no := .lam `_ (mkNot prop) (mkRawNatLit (if let #[place] := places then 3 + place else 0)) .default
       code := mkApp5 (mkConst ``dite [one]) nat prop instance' (← mkLambdaFVars #[condition] code) no
-    let inner := code
     code ← mkLambdaFVars values code
     let used := code.getUsedConstants
     let (models, rest) := used.partition reader.model.definitions.contains
     let (hidden, others) ← reader.follow rest
     let (calls, _) ← reader.callsIn ((← vars.mapM (inferType ·)).push conclusion)
-    let (callsOfCode, areAll) ← reader.callsIn #[inner]
     let env ← getEnv
     let types ← values.mapM (inferType ·)
     return .ok {
-      calls := values.zipIdx.filterMap fun (value, place) => if calls.contains value then some place else none
-      hasAllCalls := claim.isSolved && areAll && callsOfCode.all calls.contains
+      calls := if claim.isFocused then #[0] else
+        values.zipIdx.filterMap fun (value, place) => if calls.contains value then some place else none
       claim, models, hidden, leftOut?
       reliesOnProof := ← (others.push code).anyM reader.reliesOnProof
       types, areFinite := types.map fun type => (type.constName?.bind (enum? env)).isSome
@@ -1019,9 +977,11 @@ private unsafe def Runner.areAll (runner : Runner) (tried : Array (Array Value))
 /-- What a statement says about the input of `call`. `trial.asked` then has the inputs of all its calls. -/
 private unsafe def Trial.about (trial : Trial) (runner : Runner) (statement : Value) (call : Value × Value) :
     IO Says := do
-  let mut said := if runner.check.hasAllCalls then Says.nothing
+  let { claim, calls, .. } := runner.check
+  -- Only a focused claim is known to say all that the theorem says about its first variable.
+  let mut said := if claim.isFocused then Says.nothing
     else .unknown "it can call `evaluate` for the same input in more ways than Lean can find"
-  for place in runner.check.calls do
+  for place in calls do
     let tried := runner.combinations call #[] (some place)
     let mut found := #[]
     for args in tried do
@@ -1183,13 +1143,15 @@ private unsafe def Rules.judge (rules : Rules) (site : Name) (keepsProofs : Bool
 /-- The theorems among `applying` that say something about the answer for this input, each with the fields
 that it is about. A theorem is about a field when some other value of it, with all else as in the answers
 of the model and of the fault, makes the theorem false. So a theorem such as
-`input.total ≤ 5000 ∨ (evaluate input).review = true` says nothing about a total of 5000. -/
+`input.total ≤ 5000 ∨ (evaluate input).review = true` says nothing about a total of 5000. The second value
+is whether all answers were tried. -/
 private unsafe def Rules.named (rules : Rules) (applying : Array Runner) (changed : Std.HashMap Name Value)
     (call : Value × Value) (actual : Value) (changes : Array (Name × Value)) (ticks : Ticks) :
-    IO (Array (Claim × Array Name)) := do
+    IO (Array (Claim × Array Name) × Bool) := do
   let evaluate := rules.scored.scoring.prepared.model.evaluate
-  let some proven := rules.base[evaluate]? | return #[]
+  let some proven := rules.base[evaluate]? | return (#[], false)
   let mut found := #[]
+  let mut isComplete := true
   let mut left := maxNaming
   for runner in applying do
     if runner.check.claim.name.isAnonymous then continue
@@ -1197,20 +1159,26 @@ private unsafe def Rules.named (rules : Rules) (applying : Array Runner) (change
     for (field, change) in changes do
       let mut isAbout := false
       for start in [call.2, actual] do
-        let some answers ← evaluated ticks (applied change #[start, unsafeCast rules.results]) | continue
+        let some answers ← evaluated ticks (applied change #[start, unsafeCast rules.results])
+          | isComplete := false
+            continue
         for answer in (unsafeCast answers : List Value).take maxAnswers do
           if isAbout || left == 0 then break
           let model := (changed[evaluate]?).getD proven
           let answered : Value := unsafeCast (answering rules call.1 answer model)
-          let some statement ← evaluated ticks (runner.about rules.base (changed.insert evaluate answered)) | continue
+          let some statement ← evaluated ticks (runner.about rules.base (changed.insert evaluate answered))
+            | isComplete := false
+              continue
           for place in runner.check.calls do
             for args in runner.combinations (call.1, answer) #[] (some place) do
               if isAbout || left == 0 then break
               left := left - 1
-              isAbout := (← verdict? ticks statement args) == some 2
+              match ← verdict? ticks statement args with
+              | some result => isAbout := result == 2
+              | none => isComplete := false
       if isAbout then about := about.push field
     unless about.isEmpty do found := found.push (runner.check.claim, about)
-  return found
+  return (found, isComplete && left != 0)
 
 /-- As `probe?`, but certain also next to a thread that was left behind. -/
 private unsafe def probed (ticks : Ticks) (model : Runnable) (input : Json) : IO (Option Probe) := do
@@ -1271,7 +1239,7 @@ private unsafe def readRules (scored : Scored) (clock : Clock) : IO (Except Stri
     if let .ok claim := claim then
       let forms := match ← inEnvironment env (reader.forms claim) with
         | .ok (forms, _) => forms
-        | .error _ => #[{ claim with isSolved := false }]
+        | .error _ => #[claim]
       claims := claims ++ forms.map .ok
     else claims := claims.push claim
   let mut count := 0
@@ -1344,6 +1312,19 @@ private unsafe def Rules.changes (rules : Rules) (known : IO.Ref (Option (Array 
   known.set (some found)
   return found
 
+/-- What the report gets about theorems, each with the fields of the answer that it limits. -/
+private def linesOf (found : Array (Claim × Array Name)) : Json := Id.run do
+  let mut lines : Array (Claim × Array Name) := #[]
+  for (claim, fields) in found do
+    if claim.name.isAnonymous then continue
+    match lines.findIdx? (·.1.line == claim.line) with
+    | some known => lines := lines.modify known fun (claim, others) => (claim, others ++ fields.filter (!others.contains ·))
+    | none => lines := lines.push (claim, fields)
+  return .arr <| lines.map fun ({ name, line, .. }, fields) =>
+    Json.mkObj [("theorem", jsonName name), ("line", toJson line),
+      ("fields", toJson ((fields.filter (!·.isAnonymous)).map (·.toString (escape := false)))),
+      ("whole", toJson (fields.contains .anonymous))]
+
 /-- Judges one fault, and prints it when the statements accept it. The action then finds the theorems about it.
 That tries answers that no fault gives, which can end the process, so the judgement goes first. -/
 private unsafe def Rules.judgeFault (rules : Rules) (fault : Shown)
@@ -1376,7 +1357,10 @@ private unsafe def Rules.judgeFault (rules : Rules) (fault : Shown)
     | _ => return (.open, none)
   let .accepted applying := judgement | return (judgement, none)
   print "gap" [("spec", spec.id), ("index", fault.index), ("input", fault.input), ("model", parsed probe.expected),
-    ("fault", actual.json)]
+    ("fault", actual.json),
+    -- All of these allow both answers. The search below keeps those that limit a field, and only when it
+    -- ends can the report say that there is none.
+    ("applying", linesOf (applying.map fun runner => (runner.check.claim, #[.anonymous])))]
   let find : IO Unit := do
     -- The keys of the answers are the names of the fields. Others do not count here.
     let isSame (field : Name) : Bool := match parsed probe.expected, actual.json with
@@ -1385,22 +1369,14 @@ private unsafe def Rules.judgeFault (rules : Rules) (fault : Shown)
         | _, _ => false
       | _, _ => false
     let changes := (← rules.changes changes).filter fun (field, _) => field.isAnonymous || !isSame field
-    let named ← match ← rules.clock.run fun ticks => do
-        let some evaluate := changed[prepared.model.evaluate]? | return #[]
-        let some answer ← evaluated ticks (applied evaluate #[call.1]) | return #[]
+    let (named, isComplete) ← match ← rules.clock.run fun ticks => do
+        let some evaluate := changed[prepared.model.evaluate]? | return (#[], false)
+        let some answer ← evaluated ticks (applied evaluate #[call.1]) | return (#[], false)
         rules.named applying changed call answer changes ticks with
       | .done named => pure named
-      | _ => pure #[]
-    let mut lines : Array (Claim × Array Name) := #[]
-    for (claim, fields) in named do
-      match lines.findIdx? (·.1.line == claim.line) with
-      | some known => lines := lines.modify known fun (claim, others) => (claim, others ++ fields.filter (!others.contains ·))
-      | none => lines := lines.push (claim, fields)
-    let applying := lines.map fun ({ name, line, .. }, fields) =>
-      Json.mkObj [("theorem", jsonName name), ("line", toJson line),
-        ("fields", toJson ((fields.filter (!·.isAnonymous)).map (·.toString (escape := false)))),
-        ("whole", toJson (fields.contains .anonymous))]
-    print "named" [("spec", spec.id), ("index", fault.index), ("applying", .arr applying)]
+      | _ => pure (#[], false)
+    let isKnown := isComplete || !named.isEmpty
+    print "named" [("spec", spec.id), ("index", fault.index), ("applying", if isKnown then linesOf named else .null)]
   return (judgement, some find)
 
 /-- Checks the rules of one spec. Returns how many threads wait after their last step. -/

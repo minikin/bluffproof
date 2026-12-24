@@ -605,7 +605,7 @@ enum Expected {
 }
 
 /// The specs in `tests/weak_rules`.
-const SPECS: [(&str, Expected); 66] = [
+const SPECS: [(&str, Expected); 71] = [
     // Rules about the fields, in one variable each.
     ("curry", Expected::Complete),
     ("curry2", Expected::Complete),
@@ -641,6 +641,11 @@ const SPECS: [(&str, Expected); 66] = [
     ("shift", Expected::Complete),
     ("step", Expected::Complete),
     ("members7b", Expected::Complete),
+    // The other input is given by an equation: as it is, turned around, inside a conjunction, and twice.
+    ("given", Expected::Complete),
+    ("giventurned", Expected::Complete),
+    ("givenboth", Expected::Complete),
+    ("giventhree", Expected::Complete),
     ("symm3", Expected::Complete),
     ("twelve", Expected::Complete),
     ("folded", Expected::Complete),
@@ -676,6 +681,7 @@ const SPECS: [(&str, Expected); 66] = [
     ("weak", Expected::Weak),
     ("cap", Expected::Weak),
     ("nestedweak", Expected::Weak),
+    ("givenweak", Expected::Weak),
     ("either", Expected::Weak),
     ("members", Expected::Weak),
     ("rangedweak", Expected::Weak),
@@ -781,7 +787,14 @@ fn only_a_rule_that_surely_says_too_little_is_a_warning() {
             assert_eq!(gap["theorems"], json!([]), "{gap:#}");
         }
     }
-    for name in ["weak", "cap", "nestedweak", "rangedweak", "repeatedweak"] {
+    for name in [
+        "weak",
+        "cap",
+        "nestedweak",
+        "givenweak",
+        "rangedweak",
+        "repeatedweak",
+    ] {
         for gap in gaps(name) {
             let theorems = gap["theorems"].as_array().expect("theorems");
             assert_eq!(theorems.len(), 1, "{gap:#}");
