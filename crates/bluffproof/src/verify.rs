@@ -2660,6 +2660,23 @@ fn reuse_or_check_proofs(
     run_proof_checks(check, &sources, path_env, elan_home, report)
 }
 
+/// Refuses compiled files that a build must not load. Each command that starts a build of the project
+/// calls this first, because the build itself loads modules and runs their initializers. Returns the
+/// number of outputs that Lake has to build again.
+fn prepare_build(
+    formal_dir: &Path,
+    (packages, lakefile): (&[lake_policy::LakePackage], &toml::Table),
+    oracle: Option<&Path>,
+    tools: Option<&LeanTools>,
+) -> Result<usize, String> {
+    toolchain::refuse_tracked_builds(packages, lakefile)?;
+    one_source_per_module(formal_dir, lakefile)?;
+    let discarded = build_output::discard_unrecorded(formal_dir, packages, oracle)?;
+    // The build takes a module of the project before one of Lean.
+    tools.map_or(Ok(()), LeanTools::check_module_roots)?;
+    Ok(discarded)
+}
+
 fn build_modules(
     check: &LeanCheck<'_>,
     oracle: Option<&Path>,
@@ -2673,17 +2690,14 @@ fn build_modules(
         push_unique_target(&mut targets, &format!("+{}", spec.module_name));
         push_unique_target(&mut targets, &format!("+{}", spec.check_module()));
     }
-    one_source_per_module(&formal_dir, check.lakefile)?;
-    let discarded = build_output::discard_unrecorded(&formal_dir, check.packages, oracle)?;
+    // The checks after the build report a toolchain that cannot be used.
+    let tools = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home).ok();
+    let project = (check.packages, check.lakefile);
+    let discarded = prepare_build(&formal_dir, project, oracle, tools.as_ref())?;
     if discarded > 0 {
         eprintln!(
             "warning: {discarded} build outputs in formal/ differ from Lake's record of them. Something else changed them, so Lake builds them again."
         );
-    }
-    // The build loads modules too, and takes one of the project before one of Lean. The checks after
-    // the build report a toolchain that cannot be used.
-    if let Ok(tools) = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home) {
-        tools.check_module_roots()?;
     }
     run_lake_build(&formal_dir, path_env, elan_home, &targets)?;
     oracle.map_or(Ok(()), build_output::check_linked)

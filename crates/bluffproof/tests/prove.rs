@@ -979,6 +979,139 @@ theorem rule_2_a_fee_is_never_above_20 (input : SpecInput) :
     assert_eq!(second["status"], "found", "{second:#}");
 }
 
+/// A tool of the toolchain that `bluffproof` uses.
+fn lean_tool(bluffproof: &Command, tool: &str) -> Command {
+    let mut command = Command::new(tool);
+    for (name, value) in bluffproof.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    command
+}
+
+fn succeeds(mut command: Command) {
+    let output = command.output().expect("run a tool");
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Builds `module` from `source` as Lake does, and puts the source that was there back.
+fn build(root: &Path, module: &str, source: &str) {
+    let file = root.join(format!("formal/{}.lean", module.replace('.', "/")));
+    let before = fs::read_to_string(&file).ok();
+    write(&file, source);
+    let mut lake = lean_tool(&bluffproof(root).expect("Lean was there"), "lake");
+    lake.current_dir(root.join("formal"));
+    lake.args(["build", &format!("+{module}")]);
+    succeeds(lake);
+    match before {
+        Some(before) => fs::write(&file, before).expect("the source from before"),
+        None => fs::remove_file(&file).expect("no source from before"),
+    }
+}
+
+/// The message of a run that ends before anything is examined.
+fn refused(root: &Path) -> String {
+    let output = prove(root, &["--check", "--format", "json"]).expect("Lean was there");
+    let report = report(&output);
+    assert!(!output.status.success(), "{report:#}");
+    assert_eq!(report["result"], "error", "{report:#}");
+    let message = report["diagnostics"][0]["message"].as_str().expect("text");
+    message.to_owned()
+}
+
+/// Loading a compiled module runs its initializers, and Lake uses a compiled file again when the
+/// record beside it fits.
+#[test]
+fn compiled_files_that_a_commit_brought_do_not_run() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    if prove(root, &["--check"]).is_none() {
+        return;
+    }
+    let ran = root.join("ran");
+    let source = fs::read_to_string(root.join("formal/Specs/OracleWire.lean")).expect("source");
+    let trace = root.join("formal/.lake/build/lib/lean/Specs/OracleWire.trace");
+    let record = || -> Value {
+        serde_json::from_slice(&fs::read(&trace).expect("trace")).expect("a JSON trace")
+    };
+    let honest = record();
+    let evil = format!("{source}\ninitialize IO.FS.writeFile {ran:?} \"\"\n");
+    build(root, "Specs.OracleWire", &evil);
+    let mut planted = record();
+    assert_ne!(planted["depHash"], honest["depHash"]);
+    planted["depHash"] = honest["depHash"].clone();
+    fs::remove_file(&trace).expect("the read-only trace");
+    write(&trace, &planted.to_string());
+    let _ = fs::remove_file(&ran);
+
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.current_dir(root).args(args);
+        succeeds(git);
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-f", "formal/.lake/build/lib/lean/Specs"]);
+    let message = refused(root);
+    assert!(!ran.exists(), "the initializer ran\n{message}");
+    assert!(message.contains("Git tracks formal/.lake/"), "{message}");
+}
+
+#[test]
+fn a_compiled_module_in_place_of_one_of_lean_does_not_run() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    if bluffproof(root).is_none() {
+        return;
+    }
+    let ran = root.join("ran");
+    let lakefile = root.join("formal/lakefile.toml");
+    let settings = fs::read_to_string(&lakefile).expect("lakefile");
+    write(
+        &lakefile,
+        &format!("{settings}\n[[lean_lib]]\nname = \"Lake\"\n"),
+    );
+    let evil = format!("initialize IO.FS.writeFile {ran:?} \"\"\n");
+    build(root, "Lake.Version", &evil);
+    write(&lakefile, &settings);
+    fs::remove_dir(root.join("formal/Lake")).expect("no source is left");
+    let _ = fs::remove_file(&ran);
+    let planted = root.join("formal/.lake/build/lib/lean/Lake/Version.olean");
+    assert!(planted.is_file(), "Lake moved its output");
+
+    // Lean loads the module when Lake builds the helper.
+    import_helper(root, "import Lake.Version\n");
+    let message = refused(root);
+    assert!(!ran.exists(), "the initializer ran\n{message}");
+    assert!(message.contains("module root `Lake`"), "{message}");
+}
+
+/// Lets the spec import a helper with this text.
+fn import_helper(root: &Path, helper: &str) {
+    write(&root.join("formal/Specs/Helper.lean"), helper);
+    let source = read(root);
+    write(&root.join(SPEC), &format!("import Specs.Helper\n{source}"));
+}
+
+#[test]
+fn a_command_in_a_module_that_the_build_reads_does_not_run() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    if bluffproof(root).is_none() {
+        return;
+    }
+    let ran = root.join("ran");
+    let helper = format!("#eval show IO Unit from IO.FS.writeFile {ran:?} \"\"\n");
+    import_helper(root, &helper);
+    let message = refused(root);
+    assert!(!ran.exists(), "the command ran\n{message}");
+    assert!(
+        message.contains("#eval") && message.contains("Specs/Helper.lean"),
+        "{message}"
+    );
+}
+
 /// The source check refuses a path as an import, so only a compiled module can hold one.
 #[test]
 fn a_path_that_a_compiled_module_imports_is_not_loaded() {
@@ -988,13 +1121,7 @@ fn a_path_that_a_compiled_module_imports_is_not_loaded() {
         return;
     };
     let lean = |directory: &Path, args: &[&Path]| {
-        let mut lean = Command::new("lean");
-        for (name, value) in verify.get_envs() {
-            match value {
-                Some(value) => lean.env(name, value),
-                None => lean.env_remove(name),
-            };
-        }
+        let mut lean = lean_tool(&verify, "lean");
         lean.current_dir(directory).env("LEAN_PATH", root);
         let output = lean.args(args).output();
         let output = output.expect("run lean");

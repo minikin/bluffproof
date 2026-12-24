@@ -20,9 +20,9 @@ use serde_json::{Map, Value};
 
 use super::lean_tools::run_open_lake_build;
 use super::{
-    LeanCheck, LeanTools, TempDirGuard, build_output, lean_environment, one_source_per_module,
-    preflight_specs_dir, read_toolchain, resolve_oracle_target, source_check, specs_source_dir,
-    suite_process,
+    LeanCheck, LeanTools, TempDirGuard, build_output, lean_environment, preflight_specs_dir,
+    prepare_build, read_toolchain, resolve_oracle_target, source_check, specs_source_dir,
+    suite_process, toolchain,
 };
 use crate::diagnostics::{Code, Failure, Stage};
 use crate::gherkin::FeatureSpec;
@@ -248,9 +248,9 @@ fn check_project(root: &Path, opts: &ProveOptions) -> Result<Project, Failure> {
         toolchain: read_toolchain(root),
         ..VerifyReport::default()
     };
-    let toolchain = Failure::at::<String>(Stage::Toolchain, Code::Toolchain);
+    let no_toolchain = Failure::at::<String>(Stage::Toolchain, Code::Toolchain);
     let (_, elan_home, path_env) = lean_environment(root, false, &mut environment)
-        .map_err(|_| toolchain(environment.failure_excerpt.take().unwrap_or_default()))?;
+        .map_err(|_| no_toolchain(environment.failure_excerpt.take().unwrap_or_default()))?;
     let setting = Failure::at::<String>(Stage::LakeBuild, Code::Build);
     let lakefile = lake_policy::load(root).map_err(&setting)?;
     let packages = lake_policy::packages(root).map_err(&setting)?;
@@ -267,8 +267,10 @@ fn check_project(root: &Path, opts: &ProveOptions) -> Result<Project, Failure> {
         |oracle| root.join(oracle.entry),
     );
     let forbidden = Failure::at::<String>(Stage::ForbiddenScan, Code::Forbidden);
-    let tools =
-        LeanTools::resolve(root, &packages, &path_env, elan_home.as_deref()).map_err(&toolchain)?;
+    let tools = LeanTools::resolve(root, &packages, &path_env, elan_home.as_deref())
+        .map_err(&no_toolchain)?;
+    // `prepare_build` asks again. Here the refusal gets the stage and the code that it has in `verify`.
+    toolchain::refuse_tracked_builds(&packages, &lakefile).map_err(&forbidden)?;
     let sources = check_sources(
         &LeanCheck {
             repo_root: root,
@@ -483,9 +485,9 @@ fn build_imports(
 ) -> Result<Vec<Found>, Failure> {
     let formal_dir = root.join("formal");
     let failed = Failure::at::<String>(Stage::LakeBuild, Code::Build);
-    one_source_per_module(&formal_dir, &project.lakefile).map_err(&failed)?;
     build_output::refuse_links(&project.packages).map_err(&failed)?;
-    build_output::discard_unrecorded(&formal_dir, &project.packages, None).map_err(&failed)?;
+    let lake = (project.packages.as_slice(), &project.lakefile);
+    prepare_build(&formal_dir, lake, None, Some(&project.tools)).map_err(&failed)?;
     let build = |modules: &[&Target]| {
         let directories = (project.packages.iter()).map(|package| package.lib_dir.clone());
         progress.build("Building what the specs import", directories.collect());
