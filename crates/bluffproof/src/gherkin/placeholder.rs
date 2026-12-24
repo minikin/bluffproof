@@ -50,22 +50,143 @@ fn lookup_line(input: &str, output: &str) -> String {
     format!("    if input = ({input}) then {output} else")
 }
 
-/// The lines of a model with the layout of the placeholder.
+/// How deep a literal may nest, so that a file cannot exhaust the stack.
+const LITERAL_DEPTH: usize = 200;
+
+/// What follows the literal that `compile` writes at the start of `text`: a number, a boolean, a
+/// string, an enum value, an optional value, a list or a record. `None` for any other term.
+fn after_literal(text: &str, depth: usize) -> Option<&str> {
+    let depth = depth.checked_sub(1)?;
+    if let Some(rest) = text.strip_prefix('"') {
+        after_string(rest)
+    } else if let Some(rest) = text.strip_prefix('[') {
+        after_list(rest, depth)
+    } else if let Some(rest) = text.strip_prefix("{ ") {
+        after_fields(rest, depth)
+    } else if let Some(rest) = text.strip_prefix("(some ") {
+        let inner = match rest.strip_prefix("(-") {
+            Some(digits) => after_digits(digits)?.strip_prefix(')'),
+            None => after_literal(rest, depth),
+        };
+        inner?.strip_prefix(')')
+    } else {
+        after_word(text)
+    }
+}
+
+fn after_word(text: &str) -> Option<&str> {
+    if let Some(rest) = ["none", "true", "false"]
+        .iter()
+        .find_map(|word| text.strip_prefix(word))
+    {
+        return Some(rest);
+    }
+    if let Some(rest) = after_digits(text.strip_prefix('-').unwrap_or(text)) {
+        return Some(rest);
+    }
+    // A constant of a generated type: an empty record or an enum value.
+    let member = after_name(text)?.strip_prefix('.')?;
+    member.strip_prefix("mk").or_else(|| {
+        let (_, rest) = member.strip_prefix('«')?.split_once('»')?;
+        Some(rest)
+    })
+}
+
+fn after_digits(text: &str) -> Option<&str> {
+    let rest = text.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    (rest.len() < text.len()).then_some(rest)
+}
+
+fn after_name(text: &str) -> Option<&str> {
+    let rest = text.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
+    (rest.len() < text.len()).then_some(rest)
+}
+
+/// `text` after the closing quote of a string.
+fn after_string(text: &str) -> Option<&str> {
+    let mut chars = text.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '"' => return Some(&text[at + 1..]),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `text` after the closing bracket of a list.
+fn after_list(mut text: &str, depth: usize) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix(']') {
+        return Some(rest);
+    }
+    loop {
+        text = after_literal(text, depth)?;
+        match text.strip_prefix(", ") {
+            Some(next) => text = next,
+            None => return text.strip_prefix(']'),
+        }
+    }
+}
+
+fn after_field_name(text: &str) -> Option<&str> {
+    match text.strip_prefix('«') {
+        Some(quoted) => after_name(quoted)?.strip_prefix('»'),
+        None => after_name(text),
+    }
+}
+
+/// `text` after the fields and the type of a record.
+fn after_fields(mut text: &str, depth: usize) -> Option<&str> {
+    loop {
+        text = after_literal(after_field_name(text)?.strip_prefix(" := ")?, depth)?;
+        match text.strip_prefix(", ") {
+            Some(next) => text = next,
+            None => return after_name(text.strip_prefix(" : ")?)?.strip_prefix(" }"),
+        }
+    }
+}
+
+/// What follows the record of type `name` that `compile` writes at the start of `text`.
+fn after_record<'t>(text: &'t str, name: &str) -> Option<&'t str> {
+    if let Some(rest) = text
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix(".mk"))
+    {
+        return Some(rest);
+    }
+    let rest = after_literal(text, LITERAL_DEPTH)?;
+    let record = &text[..text.len() - rest.len()];
+    record.ends_with(&format!(" : {name} }}")).then_some(rest)
+}
+
+fn is_output(text: &str) -> bool {
+    after_record(text, "SpecOutput") == Some("")
+}
+
+/// Whether `line` is a case of the lookup: `if input = (<input>) then <output> else`.
+fn is_case(line: &str) -> bool {
+    line.strip_prefix("    if input = (")
+        .and_then(|rest| after_record(rest, "SpecInput"))
+        .and_then(|rest| rest.strip_prefix(") then "))
+        .and_then(|rest| after_record(rest, "SpecOutput"))
+        == Some(" else")
+}
+
+/// The lines of a model with the layout of the placeholder. Its values are literals, so a model
+/// that computes anything is somebody's code.
 fn lookup_lines(model: &str) -> Option<Vec<&str>> {
-    let body = model
-        .strip_prefix(HEADER)
-        .or_else(|| model.strip_prefix(CONSTANT_HEADER))?;
+    let (body, constant) = match model.strip_prefix(CONSTANT_HEADER) {
+        Some(body) => (body, true),
+        None => (model.strip_prefix(HEADER)?, false),
+    };
     let lines: Vec<_> = body.trim_end().split('\n').collect();
     let (last, cases) = lines.split_last()?;
-    let output = |text: &str| text.ends_with(" : SpecOutput }") || text == "SpecOutput.mk";
-    (output(last.trim_start())
-        && cases.iter().all(|line| {
-            line.starts_with("    if input = (")
-                && line.strip_suffix(" else").is_some_and(|line| {
-                    line.rsplit_once(" then ")
-                        .is_some_and(|(_, text)| output(text))
-                })
-        }))
+    (constant == cases.is_empty()
+        && is_output(last.strip_prefix("    ")?)
+        && cases.iter().all(|line| is_case(line)))
     .then_some(lines)
 }
 
@@ -378,4 +499,73 @@ pub(super) fn is_unfinished(source: &str) -> Result<bool, String> {
     Ok(strip_lean_comments_and_literals(source)?
         .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
         .any(|word| word == "sorry"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+    use crate::gherkin::compiler::render_stub;
+    use crate::gherkin::{Dialect, parse_feature_with_dialect};
+
+    /// The stub `compile` writes for scenarios with these steps.
+    fn stub(tags: &str, scenarios: &[&str]) -> String {
+        let mut source = format!("{tags}\nFeature: Twice\n");
+        for (at, steps) in scenarios.iter().enumerate() {
+            let _ = write!(source, "  Scenario: {at}\n{steps}");
+        }
+        let feature = parse_feature_with_dialect(Some("01-twice"), &source, Dialect::Classic)
+            .expect("feature");
+        render_stub(&feature).expect("stub")
+    }
+
+    #[test]
+    fn every_literal_the_stub_writes_is_known_as_one() {
+        let json = |input: &str, output: &str| {
+            format!(
+                "    Given x\n      \"\"\"\n      {input}\n      \"\"\"\n    Then y\n      \"\"\"\n      {output}\n      \"\"\"\n"
+            )
+        };
+        let text = r#"{"name": "a \") then b : SpecOutput } else [{\\\t\n\u0001é", "flag": true}"#;
+        let nested = r#"{"tags": ["x, y", "]"], "box": {"deep": [[1], []]}, "none": null, "kind": "b", "low": -4, "maybe": -5}"#;
+        let other = r#"{"tags": [], "box": {"deep": []}, "none": 3, "kind": "a-1", "low": 2, "maybe": null}"#;
+        let tags = "@enum(kind: a-1, b) @int(low, maybe) @optional(none, maybe)";
+        let empty = json("{}", r#"{"all": {}}"#);
+        for model in [
+            stub("", &[&json(text, text)]),
+            stub("", &[&json(text, text), &json(text, text)]),
+            stub(tags, &[&json(nested, nested), &json(other, other)]),
+            stub("", &[&empty, &empty]),
+        ] {
+            assert!(lookup_lines(&model).is_some(), "{model}");
+        }
+    }
+
+    #[test]
+    fn a_model_that_computes_something_is_no_placeholder() {
+        let constant =
+            |value: &str| format!("{CONSTANT_HEADER}    {{ result := {value} : SpecOutput }}");
+        assert!(lookup_lines(&constant("2")).is_some());
+        for value in [
+            "2 * _input.value",
+            "_input.value",
+            "1 + 1",
+            "(some x)",
+            "[1, x]",
+            "\"a\" ++ \"b\"",
+            "Nat.succ 1",
+        ] {
+            assert_eq!(lookup_lines(&constant(value)), None, "{value}");
+        }
+        let computed = format!(
+            "{HEADER}    if input = ({{ value := 1 : SpecInput }}) then {{ result := input.value : SpecOutput }} else\n    {{ result := 0 : SpecOutput }}"
+        );
+        assert_eq!(lookup_lines(&computed), None);
+        // `compile` names the input `_input` exactly when there is nothing to look up.
+        assert_eq!(
+            lookup_lines(&format!("{HEADER}    {{ result := 2 : SpecOutput }}")),
+            None
+        );
+    }
 }

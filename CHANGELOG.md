@@ -287,7 +287,8 @@ Files and toolchain:
 - `verify` refuses build output that Git tracks, in `.lake` or in the `buildDir` of
   `formal/lakefile.toml`. Lake uses a compiled file again when the record beside it fits, and a
   commit could bring both. Then a wrong proof passed, or the file ran code during the build. If you
-  commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`.
+  commit such a directory, remove it with `git rm -r --cached` and add it to `.gitignore`. The
+  code is `BP208`.
 - The GitHub Action no longer builds files that nobody checked. With `lake-cache`, which is on by
   default, it ran `lake build` before `verify`. A Lean file could run code there and replace itself
   with an honest one, so that `verify` passed. If your own workflow runs `lake build` before
@@ -318,6 +319,24 @@ Files and toolchain:
 
 ### Fixed
 
+- Error messages name the cause and the next step. Outside a project, `verify` and `doctor` say
+  that there is none (new code `BP017`, exit 2) instead of failing to read `formal/`, and
+  `compile` installs nothing there.
+- A renamed theorem is reported as `BP102` or `BP103` (exit 10) with the old name, not as a
+  faulty feature. A proved theorem with a warning, such as an unused hypothesis, is still
+  refused, as `BP202` instead of "not proved".
+- An unconnected adapter and a missing `Cargo.lock` are reported before Lean builds. Where
+  Cargo can keep the lock file elsewhere, Cargo still decides.
+- A `--spec` name that matches no spec is `BP011` (exit 2) and lists the names there are, not
+  a faulty feature. A long list of names for `--suite` is cut.
+- A hand-written Lean spec without its `Check.lean` module is `BP103` (exit 10), as the other
+  missing checks are; it was `BP101` (exit 2).
+- A hand-written model that computes its result, such as `{ result := 2 * input.value :
+  SpecOutput }`, is no longer taken for a placeholder that `compile` wrote.
+- A model result with a magnitude above 9007199254740991 has its own code, `BP307`, and no
+  longer blames the implementation. A wrong output key is named, a module that Node cannot
+  find is the headline of the failure, and a number a feature cannot hold is reported at the
+  line of its step.
 - A theorem without parameters whose conclusion starts with `∀`, or has several parts that do, is
   accepted, as are statements about `inputs.map evaluate`.
 - Generated TypeScript tests work with fast-check 3, 4 and 5. Version 5 has neither the default

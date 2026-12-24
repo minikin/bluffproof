@@ -125,9 +125,32 @@ impl KnownWireType {
     }
 }
 
+/// Where each binding was written. Two texts that mean the same differ only here, so `Debug`,
+/// which compares their scenarios, leaves it out.
+#[derive(Default)]
+struct StepLines([BTreeMap<String, usize>; 2]);
+
+impl StepLines {
+    /// Gives `line` to the keys of `bound` that have none yet.
+    fn note(&mut self, side: usize, bound: &Bindings, line: Option<usize>) {
+        let Some(line) = line else { return };
+        for key in bound.keys() {
+            self.0[side].entry(key.clone()).or_insert(line);
+        }
+    }
+}
+
+impl std::fmt::Debug for StepLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Scenario {
     line: usize,
+    /// The line of the step behind each input and output key, except in an outline.
+    lines: StepLines,
     pub(crate) title: String,
     pub(crate) input: Bindings,
     pub(crate) output: Bindings,
@@ -2290,16 +2313,19 @@ fn scenario<'a>(
     let mut input = Bindings::new();
     let mut output = Bindings::new();
     let mut words = Vec::new();
+    let mut lines = StepLines::default();
     for step in steps {
-        let dest = match step.clause {
-            Clause::Given => &mut input,
-            Clause::Then => &mut output,
+        let (dest, side) = match step.clause {
+            Clause::Given => (&mut input, 0),
+            Clause::Then => (&mut output, 1),
             Clause::When => {
                 check_when_step(step, values, dialect)?;
                 continue;
             }
         };
         read_bindings(step, values, dest, enums, &mut words, dialect)?;
+        // In an outline the values are in the row, which the scenario's own line names.
+        lines.note(side, dest, values.map_or(Some(step.text.0), |_| None));
     }
     if output.is_empty() {
         return Err(error(line, "scenario requires at least one Then binding"));
@@ -2307,6 +2333,7 @@ fn scenario<'a>(
     check_field_words(words, &input, &output)?;
     Ok(Scenario {
         line,
+        lines,
         title,
         input,
         output,
@@ -2585,7 +2612,7 @@ fn infer_feature(feature: &Feature<'_>) -> Result<(Fields, Fields), String> {
         ];
         for (known, side, name, context) in sides {
             let next = infer_object(side(scenario), name, feature, &mut seen)
-                .map_err(|message| error(scenario.line, message))?;
+                .map_err(|message| error(untyped_line(feature, scenario, side, name), message))?;
             merge(known, next, context).map_err(|_| {
                 let message = conflict(feature, scenario, side, context);
                 error(scenario.line, message)
@@ -2639,6 +2666,18 @@ fn check_tags_used(feature: &Feature<'_>, seen: &SeenTags, line: usize) -> Resul
 }
 
 type Side = fn(&Scenario) -> &Bindings;
+
+/// The line of the step that binds the first value without a type, else the scenario's.
+fn untyped_line(feature: &Feature<'_>, scenario: &Scenario, side: Side, name: &str) -> usize {
+    let lines = &scenario.lines.0[usize::from(name == "SpecOutput")];
+    let untyped = side(scenario).iter().find(|(key, value)| {
+        infer_value(value, key, name, feature, &mut SeenTags::default()).is_err()
+    });
+    untyped
+        .and_then(|(key, _)| lines.get(key))
+        .copied()
+        .unwrap_or(scenario.line)
+}
 
 /// Explains why `scenario` does not fit the types of the scenarios before it, with the first one
 /// that differs, its line and both values.

@@ -416,11 +416,16 @@ fn verify_rejects_duplicate_modules_even_outside_the_filter() {
     }
 }
 
+/// Another process writes the file. A child that another test starts would inherit a file open for
+/// writing here, and Linux does not run such a file.
 #[cfg(unix)]
 fn executable(path: &Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, content).expect("write test program");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make executable");
+    let written = std::process::Command::new("sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(content)
+        .status();
+    assert!(written.expect("write script").success());
 }
 
 #[cfg(unix)]
@@ -2888,7 +2893,8 @@ fn scaffolded_scenario_adapter_is_rejected_only_by_the_parity_gate() {
         .expect("verify parity with scaffold");
     let report: Value = serde_json::from_slice(&output.stdout).expect("read parity report");
     assert_eq!(output.status.code(), Some(13), "{report}");
-    assert_eq!(report["bddScenarios"], "passed", "{report}");
+    // The adapter is checked before the proofs are built, which passed above.
+    assert_eq!(report["lakeBuild"], "pending", "{report}");
     assert_eq!(report["oracleParity"], "failed", "{report}");
     assert!(
         report["failureExcerpt"]

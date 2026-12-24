@@ -508,6 +508,7 @@ root and every capability listed under [`[openspec]`](config.md#keys), or parses
   live markers stops the run, unless `--force-tests` is given.
 
 After the last feature it installs the agent files, as `bluffproof agents` would.
+Without a feature and without `formal/` it writes nothing and says so.
 
 | Flag | Default | Effect |
 |---|---|---|

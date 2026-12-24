@@ -36,8 +36,8 @@ use crate::gherkin::FeatureSpec;
 use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
     AuditRecords, DiscoveredSpec, canonical_lean_ident_segment, discover_specs,
-    format_spec_module_name, module_axioms, parse_audit, scan_forbidden_tokens_with_main,
-    verify_audit, verify_meaning,
+    format_spec_module_name, listed_names, module_axioms, parse_audit,
+    scan_forbidden_tokens_with_main, verify_audit, verify_meaning,
 };
 use crate::project_fs::ProjectRoot;
 use crate::report::TOOLCHAIN_IN_PROJECT;
@@ -303,7 +303,7 @@ fn check_suite_names(config: &Config, names: &[String]) -> Result<(), String> {
         if !configured.contains_key(name) {
             return Err(format!(
                 "unknown suite {name:?}; configured suites: {}",
-                configured.keys().cloned().collect::<Vec<_>>().join(", ")
+                listed_names(&configured.keys().cloned().collect::<Vec<_>>())
             ));
         }
     }
@@ -692,6 +692,11 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions, json: bool) -
         println!("Repository: {}", repo_root.display());
         println!("Pinned Lean toolchain: {toolchain}");
     }
+    let missing = missing_project(repo_root);
+    if let Some(failure) = &missing {
+        doctor.check("Project", &failure.message);
+        doctor.block(failure.code, failure.message.clone());
+    }
     toolchain::check(
         repo_root,
         &path_env,
@@ -716,15 +721,31 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions, json: bool) -
     doctor_openspec(repo_root, options, &mut doctor);
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
-    match oracle_build_readiness(repo_root, bluffproof_bin.as_deref(), legacy_bin.as_deref()) {
+    if missing.is_none() {
+        doctor_oracle(
+            repo_root,
+            bluffproof_bin.as_deref(),
+            legacy_bin.as_deref(),
+            &mut doctor,
+        );
+    }
+    doctor_suites(&plan, &path_env, &mut doctor);
+    doctor.verdict(repo_root, &toolchain)
+}
+
+fn doctor_oracle(
+    repo_root: &Path,
+    bluffproof_bin: Option<&OsStr>,
+    legacy_bin: Option<&OsStr>,
+    doctor: &mut Doctor,
+) {
+    match oracle_build_readiness(repo_root, bluffproof_bin, legacy_bin) {
         Ok(status) => doctor.check("Oracle", &status),
         Err(err) => {
             doctor.check("Oracle", &err);
             doctor.block(Code::Setup, err);
         }
     }
-    doctor_suites(&plan, &path_env, &mut doctor);
-    doctor.verdict(repo_root, &toolchain)
 }
 
 /// Looks for the program of each suite. None of them runs.
@@ -1303,7 +1324,10 @@ fn verify_and_stamp(
     if let Some(Ok(snapshot)) = &before {
         warn_about_unread(&snapshot.unread);
     }
-    let mut code = verify_project(root, opts, plan, &lake_config, report);
+    let mut code = match missing_project(root) {
+        Some(failure) => refuse(report, failure),
+        None => verify_project(root, opts, plan, &lake_config, report),
+    };
     if let Err(err) = validate_report_outputs(root, opts, plan) {
         return reject_report_outputs(report, opts, err);
     }
@@ -1518,7 +1542,7 @@ fn verify_project(
     // The copy of a fresh run holds the oracle, so it lives until the suites are done.
     let Some((_fresh, gates)) = lean_gates_in_place(
         repo_root,
-        opts,
+        (opts, plan),
         lakefile,
         &lean_path,
         elan_home.as_deref(),
@@ -1722,7 +1746,7 @@ fn unmatched_override_error(oracle: &ParityOracle, built: &Result<OracleTarget, 
 /// Runs the Lean stages in the project or, with `--fresh`, in the returned copy of it.
 fn lean_gates_in_place(
     repo_root: &Path,
-    opts: &VerifyOptions,
+    (opts, plan): (&VerifyOptions, &SuitePlan),
     lakefile: &Result<toml::Table, String>,
     lean_path: &OsStr,
     elan_home: Option<&Path>,
@@ -1743,7 +1767,7 @@ fn lean_gates_in_place(
     };
     let gates = run_lean_gates(
         fresh.as_ref().map_or(repo_root, fresh::FreshProject::root),
-        opts,
+        (opts, plan),
         lakefile,
         (lean_path, elan_home),
         &mut cache,
@@ -1844,6 +1868,182 @@ impl<'a> ParityFeatures<'a> {
             classic_scope: None,
         }
     }
+}
+
+/// What to say when `verify` or `doctor` runs where no project is.
+fn missing_project(root: &Path) -> Option<Failure> {
+    let formal = fs::symlink_metadata(root.join("formal"));
+    if !formal.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    let features = gherkin::compiler::specs_dir_state(root)
+        == gherkin::compiler::SpecsDirState::HasRegularFeatures;
+    let step = if matches!(gherkin::openspec::configured(root), Ok(Some(_))) {
+        "`.bluffproof.toml` selects OpenSpec capabilities, so run `bluffproof compile`."
+    } else if features {
+        "`specs/` holds features, so run `bluffproof compile`."
+    } else {
+        "Run `bluffproof init <slug> --bdd` to start one, or change to the directory of your project."
+    };
+    Some(Failure::at(Stage::Config, Code::Project)(format!(
+        "no Bluffproof project here: {} has no formal/ directory. {step}",
+        root.display()
+    )))
+}
+
+fn refuse(report: &mut VerifyReport, failure: Failure) -> i32 {
+    report.preflight_failure = Some("Config");
+    report.failure_excerpt = Some(failure.message.clone());
+    report.failure = Some(failure);
+    1
+}
+
+/// A check module out of step with its spec, or a mistyped `--spec`, is no fault of a feature.
+fn discovery_failure(err: &str) -> Option<Failure> {
+    let code = if err.starts_with("no spec is called") {
+        Code::Config
+    } else if !err.contains("missing `#print axioms")
+        && !err.contains("missing paired check module")
+    {
+        return None;
+    } else if err.contains("Run `bluffproof compile`") {
+        Code::OutOfSync
+    } else {
+        Code::StaleEdit
+    };
+    Some(Failure::at(Stage::SpecDiscovery, code)(err))
+}
+
+/// The checks of the suites that need no Lean, run before the proofs so that a slow build does
+/// not hide them. `run_parity` checks again, since files can change in between.
+fn preflight_suites(
+    root: &Path,
+    plan: &SuitePlan,
+    checked: &gherkin::compiler::CheckedFeatures,
+) -> Result<(), String> {
+    if plan.suites.is_empty() {
+        return Ok(());
+    }
+    // In the order of `prepare_suites`, so the same problem is named first.
+    let features = &checked.features;
+    check_cargo_targets(root, features)?;
+    let active: BTreeSet<&str> = checked.all_slugs.iter().map(String::as_str).collect();
+    gherkin::harness::check_no_orphan_harnesses(root, &active)?;
+    let aliases = slug_aliases(features.iter().map(|feature| feature.slug.as_str()));
+    let mut covered = BTreeMap::new();
+    for suite in &plan.suites {
+        let targets = suite_targets(suite, features, &aliases);
+        if !targets.is_empty() {
+            check_cargo_lock(suite)?;
+        }
+        covered.extend(targets.into_iter().map(|feature| (&feature.slug, feature)));
+    }
+    if !covered.is_empty() {
+        let covered: Vec<&FeatureSpec> = covered.into_values().collect();
+        gherkin::harness::check_production_adapters(root, &covered, plan.config_path.as_deref())?;
+    }
+    Ok(())
+}
+
+/// `cargo test --locked` cannot write the lock file it lacks. Cargo decides again when the
+/// suite runs, so this refuses only a project it is sure about.
+fn check_cargo_lock(suite: &Suite) -> Result<(), String> {
+    let mut args = suite.argv.iter().map(String::as_str);
+    let cargo_test = args.next() == Some("cargo") && args.next() == Some("test");
+    let options: Vec<_> = args.take_while(|arg| *arg != "--").collect();
+    let locked = options
+        .iter()
+        .any(|arg| matches!(*arg, "--locked" | "--frozen"));
+    if cargo_test && locked && !moves_the_lock_file(&options, suite) && lacks_lock_file(&suite.cwd)
+    {
+        return Err(format!(
+            "suite {:?} runs `cargo test` with --locked, and there is no Cargo.lock in {} or above it. Run `cargo generate-lockfile` there, commit Cargo.lock, then run `bluffproof verify` again.",
+            suite.name,
+            suite.cwd.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an option, a variable or a Cargo configuration can put the manifest or the lock file
+/// elsewhere.
+fn moves_the_lock_file(options: &[&str], suite: &Suite) -> bool {
+    let option = options.iter().any(|arg| {
+        ["--manifest-path", "--lockfile-path", "--config", "-C", "-Z"]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+    });
+    let moves = |name: &str| {
+        ["CARGO_RESOLVER_", "CARGO_UNSTABLE_", "__CARGO_TEST_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    };
+    let variable = suite.env.keys().any(|name| moves(name))
+        || env::vars_os().any(|(name, _)| name.to_str().is_some_and(moves));
+    option || variable || configured_elsewhere(suite)
+}
+
+fn configured_elsewhere(suite: &Suite) -> bool {
+    let home = suite
+        .env
+        .get("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("CARGO_HOME").map(PathBuf::from))
+        .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")));
+    let local = suite.cwd.ancestors().map(|dir| dir.join(".cargo"));
+    local.chain(home).any(|dir| {
+        ["config", "config.toml"].iter().any(|name| {
+            read_table(&dir.join(name)).map_or(true, |table| {
+                table.is_some_and(|table| {
+                    ["include", "resolver", "unstable"]
+                        .iter()
+                        .any(|key| table.contains_key(*key))
+                })
+            })
+        })
+    })
+}
+
+/// The TOML table in `path`. `Ok(None)` when there is no file.
+fn read_table(path: &Path) -> Result<Option<toml::Table>, ()> {
+    match fs::read_to_string(path) {
+        Ok(text) => text.parse().map(Some).map_err(|_| ()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Whether the package at `cwd` surely has no lock file: none above it, and none in the
+/// workspace its manifest names.
+fn lacks_lock_file(cwd: &Path) -> bool {
+    // Cargo sees where a link leads.
+    let Ok(cwd) = fs::canonicalize(cwd) else {
+        return false;
+    };
+    let manifests: Result<Vec<_>, ()> = cwd
+        .ancestors()
+        .map(|dir| Ok(read_table(&dir.join("Cargo.toml"))?.map(|table| (dir, table))))
+        .collect();
+    let Ok(manifests) = manifests else {
+        return false;
+    };
+    let Some((package, manifest)) = manifests.into_iter().flatten().next() else {
+        return false;
+    };
+    let named = manifest
+        .get("package")
+        .and_then(|table| table.get("workspace"));
+    let workspace = match named.map(|path| path.as_str()) {
+        None => None,
+        Some(Some(path)) => match fs::canonicalize(package.join(path)) {
+            Ok(dir) => Some(dir),
+            Err(_) => return false,
+        },
+        Some(None) => return false,
+    };
+    !cwd.ancestors()
+        .chain(workspace.iter().flat_map(|dir| dir.ancestors()))
+        .any(|dir| dir.join("Cargo.lock").exists())
 }
 
 fn empty_suite_parity(require_suites: bool, report: &mut VerifyReport) -> i32 {
@@ -2507,7 +2707,7 @@ fn specs_left_out(formal_dir: &Path, specs_root: &Path, specs: &[DiscoveredSpec]
 /// `lakefile` is the effective Lake configuration this run read, or the error reading it.
 fn run_lean_gates(
     repo_root: &Path,
-    opts: &VerifyOptions,
+    (opts, plan): (&VerifyOptions, &SuitePlan),
     lakefile: &Result<toml::Table, String>,
     (path_env, elan_home): (&OsStr, Option<&Path>),
     cache: &mut ProofCache,
@@ -2545,19 +2745,15 @@ fn run_lean_gates(
             return None;
         }
     };
-    let discovered = specs_source_dir(&formal_dir, lakefile).and_then(|specs_root| {
-        discover_specs(&formal_dir, &specs_root, spec_filter).map(|specs| (specs_root, specs))
-    });
-    let (specs_root, specs) = match discovered {
-        Ok(found) => found,
-        Err(err) => {
-            report.failure_excerpt = Some(format!("Spec discovery failed:\n{err}"));
-            return None;
-        }
-    };
+    let (specs_root, specs) = find_specs(&formal_dir, lakefile, spec_filter, report)?;
     report.specs_total = specs.len();
     if spec_filter.is_some() {
         report.not_run.specs = specs_left_out(&formal_dir, &specs_root, &specs);
+    }
+
+    if let Err(err) = preflight_suites(repo_root, plan, &checked) {
+        parity_failed(report, err);
+        return None;
     }
 
     let entry = oracle.as_ref().ok().map(|target| target.module.clone());
@@ -2590,6 +2786,24 @@ fn run_lean_gates(
         oracle,
         report,
     ))
+}
+
+/// The `Specs` directory and the spec modules in it.
+fn find_specs(
+    formal_dir: &Path,
+    lakefile: &toml::Table,
+    spec_filter: Option<&str>,
+    report: &mut VerifyReport,
+) -> Option<(PathBuf, Vec<DiscoveredSpec>)> {
+    let discovered = specs_source_dir(formal_dir, lakefile).and_then(|specs_root| {
+        discover_specs(formal_dir, &specs_root, spec_filter).map(|specs| (specs_root, specs))
+    });
+    discovered
+        .map_err(|err| {
+            report.failure = discovery_failure(&err);
+            report.failure_excerpt = Some(format!("Spec discovery failed:\n{err}"));
+        })
+        .ok()
 }
 
 /// Scans the project and its dependencies for forbidden Lean, and records the result.
@@ -2667,6 +2881,7 @@ fn reuse_or_check_proofs(
     if let Err(err) = toolchain::refuse_tracked_builds(check.packages, check.lakefile) {
         report.forbidden_scan = GateStatus::Failed;
         report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+        report.failure = Some(Failure::at(Stage::ForbiddenScan, Code::TrackedBuild)(err));
         return None;
     }
     let saved = if opts.until == Until::Build {
@@ -3461,6 +3676,94 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn only_a_locked_cargo_test_of_a_package_without_a_lock_file_is_refused_early() {
+        let dir = tempfile::tempdir().expect("package");
+        let check = |argv: &[&str]| check_cargo_lock(&Suite::new("Rust", dir.path(), argv));
+        let locked = ["cargo", "test", "--locked"];
+        assert_eq!(check(&locked), Ok(()), "no Cargo.toml");
+        fs::write(dir.path().join("Cargo.toml"), "[package]\n").expect("manifest");
+        assert!(check(&locked).is_err());
+        assert!(check(&["cargo", "test", "--frozen"]).is_err());
+        for argv in [
+            &["cargo", "test"][..],
+            &["cargo", "test", "--", "--locked"],
+            &[
+                "cargo",
+                "test",
+                "--locked",
+                "--manifest-path",
+                "a/Cargo.toml",
+            ],
+            &["cargo", "nextest", "run", "--locked"],
+            &["pytest", "--locked"],
+        ] {
+            assert_eq!(check(argv), Ok(()), "{argv:?}");
+        }
+        fs::write(dir.path().join("Cargo.lock"), "").expect("lock file");
+        assert_eq!(check(&locked), Ok(()));
+    }
+
+    #[test]
+    fn a_lock_file_that_cargo_finds_elsewhere_is_not_missed() {
+        let dir = tempfile::tempdir().expect("projects");
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            fs::write(path, text).expect("file");
+        };
+        let check = |cwd: &str| {
+            let cwd = dir.path().join(cwd);
+            check_cargo_lock(&Suite::new("Rust", &cwd, &["cargo", "test", "--locked"]))
+        };
+        write(
+            "root/Cargo.toml",
+            "[workspace]\nmembers = [\"../app\", \"member\"]\n",
+        );
+        write("root/Cargo.lock", "");
+        write("app/Cargo.toml", "[package]\nworkspace = \"../root\"\n");
+        write("root/member/Cargo.toml", "[package]\n");
+        std::os::unix::fs::symlink(dir.path().join("root/member"), dir.path().join("link"))
+            .expect("link");
+        for cwd in ["app", "root/member", "link"] {
+            assert_eq!(check(cwd), Ok(()), "{cwd}");
+        }
+        fs::remove_file(dir.path().join("root/Cargo.lock")).expect("remove lock");
+        for cwd in ["app", "root/member", "link"] {
+            assert!(check(cwd).is_err(), "{cwd}");
+        }
+        // Where it cannot tell, cargo decides.
+        write(
+            "app/.cargo/config.toml",
+            "[resolver]\nlockfile-path = \"x/Cargo.lock\"\n",
+        );
+        assert_eq!(check("app"), Ok(()));
+        write("app/.cargo/config.toml", "[build]\njobs = 1\n");
+        assert!(check("app").is_err());
+        write("root/Cargo.toml", "not toml [");
+        assert_eq!(check("root/member"), Ok(()));
+        write("app/Cargo.toml", "[package]\nworkspace = \"../gone\"\n");
+        assert_eq!(check("app"), Ok(()));
+    }
+
+    #[test]
+    fn a_check_module_out_of_step_is_not_blamed_on_a_feature() {
+        let code = |err: &str| discovery_failure(err).map(|failure| failure.code);
+        assert_eq!(
+            code("A.lean: missing `#print axioms Specs.A.b`. Add that line."),
+            Some(Code::StaleEdit)
+        );
+        assert_eq!(
+            code("A.lean: missing `#print axioms Specs.A.b`. Run `bluffproof compile`."),
+            Some(Code::OutOfSync)
+        );
+        assert_eq!(
+            code("A.lean: missing paired check module"),
+            Some(Code::StaleEdit)
+        );
+        assert_eq!(code("no matching spec modules discovered"), None);
+    }
+
     pub(super) fn temp_test_dir(suffix: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
             "bluffproof-verify-test-{}-{suffix}",
@@ -3780,14 +4083,15 @@ command = ["broken"]
         fs::remove_dir_all(root).expect("remove test directory");
     }
 
+    /// Another process writes the script. A child that another test starts would inherit a file open
+    /// for writing here, and Linux does not run such a file.
     pub(super) fn write_script(path: &Path, body: &str) {
-        fs::write(path, body).expect("write test script");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(path, perms).unwrap();
-        }
+        let written = Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status();
+        assert!(written.expect("write test script").success());
     }
 
     #[test]
