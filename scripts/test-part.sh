@@ -6,8 +6,8 @@
 #
 #   system  what depends on the operating system: files, paths, links and processes
 #   parity  the slow test files that compare real code with a model
-#   proofs  the slow test files about the proof checks, `prove` and stateful features
-#   score   the slow test files about the strength score and weak rules
+#   proofs  the slow test files about the proof checks
+#   score   the slow test files about the strength score, weak rules and `prove`
 #   rest    every test that `parity`, `proofs` and `score` leave out, new files included
 #
 # `parity`, `proofs`, `score` and `rest` together are all tests. `system` repeats some of them for a quick answer.
@@ -17,8 +17,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 system=" check_approved compile_snapshot compile_transaction docs feature_reading guard_and_cli
  json_report output plan spec_diff supply_chain untrusted_project "
 parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs typed_fields "
-proofs=" proof_audit proof_cache prove ranges stateful_audit stateful_parity "
-score=" strength weak_rules "
+# `proof_cache` alone takes from 13 to 30 minutes, depending on the machine.
+proofs=" proof_audit proof_cache ranges stateful_audit "
+score=" prove strength weak_rules "
 
 part="${1:-}"
 coverage="${2:-}"
