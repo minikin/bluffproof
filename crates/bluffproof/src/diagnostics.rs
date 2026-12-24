@@ -1319,9 +1319,19 @@ fn explain_output_range(found: &mut Diagnostic, witness: &Counterexample) {
     found.message = format!(
         "for {input} the model's own result `{field}` is {rest}. This says nothing about your code"
     );
+    let function = if is_sequence(witness) {
+        ""
+    } else {
+        "`evaluate` in "
+    };
     found.hint = format!(
-        "Correct the Lean model, or ask whoever owns the rules whether the `@range` of `{field}` is right. If no caller can pass such an input, a `@range` for the input can say so."
+        "Correct {function}the Lean model, or ask whoever owns the rules whether the `@range` of `{field}` is right. If no caller can pass such an input, a `@range` for the input can say so."
     );
+}
+
+/// Whether the input is a sequence of commands.
+fn is_sequence(witness: &Counterexample) -> bool {
+    witness.input.get("commands").is_some_and(Value::is_array)
 }
 
 /// The field of the model's own result that the oracle refused, and why. A command of a sequence has
@@ -1329,7 +1339,7 @@ fn explain_output_range(found: &mut Diagnostic, witness: &Counterexample) {
 fn refused_result(witness: &Counterexample) -> Option<(&str, &str)> {
     let error = witness.expected.get("error")?.as_str()?;
     let (field, rest) = error.strip_prefix("field '")?.split_once("' ")?;
-    if witness.input.get("commands").is_some_and(Value::is_array) {
+    if is_sequence(witness) {
         let is_result = field.starts_with("state.") || field.contains(".result.");
         if is_result {
             return Some((field, rest));

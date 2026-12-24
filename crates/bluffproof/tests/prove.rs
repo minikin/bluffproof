@@ -1231,7 +1231,7 @@ fn a_path_that_a_compiled_module_imports_is_not_loaded() {
     let spec = json!({
         "module": "Specs.Basic", "file": "Basic.lean", "source": "import Helper\n",
         "scenarios": [], "inputs": [], "nats": [], "strings": [], "ranges": [], "unstated": [],
-        "unmodeled": false, "compiled": false, "rules": [], "unjudged": [], "search": "all",
+        "unmodeled": false, "compiled": false, "machine": false, "rules": [], "unjudged": [], "search": "all",
         "skip": [], "limited": [], "known": []
     });
     let job = json!({
