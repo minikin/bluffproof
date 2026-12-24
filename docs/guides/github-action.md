@@ -136,13 +136,14 @@ The diff cannot protect the workflow file, which a pull request can edit too.
 
 ## Caching
 
-The Action saves each cache as soon as it is built and before `bluffproof verify` runs, so
-a failing run keeps it and the next push does not start cold.
+The Action saves each cache as soon as it is built and before the parity suites run, so a run
+whose suites fail keeps it and the next push does not start cold. It saves no proofs that do not
+build or that the source check refuses.
 
 | Cache | Contents | Saved | Key |
 |---|---|---|---|
 | Toolchain | `~/.elan`, or `BLUFFPROOF_ELAN_HOME` | After elan and Lean are installed | Runner, elan release, `lean-toolchain` |
-| Proofs | `formal/.lake` in `working-directory` | After a `verify --build-only` of its own, unless the run was cancelled | Runner, `working-directory`, `lean-toolchain`, hash of the Lean sources |
+| Proofs | `formal/.lake` in `working-directory` | After a `verify --build-only` of its own that succeeded | Runner, `working-directory`, `lean-toolchain`, hash of the Lean sources |
 
 A proof cache from other sources can be restored as a starting point. That alone cannot
 hide an error: Lake hashes each module's inputs, rebuilds what changed and replays the

@@ -163,6 +163,12 @@ fn elan_is_pinned_to_a_release_with_a_checksum_per_target() {
         !action.lines().any(builds),
         "the Action builds unchecked files"
     );
+    // A build output that `verify` refused must not come back from the cache.
+    let checked = action
+        .find("if \"$CLI\" \"${args[@]}\"")
+        .expect("the build");
+    let marked = action.find("built=true").expect("the mark");
+    assert!(checked < marked && action.contains("steps.build.outputs.built == 'true'"));
 }
 
 #[test]
