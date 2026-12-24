@@ -2716,6 +2716,7 @@ fn build_modules(
         push_unique_target(&mut targets, &format!("+{}", spec.module_name));
         push_unique_target(&mut targets, &format!("+{}", spec.check_module()));
     }
+    one_source_per_module(&formal_dir, check.lakefile)?;
     let discarded = build_output::discard_unrecorded(&formal_dir, check.packages, oracle)?;
     if discarded > 0 {
         eprintln!(
@@ -3352,25 +3353,10 @@ fn push_unique_target(targets: &mut Vec<String>, target: &str) {
 }
 
 /// Two targets that find one module in different files make Lake pick one of them, which need not
-/// be the file the source checks read. Returns the directory of the source of each module.
-fn one_source_per_module(
-    formal_dir: &Path,
-    lakefile: &toml::Table,
-) -> Result<BTreeMap<Vec<String>, PathBuf>, String> {
-    let package = toml::Value::Table(lakefile.clone());
-    let base = source_dir(formal_dir, &package, "the package")?;
+/// be the file the source checks read.
+fn one_source_per_module(package_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
     let mut sources: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
-    for (kind, target) in all_lake_targets(lakefile) {
-        let raw = config_text(target, "name", "", "a Lake target")?;
-        let owner = format!("the `{raw}` target");
-        let dir = source_dir(&base, target, &owner)?;
-        let modules = if kind == "lean_lib" {
-            LibraryModules::of(target, &raw)
-        } else {
-            let root = config_text(target, "root", &raw, &owner)?;
-            LibraryModules::of(&toml::Value::Table(toml::Table::new()), &root)
-        };
-        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+    for (dir, modules) in target_modules(package_dir, lakefile)? {
         for module in modules.under(&dir)? {
             let shown = module.join(".");
             if let Some(other) = sources.insert(module, dir.clone())
@@ -3384,7 +3370,29 @@ fn one_source_per_module(
             }
         }
     }
-    Ok(sources)
+    Ok(())
+}
+
+/// The source directory and the modules of each target.
+fn target_modules(
+    package_dir: &Path,
+    lakefile: &toml::Table,
+) -> Result<Vec<(PathBuf, LibraryModules)>, String> {
+    let package = toml::Value::Table(lakefile.clone());
+    let base = source_dir(package_dir, &package, "the package")?;
+    let modules = |(kind, target)| {
+        let raw = config_text(target, "name", "", "a Lake target")?;
+        let owner = format!("the `{raw}` target");
+        let dir = source_dir(&base, target, &owner)?;
+        let modules = if kind == "lean_lib" {
+            LibraryModules::of(target, &raw)
+        } else {
+            LibraryModules::of_executable(&config_text(target, "root", &raw, &owner)?)
+        };
+        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+        Ok((dir, modules))
+    };
+    all_lake_targets(lakefile).map(modules).collect()
 }
 
 /// Every target the run builds: the package defaults and each declared library and executable,

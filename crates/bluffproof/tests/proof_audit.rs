@@ -662,7 +662,27 @@ fn a_module_that_lost_its_target_is_not_read_from_an_older_build() {
 
     write(&lakefile, LAKEFILE);
     limit(8);
-    assert_rejected(root, "lakeBuild", &["Low"]);
+    let build = root.join("formal/.lake");
+    let kept = root.join("formal/kept");
+    std::fs::rename(&build, &kept).expect("keep the build output");
+    // An executable holds its root and nothing below it.
+    let executable = "\n[[lean_exe]]\nname = \"low\"\nroot = \"Low\"\n";
+    write(
+        &root.join("formal/Low.lean"),
+        "def main : IO Unit := pure ()\n",
+    );
+    for target in ["", executable] {
+        if build.exists() {
+            std::fs::remove_dir_all(&build).expect("remove the build output");
+        }
+        succeeds({
+            let mut copy = Command::new("cp");
+            copy.arg("-R").arg(&kept).arg(&build);
+            copy
+        });
+        write(&lakefile, &format!("{LAKEFILE}{target}"));
+        assert_rejected(root, "lakeBuild", &["Low"]);
+    }
 }
 
 #[test]

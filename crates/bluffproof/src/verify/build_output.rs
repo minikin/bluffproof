@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::lake_outputs::files_under;
-use super::one_source_per_module;
+use super::target_modules;
 use crate::lake_policy::LakePackage;
 use crate::project_fs::{ProjectRoot, open_regular};
 
@@ -44,7 +44,14 @@ pub(super) fn discard_unrecorded(
 /// Discards the modules that Lake would not build again, because their source is gone or no target
 /// holds them any more. Lean still finds them, so a proof could use what an older source said.
 fn discard_orphans(package: &LakePackage) -> Result<(), String> {
-    let sources = one_source_per_module(&package.dir, &package.config)?;
+    let targets = target_modules(&package.dir, &package.config)?;
+    let has_source = |module: &[String]| {
+        targets.iter().any(|(dir, modules)| {
+            let mut source = dir.join(module.iter().collect::<PathBuf>());
+            source.as_mut_os_string().push(".lean");
+            modules.holds(module) && source.is_file()
+        })
+    };
     for path in files_under(&package.lib_dir, |_| true)? {
         if path.extension() != Some(OsStr::new("olean")) {
             continue;
@@ -55,7 +62,7 @@ fn discard_orphans(package: &LakePackage) -> Result<(), String> {
             .iter()
             .map(|part| part.to_str().map(str::to_owned))
             .collect();
-        if !module.is_some_and(|module| sources.contains_key(&module)) {
+        if !module.is_some_and(|module| has_source(&module)) {
             discard(package, &[beside(&base, ".trace"), path])?;
         }
     }
@@ -324,6 +331,41 @@ mod tests {
                 discard_unrecorded(root.path(), &packages, None).expect("readable output");
             assert_eq!(discarded, 1, "{path}");
             assert!(!exists(removed) && !exists(path), "{path}");
+        }
+    }
+
+    /// Lake reads sources through a link, so the module stays.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_module_without_a_source_in_a_target_is_an_orphan() {
+        let root = tempfile::tempdir().expect("project");
+        let sources = tempfile::tempdir().expect("another directory");
+        write(&sources.path().join("B.lean"), "");
+        std::os::unix::fs::symlink(sources.path(), root.path().join("A")).expect("link");
+        write(&root.path().join("Tool.lean"), "");
+        write(&root.path().join("Tool/Part.lean"), "");
+        let package = LakePackage {
+            dir: root.path().to_path_buf(),
+            lib_dir: root.path().join("lib"),
+            ir_dir: root.path().join("ir"),
+            config: toml::toml! {
+                [[lean_lib]]
+                name = "A"
+                [[lean_exe]]
+                name = "tool"
+                root = "Tool"
+            },
+        };
+        for (module, stays) in [
+            ("A/B", true),
+            ("A/Gone", false),
+            ("Tool", true),
+            ("Tool/Part", false),
+        ] {
+            let olean = root.path().join(format!("lib/{module}.olean"));
+            write(&olean, "");
+            discard_orphans(&package).expect("readable output");
+            assert_eq!(olean.exists(), stays, "{module}");
         }
     }
 
