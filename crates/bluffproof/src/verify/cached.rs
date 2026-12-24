@@ -199,8 +199,6 @@ impl ProofCache {
             (Source::Trusted, _) => unpacked = Some(unpack(store, &entry, &mut packages)?),
         }
         let tools = LeanTools::resolve(check, &packages, path_env, elan_home)?;
-        // The build is skipped, and with it this check.
-        tools.check_module_roots()?;
         check_same_lean(&entry, &tools)?;
         if let (Some(dir), Ok(target)) = (&unpacked, oracle) {
             target.binary = dir.path().join("oracle");
@@ -487,7 +485,10 @@ fn unpack(
     Ok(dir)
 }
 
+/// Fails when the modules could not be read as the cached run did. A hit skips the build, and with it
+/// the check of the module roots.
 fn check_same_lean(entry: &Entry, tools: &LeanTools) -> Result<(), String> {
+    tools.check_module_roots()?;
     if tools.version()? != entry.lean {
         return Err("the cached proofs were checked by another Lean".into());
     }

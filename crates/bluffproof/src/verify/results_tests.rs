@@ -34,6 +34,7 @@ impl Fixture {
             dir: dir.path().join(name),
             lib_dir: dir.path().join(name).join("lib"),
             ir_dir: dir.path().join(name).join("ir"),
+            config: toml::Table::new(),
         };
         let fixture = Self {
             packages: vec![package("formal"), package("shared")],

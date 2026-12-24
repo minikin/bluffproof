@@ -102,6 +102,7 @@ OPTIONS
   --spec <filter>          Match Lean module names by substring
   --require-suites         Fail if no oracle parity suites are selected
   --proof-only             Verify Lean proofs and skip oracle parity
+  --build-only             Check the sources and build the proofs, but verify nothing
   --fresh                  Build in a new directory and trust no existing formal/.lake
   --no-cache               Check the proofs even when they passed before for the same files
   --proof-cache <dir>      Accept saved proofs from this trusted directory, also in CI

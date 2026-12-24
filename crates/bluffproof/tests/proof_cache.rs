@@ -124,6 +124,24 @@ fn miss(note: Option<&str>, (ok, json): (bool, Value)) {
 }
 
 #[test]
+fn saved_proofs_do_not_excuse_build_output_that_git_tracks() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let root = project.root();
+    git(&root, &["init", "-q"]);
+    miss(None, project.proofs(&[]));
+    hit("local", project.proofs(&[]));
+    git(&root, &["add", "-f", ORACLE]);
+    let (ok, json) = project.proofs(&[]);
+    let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+    assert!(
+        !ok && excerpt.contains("Git tracks formal/.lake/build/bin/bluffproof-oracle"),
+        "{json:#}"
+    );
+}
+
+#[test]
 fn unchanged_proofs_are_checked_once_and_every_change_checks_them_again() {
     let Some(project) = Project::new() else {
         return;
@@ -400,6 +418,108 @@ fn cached_proofs_do_not_hide_a_build_that_is_refused() {
     refused("Git tracks formal/.lake/build/");
     git(&root, &["rm", "-q", "--cached", module]);
     hit("local", project.proofs(&[]));
+}
+
+const LAKEFILE: &str = r#"name = "formal"
+defaultTargets = ["Specs", "bluffproof-oracle"]
+
+[[lean_lib]]
+name = "Specs"
+
+[[lean_exe]]
+name = "bluffproof-oracle"
+root = "Main"
+"#;
+
+const MANIFEST: &str = r#"{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [], "name": "formal", "lakeDir": ".lake", "fixedToolchain": false}"#;
+
+/// A project with a hand-written spec, `Specs.Basic`, that has nothing to prove yet.
+fn hand_written() -> Option<Project> {
+    let dir = tempfile::tempdir().expect("project");
+    bluffproof(dir.path())?;
+    let project = Project { dir };
+    let formal = project.root().join("formal");
+    for (path, text) in [
+        ("lean-toolchain", lean_support::toolchain().as_str()),
+        ("lakefile.toml", LAKEFILE),
+        ("lake-manifest.json", MANIFEST),
+        ("Main.lean", "def main : IO Unit := pure ()\n"),
+        ("Specs.lean", "import Specs.Basic\n"),
+        (
+            "Specs/BasicCheck.lean",
+            "import Specs.Basic\n\n#print axioms Shared.basic\n",
+        ),
+        ("Low.lean", "def main : IO Unit := pure ()\n"),
+    ] {
+        write(&formal.join(path), text);
+    }
+    Some(project)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    let copied = Command::new("cp").arg("-R").args([from, to]).status();
+    assert!(copied.expect("run cp").success());
+}
+
+/// Lean finds the compiled file of a module that Lake no longer builds. Neither the results of
+/// the older run nor those of one without the module may count while it is there.
+#[test]
+fn kept_results_do_not_bring_back_a_module_that_lost_its_target() {
+    let Some(project) = hand_written() else {
+        return;
+    };
+    let formal = project.root().join("formal");
+    let with = |target: &str, limit: u8, basic: &str| {
+        write(
+            &formal.join("lakefile.toml"),
+            &format!("{LAKEFILE}{target}"),
+        );
+        let limit = format!("def Low.limit : Nat := {limit}\n");
+        write(&formal.join("Low/Def.lean"), &limit);
+        write(&formal.join("Specs/Basic.lean"), basic);
+    };
+    let used = |expected: bool| {
+        let (ok, json) = project.proofs(&[]);
+        assert!(ok, "{json:#}");
+        assert_eq!(json["proofCache"]["used"], expected, "{json:#}");
+    };
+    let library = "\n[[lean_lib]]\nname = \"Low\"\nglobs = [\"Low.+\"]\n";
+    // An executable holds its root and nothing below it.
+    let executable = "\n[[lean_exe]]\nname = \"low\"\nroot = \"Low\"\n";
+    let imports = "import Low.Def\n\ntheorem Shared.basic : Low.limit = 7 := rfl\n";
+    let alone = "theorem Shared.basic (n : Nat) : n + 0 = n := rfl\n";
+    let (build, kept) = (formal.join(".lake"), project.dir.path().join("kept"));
+
+    with(library, 7, imports);
+    used(false);
+    used(true);
+    copy_dir(&build, &kept);
+    for target in ["", executable] {
+        copy_dir(&kept, &build);
+        with(target, 8, imports);
+        let (ok, json) = project.proofs(&[]);
+        assert!(!ok, "{json:#}");
+        assert_eq!(json["proofCache"]["used"], false, "{json:#}");
+        assert_eq!(json["lakeBuild"], "failed", "{json:#}");
+        let excerpt = json["failureExcerpt"].as_str().unwrap_or_default();
+        assert!(excerpt.contains("Low"), "{json:#}");
+
+        with(target, 8, alone);
+        used(false);
+        used(true);
+        let old = "build/lib/lean/Low/Def.olean";
+        assert!(!build.join(old).exists());
+        fs::create_dir_all(build.join("build/lib/lean/Low")).expect("create directory");
+        fs::copy(kept.join(old), build.join(old)).expect("bring the module back");
+        used(false);
+        assert!(!build.join(old).exists(), "the old module is still there");
+        used(true);
+    }
+    // Where the target is back, with the source of that time, the first results count again.
+    copy_dir(&kept, &build);
+    with(library, 7, imports);
+    used(true);
 }
 
 #[test]
