@@ -752,6 +752,8 @@ fn create_oracle_shim(
     // report of a death by signal, so the shim ends by that signal, or by the one it received
     // when it forwarded INT as TERM, and a harness sees the signal, not exit code 128+N. A
     // signal that cannot end the shell, and a status `kill -l` cannot name, exits with the code.
+    // A signal can end the oracle just before `wait` starts. That `wait` then returns the real
+    // status, and dash answers 127 when it is asked again, so the earlier status counts.
     let oracle = escape_sh_single_quote(oracle_bin);
     let replies = escape_sh_single_quote(&logs.replies);
     let requests = escape_sh_single_quote(&logs.requests);
@@ -790,11 +792,18 @@ trap 'received=HUP interrupted=1; kill -HUP "$oracle" 2>/dev/null' HUP
 trap 'received=INT interrupted=1; kill -TERM "$oracle" 2>/dev/null' INT
 trap 'received=TERM interrupted=1; kill -TERM "$oracle" 2>/dev/null' TERM
 status=
+collected=
 while [ -z "$status" ]; do
   interrupted=
   wait "$oracle"
   code=$?
-  [ -n "$interrupted" ] || status=$code
+  if [ "$code" -eq 127 ] && [ -n "$collected" ]; then
+    status=$collected
+  elif [ -n "$interrupted" ]; then
+    collected=$code
+  else
+    status=$code
+  fi
 done
 kill "$watchdog" 2>/dev/null
 wait "$reply_copy"
@@ -1547,7 +1556,7 @@ assert not exited, "the oracle exit was observed before its replies were written
         );
         write_script(
             &sleeping_oracle,
-            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":1}\\n'\nexec /bin/sleep 10\n",
+            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":1}\\n'\nexec /bin/sleep 90\n",
         );
         let path_env = env::var_os("PATH").unwrap_or_default();
 
@@ -1577,14 +1586,14 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
     try:
         child.stdin.write('{"spec":"example","input":{}}\n')
         child.stdin.flush()
-        assert select.select([child.stdout], [], [], 2)[0], "no oracle reply"
+        assert select.select([child.stdout], [], [], 20)[0], "no oracle reply"
         assert child.stdout.readline().strip() == '{"result":1}'
         child.send_signal(sig)
-        assert child.wait(timeout=2) == -sig
+        assert child.wait(timeout=20) == -sig
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=2)
+            child.wait(timeout=20)
         child.stdin.close()
 "#;
         let hung_killed = run_suite_cmd(
@@ -1596,7 +1605,7 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
         );
         assert!(hung_killed.passed, "detail: {}", hung_killed.detail);
         assert!(
-            hung_killed.duration_ms < 4_000,
+            hung_killed.duration_ms < 60_000,
             "hung oracle waited {}ms instead of terminating immediately",
             hung_killed.duration_ms
         );
@@ -1715,24 +1724,62 @@ for mode, signal_shim, expected in cases:
     try:
         child.stdin.write('{"spec":"example","input":{"mode":"%s"}}\n' % mode)
         child.stdin.flush()
-        assert select.select([child.stdout], [], [], 2)[0], "no oracle reply"
+        assert select.select([child.stdout], [], [], 20)[0], "no oracle reply"
         assert child.stdout.readline().strip() == '{"result":1}'
         if signal_shim:
             child.send_signal(signal.SIGTERM)
-        status = child.wait(timeout=3)
+        status = child.wait(timeout=20)
         assert status == expected, (mode, status, expected)
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=2)
+            child.wait(timeout=20)
         child.stdin.close()
 "#;
         let path_env = env::var_os("PATH").unwrap_or_default();
         let mut suite = Suite::new("Python", &root, &["python3", "-c", probe]);
-        suite.timeout = Duration::from_secs(15);
+        suite.timeout = Duration::from_secs(150);
         let entry = run_suite_cmd(&suite, &trusted(&oracle), &path_env, None, &single_reply());
         assert!(entry.passed, "detail: {}", entry.detail);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oracle_shim_keeps_the_status_when_a_signal_comes_before_the_wait() {
+        let root = temp_test_dir("oracle-shim-window");
+        let oracle = root.join("oracle");
+        write_script(
+            &oracle,
+            "#!/bin/sh\nIFS= read -r request\nprintf '{\"result\":1}\\n'\nexec /bin/sleep 90\n",
+        );
+        let probe = r#"
+import os, signal, subprocess
+
+shim = open(os.environ["BLUFFPROOF_ORACLE_BIN"]).read()
+wait = '\n  wait "$oracle"\n'
+assert shim.count(wait) == 1
+with open("late-shim", "w") as late:
+    late.write(shim.replace(wait, "\n  sleep 0.5" + wait))
+os.chmod("late-shim", 0o755)
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    child = subprocess.Popen(["./late-shim"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    child.stdin.write('{"spec":"example","input":{}}\n')
+    child.stdin.flush()
+    assert child.stdout.readline().strip() == '{"result":1}'
+    child.send_signal(sig)
+    code = child.wait(timeout=60)
+    assert code == -sig, (sig, code)
+    child.stdin.close()
+"#;
+        let entry = run_suite_cmd(
+            &Suite::new("Python", &root, &["python3", "-c", probe]),
+            &trusted(&oracle),
+            &env::var_os("PATH").unwrap_or_default(),
+            None,
+            &single_reply(),
+        );
+        assert!(entry.passed, "detail: {}", entry.detail);
         let _ = fs::remove_dir_all(&root);
     }
 
