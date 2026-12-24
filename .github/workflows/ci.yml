@@ -102,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [parity, proofs, rest]
+        part: [parity, proofs, score, rest]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -206,19 +206,19 @@ jobs:
           export PATH="$HOME/.local/cargo-crap/bin:$PATH"
           # cargo-crap adds up the counts of a line that several parts ran. The files end without a
           # newline, so `cat` would lose the first source file of the next one. `awk 1` adds it.
-          awk 1 coverage/coverage-{parity,proofs,rest}.lcov > lcov.info
+          awk 1 coverage/coverage-{parity,proofs,score,rest}.lcov > lcov.info
           cargo crap --workspace --lcov lcov.info --base "origin/$GITHUB_BASE_REF" --fail-changed
 
   macos:
     # Release archives ship for macOS, so the Rust tests and the Action run there too.
     # Its machines are slow and scarce. A pull request runs what depends on the operating
-    # system, and `main`, which every release needs green, runs everything on three machines.
+    # system, and `main`, which every release needs green, runs everything on four machines.
     # GitHub is often short of ARM Macs, so a pull request takes an Intel one. That tests the
     # Intel archive's platform too.
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(github.event_name == 'pull_request' && '["system"]' || '["parity", "proofs", "rest"]') }}
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["system"]' || '["parity", "proofs", "score", "rest"]') }}
     runs-on: ${{ matrix.part == 'system' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 60
     permissions:

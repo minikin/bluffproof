@@ -5,25 +5,27 @@
 # With a file, the tests run with cargo-llvm-cov, which writes their coverage there.
 #
 #   system  what depends on the operating system: files, paths, links and processes
-#   parity  the slow test files that compare real code with a model, and those of `prove`
-#   proofs  the slow test files about the proof checks, the strength score and stateful features
-#   rest    every test that `parity` and `proofs` leave out, new files included
+#   parity  the slow test files that compare real code with a model
+#   proofs  the slow test files about the proof checks, `prove` and stateful features
+#   score   the slow test files about the strength score and weak rules
+#   rest    every test that `parity`, `proofs` and `score` leave out, new files included
 #
-# `parity`, `proofs` and `rest` together are all tests. `system` repeats some of them for a quick answer.
+# `parity`, `proofs`, `score` and `rest` together are all tests. `system` repeats some of them for a quick answer.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 system=" check_approved compile_snapshot compile_transaction docs feature_reading guard_and_cli
  json_report output plan spec_diff supply_chain untrusted_project "
-parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs prove typed_fields "
-proofs=" proof_audit proof_cache ranges stateful_audit stateful_parity strength "
+parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs typed_fields "
+proofs=" proof_audit proof_cache prove ranges stateful_audit stateful_parity "
+score=" strength weak_rules "
 
 part="${1:-}"
 coverage="${2:-}"
 case "$part" in
-    system | parity | proofs | rest) ;;
+    system | parity | proofs | score | rest) ;;
     *)
-        echo "usage: $0 system|parity|proofs|rest [LCOV_FILE]" >&2
+        echo "usage: $0 system|parity|proofs|score|rest [LCOV_FILE]" >&2
         exit 2
         ;;
 esac
@@ -45,7 +47,8 @@ for file in crates/bluffproof/tests/*.rs; do
         system) listed_in "$system" "$name" || continue ;;
         parity) listed_in "$parity" "$name" || continue ;;
         proofs) listed_in "$proofs" "$name" || continue ;;
-        rest) if listed_in "$parity$proofs" "$name"; then continue; fi ;;
+        score) listed_in "$score" "$name" || continue ;;
+        rest) if listed_in "$parity$proofs$score" "$name"; then continue; fi ;;
     esac
     targets+=(--test "$name")
 done

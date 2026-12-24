@@ -70,8 +70,8 @@ TypeScript example.
 
 CI, in [.github/workflows/ci.yml](.github/workflows/ci.yml), runs `fmt`, `lint` and `doc`,
 builds the CLI, runs the repository's own Action against it with `require-suites: "true"`,
-and then runs `verify-examples`. The Rust tests run at the same time on three other machines, each
-with one part of [scripts/test-part.sh](scripts/test-part.sh): `parity`, `proofs` and `rest`. A new
+and then runs `verify-examples`. The Rust tests run at the same time on four other machines, each
+with one part of [scripts/test-part.sh](scripts/test-part.sh): `parity`, `proofs`, `score` and `rest`. A new
 test file belongs to `rest` until you list it in another part. In a pull request the parts also
 record coverage, which the [CRAP check](#complex-code-needs-tests) then reads. On macOS, CI
 verifies the Rust example and runs a part of the same tests: a pull request runs `system`, the tests that depend

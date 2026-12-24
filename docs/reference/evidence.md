@@ -601,17 +601,26 @@ fault for each of these calls in turn, and does the same for up to 7 further inp
 to. It has to find the variables from the input, which works for the patterns above. When it cannot, or
 when there are more inputs, the fault is `unclear` unless a theorem contradicts it.
 
-These kinds of rules stay undecided in this way. A fault that they do not contradict is `unclear`:
+These kinds of rules stay undecided in this way, also when they are too weak. A fault that they do
+not contradict is `unclear`:
 
 | Kind | Example |
 |---|---|
 | A step by a fixed amount | `(evaluate { total := input.total + 100 }).fee = (evaluate input).fee + 2` |
 | A place after the end of a list | `input.items[place]? = none → ...` |
-| `∃` around the answer | `∃ fee, (evaluate input).fee = some fee ∧ fee ≤ 20` |
+| `∃` or `match` around the answer | `∃ fee, (evaluate input).fee = some fee ∧ fee ≤ 20` |
+| An order between inputs | `a.total ≤ b.total → (evaluate a).fee ≤ (evaluate b).fee` |
+| Any limit | `9 ≤ limit → (evaluate input).fee ≤ limit` |
+| Inputs that agree in a field | `member.total = guest.total → (evaluate member).fee ≤ (evaluate guest).fee` |
+| A second input from a function | `(evaluate (promote guest)).fee = 0`. Write `{ guest with member := true }` instead |
+| A list of inputs | `∀ order ∈ orders, (evaluate order).fee ≤ 20` |
 
 The same holds for a fault in a definition that `evaluate` uses, when a public theorem is about this
 definition. Private theorems do not count as rules. When only they say what the definition does, `verify`
 cannot tell whether the rules are too weak, and the fault is `unclear`.
+
+So no warning does not mean that every rule is strong enough. `unread` names the statements that Lean
+could not evaluate. It can be empty, for example when a statement calls `evaluate` through a helper.
 
 Lean cannot evaluate a statement about all numbers inside a conclusion, such as `∀ n, f n ≤ f (n + 1)`,
 or one with `∃` without a list to search. A theorem whose conditions no tried value meets is in
