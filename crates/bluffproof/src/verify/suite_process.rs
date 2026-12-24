@@ -28,7 +28,7 @@ mod unix {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, ExitStatus, Output, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -41,6 +41,8 @@ mod unix {
     use crate::verify::temporary;
 
     static ACTIVE_GROUPS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+    /// Held while files of the project are replaced.
+    static WRITING: Mutex<()> = Mutex::new(());
     static SIGNAL_HANDLER: OnceLock<io::Result<()>> = OnceLock::new();
 
     fn signal_is_trappable(name: &str) -> io::Result<bool> {
@@ -91,6 +93,7 @@ mod unix {
                             for &group in groups.iter() {
                                 kill_suite(group);
                             }
+                            let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
                             let _directories = temporary::remove_all();
                             let _ = signal_hook::low_level::emulate_default_handler(signal);
                         }
@@ -100,6 +103,12 @@ mod unix {
             .as_ref()
             .map_err(|err| format!("cannot handle suite termination signals: {err}"))
             .copied()
+    }
+
+    /// Runs `write` to its end when a signal comes meanwhile. The signal ends the process then.
+    pub(in crate::verify) fn uninterrupted<T>(write: impl FnOnce() -> T) -> T {
+        let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+        write()
     }
 
     struct RunningSuite(Option<Child>);
@@ -542,8 +551,46 @@ mod unix {
 
     #[cfg(test)]
     mod tests {
-        use super::{Command, handle_termination, signal_is_trappable};
-        use std::env;
+        use super::{Command, handle_termination, signal_is_trappable, uninterrupted};
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::time::Duration;
+        use std::{env, fs, thread};
+
+        #[test]
+        fn a_signal_waits_for_the_end_of_a_write() {
+            const PROBE: &str = "BLUFFPROOF_TEST_WRITE";
+            if let Some(dir) = env::var_os(PROBE) {
+                let staged = std::path::Path::new(&dir).join("staged");
+                handle_termination().expect("install signal handler");
+                uninterrupted(|| {
+                    fs::write(&staged, "").expect("stage");
+                    thread::sleep(Duration::from_millis(500));
+                    fs::remove_file(&staged).expect("commit");
+                });
+                thread::sleep(Duration::from_secs(60));
+                return;
+            }
+
+            let dir = tempfile::tempdir().expect("directory");
+            let staged = dir.path().join("staged");
+            let mut child = Command::new(env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "verify::suite_process::unix::tests::a_signal_waits_for_the_end_of_a_write",
+                ])
+                .env(PROBE, dir.path())
+                .stdout(super::Stdio::null())
+                .spawn()
+                .expect("run the write");
+            while !staged.exists() {
+                assert!(child.try_wait().expect("wait").is_none(), "it ended early");
+                thread::sleep(Duration::from_millis(5));
+            }
+            super::kill_process(super::Pid::from_child(&child), super::Signal::TERM).expect("kill");
+            let status = child.wait().expect("wait");
+            assert_eq!(status.signal(), Some(super::SIGTERM), "{status}");
+            assert!(!staged.exists());
+        }
 
         #[test]
         fn respects_ignored_termination_signals() {
@@ -578,6 +625,15 @@ pub(super) fn handle_termination() -> Result<(), String> {
     #[cfg(unix)]
     unix::handle_termination()?;
     Ok(())
+}
+
+#[cfg(unix)]
+pub(super) use unix::uninterrupted;
+
+/// Only Unix has the signal handler.
+#[cfg(not(unix))]
+pub(super) fn uninterrupted<T>(write: impl FnOnce() -> T) -> T {
+    write()
 }
 
 pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {

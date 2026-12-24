@@ -93,6 +93,21 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Every file below `dir` with its content and the time of its last change.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for path in files(dir) {
+        if path.is_dir() {
+            found.extend(contents(&path));
+        } else {
+            let changed = fs::metadata(&path).and_then(|meta| meta.modified());
+            let content = fs::read(&path).expect("read");
+            found.push((path, content, changed.expect("time")));
+        }
+    }
+    found
+}
+
 fn outcome(command: &mut Command) -> (bool, Value) {
     let output: Output = command.output().expect("run bluffproof");
     (output.status.success(), report(&output))
@@ -693,4 +708,27 @@ fn a_preloaded_library_reaches_neither_lean_nor_the_cache() {
         }
         miss(None, project.proofs(&[]));
     }
+}
+
+/// Only a run of `verify` decides what counts as checked later.
+#[test]
+fn prove_leaves_the_cache_as_it_is() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let cache = project.dir.path().join("cache");
+    let prove = || {
+        let (ok, json) = outcome(&mut project.command(&["prove", "--format", "json"]));
+        assert!(ok, "{json:#}");
+        assert_eq!(json["proofStages"], "passed", "{json:#}");
+    };
+    prove();
+    assert_eq!(contents(&cache), []);
+
+    miss(None, project.proofs(&[]));
+    let before = contents(&cache);
+    assert_ne!(project.entries(), [] as [PathBuf; 0]);
+    prove();
+    assert!(contents(&cache) == before, "`prove` changed the cache");
+    hit("local", project.proofs(&[]));
 }

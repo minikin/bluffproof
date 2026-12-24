@@ -6,11 +6,27 @@
 //! this one, so `println!` is safe to use as it is.
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Whether something written to stdout did not arrive.
 static LOST: AtomicBool = AtomicBool::new(false);
+/// Whether the last line of the terminal is one of `replace_line`. Held during each write.
+static STATUS: Mutex<bool> = Mutex::new(false);
+
+/// Takes the line of `replace_line` away, so that other text does not stand behind it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the escape sequence is one of this program"
+)]
+fn clear_line() -> MutexGuard<'static, bool> {
+    let mut shown = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    if std::mem::take(&mut *shown) {
+        let _ = io::stderr().write_all(b"\r\x1b[K");
+    }
+    shown
+}
 
 /// Whether a terminal acts on `ch` instead of showing it: control characters such as the escape
 /// that starts a color or a title, line separators, and marks that reorder the text around them.
@@ -44,10 +60,12 @@ pub(crate) fn visible(text: &str) -> String {
     reason = "the one place that writes stdout"
 )]
 pub(crate) fn stdout(text: &str) {
+    let line = clear_line();
     let mut stdout = io::stdout().lock();
     let written = stdout
         .write_all(visible(text).as_bytes())
         .and_then(|()| stdout.flush());
+    drop(line);
     if let Err(err) = written
         && !LOST.swap(true, Ordering::Relaxed)
     {
@@ -61,6 +79,33 @@ pub(crate) fn stdout(text: &str) {
     reason = "the one place that writes stderr"
 )]
 pub(crate) fn stderr(text: &str) {
+    let _line = clear_line();
+    let _ = io::stderr().write_all(visible(text).as_bytes());
+}
+
+/// Whether a person reads both stdout and stderr in a terminal that can erase a line.
+#[allow(clippy::disallowed_methods, reason = "it writes nothing")]
+pub(crate) fn is_terminal() -> bool {
+    std::env::var_os("TERM").is_some_and(|term| term != "dumb")
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+}
+
+/// The columns of the terminal, when it says how many it has.
+#[allow(clippy::disallowed_methods, reason = "it writes nothing")]
+pub(crate) fn columns() -> Option<usize> {
+    let size = rustix::termios::tcgetwinsize(io::stderr()).ok()?;
+    Some(usize::from(size.ws_col)).filter(|&columns| columns > 0)
+}
+
+/// Shows `text` in the last line of the terminal until something else is written.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the escape sequence is one of this program"
+)]
+pub(crate) fn replace_line(text: &str) {
+    let mut shown = clear_line();
+    *shown = !text.is_empty();
     let _ = io::stderr().write_all(visible(text).as_bytes());
 }
 

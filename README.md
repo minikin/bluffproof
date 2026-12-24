@@ -188,6 +188,7 @@ agent that opens the project later knows the workflow. `--no-agents` skips them.
 | Check the setup | `bluffproof doctor` |
 | Update generated files after a feature edit | `bluffproof compile` |
 | Fail when generated files are out of date | `bluffproof compile --check` |
+| Find proofs, or an input on which a rule is false | `bluffproof prove --spec Shipping` |
 | Check one spec quickly while editing it | `bluffproof verify --proof-only --spec Shipping` |
 | Full check, required before you finish | `bluffproof verify --require-suites` |
 | The same result as JSON | `bluffproof verify --require-suites --format json` |

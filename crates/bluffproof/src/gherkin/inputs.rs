@@ -3,6 +3,7 @@
 
 pub(crate) mod code;
 mod guided;
+mod search;
 pub(super) use guided::{near, planted_inputs};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,7 @@ use super::ranges::NumberRange;
 use super::sampler::Favourites;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
+pub(crate) use search::{Samples, samples};
 
 const MAX_SAFE_NAT: u64 = 9_007_199_254_740_991;
 
@@ -184,12 +186,7 @@ impl ParityInputs {
             let mut constants = Constants::of_feature(feature);
             constants.merge(model);
             let mut inputs = saved.remove(feature.slug.as_str()).unwrap_or_default();
-            if let Some(machine) = &feature.machine {
-                let favourites = favourites(&constants.guide(&[]));
-                inputs.extend(sequences::guided(feature, machine, model, &favourites));
-            } else {
-                inputs.extend(guided::guided_inputs(feature, model));
-            }
+            inputs.extend(guided_for(feature, model, &constants));
             let (code, mut report) = reader.read(root, feature, &constants);
             inputs.extend(match &feature.machine {
                 Some(machine) => {
@@ -268,6 +265,15 @@ impl ParityInputs {
     #[cfg(test)]
     pub(super) fn check(feature: &FeatureSpec, input: &Value) -> Result<(), String> {
         check_input(feature, input)
+    }
+}
+
+/// Inputs, or sequences of commands, at the constants of the model. `all` holds those of the feature
+/// too.
+fn guided_for(feature: &FeatureSpec, model: &Constants, all: &Constants) -> Vec<Value> {
+    match &feature.machine {
+        Some(machine) => sequences::guided(feature, machine, model, &favourites(&all.guide(&[]))),
+        None => guided::guided_inputs(feature, model),
     }
 }
 

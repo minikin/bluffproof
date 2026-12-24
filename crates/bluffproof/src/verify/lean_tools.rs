@@ -30,6 +30,15 @@ pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MODEL_TIMEOUT: Duration = Duration::from_secs(60);
 const TIMEOUT_VAR: &str = "BLUFFPROOF_LEAN_TIMEOUT";
 
+/// Loads the specs with their initializers, so Lean always interprets it.
+const PROVE_PROGRAM: &str = concat!(
+    include_str!("../lean_audit/common.lean"),
+    include_str!("../lean_audit/trivial.lean"),
+    include_str!("../lean_audit/statement.lean"),
+    include_str!("../lean_audit/vacuity.lean"),
+    include_str!("../lean_audit/prove.lean")
+);
+
 /// The limit for one Lean process: the default, or `BLUFFPROOF_LEAN_TIMEOUT` in seconds.
 fn timeout(default: Duration) -> Result<Duration, String> {
     let Some(raw) = env::var_os(TIMEOUT_VAR).filter(|raw| !raw.is_empty()) else {
@@ -144,8 +153,28 @@ pub(super) fn run_lake_build(
     elan_home: Option<&Path>,
     targets: &[String],
 ) -> Result<(), String> {
+    lake_build(formal_dir, (path_env, elan_home), &["--wfail"], targets)
+}
+
+/// Builds modules for `prove`, in which a `sorry` may stand. Lake repeats the warning about it in
+/// the build of `verify`.
+pub(super) fn run_open_lake_build(
+    formal_dir: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    targets: &[String],
+) -> Result<(), String> {
+    lake_build(formal_dir, (path_env, elan_home), &[], targets)
+}
+
+fn lake_build(
+    formal_dir: &Path,
+    (path_env, elan_home): (&OsStr, Option<&Path>),
+    flags: &[&str],
+    targets: &[String],
+) -> Result<(), String> {
     let mut cmd = elan_command("lake", formal_dir, path_env, elan_home);
-    cmd.args(["build", "--wfail"]).args(targets);
+    cmd.arg("build").args(flags).args(targets);
     // Lake's shared artifact cache holds build files that this run did not make.
     cmd.env("LAKE_ARTIFACT_CACHE", "false")
         .env("LAKE_NO_CACHE", "true")
@@ -415,6 +444,39 @@ impl LeanTools {
         } else {
             Err(failure_text(&output))
         }
+    }
+
+    /// The input of the program of `prove`. `specs` holds what it reads about each spec.
+    pub(super) fn prover_input(
+        &self,
+        specs: &[serde_json::Value],
+        library_modules: &[Vec<String>],
+        options: &serde_json::Map<String, serde_json::Value>,
+    ) -> serde_json::Value {
+        json!({
+            "toolchainLib": self.toolchain_lib(),
+            "projectLibs": self.project_libs,
+            "libraryModules": library_modules,
+            "options": options,
+            "specs": specs,
+        })
+    }
+
+    /// Runs the program of `prove`, which writes its records to `records` while it works.
+    pub(super) fn run_prover(&self, input: &Path, records: &Path) -> Result<Output, String> {
+        let (mut cmd, _dir) = self.interpreted(PROVE_PROGRAM)?;
+        cmd.args([input, records]);
+        run(cmd, BUILD_TIMEOUT, "the prover")
+    }
+
+    /// What `lean` says about a file, one JSON message per line. It writes no build output.
+    pub(super) fn read_file(&self, file: &Path, options: &[String]) -> Result<Output, String> {
+        let mut cmd = self.command("lean")?;
+        cmd.arg("--json").args(options).arg(file);
+        if let Some(dir) = file.parent() {
+            cmd.current_dir(dir);
+        }
+        run(cmd, CHECK_TIMEOUT, "`lean`")
     }
 
     pub(super) fn audit(

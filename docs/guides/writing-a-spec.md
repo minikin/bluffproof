@@ -161,6 +161,29 @@ and comparisons of integers. Those two, with `decide` and `rfl`, are enough for 
 rename a theorem if you keep the `-- Rule 2: ...` comment right above it. A helper lemma must be
 `private`.
 
+**Let Bluffproof try first.** Once the model and the statements are there, leave the `sorry` and run:
+
+```bash
+bluffproof prove --spec RateLimit
+```
+
+It writes a proof in place of each `sorry` when simple tactics are enough, which holds for all three
+rules here. When a rule is false for your model, it shows an input. Suppose the model forgot
+the limit of a parking fee:
+
+```text
+  FALSE      rule_2_a_fee_is_never_above_20 (line 58)
+    Input:  {"minutes":501}
+    Model:  {"fee":21}
+    Rule:   (evaluate input).fee ≤ 20
+            left side: 21, right side: 20
+```
+
+Then the model or the rule is wrong, not the theorem. Correct the model, or decide again what the
+rule should be. `prove` says so when it finds neither a proof nor an input, and that is not evidence
+that the rule holds. It is no verification either. [prove](../reference/cli.md#prove) has the
+details.
+
 **The examples.** Lean must compute each scenario inside a proof. When it reports that it cannot,
 although the model returns the expected result, write `attribute [simp] f` above the examples for
 each recursive function `f` of the model.

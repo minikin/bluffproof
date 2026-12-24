@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Bluffproof JSON report",
-  "description": "What verify, compile, doctor, agents, check-approved and plan print with --format json. See json-report.md.",
+  "description": "What verify, compile, doctor, agents, check-approved, plan and prove print with --format json. See json-report.md.",
   "anyOf": [
     {
       "$ref": "#/$defs/verify"
@@ -20,6 +20,9 @@
     },
     {
       "$ref": "#/$defs/plan"
+    },
+    {
+      "$ref": "#/$defs/prove"
     }
   ],
   "$defs": {
@@ -1167,6 +1170,213 @@
           }
         },
         "error": {
+          "type": "string"
+        }
+      }
+    },
+    "prove": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "command",
+        "verification",
+        "result",
+        "written",
+        "specs",
+        "proofStages",
+        "diagnostics",
+        "nextAction"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            1
+          ]
+        },
+        "command": {
+          "enum": [
+            "prove"
+          ]
+        },
+        "verification": {
+          "enum": [
+            false
+          ]
+        },
+        "result": {
+          "enum": [
+            "proved",
+            "incomplete",
+            "error"
+          ]
+        },
+        "written": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "specs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "module",
+              "file",
+              "scenarios",
+              "scenariosCompared",
+              "mismatches",
+              "rules",
+              "problems",
+              "missing",
+              "placeholderModel"
+            ],
+            "properties": {
+              "module": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string"
+              },
+              "scenarios": {
+                "type": "integer"
+              },
+              "scenariosCompared": {
+                "type": "integer"
+              },
+              "mismatches": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "scenario",
+                    "input",
+                    "expected",
+                    "actual"
+                  ],
+                  "properties": {
+                    "scenario": {
+                      "type": "string"
+                    },
+                    "input": {},
+                    "expected": {},
+                    "actual": {}
+                  }
+                }
+              },
+              "rules": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "theorem",
+                    "line",
+                    "status"
+                  ],
+                  "properties": {
+                    "theorem": {
+                      "type": "string"
+                    },
+                    "rule": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "proved",
+                        "written",
+                        "found",
+                        "false",
+                        "unproved",
+                        "unstated",
+                        "empty",
+                        "notExamined"
+                      ]
+                    },
+                    "proof": {
+                      "type": "string"
+                    },
+                    "counterexample": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "values",
+                        "confirmedBy"
+                      ],
+                      "properties": {
+                        "values": {
+                          "type": "array",
+                          "items": {}
+                        },
+                        "input": {},
+                        "model": {},
+                        "part": {
+                          "type": "string"
+                        },
+                        "left": {
+                          "type": "string"
+                        },
+                        "right": {
+                          "type": "string"
+                        },
+                        "confirmedBy": {
+                          "enum": [
+                            "kernel",
+                            "evaluation"
+                          ]
+                        }
+                      }
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "conditionsMet": {
+                      "type": "boolean"
+                    },
+                    "search": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "problems": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "missing": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "placeholderModel": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "proofStages": {
+          "enum": [
+            "notRun",
+            "passed",
+            "failed"
+          ]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/diagnostic"
+          }
+        },
+        "nextAction": {
           "type": "string"
         }
       }

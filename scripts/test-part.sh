@@ -5,7 +5,7 @@
 # With a file, the tests run with cargo-llvm-cov, which writes their coverage there.
 #
 #   system  what depends on the operating system: files, paths, links and processes
-#   parity  the slow test files that compare real code with a model
+#   parity  the slow test files that compare real code with a model, and those of `prove`
 #   proofs  the slow test files about the proof checks and the strength score
 #   rest    every test that `parity` and `proofs` leave out, new files included
 #
@@ -15,8 +15,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 system=" check_approved compile_snapshot compile_transaction docs feature_reading guard_and_cli
  json_report output plan spec_diff supply_chain untrusted_project "
-parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs stateful_parity
- typed_fields "
+parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs prove
+ stateful_parity typed_fields "
 proofs=" proof_audit proof_cache ranges stateful_audit strength "
 
 part="${1:-}"

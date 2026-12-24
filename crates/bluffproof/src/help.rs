@@ -13,8 +13,9 @@ EXIT CODES
   14  diff --fail-on-weakening found something removed, changed or loosened
   15  check-approved found a protected file that differs";
 
-pub(crate) const COMMANDS: [&str; 11] = [
+pub(crate) const COMMANDS: [&str; 12] = [
     "guide",
+    "prove",
     "verify",
     "doctor",
     "toolchain",
@@ -37,6 +38,7 @@ USAGE
 
 COMMANDS
   guide           Explain to a coding agent how to set up and use Bluffproof
+  prove           Find proofs for rules, or an input on which a rule is false
   verify          Check Lean proofs and run oracle parity suites
   doctor          Check this project's Lean toolchain, config, oracle, and suites
   toolchain       Install the pinned Lean toolchain (--local uses .elan/)
@@ -56,6 +58,7 @@ OPTIONS
 EXAMPLES
   bluffproof init 01-rate-limit --bdd --lang rust
   bluffproof toolchain --local
+  bluffproof prove --spec RateLimit                 # find proofs, or an input that breaks a rule
   bluffproof verify --proof-only --spec RateLimit   # fast check while you edit one spec
   bluffproof verify --require-suites                # full check before you finish
 
@@ -67,26 +70,28 @@ Coding agents: run `bluffproof guide` first.
     )
 }
 
+const TEXTS: [(&str, &str); 12] = [
+    ("prove", PROVE),
+    ("verify", VERIFY),
+    ("doctor", DOCTOR),
+    ("toolchain", TOOLCHAIN),
+    ("init", INIT),
+    ("compile", COMPILE),
+    ("diff", DIFF),
+    ("check-approved", CHECK_APPROVED),
+    ("plan", PLAN),
+    ("agents", AGENTS),
+    ("guide", GUIDE),
+    ("hook", HOOK),
+];
+
 /// The help text of a command, or `None` when there is no such command.
 pub(crate) fn command(name: &str) -> Option<String> {
-    let text = match name {
-        "verify" => VERIFY,
-        "doctor" => DOCTOR,
-        "toolchain" => TOOLCHAIN,
-        "init" => INIT,
-        "compile" => COMPILE,
-        "diff" => DIFF,
-        "check-approved" => CHECK_APPROVED,
-        "plan" => PLAN,
-        "agents" => AGENTS,
-        "guide" => GUIDE,
-        "hook" => HOOK,
-        _ => return None,
-    };
+    let (_, text) = TEXTS.iter().find(|(command, _)| *command == name)?;
     Some(if name == "verify" {
         format!("{text}\n\n{EXIT_CODES}")
     } else {
-        text.to_owned()
+        (*text).to_owned()
     })
 }
 
@@ -252,6 +257,34 @@ OPTIONS
 EXIT CODES
   0  A decision was made
   2  Invalid arguments, or no decision could be made";
+
+const PROVE: &str = "\
+Help with the proofs: say which rules hold, look for an input on which a rule is false, and
+write simple proofs in place of `sorry`.
+
+USAGE
+  bluffproof prove [options]
+
+OPTIONS
+  --spec <filter>    Match Lean module names by substring (default: every spec)
+  --check            Write nothing, and only report
+  --config <path>    Load a config file (default: .bluffproof.toml at repo root)
+  --format <format>  Render human or json (default: human)
+  -h, --help         Print help
+
+Only a `sorry` that is the whole proof of a theorem is replaced, and only by a proof that Lean
+accepts. Statements, models, features and other proofs stay as they are. This is not a
+verification: finish with `bluffproof verify --require-suites`.
+
+EXIT CODES
+  0   Every theorem is proved, the model matches every scenario, and the proof stages of
+      `verify` pass
+  1   Unexpected error, such as a file that changed meanwhile or cannot be written
+  2   Invalid arguments, config or feature, or missing Lean tools
+  10  Generated files are out of date
+  11  A theorem is false, not proved or says nothing, `verify` lacks something else, or a Lean
+      file does not build
+  12  The model disagrees with a scenario";
 
 const AGENTS: &str = "\
 Install or check the rules, skills, and hooks for Claude Code, Codex, and Antigravity.

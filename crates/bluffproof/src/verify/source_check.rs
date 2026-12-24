@@ -347,6 +347,23 @@ pub(super) fn one_library_each(
     Ok(())
 }
 
+/// The modules that `one_library_each` accepts, as the parts of their names. A program that runs what
+/// it loads has to know them before it loads anything.
+pub(super) fn library_modules(packages: &[LakePackage]) -> Result<Vec<Vec<String>>, String> {
+    let mut sources: BTreeMap<Vec<String>, BTreeSet<PathBuf>> = BTreeMap::new();
+    for package in packages {
+        let targets = target_modules(&package.dir, &package.config)?;
+        for target in targets.iter().filter(|target| target.library) {
+            for module in target.modules.under(&target.dir)? {
+                let source = target.source(&module);
+                sources.entry(module).or_default().extend(source);
+            }
+        }
+    }
+    sources.retain(|_, found| found.len() == 1);
+    Ok(sources.into_keys().collect())
+}
+
 impl CheckedSources {
     pub(super) fn input(&self) -> Sources<'_> {
         Sources {
@@ -537,7 +554,13 @@ mod tests {
                 declarations: 1,
                 imports: Vec::new(),
             };
-            one_library_each(&[module], &packages, Some("Main"))
+            let parts = lake_name(&module.name).expect("a name");
+            let checked = one_library_each(&[module], &packages, Some("Main"));
+            if proves {
+                let listed = library_modules(&packages).expect("modules");
+                assert_eq!(listed.contains(&parts), checked.is_ok(), "{parts:?}");
+            }
+            checked
         };
         let library = "[[lean_lib]]\nname = \"Low\"\nglobs = [\"Low.+\"]\n";
         let executables = "[[lean_exe]]\nname = \"low\"\nroot = \"Low.Def\"\n[[lean_exe]]\nname = \"main\"\nroot = \"Main\"\n";

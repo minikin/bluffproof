@@ -63,7 +63,7 @@ The `message` also carries what Lean said, left out here.
 |---|---|---|
 | `schemaVersion` | number | `1`. It changes when a field is removed or changes meaning. New fields and new codes do not change it. |
 | `command` | string | The name of the command. `verify` leaves it out. |
-| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` leaves it out. |
+| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` and `prove` leave it out. |
 | `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved`, `plan`, `proofCache` or `strength` |
 | `diagnostics` | array | What failed, the likely cause first. Empty when the run passed. |
 | `nextAction` | string or null | The fix for the first diagnostic and the command that checks it |
@@ -76,6 +76,8 @@ type it was read as, such as `Nat`, `List String`, `String or null` or `read|wri
 `doctor` adds `toolchain` and `checks`, a list of `name` and `status`. `agents` adds
 `agentFiles`. [`check-approved`](cli.md#check-approved) and [`plan`](cli.md#plan) list their own
 fields and decisions.
+
+[`prove`](#prove) has a report of its own.
 
 Arguments that cannot be parsed print a message on stderr and no JSON, with exit code 2.
 
@@ -106,6 +108,36 @@ not accept anything less should check that `decision` is `passed`.
 
 `comparisons` counts what the passing suites compared, and each entry of `specs` has its own
 count. A module that only supports other specs can have 0 there in a run that passed.
+
+## prove
+
+`bluffproof prove --format json` has `schemaVersion`, `command`, `diagnostics` and `nextAction` as
+above. It has no `passed` and no `decision`, because it decides nothing.
+
+| Field | Meaning |
+|---|---|
+| `verification` | Always `false` |
+| `result` | `proved` when every theorem has a proof, `missing` is empty, `proofStages` is `passed` and the model matches every scenario, `incomplete` when not, and `error` when `diagnostics` says why nothing was looked at |
+| `written` | The files that got new proofs |
+| `proofStages` | What the proof stages of `verify` say about the whole project: `passed`, `failed` with their finding in `diagnostics` and `nextAction`, or `notRun` when something else is to do first |
+| `specs` | One entry per spec, with `module` and `file` |
+| `specs[].scenarios`, `scenariosCompared` | How many scenarios the feature has, and for how many the model was run |
+| `specs[].mismatches` | `scenario`, `input`, `expected` and `actual` of each scenario that the model gets wrong |
+| `specs[].rules` | One entry per theorem, see below |
+| `specs[].problems` | What keeps Lean from reading the file, and examples that do not build |
+| `specs[].missing` | What `verify` asks for besides the proofs, such as a check module |
+| `specs[].placeholderModel` | Whether the model is still the one that `compile` wrote |
+
+| Field of a rule | Meaning |
+|---|---|
+| `theorem`, `line` | The full name and the line in `file` |
+| `rule` | The title of the rule in the feature |
+| `status` | `proved` before this run, `written` by it, `found` and not written, `false`, `unproved`, `unstated`, `empty` when it says nothing about the model, or `notExamined` when Lean stopped before it |
+| `proof` | The proof that `prove` found. With `unproved`, it would take the place of the one in the file. |
+| `counterexample` | With `false`: `values` of the variables, `input` and what the `model` gives for it, the `part` of the conclusion that is false with its `left` and `right` side, and `confirmedBy`: `kernel` or `evaluation` |
+| `reason` | Why there is no proof |
+| `conditionsMet` | Whether an input that was tried meets the conditions of the rule. Left out when nothing was tried, the rule has no conditions, or it says that nothing meets them. |
+| `search` | What the search for an input covered. Finding none is not evidence. For a proved rule, only that no input tried meets its conditions. |
 
 ## Fields of a diagnostic
 

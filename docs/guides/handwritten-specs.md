@@ -88,6 +88,9 @@ theorem result_within_bounds (x : SpecInput) (h : x.low ≤ x.high) :
 alone, such as `True` or `x = x`. It does not check that each rule in the document has a theorem,
 nor whether a theorem says anything useful about the model. Check that in review.
 
+While a proof is still a `sorry`, `bluffproof prove --spec Clamp` tries to write it, and looks for
+values for which the theorem is false. See [prove](../reference/cli.md#prove).
+
 ## 4. List the theorems
 
 `formal/Specs/ClampCheck.lean` needs one line for each public theorem. You maintain it:

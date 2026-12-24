@@ -168,6 +168,99 @@ fn kept_proof_results_do_not_excuse_a_theorem_about_nothing() {
     assert_eq!(report["decision"], "not_checked", "{report:#}\n{log}");
 }
 
+/// `prove` compares the sequences, finds one on which a rule is false, and writes no proof for a rule
+/// that `verify` would refuse.
+#[test]
+fn prove_knows_what_a_sequence_is() {
+    let project = Project::new();
+    let feature = FEATURE.replacen("@stateful", "@stateful @range(now, 0..100)", 1);
+    write(&project.root().join("specs/02-lease.feature"), &feature);
+    let without_proof = |name: &str| {
+        let start = RULES.find(&format!("theorem {name}")).expect("rule");
+        let end = start + RULES[start..].find(":= by").expect("proof");
+        format!("{}:= by\n  sorry\n", &RULES[start..end])
+    };
+    let one = without_proof("rule_1_a_held_lease_blocks_other_clients");
+    let two = without_proof("rule_2_only_the_holder_releases_the_lease");
+    let others = "theorem hidden (setup : Setup) (state : State) (args : ReleaseArgs) (h : state.holder = none) :
+    (onRelease setup state args).1.holder = none := by
+  sorry
+
+theorem two_steps (input : SpecInput) : (evaluate input).steps.length ≤ 2 := by
+  sorry
+
+theorem always (setup : Setup) (state : State) (_h : Reachable setup state) (args : AcquireArgs) :
+    (onAcquire setup state args).2.granted = true := by
+  sorry
+";
+    let before = project.fill(MODEL, &format!("{one}\n{two}\n{others}"));
+    let prove = || {
+        let output = bluffproof(project.root())?
+            .args(["prove", "--format", "json"])
+            .output()
+            .expect("run prove");
+        Some(report(&output))
+    };
+    let Some(report) = prove() else {
+        return;
+    };
+    let spec = &report["specs"][0];
+    assert_eq!(spec["scenariosCompared"], 2, "{report:#}");
+    assert_eq!(spec["mismatches"], serde_json::json!([]), "{report:#}");
+    assert_eq!(spec["problems"], serde_json::json!([]), "{report:#}");
+    let rule = |name: &str| {
+        let mut rules = spec["rules"].as_array().expect("rules").iter();
+        let is_it = |rule: &&Value| {
+            rule["theorem"]
+                .as_str()
+                .is_some_and(|it| it.ends_with(name))
+        };
+        rules.find(is_it).expect("a rule")
+    };
+    // The state inside is not what a command shows.
+    let hidden = rule("hidden");
+    assert_eq!(hidden["status"], "empty", "{hidden:#}");
+    let wrong = rule("two_steps");
+    assert_eq!(wrong["status"], "false", "{wrong:#}");
+    let input = &wrong["counterexample"]["input"];
+    let commands = input["commands"].as_array().expect("commands");
+    assert_eq!(commands.len(), 3, "{wrong:#}");
+    for command in commands {
+        assert!(command["args"]["now"].as_u64().is_none_or(|now| now <= 100));
+    }
+    let steps = &wrong["counterexample"]["model"]["steps"];
+    assert_eq!(steps.as_array().map(Vec::len), Some(3), "{wrong:#}");
+    let first = rule("rule_1_a_held_lease_blocks_other_clients");
+    assert_eq!(first["status"], "written", "{first:#}");
+    // Without states to try there is no search, and it says so.
+    let always = rule("always");
+    assert_eq!(always["status"], "unproved", "{always:#}");
+    assert!(
+        always["search"]
+            .to_string()
+            .contains("Not searched for a counterexample"),
+        "{always:#}"
+    );
+
+    let path = project.root().join("formal/Specs/Lease.lean");
+    let after = fs::read_to_string(path).expect("module");
+    assert!(after.contains(others), "{after}");
+    let types = |text: &str| {
+        text.split_once("END GENERATED EXAMPLES")
+            .map(|it| it.0.to_owned())
+    };
+    assert_eq!(types(&after), types(&before));
+
+    // `verify` accepts what it wrote.
+    let own = after.find("theorem rule_1").expect("rule");
+    let end = after.find("theorem hidden").expect("the others");
+    let rules =
+        after[own..end].replace(&two, &RULES[RULES.find("theorem rule_2").expect("rule")..]);
+    project.fill(MODEL, &rules);
+    let (report, log) = project.verify().expect("toolchain");
+    assert_eq!(report["decision"], "not_checked", "{report:#}\n{log}");
+}
+
 /// Lean derives other code to compare the values of a type with ten constructors or more.
 #[test]
 fn sixteen_commands_and_a_state_that_is_a_number_are_proved() {

@@ -6142,26 +6142,12 @@ fn hook_symlink_orphan_delete_and_large_heredoc_perf_hold() {
         Some(2)
     );
 
-    // Compares the processor time of two sizes, since on a busy machine the wall clock also counts
-    // the wait for a turn. Eight times the input takes about 8 times as long when the scan is
-    // linear and 64 times when quadratic.
-    let scan = |count: usize| {
-        let command = "cat <<'E'\nx\nE\n".repeat(count);
-        let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": command}});
-        let mut command = Command::new("bash");
-        command
-            .args(["-c", "TIMEFORMAT=%3U; time \"$0\" \"$@\""])
-            .arg(env!("CARGO_BIN_EXE_bluffproof"))
-            .current_dir(root)
-            .env("LC_ALL", "C")
-            .env_remove("BLUFFPROOF_ALLOW_SPEC_EDIT");
-        let res = run_hook(&mut command, "claude", "PreToolUse", &payload);
-        assert_eq!(response(&res), json!({}));
-        let seconds = String::from_utf8_lossy(&res.stderr).trim().parse::<f64>();
-        seconds.expect("the processor time in seconds")
-    };
-    let fastest = |count| (0..3).map(|_| scan(count)).fold(f64::MAX, f64::min);
-    let (small, large) = (fastest(2_000), fastest(16_000));
+    let heredocs = |count: usize| "cat <<'E'\nx\nE\n".repeat(count);
+    let (small, large) = (
+        hook_seconds(root, &heredocs(2_000)),
+        hook_seconds(root, &heredocs(16_000)),
+    );
+    // Eight times the input takes about 8 times as long when linear and 64 times when quadratic.
     assert!(
         large < small * 24.0,
         "16k heredocs took {large} s against {small} s for 2k, so the scan is not linear"
@@ -6223,26 +6209,33 @@ fn hook_directory_operands_expansion_edges_and_redirect_forms_are_checked() {
     assert_hook_is_linear(root, 80_000, |n| "a[".repeat(n));
 }
 
-/// Checks that the hook allows `command(size)` and that its time grows no faster than the size.
-/// It compares two sizes, because a busy machine exceeds any fixed limit: four times the input
-/// takes about 4 times as long when the scan is linear and 16 times when it is quadratic.
-fn assert_hook_is_linear(root: &Path, size: usize, command: impl Fn(usize) -> String) {
-    let fastest = |size: usize| {
-        let payload = json!({
-            "cwd": root, "tool_name": "Bash", "tool_input": {"command": command(size)}
-        });
-        (0..3)
-            .map(|_| {
-                let started = std::time::Instant::now();
-                let output = hook(root, "claude", "PreToolUse", &payload);
-                let elapsed = started.elapsed().as_secs_f64();
-                assert_eq!(response(&output), json!({}));
-                elapsed
-            })
-            .fold(f64::INFINITY, f64::min)
+/// The processor time of a hook that allows `command`, as the least of three runs. On a busy
+/// machine the wall clock also counts the wait for a turn, so it says nothing about the growth.
+fn hook_seconds(root: &Path, command: &str) -> f64 {
+    let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": command}});
+    let run = || {
+        let mut command_line = Command::new("bash");
+        command_line
+            .args(["-c", "TIMEFORMAT='%3U %3S'; time \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_bluffproof"))
+            .current_dir(root)
+            .env("LC_ALL", "C")
+            .env_remove("BLUFFPROOF_ALLOW_SPEC_EDIT");
+        let output = run_hook(&mut command_line, "claude", "PreToolUse", &payload);
+        assert_eq!(response(&output), json!({}));
+        let times = String::from_utf8_lossy(&output.stderr);
+        let seconds = |time: &str| time.parse::<f64>().expect("the processor time in seconds");
+        times.split_whitespace().map(seconds).sum::<f64>()
     };
-    let small = fastest(size / 4).max(0.05);
-    let large = fastest(size);
+    (0..3).map(|_| run()).fold(f64::INFINITY, f64::min)
+}
+
+/// Checks that the hook allows `command(size)` and that its time grows no faster than the size:
+/// four times the input takes about 4 times as long when the scan is linear and 16 times when it
+/// is quadratic.
+fn assert_hook_is_linear(root: &Path, size: usize, command: impl Fn(usize) -> String) {
+    let small = hook_seconds(root, &command(size / 4)).max(0.05);
+    let large = hook_seconds(root, &command(size));
     assert!(
         large / small < 10.0,
         "the hook grew faster than linear: {small:.2}s for {}, {large:.2}s for {size}",
@@ -7632,9 +7625,6 @@ fn hook_asks_when_a_recursive_copy_source_is_missing() {
 fn hook_reads_many_function_definitions_and_git_options_in_linear_time() {
     let project = hook_policy_fixture();
     let root = project.path();
-    // An absolute time limit fails on a loaded CI runner, so compare growth instead: four times
-    // the input costs about four times as long when linear and about sixteen times when
-    // quadratic. The best of three runs keeps a load spike from looking like growth.
     let inputs: [fn(usize) -> String; 3] = [
         |n| format!("{}{}", "f(){\n".repeat(n), "( ".repeat(n)),
         |n| {
@@ -7646,24 +7636,8 @@ fn hook_reads_many_function_definitions_and_git_options_in_linear_time() {
         },
         |n| format!("git {}rm {}", "-C . ".repeat(n / 10), "a ".repeat(n / 10)),
     ];
-    let time = |cmd: String| {
-        let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": cmd}});
-        (0..3)
-            .map(|_| {
-                let started = std::time::Instant::now();
-                let output = hook(root, "claude", "PreToolUse", &payload);
-                assert!(output.status.success(), "{output:?}");
-                started.elapsed().as_secs_f64()
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
     for input in inputs {
-        let small = time(input(20_000)).max(0.05);
-        let large = time(input(80_000));
-        assert!(
-            large / small < 10.0,
-            "hook grew faster than linear: {small:.2}s for n, {large:.2}s for 4n"
-        );
+        assert_hook_is_linear(root, 80_000, input);
     }
 }
 

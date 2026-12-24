@@ -10,6 +10,7 @@ mod model_values;
 mod native;
 mod outputs;
 mod parity;
+mod prove;
 mod results;
 mod source_check;
 mod strength;
@@ -17,6 +18,7 @@ mod suite_process;
 mod temporary;
 mod toolchain;
 
+pub(crate) use prove::{ProveOptions, run_prove};
 pub(crate) use strength::RouteInputs;
 pub(crate) use temporary::TempDirGuard;
 pub(crate) use toolchain::run_toolchain;
@@ -1696,6 +1698,45 @@ fn check_strength(
     1
 }
 
+/// Runs the proof stages of `verify` on every spec for `prove`, and returns the exit code and what
+/// they found. Nothing else than `verify` itself writes the stamp.
+fn check_proofs(root: &Path, config_path: Option<&Path>) -> (i32, VerifyReport) {
+    let opts = VerifyOptions {
+        format: OutputFormat::Human,
+        output_path: None,
+        json_output_path: None,
+        github_output_path: None,
+        comment_marker: String::new(),
+        spec_filter: None,
+        proof_only: true,
+        until: Until::End,
+        github_annotations: false,
+        fresh: false,
+        // Only a run of `verify` decides what the cache holds.
+        cache: prove::NO_CACHE,
+        save_proofs: None,
+        suites: SuiteOptions {
+            config_path: config_path.map(Path::to_path_buf),
+            ..SuiteOptions::default()
+        },
+    };
+    let mut report = VerifyReport {
+        toolchain: read_toolchain(root),
+        proof_only: true,
+        ..VerifyReport::default()
+    };
+    let code = match SuitePlan::resolve(root, &opts.suites, true) {
+        Ok(plan) => verify_project(root, &opts, &plan, &lake_policy::load(root), &mut report),
+        Err(err) => {
+            report.preflight_failure = Some("Config");
+            report.failure_excerpt = Some(err);
+            2
+        }
+    };
+    let code = diagnostics::conclude(root, config_path, &mut report, code);
+    (code, report)
+}
+
 fn plan_parity_inputs(
     repo_root: &Path,
     fresh: bool,
@@ -3033,6 +3074,23 @@ fn needed_programs(check: &LeanCheck<'_>, opts: &VerifyOptions) -> Vec<&'static 
     needed
 }
 
+/// Refuses compiled files that a build must not load. Each command that starts a build of the project
+/// calls this first, because the build itself loads modules and runs their initializers. Returns the
+/// number of outputs that Lake has to build again.
+fn prepare_build(
+    formal_dir: &Path,
+    (packages, lakefile): (&[lake_policy::LakePackage], &toml::Table),
+    oracle: Option<&Path>,
+    tools: Option<&LeanTools>,
+) -> Result<usize, String> {
+    toolchain::refuse_tracked_builds(packages, lakefile)?;
+    one_source_per_module(formal_dir, lakefile)?;
+    let discarded = build_output::discard_unrecorded(formal_dir, packages, oracle)?;
+    // The build takes a module of the project before one of Lean.
+    tools.map_or(Ok(()), LeanTools::check_module_roots)?;
+    Ok(discarded)
+}
+
 fn build_modules(
     check: &LeanCheck<'_>,
     oracle: Option<&Path>,
@@ -3046,17 +3104,14 @@ fn build_modules(
         push_unique_target(&mut targets, &format!("+{}", spec.module_name));
         push_unique_target(&mut targets, &format!("+{}", spec.check_module()));
     }
-    one_source_per_module(&formal_dir, check.lakefile)?;
-    let discarded = build_output::discard_unrecorded(&formal_dir, check.packages, oracle)?;
+    // The checks after the build report a toolchain that cannot be used.
+    let tools = LeanTools::resolve(check, check.packages, path_env, elan_home).ok();
+    let project = (check.packages, check.lakefile);
+    let discarded = prepare_build(&formal_dir, project, oracle, tools.as_ref())?;
     if discarded > 0 {
         eprintln!(
             "warning: {discarded} build outputs in formal/ differ from Lake's record of them. Something else changed them, so Lake builds them again."
         );
-    }
-    // The build loads modules too, and takes one of the project before one of Lean. The checks after
-    // the build report a toolchain that cannot be used.
-    if let Ok(tools) = LeanTools::resolve(check, check.packages, path_env, elan_home) {
-        tools.check_module_roots()?;
     }
     run_lake_build(&formal_dir, path_env, elan_home, &targets)?;
     oracle.map_or(Ok(()), build_output::check_linked)

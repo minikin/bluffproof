@@ -92,6 +92,10 @@ some sequence of commands leads to `state`.
 
 ## 3. Prove the rules
 
+Leave a proof as `sorry` and run [`bluffproof prove`](../reference/cli.md#prove) first. It writes the
+simple proofs that it finds. For a rule about a `State` it does not look for an example that breaks
+the rule.
+
 State a rule for every reachable state, so that it holds after any sequence:
 
 ```lean

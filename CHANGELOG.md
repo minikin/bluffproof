@@ -138,6 +138,12 @@ Files and toolchain:
 
 ### Added
 
+- `bluffproof prove` helps with the proofs. For each rule it says whether it is proved, and
+  otherwise writes a simple proof in place of the `sorry` or shows an input on which the rule is
+  false. It also names the scenarios that the model gets wrong, the rules that `verify` refuses
+  because they say nothing about the model, and what else `verify` needs. When no proof is
+  missing, it runs the proof stages of `verify` and exits 0 only when they pass. `--check` writes
+  no proof. It is not a verification. See [prove](docs/reference/cli.md#prove).
 - `verify` checks Go code. `bluffproof init <slug> --bdd --lang go` and `compile --lang go` write a
   test that uses only the standard library, with Go types for the inputs and outputs of the feature.
   The [Go guide](docs/guides/go.md) and [examples/go-rate-limit](examples/go-rate-limit) show it.

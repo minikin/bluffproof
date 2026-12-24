@@ -1154,7 +1154,7 @@ fn unprinted_theorems(
 }
 
 /// Why no spec is left: the name given to `--spec` matches none, or there is none at all.
-fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
+pub(crate) fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
     match filter {
         Some(name) if !stems.is_empty() => format!(
             "no spec is called `{name}`. `--spec` takes one of these names, or a part of it: {}.",
@@ -2226,24 +2226,58 @@ pub(crate) fn check_bdd_theorems(
     module: &str,
     rules: &[String],
 ) -> Result<Vec<String>, String> {
+    let matched = rule_theorems(source, module, rules)?;
+    if let Some(name) = trivial_theorems(source)?.first() {
+        return Err(format!(
+            "public theorem {name} has a tautological conclusion"
+        ));
+    }
+    Ok(matched)
+}
+
+/// The theorem of each rule, in the order of the feature. Fails when a rule has none of its own.
+pub(crate) fn rule_theorems(
+    source: &str,
+    module: &str,
+    rules: &[String],
+) -> Result<Vec<String>, String> {
     let (stripped, annotations) = strip_bdd(source)?;
     let decl_code = restore_escaped_idents(source, &stripped);
     let theorems = scan_declarations(&decl_code)?.theorems;
     let matched = matched_rules(&annotations, module, rules, &theorems);
     require_bdd_rule_coverage(rules, &matched.keys().copied().collect())?;
-    for theorem in theorems {
+    Ok(matched.into_values().collect())
+}
+
+/// The public theorems, each with its line.
+pub(crate) fn public_theorems(source: &str) -> Result<Vec<(String, usize)>, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let decl_code = restore_escaped_idents(source, &stripped);
+    let theorems = scan_declarations(&decl_code)?.theorems.into_iter();
+    Ok(theorems
+        .map(|theorem| {
+            let line = source[..theorem.name_offset].matches('\n').count() + 1;
+            (theorem.name, line)
+        })
+        .collect())
+}
+
+/// The public theorems whose conclusion is trivial by its text, such as the ones `compile` writes.
+pub(crate) fn trivial_theorems(source: &str) -> Result<Vec<String>, String> {
+    let stripped = strip_lean_comments_and_literals(source)?;
+    let decl_code = restore_escaped_idents(source, &stripped);
+    let mut trivial = Vec::new();
+    for theorem in scan_declarations(&decl_code)?.theorems {
         let name = &theorem.name;
         let offset = theorem.name_offset;
         let range = theorem_conclusion(&stripped[offset..])
             .ok_or_else(|| format!("cannot identify the conclusion of public theorem {name}"))?;
         let range = offset + range.start..offset + range.end;
         if is_trivial_conclusion(&stripped[range.clone()], &source[range]) {
-            return Err(format!(
-                "public theorem {name} has a tautological conclusion"
-            ));
+            trivial.push(theorem.name);
         }
     }
-    Ok(matched.into_values().collect())
+    Ok(trivial)
 }
 
 pub(crate) fn line_offsets(source: &str) -> impl Iterator<Item = (usize, &str)> {

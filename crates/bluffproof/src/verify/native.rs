@@ -38,6 +38,7 @@ pub(super) const AUDIT: Program = Program {
     name: "audit",
     text: concat!(
         include_str!("../lean_audit/common.lean"),
+        include_str!("../lean_audit/trivial.lean"),
         include_str!("../lean_audit/audit.lean")
     ),
     repeated: false,

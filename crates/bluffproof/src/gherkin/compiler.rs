@@ -368,6 +368,25 @@ pub(crate) fn apply_installation(
     apply_planned_compile(root, &planned)
 }
 
+/// Replaces files that exist, all or none, with the checks `compile` makes before it writes.
+pub(crate) fn replace_files(root: &Path, files: Vec<(PathBuf, String)>) -> Result<(), String> {
+    let planned = PlannedCompile {
+        files,
+        removals: Vec::new(),
+        installation: None,
+        metadata_from: BTreeMap::new(),
+    };
+    apply_planned_compile(root, &planned)
+}
+
+/// Whether the model of a compiled module is still the one `compile` wrote, which knows only the
+/// scenarios.
+pub(crate) fn has_placeholder_model(source: &str) -> bool {
+    model_and_blocks(source).is_some_and(|(model, [_, examples])| {
+        super::placeholder::is_untouched_model(examples, &source[model])
+    })
+}
+
 /// Largest file a transaction writes: new contents, plus the staged copy or recovery backup of
 /// each file it replaces, plus the retired harness a renumbered harness is staged from.
 fn planned_write_size<'a>(
@@ -2023,6 +2042,35 @@ pub(crate) fn verify_features(
     filter: Option<&str>,
     config_path: Option<&Path>,
 ) -> Result<CheckedFeatures, Failure> {
+    checked_features(root, specs_root, filter, config_path, check_bdd_theorems)
+}
+
+/// The same checks for `prove`, which also takes theorems that state nothing yet.
+pub(crate) fn unproved_features(
+    root: &Path,
+    specs_root: &Path,
+    filter: Option<&str>,
+    config_path: Option<&Path>,
+) -> Result<CheckedFeatures, Failure> {
+    checked_features(
+        root,
+        specs_root,
+        filter,
+        config_path,
+        crate::lean_audit::rule_theorems,
+    )
+}
+
+/// Finds the theorems of the rules in the source of a module, given its name and the rules.
+type RuleCheck = fn(&str, &str, &[String]) -> Result<Vec<String>, String>;
+
+fn checked_features(
+    root: &Path,
+    specs_root: &Path,
+    filter: Option<&str>,
+    config_path: Option<&Path>,
+    check_rules: RuleCheck,
+) -> Result<CheckedFeatures, Failure> {
     let failed = |code| Failure::at(Stage::SpecDiscovery, code);
     let filter = filter.map(str::to_ascii_lowercase);
     let matches_filter = |module: &str| {
@@ -2065,7 +2113,7 @@ pub(crate) fn verify_features(
     {
         let source =
             check_generated(root, &feature, config_path, None).map_err(failed(Code::OutOfSync))?;
-        let rules = check_bdd_theorems(&source, &feature.module, &feature.rules)
+        let rules = check_rules(&source, &feature.module, &feature.rules)
             .map_err(|err| format!("formal/Specs/{}.lean: {err}", feature.module))
             .map_err(failed(Code::RuleMissing))?;
         let found = GeneratedBlocks::find(
@@ -6067,6 +6115,18 @@ impl GeneratedBlocks {
     /// The first and last line of the block of examples.
     pub(crate) fn examples(&self) -> (usize, usize) {
         self.examples
+    }
+
+    /// The full name of the theorem of each rule, in the order of the feature.
+    pub(crate) fn rules(&self) -> &[String] {
+        &self.rules
+    }
+
+    /// Whether `line` is one that `compile` writes.
+    pub(crate) fn contains(&self, line: usize) -> bool {
+        [self.types, self.wire, self.examples]
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&line))
     }
 
     pub(crate) fn find(
