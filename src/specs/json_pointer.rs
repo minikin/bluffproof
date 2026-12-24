@@ -256,11 +256,7 @@ pub fn evaluate(input: &SpecInput) -> Result<SpecOutput, WireError> {
             found: true,
             matched_node_idx: node_idx,
             matched_kind: node.kind,
-            matched_bool_val: if node.kind == ValueKind::Bool {
-                node.bool_val
-            } else {
-                false
-            },
+            matched_bool_val: node.kind == ValueKind::Bool && node.bool_val,
             matched_uint_val: if node.kind == ValueKind::Uint {
                 node.uint_val
             } else {

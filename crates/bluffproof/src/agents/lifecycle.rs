@@ -2072,7 +2072,7 @@ fn inline_shell(words: &[Word], mut piped: bool) -> InlineShell<'_> {
             if text == "<<<" {
                 here_string = target;
             } else if text == "<" {
-                piped |= target.is_some_and(&generated);
+                piped |= target.is_some_and(generated);
             }
             i += usize::from(target.is_some());
         } else if options && matches!(text, "--" | "-") {

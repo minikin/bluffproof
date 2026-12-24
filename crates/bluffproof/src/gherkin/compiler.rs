@@ -7446,15 +7446,11 @@ impl InputJsonTracker {
             self.binders.pop();
             if_let_shadow = shadows;
         }
-        let if_shadow = if self
+        let if_shadow = self
             .pending_ifs
             .last()
             .is_some_and(|&(d, _)| d == self.delim_depth)
-        {
-            self.pending_ifs.pop().is_some_and(|(_, s)| s)
-        } else {
-            false
-        };
+            && self.pending_ifs.pop().is_some_and(|(_, s)| s);
         self.frames.push(ScopeFrame::Then {
             delim_depth: self.delim_depth,
             shadowed: base_shadowed || if_shadow || if_let_shadow,
