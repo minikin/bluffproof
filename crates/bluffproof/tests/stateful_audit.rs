@@ -146,7 +146,9 @@ fn kept_proof_results_do_not_excuse_a_theorem_about_nothing() {
     let (report, _) = project.verify_with(&cache).expect("toolchain");
     assert_eq!(report["proofCache"]["used"], true, "{report:#}");
 
-    let hollow = "theorem nothing (s : State) : s = s := rfl";
+    // No implementation shows the state that this one is about.
+    let hollow = "theorem hidden (setup : Setup) (state : State) (args : ReleaseArgs) (h : state.holder = none) :
+    (onRelease setup state args).1.holder = none := by simp [onRelease, h]";
     project.fill(MODEL, &format!("{RULES}\n{hollow}\n"));
     // The second run finds the kernel results of the first one.
     let results: Vec<_> = (0..2)
@@ -154,7 +156,7 @@ fn kept_proof_results_do_not_excuse_a_theorem_about_nothing() {
             let (report, log) = project.verify_with(&cache).expect("toolchain");
             assert_eq!(report["decision"], "failed", "{report:#}");
             assert_ne!(report["proofCache"]["used"], true, "{report:#}");
-            assert!(log.contains("VACUOUS_THM:Specs.Lease.nothing:"), "{log}");
+            assert!(log.contains("VACUOUS_THM:Specs.Lease.hidden:"), "{log}");
             log
         })
         .collect();

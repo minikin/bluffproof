@@ -261,8 +261,16 @@ fn ranges_hold_in_a_sequence_and_the_score_covers_its_model() {
     let tags = "@stateful @range(now, 0..100)\n@range(ttl, 0..30)";
     let feature = FEATURE.replacen("@stateful", tags, 1);
     write(&root.join("specs/02-lease.feature"), &feature);
+    for manifest in ["Cargo.toml", "package.json", "go.mod"] {
+        fs::remove_file(root.join(manifest)).expect("manifest");
+    }
+    fs::remove_dir_all(root.join("tests")).expect("tests");
     run_compile(root);
-    connect_all(root);
+    connect(
+        &root.join(PYTHON_TEST),
+        "#",
+        include_str!("fixtures/stateful/adapter.py"),
+    );
     write(&root.join(".bluffproof.toml"), &suites(&["Python"]));
 
     // The adapter refuses numbers outside.
@@ -275,8 +283,9 @@ fn ranges_hold_in_a_sequence_and_the_score_covers_its_model() {
         report["ranges"],
         json!([range("now", 100), range("ttl", 30)])
     );
-    // The fixture has the numbers 1000 and 77, and only one of them fits a range.
-    assert_eq!(report["codeConstants"][0]["numbers"], 1, "{report:#}");
+    // The fixture has 77 and 100. Its 1000 fits no range.
+    let constants = &report["codeConstants"][0];
+    assert_eq!(constants["numbers"], 2, "{constants:#}");
 
     // A fault in the model of a machine is a fault in one of its commands.
     let strength = &report["strength"][0];

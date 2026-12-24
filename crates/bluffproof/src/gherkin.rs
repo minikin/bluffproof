@@ -2701,12 +2701,18 @@ fn check_tags_fit(feature: &Feature<'_>) -> Result<(), String> {
 
 fn infer_feature(feature: &Feature<'_>) -> Result<Inferred, String> {
     check_tags_fit(feature)?;
-    let line = feature.scenarios.first().map_or(1, |first| first.line);
-    if feature.stateful {
-        let (machine, seen) = machine::infer(feature)?;
-        check_tags_used(feature, &seen, line)?;
-        return Ok((Fields::new(), Fields::new(), Some(machine)));
+    if !feature.stateful {
+        return infer_sides(feature);
     }
+    let (machine, seen) = machine::infer(feature)?;
+    let line = feature.scenarios.first().map_or(1, |first| first.line);
+    check_tags_used(feature, &seen, line)?;
+    Ok((Fields::new(), Fields::new(), Some(machine)))
+}
+
+/// The input and the output of a feature without commands.
+fn infer_sides(feature: &Feature<'_>) -> Result<Inferred, String> {
+    let line = feature.scenarios.first().map_or(1, |first| first.line);
     let mut input = WireType::Unknown;
     let mut output = WireType::Unknown;
     let mut seen = SeenTags::default();

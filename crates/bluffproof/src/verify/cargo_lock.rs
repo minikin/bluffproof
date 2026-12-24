@@ -10,13 +10,16 @@ use super::{Suite, SuitePlan, augmented_env, suite_process};
 
 const TIME_LIMIT: Duration = Duration::from_secs(120);
 
-/// Writes the lock files that the Cargo suites of `plan` would write. A failure is left to the
+/// Writes the lock files that the Cargo suites of `plan`, if any run, would write. A failure is left to the
 /// suite, which meets it again and reports it.
-pub(super) fn write_missing(root: &Path, plan: &SuitePlan) {
+pub(super) fn write_missing(root: &Path, plan: Option<&SuitePlan>) {
+    if plan.is_none() {
+        return;
+    }
     let Ok((path_env, _)) = augmented_env(root) else {
         return;
     };
-    for suite in &plan.suites {
+    for suite in plan.iter().flat_map(|plan| &plan.suites) {
         if let Some(options) = options(suite) {
             write_for(suite, &options, &path_env);
         }

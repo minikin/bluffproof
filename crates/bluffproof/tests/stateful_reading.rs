@@ -201,6 +201,21 @@ fn a_step_that_would_be_lost_is_refused_with_its_line() {
     );
 }
 
+/// The range of a field holds in every command and in the setup.
+#[test]
+fn a_number_outside_its_range_is_refused_with_the_line_of_its_command() {
+    let ranged = |tag: &str| lease_with(2, &format!("@stateful @range({tag})"));
+    refused(&ranged("now, 0..28"), 11, "outside its range 0..28");
+    refused(&ranged("ttl, 0..29"), 7, "outside its range 0..29");
+    refused(&ranged("later, 0..29"), 7, "has no binding");
+    let (project, passed, output) = compile(&ranged("now, 0..29"), "go.mod");
+    assert!(passed, "{output}");
+    assert!(output.contains("now: Nat from 0 to 29"), "{output}");
+    let module = project.path().join("formal/Specs/Lease.lean");
+    let module = std::fs::read_to_string(module).expect("module");
+    assert!(module.contains("field 'acquire.args.now' is {number}, outside its range 0..29"));
+}
+
 #[test]
 fn a_sequence_without_the_tag_is_refused_and_names_it() {
     let feature = LEASE.replace("@stateful\n", "");

@@ -167,9 +167,9 @@ impl Job {
         let feature = specs.selected.iter().find(|feature| feature.slug == route);
         let complete = feature.is_some_and(|feature| exhaustive_inputs(feature).is_some());
         let sampled = feature.filter(|_| !complete);
-        let generated = (feature.map_or(&[][..], FeatureSpec::generated_definitions).iter())
-            .map(|name| format!("{module}.{name}"))
-            .collect();
+        let generated = feature.map_or(&[][..], FeatureSpec::generated_definitions);
+        let generated = generated.iter().map(|name| format!("{module}.{name}"));
+        let generated = generated.collect();
         Self {
             module,
             route: route.to_owned(),
