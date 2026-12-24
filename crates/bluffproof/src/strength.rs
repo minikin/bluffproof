@@ -28,8 +28,15 @@ pub(crate) struct SpecStrength {
     /// hand-written spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) decided_every_run: Option<usize>,
+    /// All faults that the program found in the model: those that a suite noticed or missed,
+    /// `undecided`, `harmless` and `untried`.
+    pub(crate) candidates: usize,
     /// The faults that no tried input tells from the model, or that `verify` could not run.
     pub(crate) undecided: usize,
+    /// Those of them that do not fit the types around them, so that no model has them.
+    pub(crate) left_out: usize,
+    /// The faults that change no answer, because all inputs were compared.
+    pub(crate) harmless: usize,
     /// Those of them that `verify` could not run. An input may well show them, so they count as not
     /// noticed for `min_percent`.
     pub(crate) not_run: usize,
@@ -98,6 +105,8 @@ pub(crate) enum Undecided {
     NoInput,
     /// The model with the fault takes too many steps.
     DidNotFinish,
+    /// The change does not fit the types around it.
+    DoesNotFit,
     /// The model with the fault needs a proof that no longer holds, and it is not safe to run it
     /// without that proof.
     Rejected,
@@ -118,6 +127,7 @@ impl Undecided {
         match self {
             Self::NoInput => "without an input that shows a difference",
             Self::DidNotFinish => "did not finish",
+            Self::DoesNotFit => "that do not fit the types around them",
             Self::Rejected => "rejected by Lean",
             Self::NotBuilt => "could not be compiled",
             Self::Crashed => "crashed or ran out of memory",
@@ -139,6 +149,22 @@ pub(crate) struct Catching {
 }
 
 impl SpecStrength {
+    /// Fails when a fault is missing in the counts, because a score without it would look complete.
+    pub(crate) fn counted(self) -> Result<Self, String> {
+        let compared = self.suites.iter().map(|suite| suite.noticed + suite.missed);
+        let others = self.undecided + self.harmless + self.untried;
+        for compared in compared {
+            if compared + others != self.candidates {
+                return Err(format!(
+                    "the model has {} faults, but {} are in the counts",
+                    self.candidates,
+                    compared + others
+                ));
+            }
+        }
+        Ok(self)
+    }
+
     pub(crate) fn unavailable(module_name: String, reason: &str) -> Self {
         let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
         Self {
@@ -147,7 +173,10 @@ impl SpecStrength {
             reason: Some(reason),
             suites: Vec::new(),
             decided_every_run: None,
+            candidates: 0,
             undecided: 0,
+            left_out: 0,
+            harmless: 0,
             not_run: 0,
             untried: 0,
             min_percent: None,
@@ -356,9 +385,13 @@ fn undecided_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
             .iter()
             .any(|end| fault.change.ends_with(end))
     });
-    for (fault, _) in undecided.iter().take(LISTED) {
+    for (fault, reason) in undecided.iter().take(LISTED) {
         let change = clip_line(&fault.change, 2 * VALUE);
-        lines.push(format!("  Undecided: {change}"));
+        let why = match reason {
+            Undecided::DoesNotFit => ", does not fit the types around it",
+            _ => "",
+        };
+        lines.push(format!("  Undecided{why}: {change}"));
         lines.push(format!("    in {}", clip_line(&fault.place(), VALUE)));
     }
     lines.extend(more(undecided.len(), "undecided faults", "  "));
@@ -485,7 +518,10 @@ mod tests {
                 .filter_map(|suite| suite.noticed_every_run)
                 .max(),
             suites,
+            candidates: 0,
             undecided: 0,
+            left_out: 0,
+            harmless: 0,
             not_run: 0,
             untried: 0,
             min_percent: None,
@@ -569,6 +605,52 @@ mod tests {
             [
                 "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12",
                 "  Undecided and left out: 1 without an input that shows a difference"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fault_that_is_in_no_count_leaves_no_score() {
+        let spec = SpecStrength {
+            candidates: 9,
+            undecided: 2,
+            left_out: 1,
+            harmless: 1,
+            untried: 1,
+            ..scored(vec![suite("Rust", 3, 2, 3)], Vec::new())
+        };
+        assert_eq!(spec.clone().counted(), Ok(spec.clone()));
+        let lost = SpecStrength {
+            candidates: 10,
+            ..spec
+        };
+        assert_eq!(
+            lost.counted(),
+            Err("the model has 10 faults, but 9 are in the counts".into())
+        );
+    }
+
+    #[test]
+    fn a_fault_that_does_not_fit_is_named_with_its_place() {
+        let unfit = FaultReport {
+            status: FaultStatus::Undecided,
+            reason: Some(Undecided::DoesNotFit),
+            ..fault(&[])
+        };
+        let specs = [SpecStrength {
+            undecided: 1,
+            left_out: 1,
+            min_percent: Some(100),
+            ..scored(vec![suite("Rust", 6, 0, 6)], vec![unfit])
+        }];
+        let text = lines(&specs);
+        assert_eq!(
+            text[1..],
+            [
+                "  Every run notices at least 100%, 1 undecided (`min_percent = 100`)",
+                "  Undecided, does not fit the types around it: `a ≤ 3` became `a < 3`",
+                "    in Specs.Fee.evaluate, formal/Specs/Fee.lean:12",
+                "  Undecided and left out: 1 that do not fit the types around them"
             ]
         );
     }

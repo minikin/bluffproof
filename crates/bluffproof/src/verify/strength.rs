@@ -291,6 +291,8 @@ struct Run {
     skip: Vec<usize>,
     found: usize,
     kept: usize,
+    /// The faults that change no answer.
+    harmless: usize,
     faults: Vec<(FaultRecord, Verdict)>,
     outcome: Option<Result<(), String>>,
 }
@@ -357,6 +359,7 @@ impl Run {
             skip: Vec::new(),
             found: 0,
             kept: 0,
+            harmless: 0,
             faults: Vec::new(),
             outcome: too_many.then(|| Err(format!("more than {MAX_SUITES} suites compare it"))),
         }
@@ -403,6 +406,7 @@ impl Run {
         };
         self.next_fault = fault.index + 1;
         let verdict = verdict(record)?;
+        self.harmless += usize::from(verdict.is_none());
         self.faults.extend(verdict.map(|verdict| (*fault, verdict)));
         Ok(())
     }
@@ -685,6 +689,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
     let mut faults = Vec::new();
     let mut undecided = 0;
     let mut not_run = 0;
+    let mut left_out = 0;
     let mut repeatable = 0;
     let given_up = if run.crashes > MAX_CRASHES {
         run.kept.saturating_sub(run.next_fault)
@@ -706,6 +711,7 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
             Verdict::Undecided(reason) => {
                 undecided += 1;
                 not_run += usize::from(reason.is_not_run());
+                left_out += usize::from(reason == Undecided::DoesNotFit);
                 report.reason = Some(reason);
                 faults.push(report);
             }
@@ -725,19 +731,23 @@ fn finish(context: &Context<'_>, job: &Job, run: Run) -> Result<SpecStrength, St
             }
         }
     }
-    Ok(SpecStrength {
+    SpecStrength {
         module_name: job.module.clone(),
         status,
         reason: (status == StrengthStatus::Scored && !decided)
             .then(|| "no tried input tells a fault from the model".to_owned()),
         suites,
         decided_every_run: known.then_some(repeatable),
+        candidates: run.found,
         undecided: undecided + given_up,
+        left_out,
+        harmless: run.harmless,
         not_run: not_run + given_up,
         untried: run.found - run.kept.min(run.found),
         min_percent: None,
         faults,
-    })
+    }
+    .counted()
 }
 
 /// Adds a fault to the score of each suite and returns those that miss it.
@@ -1070,6 +1080,7 @@ mod tests {
         run.note("result", json!({"status": "harmless"}))
             .expect("harmless");
         assert_eq!(run.faults.len(), 0);
+        assert_eq!(run.harmless, 1);
         assert_eq!(run.next_fault, 1);
     }
 

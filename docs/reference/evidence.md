@@ -231,14 +231,16 @@ These are the faults:
 
 Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
 not what a `deriving` clause writes. A number that is part of a type, such as the 3 in `Vector Nat 3`,
-is not changed, because no program can get it wrong. Up to 100 faults are tried for each spec, spread evenly over
+is not changed, because no program can get it wrong. A condition of the project such as `Good n` is
+changed where the model decides it. Up to 100 faults are tried for each spec, spread evenly over
 the model.
 
 A change can break a proof next to it, as in `if h : n < 5 then ...`. `verify` runs such a copy
 without its proofs, so the fault is tried like any other. Where the code of Lean relies on such a proof,
 as an index into a list does, the copy first checks that it still holds. If it does not, the
 changed model has no answer, and the fault shows as
-`{"error":"a value is outside of its bounds"}`.
+`{"error":"a value is outside of its bounds"}`. This happens where the copy makes such a value, so a
+fault that breaks a bound counts as noticed even if the rest of the model does not use that value.
 
 A fault counts as **noticed** when the changed model gives another answer than the model on an
 input that the suite compared, and as **missed** when only another input shows the difference. All
@@ -248,6 +250,7 @@ others are **undecided**, and `11 of 12 faults noticed` leaves them out:
 |---|---|
 | `noInput` | No tried input shows a difference. The change may mean the same, or `verify` did not find the input that shows it. |
 | `didNotFinish` | The changed model took more than 20 times the steps of the model on an input, mostly in a loop, and no other input shows a difference |
+| `doesNotFit` | The change does not fit the types around it, so there is no such model. In `Fin.last (if a ≤ 3 then 0 else 7)` the condition is also a part of the type of the result. |
 | `rejected` | The changed model breaks a proof, and it is not safe to run it without that proof |
 | `crashed` | The changed model crashed or needed too much memory |
 | `notBuilt` | Lean could not compile the changed model |
@@ -255,7 +258,9 @@ others are **undecided**, and `11 of 12 faults noticed` leaves them out:
 `verify` could not test the last three. After 11 crashes in one spec it does not try the rest, which
 counts in `notRun` without an entry in the list. The report names five of each kind. Conditions that
 became always true or always false come first among the undecided ones: maybe no input ever tried
-that condition both ways.
+that condition both ways. No fault is lost: the noticed, the missed, the undecided and those not
+tried make up all faults of the model. Where a suite compares all inputs, faults that change no
+answer are in `harmless` of the JSON report.
 
 ```text
   Not tested, rejected by Lean: `i < rates.size` became `i ≤ rates.size`

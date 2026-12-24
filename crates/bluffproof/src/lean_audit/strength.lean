@@ -131,6 +131,11 @@ private def isOfType (env : Environment) (name : Name) : Bool :=
         type := type.getPrefix
       return false
 
+/-- Whether Lean made the definition for its own use, as `f._unary`. A definition in the source can
+have such a name, too. -/
+private def isAuxiliary (env : Environment) (name : Name) : Bool :=
+  (privateToUserName name).isInternalDetail && (declRangeExt.find? (level := .server) env name).isNone
+
 /-- Whether a `deriving` clause wrote `name`: an instance, or a part of one. Its place is inside the
 declaration of the type, where nobody can write a definition by hand. In every other case somebody
 may have written it, whatever its name is. -/
@@ -158,7 +163,7 @@ private def readModel (env : Environment) (isProject : Name → Bool) (module : 
   let isCopied (name : Name) : MetaM Bool := do
     let isDefinition := env.find? name matches some (.defnInfo _) | some (.opaqueInfo _)
     unless isProject name && isDefinition do return false
-    return !env.isProjectionFn name && !isOfType env name && !isMatcherCore env name && !(privateToUserName name).isInternalDetail
+    return !env.isProjectionFn name && !isOfType env name && !isMatcherCore env name && !isAuxiliary env name
   let reach (root : Name) (calls : Std.HashMap Name (Array Name)) := do
     let mut calls := calls
     let mut pending := #[root]
@@ -241,11 +246,6 @@ private def withSteps (env : Environment) : IO Environment := do
   if state.commandState.messages.hasErrors then throw <| IO.userError "the step counter does not compile"
   return state.commandState.env
 
-/-- Whether the definition belongs to Lean. Its code relies on the proofs that it asks for. -/
-private def isOfToolchain (env : Environment) (name : Name) : Bool :=
-  (env.getModuleIdxFor? name).any fun index =>
-    [`Init, `Std, `Lean].contains env.header.moduleNames[index.toNat]!.getRoot
-
 /-- Whether `proposition` holds, or `none` when a computation does not tell. -/
 private def holdsByComputation? (proposition : Expr) : MetaM (Option Bool) := do
   try
@@ -265,6 +265,8 @@ private partial def anyValue? (type : Expr) (params : Array Expr) (depth : Nat :
   for param in params do
     if ← isDefEq (← inferType param) type then return some param
   let .const name levels := type.getAppFn | return none
+  if let (``Decidable, #[condition]) := type.getAppFnArgs then
+    return some (← mkAppOptM ``Decidable.isFalse #[condition, proofOf (mkNot condition)])
   let ofLean := isOfToolchain (← getEnv) name
   if ofLean then
     if let some instance' ← synthInstance? (← mkAppM ``Inhabited #[type]) then
@@ -279,7 +281,8 @@ private partial def anyValue? (type : Expr) (params : Array Expr) (depth : Nat :
       let field? ← if ← isProp domain then do
           let holds? ← holdsByComputation? domain
           pure <| if holds? == some true || (holds?.isNone && !ofLean) then some (proofOf domain) else none
-        else anyValue? domain params (depth - 1)
+        -- 0 is in most limits, and a number of the model need not be.
+        else anyValue? domain (if ofLean && domain.isConstOf ``Nat then #[] else params) (depth - 1)
       match field? with
       | some field =>
         value := mkApp value field
@@ -326,6 +329,8 @@ private def guarded (isCopied : Name → Bool) (strict : Bool) (term : Expr) : M
   if env.find? name matches some (.ctorInfo _) then
     -- The code of Lean does not know what the proof of a `Subtype` says.
     if !isOfToolchain env name || name == ``Subtype.mk then return term
+  -- Nor does it read anything because of the proof in a decision. A look could need that decision.
+  if (← whnfR (← inferType term)).isAppOf ``Decidable then return term
   let args := term.getAppArgs
   let mut type ← inferType term.getAppFn
   let mut conditions := #[]
@@ -360,26 +365,7 @@ where
 
 /-- `body` without its proofs, and with checks where the code of Lean relies on them. -/
 private def withoutProofs (isCopied : Name → Bool) (strict : Bool) (body : Expr) : MetaM Expr :=
-  Meta.transform body (pre := erase) (post := fun term => return .done (← guarded isCopied strict term))
-where
-  erase (term : Expr) : MetaM TransformStep := do
-    if ← isProof term then return .done term
-    match term with
-    | .letE name type _ body nondep =>
-      if ← isProp type then return .continue (some (.letE name type (proofOf type) body nondep))
-      return .continue
-    | .app .. =>
-      let function := term.getAppFn
-      let mut args := term.getAppArgs
-      let mut type ← inferType function
-      for position in [0:args.size] do
-        type ← whnf type
-        let .forallE _ domain result _ := type | break
-        let domain := domain.headBeta
-        if ← isProp domain then args := args.set! position (proofOf domain)
-        type := result.instantiate1 args[position]!
-      return .continue (some (mkAppN function args))
-    | _ => return .continue
+  Meta.transform body (pre := eraseProofs.erase) (post := fun term => return .done (← guarded isCopied strict term))
 
 /-- Groups definitions that call each other. One declaration must hold the whole group, and no more
 than that, because all its parts share their universe parameters. -/
@@ -1058,7 +1044,8 @@ private def printStatus (kind : String) (spec : Spec) (index : Nat) (status : St
         | .error message => Json.mkObj [("error", .str message)])]
   print kind <| [("spec", toJson spec.id), ("index", toJson index)] ++ status
 
-/-- The faults of the model, without those that change nothing and those that say the same. -/
+/-- The faults of the model, without those that change nothing and those that say the same. One that
+does not fit is in the list, too. -/
 private def listFaults (prepared : Prepared) : IO (Except String (Array (Name × Fault × Expr))) := do
   let { source, model, .. } := prepared
   let mut found := #[]
@@ -1068,12 +1055,19 @@ private def listFaults (prepared : Prepared) : IO (Except String (Array (Name ×
     -- A type or a proposition is not computed.
     let faults := do
       if ← isTypeFormerType info.type then return #[]
-      faultsIn body
+      bodyFaults body
     match ← inEnvironment source faults with
     | .error error => return .error s!"cannot read {site}: {error}"
     | .ok (faults, _) =>
       let mut seen : Std.HashSet Expr := .ofArray #[body]
+      let unfit := faults.filter (!·.1.fits)
       for (fault, term) in faults do
+        if !fault.fits then
+          -- An implicit argument repeats what the type of another argument says.
+          let isRepeated := fault.isImplicit && unfit.any fun (other, _) =>
+            !other.isImplicit && other.before == fault.before && other.after == fault.after
+          unless isRepeated do found := found.push (site, fault, term)
+          continue
         if seen.contains term then continue
         seen := seen.insert term
         found := found.push (site, fault, term)
@@ -1154,6 +1148,9 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
       IO.Process.exit 0
     let (site, fault, term) := kept[index]!
     printFault spec env index site fault
+    if !fault.fits then
+      printStatus "result" spec index (.undecided "doesNotFit")
+      continue
     let status ← match ← prepared.compile s!"fault{index}" site term with
       | .rejected => pure (.undecided "rejected")
       | .failed => pure (.undecided "notBuilt")

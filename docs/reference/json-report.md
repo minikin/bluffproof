@@ -172,7 +172,10 @@ compared. It is left out when the score is off or the run failed before it.
   "moduleName": "Specs.Freight",
   "status": "scored",
   "suites": [{ "suite": "Python", "noticed": 11, "missed": 1 }],
+  "candidates": 12,
   "undecided": 0,
+  "leftOut": 0,
+  "harmless": 0,
   "notRun": 0,
   "untried": 0,
   "faults": [
@@ -198,7 +201,10 @@ compared. It is left out when the score is off or the run failed before it.
 | `status` | `scored`, `noFaults` when no small fault changes the model, or `unavailable` with the cause in `reason` |
 | `suites` | The faults each suite noticed and missed. `noticedEveryRun` counts those that an input of every run notices. It is left out for a hand-written spec, where `verify` does not know which inputs come again. |
 | `decidedEveryRun` | How many faults every run decides, whichever inputs it draws. Left out for a hand-written spec. `min_percent` is compared with `noticedEveryRun * 100 / (decidedEveryRun + notRun)` of each suite, without the fraction. |
+| `candidates` | How many faults the model has. It is the sum of `noticed` and `missed` of any suite, `undecided`, `harmless` and `untried`. |
 | `undecided` | How many faults no tried input tells from the model, or that `verify` could not test. `noticed` and `missed` leave them out. |
+| `leftOut` | How many of the undecided faults do not fit the types around them: `doesNotFit`. They are not in the percentage. |
+| `harmless` | How many faults change no answer. `verify` knows it only where a suite compares all inputs. |
 | `notRun` | How many of the undecided faults `verify` could not test: `rejected`, `notBuilt` and `crashed`. They count as not noticed for `min_percent`. The other undecided faults are not in the percentage. |
 | `minPercent` | The threshold of the project. Only in a run where every spec reaches it. |
 | `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |

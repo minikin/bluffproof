@@ -465,7 +465,10 @@
               "moduleName",
               "status",
               "suites",
+              "candidates",
               "undecided",
+              "leftOut",
+              "harmless",
               "notRun",
               "untried",
               "faults"
@@ -513,6 +516,15 @@
               "decidedEveryRun": {
                 "type": "integer"
               },
+              "candidates": {
+                "type": "integer"
+              },
+              "leftOut": {
+                "type": "integer"
+              },
+              "harmless": {
+                "type": "integer"
+              },
               "minPercent": {
                 "type": "integer"
               },
@@ -552,6 +564,7 @@
                       "enum": [
                         "noInput",
                         "didNotFinish",
+                        "doesNotFit",
                         "rejected",
                         "notBuilt",
                         "crashed"

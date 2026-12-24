@@ -143,7 +143,8 @@ Files and toolchain:
   and `BP306` for a spec without one. It is refused for hand-written specs, whose inputs can change
   from run to run. A fault that could not be tested is listed and counts as not noticed for the
   threshold. The report also names up to five undecided faults, and says how many there are when a
-  run reaches the threshold. `[strength] enabled = false` turns the score off.
+  run reaches the threshold. A fault that does not fit the types around it is among them, and the
+  JSON report has a count for every fault of the model. `[strength] enabled = false` turns the score off.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.
 - `bluffproof guide` prints one guide with everything a coding agent needs. The README has a

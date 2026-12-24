@@ -32,6 +32,10 @@ structure Fault where
   /-- Two bodies for the search of the limit of that condition: with it alone, and with true, in
   the place of the whole condition. They differ where it does not hold. -/
   alone? : Option (Expr × Expr) := none
+  /-- Whether there is a model with the change. If not, the term next to the fault is unchanged. -/
+  fits : Bool := true
+  /-- Whether the change is in an implicit argument, which can repeat what another one says. -/
+  isImplicit : Bool := false
   deriving Inhabited
 
 /-- Stands for a proof. The compiled model has no proofs, so a change may leave one without a
@@ -53,44 +57,148 @@ private def widen (faults : Faults) (whole : Expr) : Faults :=
   faults.map fun (fault, term) =>
     if fault.isBare then ({ fault with around? := some (whole, term), isBare := false }, term) else (fault, term)
 
-/-- Builds a term that decides `condition`. Without a way to decide it the term does not compile,
-and the report says so. -/
-private def withDecision (condition : Expr) (build : Expr → Expr → Expr) : MetaM Expr := do
-  try return build condition (← synthInstance (mkApp (mkConst ``Decidable) condition))
-  catch _ => return build condition (mkConst `Strength.undecidable)
+/-- Builds a term that decides `condition`, if there is a way to decide it. -/
+private def withDecision? (condition : Expr) (build : Expr → Expr → MetaM Expr) : MetaM (Option Expr) := do
+  try return some (← build condition (← synthInstance (mkApp (mkConst ``Decidable) condition)))
+  catch _ => return none
+
+/-- A fault that does not fit the terms around it. `term` stays as it is, and the report names the
+fault. Every change that cannot be made takes this way, so that none is lost. -/
+private def leftOut (fault : Fault) (term : Expr) : Fault × Expr :=
+  ({ fault with fits := false, alone? := none }, term)
+
+/-- Whether the definition belongs to Lean. -/
+def isOfToolchain (env : Environment) (name : Name) : Bool :=
+  (env.getModuleIdxFor? name).any fun index =>
+    [`Init, `Std, `Lean].contains env.header.moduleNames[index.toNat]!.getRoot
+
+/-- The changes in the definition of a proposition of the project, such as `Good n`. They stand in
+the place of the call, because Lean has to find a new way to decide the changed one. -/
+private def definitionFaults (condition : Expr) (change : Expr → MetaM Faults) : MetaM Faults := do
+  let env ← getEnv
+  let some name := condition.getAppFn.constName? | return #[]
+  if isOfToolchain env name || isMatcherCore env name then return #[]
+  let some value ← delta? condition.getAppFn | return #[]
+  let args := condition.getAppArgs
+  lambdaBoundedTelescope value args.size fun params body => do
+    if params.size != args.size then return ← change (value.beta args)
+    let called (term : Expr) := term.replaceFVars params args
+    return (← change body).map fun (fault, changed) =>
+      ({ fault with before := called fault.before, after := called fault.after, part? := fault.part?.map called
+                    around? := fault.around?.map fun (a, b) => (called a, called b) }, called changed)
+
+/-! ## Proofs in a changed term -/
+
+/-- `body` with `lcProof` in the place of each proof. -/
+def eraseProofs (body : Expr) : MetaM Expr :=
+  Meta.transform body (pre := erase)
+where
+  erase (term : Expr) : MetaM TransformStep := do
+    if ← isProof term then return .done term
+    match term with
+    | .letE name type _ body nondep =>
+      if ← isProp type then return .continue (some (.letE name type (proofOf type) body nondep))
+      return .continue
+    | .app .. =>
+      let function := term.getAppFn
+      let mut args := term.getAppArgs
+      let mut type ← inferType function
+      for position in [0:args.size] do
+        type ← whnf type
+        let .forallE _ domain result _ := type | break
+        let domain := domain.headBeta
+        if ← isProp domain then args := args.set! position (proofOf domain)
+        type := result.instantiate1 args[position]!
+      return .continue (some (mkAppN function args))
+    | _ => return .continue
+
+/-- `arg` with the propositions that a function of the type `type` gets proofs of. -/
+private partial def fitArg (arg type : Expr) : MetaM Expr := do
+  let .lam name domain body binder := arg | return arg
+  let .forallE _ wanted result _ ← whnf type | return arg
+  let wanted := wanted.headBeta
+  let isOther ← isProp wanted <&&> isProp domain <&&> do return !(← isDefEq domain wanted)
+  withLocalDecl name binder (if isOther then wanted else domain) fun param => do
+    mkLambdaFVars #[param] (← fitArg (body.instantiate1 param) (result.instantiate1 param))
+
+/-- The application after a change of one argument. The cases of `match h : n with` get a proof
+about `n`, which now says something else. -/
+private def fitProofs (function : Expr) (args : Array Expr) : MetaM Expr := do
+  try
+    let mut fitted := args
+    let mut type ← inferType function
+    for position in [0:args.size] do
+      let .forallE _ domain result _ ← whnf type | break
+      fitted := fitted.set! position (← fitArg args[position]! domain)
+      type := result.instantiate1 fitted[position]!
+    return mkAppN function fitted
+  catch _ => return mkAppN function args
+
+/-- Whether `changed` has the type `type`, apart from its proofs. -/
+private def fits (changed type : Expr) : MetaM Bool := do
+  try
+    let changed ← eraseProofs changed
+    isTypeCorrect changed <&&> do isDefEq (← inferType changed) type
+  catch _ => return false
 
 private def isNumber (type : Expr) : MetaM Bool := do
   let type ← whnfR type
   return type.isConstOf ``Nat || type.isConstOf ``Int
 
-/-- The changes of the operators in a condition: the part before and after, and the condition. -/
-private partial def conditionFaults (condition : Expr) : MetaM (Array (Expr × Expr × Expr)) := do
+/-- The changes of the operators in a condition, each with the changed condition. -/
+private partial def conditionFaults (condition : Expr) : MetaM Faults := do
   let condition := condition.consumeMData
+  let function := condition.getAppFn
   let args := condition.getAppArgs
-  let compared (operator : Name) (α a b : Expr) := do
-    unless ← isNumber α do return #[]
-    let changed ← mkAppOptM operator #[α, none, a, b]
-    return #[(condition, changed, changed)]
+  let lctx ← getLCtx
+  let insts ← getLocalInstances
+  let one (changed : Expr) : Fault × Expr :=
+    ({ before := condition, after := changed, part? := some condition, lctx, insts }, changed)
+  let compared (operator : Name) (α a b : Expr) : MetaM Faults := do
+    try return #[one (← mkAppOptM operator #[α, none, a, b])]
+    catch _ => return #[leftOut { (one condition).1 with after := mkConst operator [0] } condition]
   let connected (other : Name) (a b : Expr) := do
-    let left := (← conditionFaults a).map fun (old, new, a) => (old, new, mkApp2 condition.getAppFn a b)
-    let right := (← conditionFaults b).map fun (old, new, b) => (old, new, mkApp2 condition.getAppFn a b)
-    let swapped := mkApp2 (mkConst other) a b
-    return left ++ right |>.push (condition, swapped, swapped)
-  let renamed (other : Name) :=
-    let changed := mkAppN (mkConst other condition.getAppFn.constLevels!) args
-    #[(condition, changed, changed)]
+    let left := (← conditionFaults a).map fun (fault, a) => (fault, mkApp2 function a b)
+    let right := (← conditionFaults b).map fun (fault, b) => (fault, mkApp2 function a b)
+    return left ++ right |>.push (one (mkApp2 (mkConst other) a b))
   match condition.getAppFnArgs with
   | (``LE.le, #[α, _, a, b]) => compared ``LT.lt α a b
   | (``LT.lt, #[α, _, a, b]) => compared ``LE.le α a b
   | (``GE.ge, #[α, _, a, b]) => compared ``GT.gt α a b
   | (``GT.gt, #[α, _, a, b]) => compared ``GE.ge α a b
   -- `(b : Bool) = true` is how Lean reads a `Bool` as a condition. The walk changes the `Bool`.
-  | (``Eq, #[_, _, b]) => return if b.isConstOf ``Bool.true then #[] else renamed ``Ne
-  | (``Ne, #[_, _, _]) => return renamed ``Eq
+  | (``Eq, #[_, _, b]) =>
+    return if b.isConstOf ``Bool.true then #[] else #[one (mkAppN (mkConst ``Ne function.constLevels!) args)]
+  | (``Ne, #[_, _, _]) => return #[one (mkAppN (mkConst ``Eq function.constLevels!) args)]
   | (``And, #[a, b]) => connected ``Or a b
   | (``Or, #[a, b]) => connected ``And a b
-  | (``Not, #[a]) => return (← conditionFaults a).map fun (old, new, a) => (old, new, mkNot a)
-  | _ => return #[]
+  | (``Not, #[a]) => return (← conditionFaults a).map fun (fault, a) => (fault, mkNot a)
+  | _ =>
+    return (← insideParts condition conditionFaults) ++ (← definitionFaults condition conditionFaults)
+where
+  /-- The changes in the propositions that `∀`, `∃` or the cases of a `match` put together. -/
+  insideParts (condition : Expr) (change : Expr → MetaM Faults) : MetaM Faults := do
+    if condition.isForall then return ← underForall condition change
+    let args := condition.getAppArgs
+    let mut found := #[]
+    for position in [0:args.size] do
+      found := found ++ (← rebuild (← underLambda args[position]! change) fun arg =>
+        return mkAppN condition.getAppFn (args.set! position arg))
+    return found
+  underForall (condition : Expr) (change : Expr → MetaM Faults) : MetaM Faults := do
+    let .forallE name domain body binder := condition | return #[]
+    let inDomain ← if ← isProp domain then change domain else pure #[]
+    let inBody ← withLocalDecl name binder domain fun param => do
+      rebuild (← change (body.instantiate1 param)) (mkForallFVars #[param] ·) (leavesTerm := true)
+    return inDomain.map (fun (fault, domain) => (fault, .forallE name domain body binder)) ++ inBody.map general
+  underLambda (arg : Expr) (change : Expr → MetaM Faults) : MetaM Faults := do
+    let type ← inferType arg
+    if type.isProp then return ← change arg
+    unless type.isForall && (← forallTelescopeReducing type fun _ result => return result.isProp) do return #[]
+    lambdaTelescope arg fun params body => do
+      return (← rebuild (← change body) (mkLambdaFVars params ·) (leavesTerm := true)).map general
+  /-- The search cannot look at a condition about a bound variable alone. -/
+  general (one : Fault × Expr) : Fault × Expr := ({ one.1 with part? := none }, one.2)
 
 /-- The condition whose limit the search looks for. Two numbers are equal at a single place, which
 is easy to miss. It is where `≤` between them ends. -/
@@ -145,29 +253,30 @@ private def rootFaults (term : Expr) : MetaM Faults := do
     let some (.ctorInfo ctor) := env.find? name | return #[]
     let some info := enum? env ctor.induct | return #[]
     return #[one (mkConst info.ctors[(ctor.cidx + 1) % info.ctors.length]!) true]
-  let attempt (after : MetaM Expr) : MetaM Faults := do
-    try return #[one (← after)] catch _ => return #[]
+  let attempt (after : MetaM Expr) (name : Expr) (isBare := false) : MetaM Faults := do
+    try return #[one (← after) isBare] catch _ => return #[leftOut (one name).1 term]
   match term with
   | .const name _ => return constant name
+  | .lit (.natVal n) =>
+    return (if n > 0 then #[one (mkRawNatLit (n - 1)) true] else #[]).push (one (mkRawNatLit (n + 1)) true)
   | .lit (.strVal text) => return #[one (mkStrLit (text ++ "x")) true]
   | _ => pure ()
   match term.getAppFnArgs with
   | (``OfNat.ofNat, #[α, .lit (.natVal n), _]) =>
-    try
-      let mut found := #[]
-      if n > 0 then found := found.push (one (← mkNumeral α (n - 1)) true)
-      return found.push (one (← mkNumeral α (n + 1)) true)
-    catch _ => return #[]
+    let numeral (n : Nat) := attempt (mkNumeral α n) (mkRawNatLit n) (isBare := true)
+    return (← if n > 0 then numeral (n - 1) else pure #[]) ++ (← numeral (n + 1))
   | (``Char.ofNat, #[.lit (.natVal n)]) =>
     return #[one (mkApp term.getAppFn (mkRawNatLit (n + 1))) true]
   | (``Option.some, #[α, _]) => return #[one (mkApp (mkConst ``Option.none term.getAppFn.constLevels!) α)]
-  | (``Min.min, #[α, _, a, b]) => attempt (mkAppOptM ``Max.max #[α, none, a, b])
-  | (``Max.max, #[α, _, a, b]) => attempt (mkAppOptM ``Min.min #[α, none, a, b])
   | (name, args) =>
+    let swapped (other : Name) (types : Nat) :=
+      let some' := Array.map some
+      attempt (mkAppOptM other (some' (args.extract 0 types) ++ #[none] ++ some' (args.extract (types + 1))))
+        (mkConst other (term.getAppFn.constLevels!))
+    if name == ``Min.min && args.size ≥ 2 then return ← swapped ``Max.max 1
+    if name == ``Max.max && args.size ≥ 2 then return ← swapped ``Min.min 1
     if let some other := otherOperator? name then
-      let #[α, _, _, _, a, b] := args | return #[]
-      unless ← isNumber α do return #[]
-      return ← attempt (mkAppOptM other #[α, α, none, none, a, b])
+      if args.size ≥ 4 then return ← swapped other 3
     if let some other := otherFunction? name then
       return #[one (mkAppN (mkConst other term.getAppFn.constLevels!) args)]
     return #[]
@@ -212,24 +321,28 @@ private def caseFaults (term : Expr) : MetaM Faults := do
   for index in [0:count] do
     let own := args[first + index]!
     let fields := info.altNumParams[index]!
-    let change? ← lambdaBoundedTelescope own fields fun params before => do
+    let changes ← lambdaBoundedTelescope own fields fun params before => do
+      let mut unfit := #[]
       for step in [1:count] do
         let other := (index + step) % count
-        let result? ← lambdaBoundedTelescope args[first + other]! info.altNumParams[other]! fun others after => do
+        let (after, isWhole, lctx) ← lambdaBoundedTelescope args[first + other]! info.altNumParams[other]! fun others after => do
           if after.hasAnyFVar fun fvar => others.any (·.fvarId! == fvar) then
-            unless others.size == params.size do return none
-            let after := after.replaceFVars others params
-            return if ← (do isTypeCorrect after) then some after else none
-          return some after
-        let some after := result? | continue
+            if others.size == params.size then
+              let changed := after.replaceFVars others params
+              if ← fits changed (← inferType before) then return (changed, true, ← getLCtx)
+            return (after, false, ← getLCtx)
+          return (after, true, ← getLCtx)
         if after == before then continue
         let fault : Fault := {
           kind := .wrongCase (index + 1) count, before, after, subject? := args[info.getFirstDiscrPos]?
-          lctx := ← getLCtx, insts := ← getLocalInstances }
-        return some (fault, ← mkLambdaFVars params after)
-      return none
-    if let some (fault, changed) := change? then
-      found := found.push (fault, mkAppN term.getAppFn (args.set! (first + index) changed))
+          lctx, insts := ← getLocalInstances }
+        if isWhole then
+          let changed ← mkLambdaFVars params after
+          return #[(fault, mkAppN term.getAppFn (args.set! (first + index) changed))]
+        unfit := unfit.push (leftOut fault term)
+      -- No other result fits this case.
+      return unfit.extract 0 1
+    found := found ++ changes
   return found
 
 /-- Whether the type of the result, or of another argument than a proof, says the value of the
@@ -244,6 +357,19 @@ private def isInTypes (type : Expr) : MetaM Bool := do
         let type ← Core.betaReduce (← inferType other)
         return type.containsFVar param.fvarId! && !(← isProp type)
 
+/-- Leaves out the changes of `term : type` that have another type. -/
+private def fitting (faults : Faults) (type term : Expr) : MetaM Faults :=
+  faults.mapM fun (fault, changed) => do
+    return if !fault.fits || (← fits changed type) then (fault, changed) else leftOut fault term
+
+/-- The condition when Lean found the decision `value` of it, and `value` holds no condition itself. -/
+private def decidedBy? (type value : Expr) : MetaM (Option Expr) := do
+  let (``Decidable, #[condition]) := (← whnfR type).getAppFnArgs | return none
+  let some name := value.consumeMData.getAppFn.constName? | return none
+  let env ← getEnv
+  let isWritten := name == ``ite || name == ``dite || isMatcherCore env name
+  return if isWritten then none else some condition
+
 mutual
 
 /-- Every fault in `term`, which the compiled model computes. -/
@@ -253,7 +379,7 @@ private partial def faultsIn (term : Expr) : MetaM Faults := do
   | .lam .. => lambdaBoundedTelescope term 1 fun params body => do
     rebuild (← faultsIn body) (mkLambdaFVars params ·) (leavesTerm := true)
   | .letE name type value body nondep =>
-    let inValue ← rebuild (← faultsOf type value) (leavesTerm := true) fun value =>
+    let inValue ← rebuild (← fitting (← faultsOf type value) type value) (leavesTerm := true) fun value =>
       return .letE name type value body nondep
     let inBody ← withLetDecl name type value (nondep := nondep) fun local' => do
       rebuild (← faultsIn (body.instantiate1 local')) (leavesTerm := true)
@@ -266,9 +392,14 @@ private partial def faultsIn (term : Expr) : MetaM Faults := do
 /-- Whether an instance argument holds functions of its own, and not only names of instances. Lean
 finds the instances that decide a condition again after each change. -/
 private partial def isWritten (instance' : Expr) : MetaM Bool := do
-  let some name := instance'.consumeMData.getAppFn.constName? | return false
-  let some (.ctorInfo ctor) := (← getEnv).find? name | return false
-  return ctor.induct != ``Decidable
+  let instance' := instance'.consumeMData
+  if (← isClass? (← inferType instance')) == some ``Decidable then return false
+  let some name := instance'.getAppFn.constName? | return !instance'.getAppFn.isFVar
+  let env ← getEnv
+  if env.find? name matches some (.ctorInfo _) then return true
+  let args ← instance'.getAppArgs.filterM fun arg => return (← isClass? (← inferType arg)).isSome
+  if ← args.anyM isWritten then return true
+  return !isInstanceCore env name && !env.isProjectionFn name && instance'.isApp
 
 private partial def applicationFaults (term : Expr) : MetaM Faults := do
   let function := term.getAppFn
@@ -294,21 +425,40 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
     type := body
     if binder.isInstImplicit && !(← isWritten args[position]!) then continue
     let domain := domain.instantiateRevRange start position args
-    let put (args : Array Expr) (arg : Expr) := return mkAppN function (args.set! position arg)
+    if let some condition ← decidedBy? domain args[position]! then
+      -- `match decision with | isTrue _ => .. | isFalse _ => ..`
+      if (← (args.extract 0 position).anyM fun arg => return arg == condition) then continue
+      let build changed instance' :=
+        fitProofs function <| (args.map (·.replace fun part => if part == condition then some changed else none)).set! position instance'
+      let faults ← decided term condition build (← build (mkConst ``True) (mkConst ``instDecidableTrue))
+        (← build (mkConst ``False) (mkConst ``instDecidableFalse))
+      found := found ++ (← fitting faults (← inferType term) term)
+      continue
+    let isIndex ← isInTypes arrow
+    let put (args : Array Expr) (arg : Expr) :=
+      let args := args.set! position arg
+      if isIndex then fitProofs function args else return mkAppN function args
     -- The search looks at one side of `a && b` or `a || b` alone, too.
     let others := match neutral? with
       | some value => args.set! (1 - position) (mkConst value)
       | none => args
     let mut inside ← rebuild (← faultsOf domain args[position]!) (put args) (wrapAlone := put others)
-    if !inside.isEmpty && (← isInTypes arrow) then
-      -- The `3` of `Vector Nat 3` is a part of a type, where no program can have a mistake.
-      let whole ← inferType term
-      inside ← inside.filterM fun (_, changed) => isTypeCorrect changed <&&> do isDefEq (← inferType changed) whole
-    found := found ++ widen inside term
+    inside := widen inside term
+    if !inside.isEmpty && isIndex then
+      let isImplicit := binder.isImplicit || binder.isStrictImplicit
+      if isImplicit && function.constName?.any (isOfToolchain (← getEnv)) then
+        -- The `3` of `Vector Nat 3` is a part of a type, where no program can have a mistake. A
+        -- condition in a type can hold one, and the report names it.
+        inside := inside.filter (·.1.alone?.isSome)
+      inside ← fitting (inside.map fun (fault, changed) => ({ fault with isImplicit }, changed)) (← inferType term) term
+    found := found ++ inside
   return found
 
 /-- The faults in `value : type`, unless it is a type, a proof or an instance. -/
 private partial def faultsOf (type value : Expr) : MetaM Faults := do
+  if let some condition ← decidedBy? type value then
+    return ← decided value condition (fun _ instance' => return instance') (mkConst ``instDecidableTrue)
+      (mkConst ``instDecidableFalse)
   let type ← whnfR type
   if type.isSort then return #[]
   if type.isForall then
@@ -321,54 +471,105 @@ private partial def decisionFaults (term : Expr) : MetaM Faults := do
   let function := term.getAppFn
   match term.getAppFnArgs with
   | (``Decidable.decide, #[condition, _]) =>
-    let build condition instance' := mkApp2 function condition instance'
-    decided condition build (mkConst ``Bool.true) (mkConst ``Bool.false)
+    let build condition instance' := return mkApp2 function condition instance'
+    decided term condition build (mkConst ``Bool.true) (mkConst ``Bool.false)
   | (``ite, #[α, condition, _, yes, no]) =>
-    let build condition instance' := mkAppN function #[α, condition, instance', yes, no]
-    decided condition build yes no
+    let build condition instance' := return mkAppN function #[α, condition, instance', yes, no]
+    decided term condition build yes no
   | (``dite, #[α, condition, _, yes, no]) =>
     let retype (branch type : Expr) := match branch with
       | .lam name _ body binder => .lam name type body binder
       | branch => branch
     let build condition instance' :=
-      mkAppN function #[α, condition, instance', retype yes condition, retype no (mkNot condition)]
+      return mkAppN function #[α, condition, instance', retype yes condition, retype no (mkNot condition)]
     let branch (branch proposition : Expr) := (mkApp branch (proofOf proposition)).headBeta
-    decided condition build (branch yes condition) (branch no (mkNot condition))
-  | _ => return #[]
+    decided term condition build (branch yes condition) (branch no (mkNot condition))
+  | _ => givenFaults term
 
-private partial def decided (condition : Expr) (build : Expr → Expr → Expr) (yes no : Expr) : MetaM Faults := do
+/-- The faults of a condition that a function takes together with its decision, as `low` does in
+`def low (condition : Prop) [Decidable condition]`, or of a condition with parameters. -/
+private partial def givenFaults (term : Expr) : MetaM Faults := do
+  let function := term.getAppFn
+  let args := term.getAppArgs
+  -- An instance such as that of `a ∧ b` only repeats the condition that it decides.
+  if function.constName?.any (isInstanceCore (← getEnv)) then return #[]
+  let mut found := #[]
+  for position in [0:args.size] do
+    let type ← inferType args[position]!
+    let isCondition ← if type.isProp then pure true else if type.isForall then
+      forallTelescopeReducing type fun _ result => return result.isProp else pure false
+    unless isCondition do continue
+    let decision? ← forallTelescopeReducing type fun params _ => do
+      let condition := mkAppN args[position]! params
+      (Array.range args.size).findM? fun other => do
+        if other ≤ position then return false
+        let type ← inferType args[other]!
+        unless ← (forallTelescopeReducing type fun _ result => return result.isAppOf ``Decidable) do return false
+        try isDefEq (← instantiateForall type params) (mkApp (mkConst ``Decidable) condition) catch _ => return false
+    let some decision := decision? | continue
+    found := found ++ (← forallTelescopeReducing type fun params _ => do
+      let build condition instance' := do
+        let args := args.set! position (← mkLambdaFVars params condition)
+        fitProofs function (args.set! decision (← mkLambdaFVars params instance'))
+      let yes ← build (mkConst ``True) (mkConst ``instDecidableTrue)
+      let no ← build (mkConst ``False) (mkConst ``instDecidableFalse)
+      decided term (mkAppN args[position]! params).headBeta build yes no)
+  return found
+
+private partial def decided (term condition : Expr) (build : Expr → Expr → MetaM Expr) (yes no : Expr) :
+    MetaM Faults := do
   let lctx ← getLCtx
   let insts ← getLocalInstances
-  let fault (kind : Kind) (before after : Expr) : Fault := { kind, before, after, lctx, insts }
-  let mut found := #[(fault .alwaysTrue condition (mkConst ``True), yes),
-    (fault .alwaysFalse condition (mkConst ``False), no)]
-  for (before, after, changed) in ← conditionFaults condition do
-    found := found.push ({ fault .replaced before after with part? := some before }, ← withDecision changed build)
-  found := found ++ (← insideCondition condition build)
+  let fault (kind : Kind) (after : Expr) : Fault := { kind, before := condition, after, lctx, insts }
+  let mut found := #[(fault .alwaysTrue (mkConst ``True), yes), (fault .alwaysFalse (mkConst ``False), no)]
+  for (fault, changed) in (← conditionFaults condition) ++ (← insideCondition condition) do
+    let changed? ← if fault.fits then withDecision? changed build else pure none
+    found := found.push <| match changed? with
+      | some changed => (fault, changed)
+      | none => leftOut fault term
   found.mapM fun (fault, term) => do
     let part ← searched (fault.part?.getD condition)
-    return ({ fault with part? := none, alone? := some (← withDecision part build, yes) }, term)
+    return ({ fault with part? := none, alone? := (← withDecision? part build).map (·, yes) }, term)
 
-/-- The faults of the terms that a condition compares. Lean finds the decision for each again. -/
-private partial def insideCondition (condition : Expr) (build : Expr → Expr → Expr) : MetaM Faults := do
+/-- The faults of the terms that a condition compares, each with the changed condition. -/
+private partial def insideCondition (condition : Expr) : MetaM Faults := do
   let condition := condition.consumeMData
   let function := condition.getAppFn
   let args := condition.getAppArgs
-  let mut found := #[]
+  -- This includes the parts of `∧`, `∨` and `¬`.
+  let mut found ← conditionFaults.insideParts condition insideCondition
+  found := found ++ (← definitionFaults condition insideCondition)
   for position in [0:args.size] do
     let arg := args[position]!
     let type ← inferType arg
-    if (← isClass? type).isSome then continue
+    if type.isProp || (← isClass? type).isSome then continue
     if condition.isAppOf ``Eq && position == 2 && arg.isConstOf ``Bool.true then continue
-    let put (arg : Expr) := mkAppN function (args.set! position arg)
-    if type.isProp then
-      -- Inside a part of a condition, `build` only puts the part back.
-      found := found ++ (← insideCondition arg fun part _ => put part)
-    else
-      found := found ++ widen ((← faultsOf type arg).map fun (fault, arg) =>
-        ({ fault with part? := some condition, alone? := none }, put arg)) condition
-  found.mapM fun (fault, changed) => return (fault, ← withDecision changed build)
+    let inside := (← faultsOf type arg).map fun (fault, arg) =>
+      ({ fault with part? := some condition, alone? := none }, mkAppN function (args.set! position arg))
+    found := found ++ widen inside condition
+  return found
 
 end
+
+/-- The faults in the body of a definition. One that decides `Good n` with the instances of Lean says
+nothing new: every place that uses the decision has the faults of `Good n`. -/
+partial def bodyFaults (body : Expr) : MetaM Faults := do
+  if body.isLambda then return ← lambdaTelescope body fun params body => do
+    rebuild (← bodyFaults body) (mkLambdaFVars params ·) (leavesTerm := true)
+  let (``Decidable, #[own]) := (← whnfR (← inferType body)).getAppFnArgs | return ← faultsIn body
+  let mut term := body.consumeMData
+  repeat
+    let function := term.getAppFn
+    let some name := function.constName? | break
+    unless isOfToolchain (← getEnv) name do break
+    -- `Nat.decLe a b` gets nothing but the numbers of the condition.
+    let isPlain ← term.getAppArgs.allM fun arg => return (← whnfR (← inferType arg)).isConstOf ``Nat
+    if isInstanceCore (← getEnv) name || name == ``inferInstance || isPlain then return #[]
+    unless [``id, ``cast, ``Eq.mpr, ``Eq.mp].contains name do break
+    let some last := term.getAppArgs.back? | break
+    let (``Decidable, #[condition]) := (← whnfR (← inferType last)).getAppFnArgs | break
+    unless ← isDefEq condition own do break
+    term := last.consumeMData
+  faultsIn body
 
 end Strength
