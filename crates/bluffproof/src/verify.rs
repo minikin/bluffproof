@@ -1486,10 +1486,8 @@ fn verify_project(
         report.passed = true;
         return 0;
     }
-    let inputs = match plan_parity_inputs(repo_root, plan, &gates) {
-        // A seed in a checkout would give every such run the same inputs.
-        Ok(inputs) if opts.fresh || proof_cache::in_ci() => inputs,
-        Ok(inputs) => inputs.repeat_failed(repo_root),
+    let inputs = match plan_parity_inputs(repo_root, opts.fresh, plan, &gates) {
+        Ok(inputs) => inputs,
         Err(err) => return parity_failed(report, err),
     };
     report.code_constants.clone_from(&inputs.code);
@@ -1639,13 +1637,14 @@ fn check_strength(
 
 fn plan_parity_inputs(
     repo_root: &Path,
+    fresh: bool,
     plan: &SuitePlan,
     gates: &LeanGateResult,
 ) -> Result<ParityInputs, String> {
     if plan.suites.is_empty() {
         return Ok(ParityInputs::default());
     }
-    ParityInputs::plan(
+    let inputs = ParityInputs::plan(
         repo_root,
         &gates.checked.features,
         &gates.checked.all_slugs,
@@ -1656,7 +1655,12 @@ fn plan_parity_inputs(
                     .run_lean(inputs::EXTRACTOR, modules, "the model constant extractor")
             })
         },
-    )
+    )?;
+    // A seed in a checkout would give every such run the same inputs.
+    if fresh || proof_cache::in_ci() {
+        return Ok(inputs);
+    }
+    Ok(inputs.repeat_failed(repo_root))
 }
 
 fn unmatched_override_error(oracle: &ParityOracle, built: &Result<OracleTarget, String>) -> String {
