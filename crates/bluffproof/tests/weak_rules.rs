@@ -250,6 +250,9 @@ fn a_statement_that_cannot_be_evaluated_leaves_its_faults_open() {
     assert_eq!(unread[0]["theorem"], format!("Specs.Parking.{RULE_2}"));
     let reason = unread[0]["reason"].as_str().expect("reason");
     assert!(reason.starts_with("Lean has no way to decide"), "{reason}");
+    let text = project.text();
+    let line = format!("faults: {} unclear, ", count(rules, "unclear"));
+    assert!(text.contains(&line), "{text}");
 }
 
 #[test]
@@ -361,19 +364,24 @@ const BOUND: &str = "def evaluate (input : SpecInput) : SpecOutput :=
   let n := input.minutes
   { fee := if h : n < 3 then #[0, 1, 2][n] else 2 }";
 
+/// What the check says about a feature with one rule, whose code returns `fee`.
+fn rules_of(feature: &str, model: &str, fee: &str, theorems: &str) -> Option<Value> {
+    let project = Project::with(feature)?;
+    let module = project.path("formal/Specs/Parking.lean");
+    splice(&module, "def evaluate", "-- BEGIN GENERATED WIRE", model);
+    splice(&module, "theorem rule_1", "end Specs.Parking", theorems);
+    project.adapter(&format!("return {{\"fee\": {fee}}}"));
+    Some(project.strength()["rules"].clone())
+}
+
 /// How the check counts the faults of a model, for a rule with its proof and a resident who stays for
 /// that many minutes and pays as much.
 fn resident_pays(model: &str, adapter: &str, rule: &str, minutes: u32) -> Option<Value> {
     let feature = format!(
         "# Feature: Parking\n\n## Rule: Residents pay by the minute\n\n### Scenario: Resident\n\n* Given minutes is {minutes} and resident is true\n* Then fee is {minutes}\n"
     );
-    let project = Project::with(&feature)?;
-    let module = project.path("formal/Specs/Parking.lean");
-    splice(&module, "def evaluate", "-- BEGIN GENERATED WIRE", model);
     let rule = format!("theorem rule_1_residents_pay_by_the_minute (input : SpecInput) {rule}");
-    splice(&module, "theorem rule_1", "end Specs.Parking", &rule);
-    project.adapter(&format!("return {{\"fee\": {adapter}}}"));
-    let rules = project.strength()["rules"].clone();
+    let rules = rules_of(&feature, model, adapter, &rule)?;
     // The statements themselves are fine.
     assert_eq!(rules["unread"], json!([]), "{rules:#}");
     assert_eq!(rules.get("reason"), None, "{rules:#}");
@@ -470,4 +478,106 @@ fn a_fault_that_a_limit_of_time_leaves_out_is_not_examined() {
         "Not checked whether the rules of Specs.Parking exclude {late} faults: the time ran out."
     );
     assert!(text.contains(&line), "{text}");
+}
+
+const WEIGHTS: &str = "# Feature: Parking
+
+## Rule: Heavy cars pay 7
+
+### Scenario: No car
+
+* Given a is 0, b is 0, c is 0 and d is 0
+* Then fee is 0
+";
+const WEIGHTS_MODEL: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.a * 7 + input.b * 11 + input.c * 13 + input.d * 17 ≥ 100003 then 7 else 0 }";
+const WEIGHTS_FEE: &str = "7 if value[\"a\"] * 7 + value[\"b\"] * 11 + value[\"c\"] * 13 + value[\"d\"] * 17 >= 100003 else 0";
+
+#[test]
+fn a_rule_about_the_fields_is_tried_with_those_of_the_input() {
+    let rule = |shape: &str, vars: &str, condition: &str, fee: &str| {
+        format!(
+            "theorem rule_1_heavy_cars_pay_7 {vars}{condition} :\n    (evaluate {shape}).fee = {fee} := by\n  simp_all [evaluate]"
+        )
+    };
+    let fee = "if a * 7 + b * 11 + c * 13 + d * 17 ≥ 100003 then 7 else 0";
+    let complete = rule("{ a, b, c, d }", "(a b c d : Nat)", "", fee);
+    let Some(rules) = rules_of(WEIGHTS, WEIGHTS_MODEL, WEIGHTS_FEE, &complete) else {
+        return;
+    };
+    assert!(count(&rules, "contradicted") > 10, "{rules:#}");
+    for field in ["accepted", "unclear"] {
+        assert_eq!(count(&rules, field), 0, "{field}: {rules:#}");
+    }
+
+    // One for the cars with `d := 0`, and none for the others.
+    let part = rule(
+        "{ input with d := 0 }",
+        "(input : SpecInput)",
+        "",
+        "if input.a * 7 + input.b * 11 + input.c * 13 ≥ 100003 then 7 else 0",
+    );
+    let rules = rules_of(WEIGHTS, WEIGHTS_MODEL, WEIGHTS_FEE, &part).expect("toolchain");
+    assert!(count(&rules, "contradicted") > 0, "{rules:#}");
+    assert!(count(&rules, "accepted") > 0, "{rules:#}");
+    assert_eq!(count(&rules, "unclear"), 0, "{rules:#}");
+    for gap in rules["gaps"].as_array().expect("gaps") {
+        assert_ne!(gap["input"]["d"], 0, "{gap:#}");
+    }
+}
+
+#[test]
+fn a_rule_that_was_not_tried_with_the_input_leaves_its_faults_open() {
+    let feature = "# Feature: Parking\n\n## Rule: One for each 37, and 3 more from 5000 on\n\n### Scenario: Short\n\n* Given minutes is 74\n* Then fee is 2\n";
+    let model = "def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.minutes ≥ 5000 then input.minutes / 37 + 3 else input.minutes / 37 }";
+    // Complete, but only for the right `k` and `r`.
+    let rule =
+        "theorem rule_1_one_for_each_37_and_3_more_from_5000_on (input : SpecInput) (k r : Nat)
+    (h : input.minutes = 37 * k + r) (hr : r < 37) :
+    (evaluate input).fee = if input.minutes ≥ 5000 then k + 3 else k := by
+  have : input.minutes / 37 = k := by omega
+  simp [evaluate, this]";
+    let fee = "value[\"minutes\"] // 37 + (3 if value[\"minutes\"] >= 5000 else 0)";
+    let Some(rules) = rules_of(feature, model, fee, rule) else {
+        return;
+    };
+    assert_eq!(rules["gaps"], json!([]), "{rules:#}");
+    assert!(count(&rules, "unclear") > 0, "{rules:#}");
+}
+
+#[test]
+fn a_theorem_inside_of_another_command_is_read() {
+    let theorem = |name: &str| {
+        format!(
+            "theorem {name} (a b c d : Nat) :\n    (evaluate {{ a, b, c, d }}).fee = if a * 7 + b * 11 + c * 13 + d * 17 ≥ 100003 then 7 else 0 := rfl"
+        )
+    };
+    let mutual = format!("mutual\n{}\nend", theorem("rule_1_heavy_cars_pay_7"));
+    let Some(rules) = rules_of(WEIGHTS, WEIGHTS_MODEL, WEIGHTS_FEE, &mutual) else {
+        return;
+    };
+    assert!(count(&rules, "contradicted") > 10, "{rules:#}");
+    assert_eq!(rules["gaps"], json!([]), "{rules:#}");
+    assert_eq!(rules["unread"], json!([]), "{rules:#}");
+}
+
+#[test]
+fn a_rule_about_each_place_of_a_list_is_tried_with_all_places() {
+    let feature = "# Feature: Parking\n\n## Rule: Each stay has its fee\n\n### Scenario: Two\n\n* Given the stays\n\n```json\n{\"stays\": [1, 60]}\n```\n\n* Then the answer is\n\n```json\n{\"fee\": [3, 7]}\n```\n";
+    let model = "def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := input.stays.map fun n => if n ≥ 50 then 7 else 2 * n + 1 }";
+    let rule =
+        "theorem rule_1_each_stay_has_its_fee (input : SpecInput) (output : SpecOutput) (i n : Nat)
+    (h : input.stays[i]? = some n) (ho : evaluate input = output) :
+    output.fee[i]? = some (if n ≥ 50 then 7 else 2 * n + 1) := by
+  simp [← ho, evaluate, h]";
+    let fee = "[7 if n >= 50 else 2 * n + 1 for n in value[\"stays\"]]";
+    let Some(rules) = rules_of(feature, model, fee, rule) else {
+        return;
+    };
+    assert!(count(&rules, "contradicted") > 5, "{rules:#}");
+    for field in ["accepted", "unclear"] {
+        assert_eq!(count(&rules, field), 0, "{field}: {rules:#}");
+    }
 }

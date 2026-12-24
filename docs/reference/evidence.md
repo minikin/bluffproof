@@ -366,13 +366,32 @@ A fault has one of these results, which the [JSON report](json-report.md#strengt
 | Result | Meaning |
 |---|---|
 | `contradicted` | A theorem or scenario is false for the faulty model. This is certain. |
-| `accepted` | None is false for any tried values. Values that were not tried could still contradict the fault, so this is a hint and not a proof that a rule is weak. |
-| `unclear` | None is false, but one that could be was not evaluated, or only in part. The report lists these statements in `unread` with the cause. Or the faulty model gives no answer for one of the values: it does not end within the limit of steps, or it ends the program. |
+| `accepted` | None is false for any tried values. Each theorem about `evaluate` was evaluated for the input that shows the fault, or its conditions exclude this input. |
+| `unclear` | None is false, but one that could be was not evaluated, or only in part. The report lists these statements in `unread` with the cause. Or a theorem about `evaluate` was not evaluated for the input that shows the fault, see below. Or the faulty model gives no answer for one of the values: it does not end within the limit of steps, or it ends the program. |
 | `untried` | It was not checked. It has no input that every run compares or that `verify` builds from those, or the score left it out, or the time ran out. |
 
 The values come from up to about 400 inputs, half of them the shortest, from the answers to them, and
 from the constants of the model. Of the accepted faults that change the same fields, the report shows
-the one with the shortest input. The text lists up to two for each spec and four in all.
+the one with the shortest input. The text lists up to two for each spec and four in all. One more line
+counts the faults without an answer:
+
+```text
+  Not known whether the rules exclude 5 faults: 2 unclear, 3 untried. --format json has the causes.
+```
+
+`verify` warns only when it knows what each theorem about `evaluate` says for the input that shows
+the fault. The variables of a theorem can be:
+
+- the input, or its fields, as in `(evaluate { a, b }).sum = a + b`. Patterns such as
+  `{ input with resident := false }`, `item :: rest` and `some limit` work too.
+- a value with few choices, such as a `Bool`.
+- an item or a place of a list, with a condition such as `item ∈ input.items`,
+  `place < input.items.length` or `input.items[place]? = some item`.
+- a value that a condition gives, such as `evaluate input = output`.
+
+A theorem with any other variable, such as `k` in `input.total = 37 * k + r → ...`, or about two inputs,
+can still contradict a fault. When it does not, the fault is `unclear`, because the right value may not
+have been tried. With `input.total / 37` in place of `k`, there is an answer.
 
 Lean cannot evaluate a statement about all numbers inside a conclusion, such as `∀ n, f n ≤ f (n + 1)`,
 or one with `∃` without a list to search. A theorem whose conditions no tried value meets is in
@@ -399,7 +418,7 @@ report says that the rules were not checked.
 
 On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
 about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
-take about 30 seconds more on four cores. Checking the rules adds about a quarter to the
+take about 30 seconds more on four cores. Checking the rules adds about 30 percent to the
 computing time of the score on these specs. Turn both off with `[strength] enabled = false` where that is
 too long.
 

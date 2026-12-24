@@ -146,7 +146,7 @@ Files and toolchain:
   run reaches the threshold. `[strength] enabled = false` turns the score off.
 - After a pass, `verify` also warns when the theorems and scenarios say less than a rule: it names a
   small fault in the model that none of them excludes, an input with both answers, and the rules that
-  allow both. The JSON report has the details in `strength[].rules`. The warning fails no run and does
+  allow both. One line counts the faults for which it cannot tell. The JSON report has the details in `strength[].rules`. The warning fails no run and does
   not count for `min_percent`.
 - `.bluffproof.toml` can state the version of its format with `version = 1`. Another version is
   refused.

@@ -148,6 +148,7 @@ pub(crate) fn grouped(mut gaps: Vec<RuleGap>) -> Vec<RuleGap> {
 /// The gaps, best first, and what was not checked.
 pub(super) fn lines(specs: &[SpecStrength]) -> Vec<String> {
     let mut lines = gaps_lines(specs);
+    lines.extend(unknown_line(specs));
     let unchecked = |spec: &SpecStrength| {
         let rules = spec.rules.as_ref()?;
         let (faults, reason) = match (&rules.reason, rules.out_of_time) {
@@ -173,6 +174,23 @@ pub(super) fn lines(specs: &[SpecStrength]) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// How many faults have no answer. Without this, no warning would look like a good result.
+fn unknown_line(specs: &[SpecStrength]) -> Option<String> {
+    let checks = || specs.iter().filter_map(|spec| spec.rules.as_ref());
+    let unclear: usize = checks().map(|check| check.unclear).sum();
+    let untried: usize = checks().map(|check| check.untried).sum();
+    let all = unclear + untried;
+    let faults = if all == 1 { "fault" } else { "faults" };
+    (all > 0).then(|| {
+        format!(
+            "  Not known whether the rules exclude {} {faults}: {} unclear, {} untried. --format json has the causes.",
+            group_digits(all),
+            group_digits(unclear),
+            group_digits(untried)
+        )
+    })
 }
 
 fn gaps_lines(specs: &[SpecStrength]) -> Vec<String> {
@@ -354,6 +372,21 @@ mod tests {
             [
                 "  Not checked whether the rules of Specs.Fee exclude the faults: it crashed",
                 "  Not checked whether the rules of Specs.Fee exclude 3 faults: the time ran out. Another run may check them.",
+            ]
+        );
+    }
+
+    #[test]
+    fn faults_without_an_answer_are_counted_in_one_line() {
+        let mut specs = [checked(Vec::new()), checked(Vec::new())];
+        for spec in &mut specs {
+            let rules = spec.rules.as_mut().expect("rules");
+            (rules.unclear, rules.untried) = (2, 600);
+        }
+        assert_eq!(
+            lines(&specs),
+            [
+                "  Not known whether the rules exclude 1,204 faults: 4 unclear, 1,200 untried. --format json has the causes."
             ]
         );
     }

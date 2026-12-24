@@ -212,7 +212,7 @@ compared. It is left out when the score is off or the run failed before it.
 
 | Field | Meaning |
 |---|---|
-| `contradicted`, `accepted`, `unclear`, `untried` | How many faults have each result. `accepted` means only that no tried value contradicts the fault. |
+| `contradicted`, `accepted`, `unclear`, `untried` | How many faults have each result. `accepted` means that the theorems and scenarios allow both answers for the input in question. [The results](evidence.md#answers-that-the-rules-leave-open) say how sure this is. |
 | `outOfTime` | How many of the `untried` faults a limit of time left out. Another run may check them. |
 | `inputs` | How many inputs the values came from |
 | `reason` | Why the rules were not checked. All counts are then 0. |
@@ -220,7 +220,7 @@ compared. It is left out when the score is off or the run failed before it.
 | `gaps[].input`, `gaps[].model`, `gaps[].fault` | An input, the answer of the model and that of the faulty model |
 | `gaps[].fields` | The top-level fields that differ |
 | `gaps[].theorems` | The theorems that apply to this input, mention a field that differs, and allow both answers, each with its `line` and the title of its `rule` |
-| `unread` | The statements that were not evaluated, or only in part, with the `line` and the `reason`. A scenario has no `theorem`. |
+| `unread` | The statements that were not evaluated, or only in part or for some values, with the `line` and the `reason`. A scenario has no `theorem`. |
 
 ## Size
 
