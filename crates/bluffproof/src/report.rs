@@ -3656,8 +3656,8 @@ mod tests {
             assert_eq!(found, all[..kept], "{bytes}: {text}");
         }
         // An input that is too long itself does not push out the other lines.
-        let long = log.replace(":null}", &format!(":{}}}", "1".repeat(300)));
-        assert!(excerpt(&long, 1_000).contains("expected: "));
+        let oversized = log.replace(":null}", &format!(":{}}}", "1".repeat(300)));
+        assert!(excerpt(&oversized, 1_000).contains("expected: "));
     }
 
     #[test]
