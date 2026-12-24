@@ -127,6 +127,139 @@ const FINITE_PROOFS: &str = "theorem rule_1_nobody_gets_in_without_a_role (input
   simp [evaluate, h]
 ";
 
+/// A number with a range in every place, copied from the input to the output.
+const RANGED: &str = r#"@slug(04-ranged) @int(shift, shifts) @optional(level, owner, spare)
+@range(minutes, 0..525600) @range(shift, -5..70000) @range(shifts, -900..-3)
+@range(scores, 10..2000) @range(level, 1..3) @range(spare, 7..9007199254740991)
+Feature: Ranged
+  Rule: The output is the input
+    Scenario: Everything is present
+      Given this value:
+        """json
+        {"minutes": 60, "shift": -1, "shifts": [-7, -3], "scores": [10, 11], "spare": 8,
+         "free": 1, "owner": {"level": 2, "minutes": 3}}
+        """
+      Then the copy is:
+        """json
+        {"minutes": 60, "shift": -1, "shifts": [-7, -3], "scores": [10, 11], "spare": 8,
+         "free": 1, "owner": {"level": 2, "minutes": 3}}
+        """
+"#;
+
+const RANGED_MODEL: &str = "def copyOwner (owner : SpecInput_Owner) : SpecOutput_Owner :=
+  { level := owner.level, minutes := owner.minutes }
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { minutes := input.minutes, shift := input.shift, shifts := input.shifts
+    scores := input.scores, spare := input.spare, free := input.free
+    owner := input.owner.map copyOwner }";
+
+const RANGED_PROOFS: &str = "theorem rule_1_the_output_is_the_input (input : SpecInput) :
+    (evaluate input).minutes = input.minutes ∧ (evaluate input).shift = input.shift := by
+  simp [evaluate]
+";
+
+/// The adapters stop on a number outside its range, and with a bug they are wrong at one end.
+const RUST_RANGED: &str = r#"fn number(input: &Json, name: &str) -> i64 {
+    let Json::Object(fields) = input else { panic!("an object") };
+    match &fields[name] {
+        Json::Nat(value) => i64::try_from(*value).expect("number"),
+        Json::Int(value) => *value,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn evaluate(input: &Json) -> Json {
+    let bug = std::env::var("TYPES_BUG").unwrap_or_default();
+    let (minutes, shift) = (number(input, "minutes"), number(input, "shift"));
+    assert!((0..=525_600).contains(&minutes) && (-5..=70_000).contains(&shift));
+    let Json::Object(mut fields) = input.clone() else { panic!("an object") };
+    if let Json::Array(scores) = &fields["scores"] {
+        assert!(scores.iter().all(|score| matches!(score, Json::Nat(10..=2000))));
+    }
+    if let Json::Array(shifts) = &fields["shifts"] {
+        assert!(shifts.iter().all(|shift| matches!(shift, Json::Int(-900..=-3))));
+    }
+    assert!(matches!(fields["spare"], Json::Null | Json::Nat(7..)));
+    if fields["owner"] != Json::Null {
+        assert!((0..=525_600).contains(&number(&fields["owner"], "minutes")));
+    }
+    if bug == "range" && minutes == 525_600 {
+        fields.insert("minutes".into(), Json::Nat(0));
+    }
+    Json::Object(fields)
+}"#;
+
+const TYPESCRIPT_RANGED: &str = "function evaluate(input: Json): Json {
+  type Owner = { level: number | null; minutes: number };
+  const value = input as {
+    minutes: number; shift: number; shifts: number[]; scores: number[]; spare: number | null;
+    owner: Owner | null;
+  };
+  const inside = (low: number, item: number, high: number) => {
+    if (!(low <= item && item <= high)) throw new Error(`${item} is outside`);
+  };
+  inside(0, value.minutes, 525600);
+  inside(-5, value.shift, 70000);
+  for (const shift of value.shifts) inside(-900, shift, -3);
+  for (const score of value.scores) inside(10, score, 2000);
+  if (value.spare !== null) inside(7, value.spare, Number.MAX_SAFE_INTEGER);
+  if (value.owner) inside(0, value.owner.minutes, 525600);
+  if (value.owner && value.owner.level !== null) inside(1, value.owner.level, 3);
+  const wrong = process.env.TYPES_BUG === 'range' && value.minutes === 525600;
+  return { ...(input as { [key: string]: Json }), minutes: wrong ? 0 : value.minutes };
+}";
+
+const PYTHON_RANGED: &str = "
+def evaluate(value):
+    owner = value['owner'] or {'level': None, 'minutes': 0}
+    assert 0 <= value['minutes'] <= 525600 and -5 <= value['shift'] <= 70000
+    assert all(-900 <= shift <= -3 for shift in value['shifts'])
+    assert all(10 <= score <= 2000 for score in value['scores'])
+    assert value['spare'] is None or 7 <= value['spare'] <= 9007199254740991
+    assert 0 <= owner['minutes'] <= 525600 and owner['level'] in (None, 1, 2, 3)
+    wrong = os.environ.get('TYPES_BUG') == 'range' and value['minutes'] == 525600
+    return {**value, 'minutes': 0 if wrong else value['minutes']}
+";
+
+/// Eight inputs, so parity compares all of them.
+const FINITE_RANGED: &str = "@slug(05-dial) @int(step) @range(step, -1..2)
+Feature: Dial
+  Rule: The dial turns by the step
+    Scenario: Up
+      Given step is 2 and locked is false
+      Then turned is true
+    Scenario: Locked
+      Given step is 2 and locked is true
+      Then turned is false
+";
+
+const FINITE_RANGED_MODEL: &str = "def evaluate (input : SpecInput) : SpecOutput :=
+  { turned := input.step != 0 && !input.locked }";
+
+const FINITE_RANGED_PROOFS: &str =
+    "theorem rule_1_the_dial_turns_by_the_step (input : SpecInput) (h : input.step ≠ 0) :
+    (evaluate input).turned = !input.locked := by
+  simp [evaluate, h]
+";
+
+const RUST_DIAL: &str = r#"fn evaluate(input: &Json) -> Json {
+    let Json::Object(fields) = input else { panic!("an object") };
+    let Json::Int(step @ -1..=2) = fields["step"] else { panic!("{input:?}") };
+    let turned = step != 0 && fields["locked"] == Json::Bool(false);
+    Json::Object(BTreeMap::from([("turned".into(), Json::Bool(turned))]))
+}"#;
+
+const TYPESCRIPT_DIAL: &str = "function evaluate(input: Json): Json {
+  const { step, locked } = input as { step: number; locked: boolean };
+  return { turned: step !== 0 && !locked };
+}";
+
+const PYTHON_DIAL: &str = "
+def evaluate(value):
+    return {'turned': value['step'] != 0 and not value['locked']}
+";
+
 const RUST: &str = r#"pub fn change(balance: i64, change: i64, limit: Option<u64>) -> (bool, i64) {
     let bug = std::env::var("TYPES_BUG").unwrap_or_default();
     let next = balance + change;
@@ -360,6 +493,8 @@ fn check_every_language(python: &str, libraries: bool) {
             ("01-account", ACCOUNT),
             ("02-copy", COPY),
             ("03-access", FINITE),
+            ("04-ranged", RANGED),
+            ("05-dial", FINITE_RANGED),
         ],
         python,
         libraries,
@@ -368,6 +503,8 @@ fn check_every_language(python: &str, libraries: bool) {
     model(root, "Account", ACCOUNT_MODEL, ACCOUNT_PROOFS);
     model(root, "Copy", COPY_MODEL, COPY_PROOFS);
     model(root, "Access", FINITE_MODEL, FINITE_PROOFS);
+    model(root, "Ranged", RANGED_MODEL, RANGED_PROOFS);
+    model(root, "Dial", FINITE_RANGED_MODEL, FINITE_RANGED_PROOFS);
     write(&root.join("src/lib.rs"), RUST);
     write(&root.join("src/account.ts"), TYPESCRIPT);
     write(&root.join("src/account.py"), PYTHON);
@@ -385,6 +522,8 @@ fn check_every_language(python: &str, libraries: bool) {
             "\ndef evaluate(value):\n    return value\n",
         ),
         ("03_access", RUST_ACCESS, TYPESCRIPT_ACCESS, PYTHON_ACCESS),
+        ("04_ranged", RUST_RANGED, TYPESCRIPT_RANGED, PYTHON_RANGED),
+        ("05_dial", RUST_DIAL, TYPESCRIPT_DIAL, PYTHON_DIAL),
     ] {
         let tests = root.join("tests");
         connect(&tests.join(format!("{slug}_oracle.rs")), "//", rust);
@@ -399,6 +538,26 @@ fn check_every_language(python: &str, libraries: bool) {
         return;
     };
     assert!(passed, "{report:#}");
+
+    // The implementation is wrong only at the end of a range, and shrinking stays inside.
+    let (passed, report) = verify(root, "range").expect("Lean toolchain");
+    assert!(!passed, "{report}");
+    let smallest = "{\"free\":0,\"minutes\":525600,\"owner\":null,\"scores\":[],\"shift\":0,\"shifts\":[],\"spare\":null}\n";
+    suite_details(&report);
+    // Every language saved the same input, because an equal line is not added again.
+    let ranged = root.join("specs/corpus/04-ranged.jsonl");
+    let saved = fs::read_to_string(&ranged).expect("saved failing input");
+    assert_eq!(saved, smallest);
+    // A saved input outside a range that somebody narrowed later stops the run.
+    write(&ranged, &smallest.replace("525600", "525601"));
+    let (passed, report) = verify(root, "").expect("Lean toolchain");
+    assert!(!passed);
+    let reason = report["failureExcerpt"].as_str().expect("reason");
+    assert!(
+        reason.contains("input.minutes is not a whole number in its range 0..525600"),
+        "{reason}"
+    );
+    fs::remove_file(&ranged).expect("remove corpus");
 
     // The implementation treats an absent limit as a limit of 0.
     let (passed, report) = verify(root, "null").expect("Lean toolchain");

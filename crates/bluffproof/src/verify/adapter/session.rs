@@ -455,7 +455,7 @@ impl<'a, 'c> Session<'a, 'c> {
         }
         let mut evidence = VerifiedComparisons::default();
         for case in &self.plan.cases {
-            evidence.add(&case.input, Some(self.adapter));
+            evidence.add(&case.input, &case.expected.json, Some(self.adapter));
         }
         Verdict::Passed(evidence)
     }

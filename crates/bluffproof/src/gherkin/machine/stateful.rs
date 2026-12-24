@@ -370,7 +370,7 @@ fn typescript_object(fields: &Fields) -> String {
 
 fn typescript_type(ty: &KnownWireType) -> String {
     match ty {
-        KnownWireType::Nat | KnownWireType::Int => "number".into(),
+        KnownWireType::Nat | KnownWireType::Int | KnownWireType::Ranged { .. } => "number".into(),
         KnownWireType::Bool => "boolean".into(),
         KnownWireType::String => "string".into(),
         KnownWireType::Enum { variants, .. } => {

@@ -69,8 +69,14 @@ impl Project {
     }
 
     fn verify(&self) -> Option<(Value, String)> {
+        self.verify_with(&[])
+    }
+
+    /// Runs the checks without a cache of earlier proofs, unless `cache` sets one up.
+    fn verify_with(&self, cache: &[(&str, &Path)]) -> Option<(Value, String)> {
         let output = bluffproof(self.root())?
             .args(["verify", "--proof-only", "--format", "json"])
+            .envs(cache.iter().copied())
             .output()
             .expect("run verify");
         let log = self.root().join("formal/.lake/bluffproof/last-failure.log");
@@ -123,6 +129,41 @@ fn theorems_that_say_nothing_about_a_command_are_refused() {
     }
     assert_eq!(problems, Vec::<String>::new(), "{log}");
     assert_eq!(report["decision"], "failed", "{report:#}");
+}
+
+/// The kernel results of modules that did not change are kept. What the theorems say about the
+/// commands is checked in every run that does not find the same files proved before.
+#[test]
+fn kept_proof_results_do_not_excuse_a_theorem_about_nothing() {
+    let project = Project::new();
+    let caches = tempfile::tempdir().expect("cache");
+    let cache = [("CI", Path::new("")), ("XDG_CACHE_HOME", caches.path())];
+    project.fill(MODEL, RULES);
+    let Some((report, log)) = project.verify_with(&cache) else {
+        return;
+    };
+    assert_eq!(report["decision"], "not_checked", "{report:#}\n{log}");
+    let (report, _) = project.verify_with(&cache).expect("toolchain");
+    assert_eq!(report["proofCache"]["used"], true, "{report:#}");
+
+    let hollow = "theorem nothing (s : State) : s = s := rfl";
+    project.fill(MODEL, &format!("{RULES}\n{hollow}\n"));
+    // The second run finds the kernel results of the first one.
+    let results: Vec<_> = (0..2)
+        .map(|_| {
+            let (report, log) = project.verify_with(&cache).expect("toolchain");
+            assert_eq!(report["decision"], "failed", "{report:#}");
+            assert_ne!(report["proofCache"]["used"], true, "{report:#}");
+            assert!(log.contains("VACUOUS_THM:Specs.Lease.nothing:"), "{log}");
+            log
+        })
+        .collect();
+    let (_, without) = project.verify().expect("toolchain");
+    assert_eq!(results, [without.clone(), without]);
+
+    project.fill(MODEL, RULES);
+    let (report, log) = project.verify_with(&cache).expect("toolchain");
+    assert_eq!(report["decision"], "not_checked", "{report:#}\n{log}");
 }
 
 /// Lean derives other code to compare the values of a type with ten constructors or more.

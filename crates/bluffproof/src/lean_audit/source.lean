@@ -166,6 +166,7 @@ partial def examples (command : Syntax) : Nat :=
 
 structure Header where
   imports : Array Import
+  «syntax» : Syntax
   input : Parser.InputContext
   isPrelude : Bool
   state : Parser.ModuleParserState
@@ -175,7 +176,7 @@ def readHeader (file : File) : IO Header := do
   let source ← IO.FS.readFile file.path
   let input := Parser.mkInputContext source file.path.toString
   let (header, state, messages) ← Parser.parseHeader input
-  return { imports := HeaderSyntax.imports header, input, state, messages
+  return { imports := HeaderSyntax.imports header, «syntax» := header.raw, input, state, messages
            isPrelude := !header.raw[1].isNone }
 
 def errorText? (messages : MessageLog) : IO (Option (Nat × String)) := do

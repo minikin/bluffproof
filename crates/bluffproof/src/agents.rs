@@ -1479,6 +1479,7 @@ fn stamp_matches(root: &Path, require_suites: bool) -> bool {
         && (!require_suites || stamp["mode"] == "require_suites")
         && stamp["complete"].as_bool().unwrap_or(true)
         && current.is_some_and(|current| stamp["fingerprint"].as_str() == Some(current.as_str()))
+        && !crate::verify::comes_with_a_commit(root, Path::new(STAMP))
 }
 
 #[cfg(test)]

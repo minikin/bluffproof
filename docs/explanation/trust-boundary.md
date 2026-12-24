@@ -106,22 +106,33 @@ by their form, such as `x = x`. Everything in this section is up to the reviewer
   equals the proven function on other inputs rests on Lean's compiler.
 - **Your code**, for a Gherkin feature or an OpenSpec capability, gives the oracle's answer on the
   scenarios, the saved failing inputs, inputs
-  built around the constants of the model, and at least 1,000 generated inputs. `verify` makes the
+  built around the constants of the model and of the code, and at least 1,000 generated inputs. `verify` makes the
   comparison itself: it asks the oracle again for every input that the test reported.
-- **All combinations** are compared when the inputs are only booleans and enums with at most
-  1,000 combinations. Only then does no untried input remain.
+- **All combinations** are compared when the inputs are only booleans, enums and numbers with
+  a small range, with at most 1,000 combinations. Only then does no untried input remain.
 
 - **Sequences of commands**, for a `@stateful` feature: the scenarios, the saved failing sequences,
   every command and pair of commands for up to 16 commands, repeated commands, and 1,000 random
   sequences of up to 50 commands. A mistake that needs a longer sequence, two objects at the same
   time, or two threads can pass.
+- **Nothing outside a [`@range`](../reference/gherkin.md#number-ranges)** is compared, also when all
+  combinations are. The report lists every range. The theorems still hold for every number.
 
-A bug that appears only at a value unrelated to any constant in the model can pass.
+A bug that appears only at a value unrelated to any constant in the model or the code can pass, and
+so can one that needs two constants of the code at once.
 [Mistakes parity can miss](../reference/evidence.md#mistakes-parity-can-miss) lists what we measured
 and what to look for in review.
 
+The [strength score](../reference/evidence.md#strength-score) shows how sharp the inputs were: how
+many small faults in the model they would notice. No check depends on it, unless the project sets a
+[threshold](../reference/evidence.md#threshold). To compute it, `verify`
+runs the project's compiled model once more, after all checks have passed, in a process of its own.
+That process refuses compiled modules that could run code while they are loaded, as the audit does.
+It is not a sandbox either.
+
 For a **hand-written spec**, `verify` compares in the same way, but requires only 100 distinct
-inputs. It does not judge whether they reach the interesting cases. Read the generator in review.
+inputs. Whether they reach the interesting cases shows only in the strength score. Read the generator in
+review.
 
 ## Trusted without a check
 
@@ -179,8 +190,23 @@ file in the build directory with the hash that Lake recorded when it wrote the f
 file that was replaced or damaged. It does not find one that was replaced together with its record:
 Lake would have to build everything again to notice. So someone who can write to `formal/.lake` can still leave
 a compiled module or object file there that does not match your sources, and the oracle would be
-linked from it. `leanchecker` still rejects an invalid proof in it, but it cannot see that a valid
-proof belongs to a different source.
+linked from it. `leanchecker` rejects an invalid proof in it, but it cannot see that a valid proof
+belongs to a different source.
+
+Lean stores a file that starts with `module` in three parts, `.olean`, `.olean.server` and
+`.olean.private`. `leanchecker` reads the proofs from the last part that exists, also beside a file
+that is no `module`, where Lean ignores the other parts. An empty part would hide a wrong proof from
+it. So the Axiom Audit, which runs first, refuses a part that does not belong to its module. It
+decides that from the compiled module, not from Lake's record.
+
+`leanchecker` also leaves some things in a compiled module unchecked, because Lean never writes them
+in another way: a declaration under another name than its own, a quotient type besides that of Lean,
+and what an inductive type says about its indices and its recursion. Each could make a false
+statement provable, so the Axiom Audit compares them.
+
+A commit cannot bring such files along: `verify` refuses a build directory in which Git tracks
+anything. It cannot tell where the files came from when you unpack the project from an archive
+without `.git`, or when a CI cache restores them.
 
 When you do not trust whoever could write the directory, run `bluffproof verify --fresh`, which
 builds in a new directory and does not read `formal/.lake`. In CI, [turn the proof cache off](../guides/github-action.md#caching).
@@ -189,6 +215,10 @@ The proof cache of `verify` is a different one. It is outside the project, `veri
 it names, and CI does not use it. Every program that runs as you can still write a false entry, and
 an unconfined coding agent is such a program. `--fresh` and `--no-cache` ignore it.
 [How the cache works](how-it-works.md#proof-cache) has the details.
+
+The results for single modules and Bluffproof's own [compiled checks](how-it-works.md#compiled-checks)
+are kept next to it, under the same conditions: whoever can write as you can replace them together with
+their hash, and CI, `--fresh` and `--no-cache` do not use them.
 
 ## Check it yourself
 

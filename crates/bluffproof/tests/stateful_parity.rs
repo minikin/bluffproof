@@ -245,6 +245,57 @@ fn a_mistake_that_needs_two_commands_is_found_in_every_language() {
     assert!(!root.join("specs/corpus/02-lease.jsonl").exists());
 }
 
+/// The numbers of the setup and of every command stay in their ranges, also while a sequence gets
+/// shorter, and both ends are tried.
+#[test]
+fn ranges_hold_in_a_sequence_and_the_score_covers_its_model() {
+    if !has_tool(
+        "Python",
+        Command::new("python3").arg("--version").output().is_ok(),
+    ) {
+        return;
+    }
+    let project_dir = tempfile::tempdir().expect("project");
+    let root = project_dir.path();
+    project(root);
+    let tags = "@stateful @range(now, 0..100)\n@range(ttl, 0..30)";
+    let feature = FEATURE.replacen("@stateful", tags, 1);
+    write(&root.join("specs/02-lease.feature"), &feature);
+    run_compile(root);
+    connect_all(root);
+    write(&root.join(".bluffproof.toml"), &suites(&["Python"]));
+
+    // The adapter refuses numbers outside.
+    let Some((passed, report)) = verify(root, "range", &[]) else {
+        return;
+    };
+    assert!(passed, "{report:#}");
+    let range = |field: &str, max: u64| json!({"spec": "Lease", "field": field, "min": 0, "max": max, "input": true, "output": false});
+    assert_eq!(
+        report["ranges"],
+        json!([range("now", 100), range("ttl", 30)])
+    );
+    // The fixture has the numbers 1000 and 77, and only one of them fits a range.
+    assert_eq!(report["codeConstants"][0]["numbers"], 1, "{report:#}");
+
+    // A fault in the model of a machine is a fault in one of its commands.
+    let strength = &report["strength"][0];
+    assert_eq!(strength["status"], "scored", "{report:#}");
+    let suite = &strength["suites"][0];
+    assert!(suite["noticed"].as_u64() >= Some(5), "{strength:#}");
+    assert_eq!(suite["missed"], 0, "{strength:#}");
+    // `compile` writes what runs the commands, so nothing there is a fault to look for.
+    assert_eq!(strength["notRun"], 0, "{strength:#}");
+
+    for (bug, now) in [("end", 100), ("code", 77)] {
+        let (passed, report) = verify(root, bug, &[]).expect("Lean toolchain");
+        assert!(!passed, "{report:#}");
+        let input = &found(&report, "Python")["counterexample"]["input"];
+        let command = json!([{"name": "acquire", "args": {"client": "", "now": now}}]);
+        assert_eq!(input, &json!({"setup": {"ttl": 0}, "commands": command}));
+    }
+}
+
 /// Every kind of type, a command that returns nothing, and no setup and no state.
 #[test]
 fn generated_go_is_formatted_and_free_of_warnings() {

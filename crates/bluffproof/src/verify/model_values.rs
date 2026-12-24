@@ -48,7 +48,7 @@ pub(super) fn read(
     if features.is_empty() {
         return Vec::new();
     }
-    let Ok(tools) = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home) else {
+    let Ok(tools) = LeanTools::resolve(check, check.packages, path_env, elan_home) else {
         return Vec::new();
     };
     features

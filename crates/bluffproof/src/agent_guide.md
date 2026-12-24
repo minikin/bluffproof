@@ -17,7 +17,7 @@ It finds disagreements. It does not prove the real code correct.
 Say so and stop when:
 
 - the result depends on time, network, files or randomness that you cannot pass in as a value. For
-  state that changes from call to call, use
+  state that changes between calls, use
   [`@stateful`](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/stateful.md)
 - the inputs or outputs are decimals. Money in cents and percentages as whole numbers are fine
 - the rules cannot be stated more simply than the code, or nobody can approve them
@@ -116,11 +116,12 @@ Write `specs/01-withdrawal.feature.md`. This example runs through all steps:
     {"items": [{"price": 1250, "quantity": 2}], "coupon": 300}
     ```
   ````
-- **Every number is tried up to 9007199254740991, and none can be left out.** Settle now what
-  happens above the range the code supports. Propose a rule with a result of its own, such as "A
-  balance above 4294967295 is out of range" with an `outcome is outOfRange`, for each sized
-  parameter, `u8` as much as `i32`. Where inputs are multiplied or added up, limit each input, so
-  that every result stays below 9007199254740991. The code or the adapter then checks only that.
+- **Every number is tried up to 9007199254740991.** Propose a rule for each sized parameter, `u8`
+  as much as `i32`, such as "A balance above 4294967295 is out of range" with an
+  `outcome is outOfRange`. Limit inputs that are multiplied or added up, so that results stay
+  below 9007199254740991. If no caller can pass more, ask the human for
+  `` `@range(balance, 0..4294967295)` `` instead. Nothing outside is compared, so never add one
+  to get a pass.
 
 Now show the human the rules, not the file, each with an example at its limit:
 
@@ -263,8 +264,7 @@ fn evaluate(input: &Json) -> Json {
 }
 ```
 
-Go: edit only `tests/01_withdrawal_oracle/adapter_test.go`, and return
-`Output{Paid: paid, Left: left}`.
+Go, in `tests/01_withdrawal_oracle/adapter_test.go`: return `Output{Paid: paid, Left: left}`.
 
 ## Step 7: compare
 
@@ -323,7 +323,7 @@ Tell the human, in plain words and without Lean:
 | `Lean cannot compute scenario` | Put `attribute [simp] f` above the examples for recursive `f` |
 | A failing `example` | The model gets that scenario wrong. If the scenario contradicts an approved rule, show the human the corrected one and ask |
 | `uses the scaffolded SCENARIOS lookup` | Step 6 is missing |
-| `Expected` shows an `error` | The model's result is above 9007199254740991. Agree on a rule that limits the inputs |
+| `Expected` shows an `error` | The model's result is above 9007199254740991 or outside its `@range`. Agree on a rule that limits the inputs |
 | `no differential test suites were selected` | Run in the directory with the manifest and `tests/`. `bluffproof doctor` lists the suites |
 | `The process ended with signal: 9` | Run one `verify` at a time |
 | `cannot create the lock file` (Cargo) | Run `cargo generate-lockfile`. The Rust suite uses `--locked` |

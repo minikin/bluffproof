@@ -1,8 +1,11 @@
 import os
 
 
+bugs = {os.environ.get("BUGS")}
+
+
 def bug(name):
-    return os.environ.get("BUGS") == name
+    return name in bugs
 
 
 shared = None
@@ -15,6 +18,10 @@ class Lease:
         self.holder = shared if bug("shared") else None
 
     def acquire(self, client, now):
+        if bugs & {"range", "end", "code"} and not (0 <= now <= 100 and 0 <= self.ttl <= 30):
+            raise ValueError("outside its range")
+        if "end" in bugs and now == 100 or "code" in bugs and now == 77:
+            return False
         if self.holder and self.holder[0] != client:
             if bug("panic"):
                 raise ValueError("lost " + self.holder[0])

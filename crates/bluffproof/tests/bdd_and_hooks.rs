@@ -416,11 +416,16 @@ fn verify_rejects_duplicate_modules_even_outside_the_filter() {
     }
 }
 
+/// Another process writes the file. A child that another test starts would inherit a file open for
+/// writing here, and Linux does not run such a file.
 #[cfg(unix)]
 fn executable(path: &Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, content).expect("write test program");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make executable");
+    let written = std::process::Command::new("sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(content)
+        .status();
+    assert!(written.expect("write script").success());
 }
 
 #[cfg(unix)]
@@ -1633,6 +1638,12 @@ fn stop_requires_a_parity_stamp_when_implementation_suites_exist() {
     stamp["mode"] = json!("require_suites");
     fs::write(file, stamp.to_string()).expect("write parity stamp");
     assert_eq!(stop(), json!({}));
+    // A commit can bring a stamp for sources that were never verified.
+    git(
+        root,
+        &["add", "-f", "formal/.lake/bluffproof-verified.json"],
+    );
+    assert_eq!(stop()["decision"], "block");
 }
 
 fn workspace_root() -> &'static Path {
@@ -2882,7 +2893,8 @@ fn scaffolded_scenario_adapter_is_rejected_only_by_the_parity_gate() {
         .expect("verify parity with scaffold");
     let report: Value = serde_json::from_slice(&output.stdout).expect("read parity report");
     assert_eq!(output.status.code(), Some(13), "{report}");
-    assert_eq!(report["bddScenarios"], "passed", "{report}");
+    // The adapter is checked before the proofs are built, which passed above.
+    assert_eq!(report["lakeBuild"], "pending", "{report}");
     assert_eq!(report["oracleParity"], "failed", "{report}");
     assert!(
         report["failureExcerpt"]
@@ -6130,22 +6142,29 @@ fn hook_symlink_orphan_delete_and_large_heredoc_perf_hold() {
         Some(2)
     );
 
-    // Compares two sizes instead of a wall-clock limit, which a busy machine exceeds. Eight times
-    // the input takes about 8 times as long when the scan is linear and 64 times when quadratic.
+    // Compares the processor time of two sizes, since on a busy machine the wall clock also counts
+    // the wait for a turn. Eight times the input takes about 8 times as long when the scan is
+    // linear and 64 times when quadratic.
     let scan = |count: usize| {
         let command = "cat <<'E'\nx\nE\n".repeat(count);
         let payload = json!({"cwd": root, "tool_name": "Bash", "tool_input": {"command": command}});
-        let started = std::time::Instant::now();
-        let res = hook(root, "claude", "PreToolUse", &payload);
-        let elapsed = started.elapsed();
+        let mut command = Command::new("bash");
+        command
+            .args(["-c", "TIMEFORMAT=%3U; time \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_bluffproof"))
+            .current_dir(root)
+            .env("LC_ALL", "C")
+            .env_remove("BLUFFPROOF_ALLOW_SPEC_EDIT");
+        let res = run_hook(&mut command, "claude", "PreToolUse", &payload);
         assert_eq!(response(&res), json!({}));
-        elapsed
+        let seconds = String::from_utf8_lossy(&res.stderr).trim().parse::<f64>();
+        seconds.expect("the processor time in seconds")
     };
-    let fastest = |count| (0..3).map(|_| scan(count)).min().expect("three runs");
+    let fastest = |count| (0..3).map(|_| scan(count)).fold(f64::MAX, f64::min);
     let (small, large) = (fastest(2_000), fastest(16_000));
     assert!(
-        large < small * 24,
-        "16k heredocs took {large:?} against {small:?} for 2k, so the scan is not linear"
+        large < small * 24.0,
+        "16k heredocs took {large} s against {small} s for 2k, so the scan is not linear"
     );
 }
 

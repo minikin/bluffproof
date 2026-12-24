@@ -3,21 +3,29 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
+use std::ops::RangeInclusive;
 
 use serde_json::{Map, Value, json};
 
 use super::super::harness::sampled_domain_size;
-use super::super::inputs::{Constants, check_object, check_value};
+use super::super::inputs::code::CodeConstants;
+use super::super::inputs::{Constants, check_object, check_value, near, planted_inputs};
+use super::super::ranges::{NumberRange, ends_of_fields};
 use super::super::sampler::{Favourites, Sampler, halves, shorter, simpler_objects};
 use super::super::{FeatureSpec, Fields, KnownWireType};
 use super::Machine;
+use crate::verify::canonical_json;
 
 /// The longest random sequence.
 const MAX_COMMANDS: u64 = 50;
 /// A constant up to this size is also tried as a number of commands.
 const MAX_REPEATS: u64 = 256;
+/// The constants that also stand for a number of commands.
+pub(in crate::gherkin) const REPEATS: RangeInclusive<u64> = 1..=MAX_REPEATS;
 /// The most commands in all sequences that repeat a command.
 const REPEATED_COMMANDS: usize = 40_000;
+/// The same for the constants of the production code.
+const REPEATED_FOR_CODE: usize = 20_000;
 /// Above this many commands, their pairs are left to chance.
 pub(crate) const MAX_PAIRED: usize = 16;
 /// Two numbers are lowered together only in a sequence with at most this many of them.
@@ -129,7 +137,13 @@ impl<'a> Drawer<'a> {
             && let Some(old) = self.pick(&earlier).cloned()
             && check_value(ty, &old, key).is_ok()
         {
-            let new = self.near(old);
+            let next = self.near(old.clone());
+            // The number next to an end of a range is outside.
+            let new = if check_value(ty, &next, key).is_ok() {
+                next
+            } else {
+                old
+            };
             self.sampler.place(&new);
             return new;
         }
@@ -247,24 +261,27 @@ pub(crate) fn uncovered<'v>(
 fn varied(fields: &Fields, args: &Value, index: u64) -> Value {
     let mut args = args.clone();
     for (key, ty) in fields {
-        match ty {
-            KnownWireType::Nat | KnownWireType::Int => {
-                let base = args[key].as_i64().unwrap_or(0).clamp(0, 1 << 52);
-                args[key] = json!(base + i64::try_from(index).unwrap_or(0));
-            }
-            KnownWireType::String => args[key] = json!(format!("k{index}")),
-            _ => {}
+        if let Some(range) = NumberRange::of(ty) {
+            args[key] = json!(range.after(args[key].as_i64().unwrap_or(0), index));
+        } else if matches!(ty, KnownWireType::String) {
+            args[key] = json!(format!("k{index}"));
         }
     }
     args
 }
 
 /// Repeats each command as often as a constant says, with one more and one less, and runs every
-/// command after it. A limit such as "five attempts" shows only then.
-fn repeated(feature: &FeatureSpec, machine: &Machine, constants: &Constants) -> Vec<Value> {
+/// command after it. A limit such as "five attempts" shows only then. Also says for each number of
+/// commands whether `budget` had room for all of its sequences.
+fn repeated(
+    feature: &FeatureSpec,
+    machine: &Machine,
+    constants: &Constants,
+    budget: usize,
+) -> (Vec<Value>, BTreeMap<u64, bool>) {
     let scenarios = || feature.scenarios.iter();
     let Some(setup) = scenarios().find_map(|scenario| scenario.input.get("setup")) else {
-        return Vec::new();
+        return Default::default();
     };
     let examples: BTreeMap<&str, &Value> = scenarios()
         .filter_map(|scenario| scenario.input.get("commands")?.as_array())
@@ -273,11 +290,10 @@ fn repeated(feature: &FeatureSpec, machine: &Machine, constants: &Constants) -> 
         .collect();
     let mut found = Vec::new();
     let mut total = 0;
-    let counts = constants.boundaries();
-    for count in counts
-        .into_iter()
-        .filter(|&count| (2..=MAX_REPEATS + 1).contains(&count))
-    {
+    let counts = constants.boundaries().into_iter();
+    let counts = counts.filter(|&count| (2..=MAX_REPEATS + 1).contains(&count));
+    let mut tried: BTreeMap<u64, bool> = counts.map(|count| (count, false)).collect();
+    for (&count, done) in &mut tried {
         for (command, example) in &examples {
             let fields = &machine.commands[*command].args;
             for vary in [false, true] {
@@ -296,19 +312,25 @@ fn repeated(feature: &FeatureSpec, machine: &Machine, constants: &Constants) -> 
                 let others = examples.values().map(|other| (*other).clone());
                 let sequence: Vec<_> = copies.chain(others).chain([(*example).clone()]).collect();
                 total += sequence.len();
-                if total > REPEATED_COMMANDS {
-                    return found;
+                if total <= budget {
+                    found.push(input(setup, &sequence));
                 }
-                found.push(input(setup, &sequence));
             }
         }
+        *done = total <= budget;
+        if !*done {
+            break;
+        }
     }
-    found
+    (found, tried)
 }
 
-/// The key of the command at `index` in [`flat`].
-fn slot(index: usize) -> String {
-    format!("c{index:03}")
+/// The key of the setup in [`flat`], before those of the commands.
+const SETUP: &str = "0";
+
+/// The key of the command `name` at `index` in [`flat`].
+fn slot(index: usize, name: &str) -> String {
+    format!("{:06}:{name}", index + 1)
 }
 
 /// The setup and the arguments of `scenario` as one object, so that values which decide a rule are
@@ -318,21 +340,24 @@ fn flat(machine: &Machine, scenario: &Value) -> (Fields, Value) {
         type_name: String::new(),
         fields: fields.clone(),
     };
-    let mut fields = Fields::from([("a".to_owned(), object(&machine.setup))]);
-    let mut values = Map::from_iter([("a".to_owned(), scenario["setup"].clone())]);
+    let mut fields = Fields::from([(SETUP.to_owned(), object(&machine.setup))]);
+    let mut values = Map::from_iter([(SETUP.to_owned(), scenario["setup"].clone())]);
     for (index, command) in commands(scenario).iter().enumerate() {
-        fields.insert(slot(index), object(&machine.commands[name(command)].args));
-        values.insert(slot(index), command["args"].clone());
+        let name = name(command);
+        fields.insert(slot(index, name), object(&machine.commands[name].args));
+        values.insert(slot(index, name), command["args"].clone());
     }
     (fields, Value::Object(values))
 }
 
-fn unflat(scenario: &Value, flat: &Value) -> Value {
-    let commands = commands(scenario)
-        .iter()
-        .enumerate()
-        .map(|(index, command)| json!({"name": command["name"], "args": flat[slot(index)]}));
-    input(&flat["a"], &commands.collect::<Vec<_>>())
+/// The sequence that [`flat`] made one object of.
+fn unflat(flat: &Value) -> Value {
+    let slots = flat.as_object().into_iter().flatten();
+    let commands = slots.filter_map(|(slot, args)| {
+        let (_, name) = slot.split_once(':')?;
+        Some(json!({"name": name, "args": args}))
+    });
+    input(&flat[SETUP], &commands.collect::<Vec<_>>())
 }
 
 /// Sequences that a rule, a scenario or the model makes likely to show a mistake. `model` holds
@@ -347,14 +372,60 @@ pub(in crate::gherkin) fn guided(
     let mut found = paired(feature, machine, favourites);
     let mut constants = Constants::of_feature(feature);
     constants.merge(model);
-    found.extend(repeated(feature, machine, &constants));
+    found.extend(repeated(feature, machine, &constants, REPEATED_COMMANDS).0);
+    found.extend(range_ends(feature, machine));
     let budget = (NEAR_SCENARIOS / feature.scenarios.len().max(1)).max(20);
     for scenario in &feature.scenarios {
         let scenario = Value::Object(scenario.input.clone());
         let (fields, base) = flat(machine, &scenario);
-        let near = super::super::inputs::near(feature, model, &fields, &base, budget);
-        found.extend(near.iter().map(|new| unflat(&scenario, new)));
+        let near = near(feature, model, &fields, &base, budget);
+        found.extend(near.iter().map(unflat));
     }
+    found
+}
+
+/// The first use of each command, and the first setup, with each number that has a range at the two
+/// ends of it.
+fn range_ends(feature: &FeatureSpec, machine: &Machine) -> Vec<Value> {
+    let mut found = Vec::new();
+    if feature.ranges.is_empty() {
+        return found;
+    }
+    let mut seen = BTreeSet::new();
+    for scenario in &feature.scenarios {
+        let scenario = Value::Object(scenario.input.clone());
+        let (mut fields, base) = flat(machine, &scenario);
+        fields.retain(|slot, _| {
+            let name = slot.split_once(':').map_or(SETUP, |(_, name)| name);
+            seen.insert(name.to_owned())
+        });
+        found.extend(ends_of_fields(&fields, &base).iter().map(unflat));
+    }
+    found
+}
+
+/// Sequences with a constant of the production code in one field, and with commands repeated as
+/// often as one says. `known` holds the inputs there are already.
+pub(in crate::gherkin) fn from_code(
+    feature: &FeatureSpec,
+    machine: &Machine,
+    code: &Constants,
+    known: &[Value],
+    report: &mut CodeConstants,
+) -> Vec<Value> {
+    let scenarios = feature.scenarios.iter();
+    let rows: Vec<_> = scenarios
+        .map(|case| flat(machine, &case.input.clone().into()))
+        .collect();
+    let rows: Vec<_> = (rows.iter())
+        .map(|(fields, base)| (fields, base.clone()))
+        .collect();
+    let (mut found, tried) = repeated(feature, machine, code, REPEATED_FOR_CODE);
+    let planted = planted_inputs(&rows, code, &[], &tried, report);
+    found.extend(planted.iter().map(unflat));
+    let mut seen: BTreeSet<String> = known.iter().map(canonical_json).collect();
+    found.retain(|input| seen.insert(canonical_json(input)));
+    report.inputs = found.len();
     found
 }
 
@@ -429,7 +500,7 @@ fn numbers(value: &Value, path: &str, found: &mut Vec<(String, i64)>) {
 
 /// `input` with two numbers lowered by the same amount. A mistake at `later = earlier + limit`
 /// stays only while they move together.
-fn lowered(input: &Value) -> impl Iterator<Item = Value> {
+fn lowered<'a>(machine: &'a Machine, input: &'a Value) -> impl Iterator<Item = Value> + 'a {
     let mut found = Vec::new();
     numbers(input, "", &mut found);
     if found.len() > RELATED_NUMBERS {
@@ -448,7 +519,8 @@ fn lowered(input: &Value) -> impl Iterator<Item = Value> {
             let mut copy = input.clone();
             *copy.pointer_mut(&one)? = json!(small - step);
             *copy.pointer_mut(&other)? = json!(large - step);
-            Some(copy)
+            // Both have to stay in their ranges.
+            check(machine, &copy).is_ok().then_some(copy)
         })
     })
 }
@@ -478,7 +550,12 @@ pub(in crate::gherkin) fn simpler<'a>(
             })
         })
     });
-    Box::new(fewer.chain(setups).chain(changed).chain(lowered(value)))
+    Box::new(
+        fewer
+            .chain(setups)
+            .chain(changed)
+            .chain(lowered(machine, value)),
+    )
 }
 
 /// Whether the compared `inputs` leave a command, a pair of commands or long sequences out.
@@ -695,6 +772,144 @@ mod tests {
         assert_eq!(commands(&shorter).len(), 2);
         assert_eq!(cut(&value, &steps(&[1, 2, 3]), &steps(&[1, 2, 9])), None);
         assert_eq!(cut(&value, &steps(&[1, 2, 3]), &json!("panicked: x")), None);
+    }
+
+    const RANGED: &str = "@slug(03-meter)
+@stateful
+@int(shift) @range(limit, 10..5000) @range(shift, -720..-20) @range(day, 1..7) @range(total, 0..90)
+Feature: Meter
+
+  Rule: The total never passes 90
+
+    Scenario: One
+      Given limit is 60
+      When enter
+      And add: shift is -30 and day is 7
+      Then total is 7
+      And add: shift is -40 and day is 1
+      Then total is 8
+    Scenario: Two
+      Given limit is 70
+      When read: day is 2
+      Then total is 0
+";
+
+    #[test]
+    fn numbers_stay_in_their_ranges_and_reach_both_ends() {
+        let text = RANGED.replace("      And add", "      When add");
+        let feature = parse_feature(Some("03-meter"), &text).unwrap();
+        let machine = feature.machine.as_ref().unwrap();
+        let sides = |name: &str| (feature.ranges[name].input, feature.ranges[name].output);
+        assert_eq!(sides("limit"), (true, false));
+        assert_eq!(sides("total"), (false, true));
+
+        let code = Constants::for_tests(&[4, 300, 90_000]);
+        let mut report = CodeConstants::default();
+        let guided = reached(&feature);
+        let planted = from_code(&feature, machine, &code, &guided, &mut report);
+        let sampled = sampled(&feature, 1_000);
+        for value in guided.iter().chain(&planted).chain(&sampled) {
+            check(machine, value).unwrap();
+        }
+        let args = |values: &[Value], name: &str, key: &str| -> BTreeSet<i64> {
+            let commands = values.iter().flat_map(commands);
+            let named = commands.filter(|command| super::name(command) == name);
+            named
+                .filter_map(|command| command["args"][key].as_i64())
+                .collect()
+        };
+        for values in [&guided, &sampled] {
+            for (name, key, min, max) in [
+                ("add", "shift", -720, -20),
+                ("add", "day", 1, 7),
+                ("read", "day", 1, 7),
+            ] {
+                let found = args(values, name, key);
+                assert_eq!((found.first(), found.last()), (Some(&min), Some(&max)));
+            }
+            let limits: BTreeSet<_> = (values.iter())
+                .filter_map(|value| value["setup"]["limit"].as_i64())
+                .collect();
+            assert_eq!((limits.first(), limits.last()), (Some(&10), Some(&5000)));
+        }
+
+        // Also a simpler sequence stays inside, and the simplest one has the numbers closest to zero.
+        for value in sampled.iter().take(200) {
+            for simpler in simpler_inputs(&feature, value).take(300) {
+                check(machine, &simpler).unwrap();
+            }
+        }
+        let fails = |value: &Value| {
+            let mut entered = false;
+            commands(value).iter().any(|command| {
+                entered |= super::name(command) == "enter";
+                entered && super::name(command) == "add"
+            })
+        };
+        let mut value = sampled.into_iter().find(fails).unwrap();
+        loop {
+            let next = simpler_inputs(&feature, &value).find(fails);
+            let Some(next) = next else { break };
+            value = next;
+        }
+        let shortest = json!({"setup": {"limit": 10}, "commands": [
+            {"name": "enter", "args": {}}, {"name": "add", "args": {"day": 1, "shift": -20}}
+        ]});
+        assert_eq!(value, shortest);
+    }
+
+    #[test]
+    fn constants_of_the_code_give_values_and_numbers_of_commands() {
+        let text = "@slug(04-login)
+@stateful
+Feature: Login
+
+  Rule: The account locks
+
+    Scenario: One
+      When login: correct is false
+      Then allowed is false
+";
+        let feature = parse_feature(Some("04-login"), text).unwrap();
+        let machine = feature.machine.as_ref().unwrap();
+        let mut report = CodeConstants::default();
+        let code = Constants::for_tests(&[7, 100_000]);
+        let found = from_code(&feature, machine, &code, &[], &mut report);
+        let lengths: BTreeSet<_> = found.iter().map(|value| commands(value).len()).collect();
+        // One more than each count, for the command after them and the last one.
+        assert_eq!(lengths, BTreeSet::from([8, 9, 10]));
+        assert_eq!((report.numbers, report.fit_no_field), (1, 1));
+        assert_eq!((report.left_out, report.partly_tried), (0, 0));
+        assert_eq!(report.inputs, found.len());
+
+        let feature = lease();
+        let machine = feature.machine.as_ref().unwrap();
+        let known = reached(&feature);
+        let code = Constants::for_tests(&[777]);
+        let mut report = CodeConstants::default();
+        let found = from_code(&feature, machine, &code, &known, &mut report);
+        assert_eq!((report.numbers, report.partly_tried), (1, 0));
+        let has = |test: &dyn Fn(&Value) -> bool| found.iter().any(test);
+        assert!(has(&|value| value["setup"]["ttl"] == 777));
+        assert!(has(&|value| commands(value)[0]["args"]["now"] == 777));
+        assert!(found.iter().all(|value| !known.contains(value)));
+
+        // What the budget has no room for is counted.
+        let many: Vec<u64> = (1..=100).map(|index| 100 + index).collect();
+        let mut report = CodeConstants::default();
+        from_code(
+            &parse_feature(Some("04-login"), text).unwrap(),
+            parse_feature(Some("04-login"), text)
+                .unwrap()
+                .machine
+                .as_ref()
+                .unwrap(),
+            &Constants::for_tests(&many),
+            &[],
+            &mut report,
+        );
+        assert!(report.left_out > 0 && report.numbers > 0, "{report:?}");
+        assert_eq!(report.left_out + report.numbers, 100, "{report:?}");
     }
 
     #[test]

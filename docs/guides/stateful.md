@@ -84,7 +84,8 @@ def observe (_setup : Setup) (state : State) : Observed := { held := state.holde
 
 The model can use any time that fits in a `Nat`, but `verify` sends and compares only numbers up to
 9007199254740991 (2^53 - 1), the largest that JSON holds safely. When a sum can pass that, give it a
-limit in the model and in your code.
+limit in the model and in your code. If no caller can pass such numbers, a
+[`@range`](../reference/gherkin.md#number-ranges) for the setup or an argument leaves them out.
 
 `compile` generates the rest: `evaluate` runs a whole sequence, and `Reachable setup state` says that
 some sequence of commands leads to `state`.
@@ -124,8 +125,9 @@ other than to assume it. A theorem such as `steps.length ≠ 1 ∨ ...`, which h
 whatever the commands do, is refused too.
 
 This finds the usual mistakes, not all of them. A rule that passes can still say little, for example
-when an `∨` or an `if` in it holds for most sequences. The strength score does not show that either:
-it measures the compared inputs, not the rules. So read what each rule promises, and when.
+when an `∨` or an `if` in it holds for most sequences. The
+[strength score](../reference/evidence.md#strength-score) does not show that either: it measures the
+compared sequences, not the rules. So read what each rule promises, and when.
 
 `verify` does not notice a rule whose condition no reachable state meets. For example, a rule that
 assumes `state.count > setup.limit` says nothing when the count never passes the limit. To check a
@@ -181,7 +183,14 @@ This lock never expires. No scenario of the feature shows that, and no single co
 - every command, and every pair of commands one after the other, for up to 16 commands
 - each command repeated as often as a number in the rules or the model says, and once more and once
   less, for numbers up to 256
+- both ends of each `@range`, in the setup and in every command that has the field
+- the numbers and short strings of your code, each in one field, and as a number of repeats too. This
+  is for Rust, TypeScript, JavaScript and Python
+  ([Constants from the code](../reference/evidence.md#constants-from-the-code))
 - 1,000 random sequences of up to 50 commands, in which values come back or move by one
+
+After a pass, the [strength score](../reference/evidence.md#strength-score) says how many small faults
+in `init`, `observe` and the functions of the commands these sequences would notice.
 
 A mistake that needs a longer sequence, or values that none of these reach, can pass. The proof
 covers what the rules say, and only for the model.

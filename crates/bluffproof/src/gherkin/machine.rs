@@ -52,6 +52,14 @@ impl Machine {
         groups
     }
 
+    /// The groups that hold what goes in, and those that hold what comes out.
+    pub(super) fn sides(&self) -> (Vec<&Fields>, Vec<&Fields>) {
+        let commands = || self.commands.values();
+        let inputs = std::iter::once(&self.setup).chain(commands().map(|command| &command.args));
+        let outputs = (commands().map(|command| &command.result)).chain(&self.state);
+        (inputs.collect(), outputs.collect())
+    }
+
     /// The types of the fields, in the order of [`Self::groups`].
     pub(super) fn types(&self) -> impl Iterator<Item = &super::KnownWireType> {
         self.groups()
@@ -284,6 +292,7 @@ pub(super) fn scenario<'a>(
     let results: Vec<_> = acts.iter().map(Act::step).collect();
     Ok(Scenario {
         line,
+        lines: super::StepLines::default(),
         title,
         input: Map::from_iter([
             ("setup".to_owned(), json!(setup)),

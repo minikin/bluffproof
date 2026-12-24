@@ -23,6 +23,7 @@
 | **Shrinking** | Making a counterexample as simple as possible before it is reported |
 | **Guided input** | An input that `verify` builds from the constants of the model, such as 99, 100 and 101 for a limit of 100 |
 | **Saved failing input** | A shrunk counterexample in `specs/corpus/<slug>.jsonl`. Every later run compares it first. |
+| **Strength score** | How many small faults in the model the inputs that a suite compared would notice, such as 11 of 12 |
 | **Scenario replay** | The check that sends each scenario to the built oracle. Reports call it `Corpus`. |
 | **Spec library** | The 36 specs in the [specs/](../../specs/README.md) directory of this repository, there to copy from |
 | **Verification stamp** | The file a passing `verify` writes, so that the agent hooks know which state was checked |

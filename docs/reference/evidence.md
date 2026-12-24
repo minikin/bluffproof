@@ -140,7 +140,7 @@ names another program than the oracle that the run built.
 ## Which inputs are compared
 
 A random sample rarely lands on the one value where `>` and `≥` differ. For each feature that is
-sampled, `verify` therefore reads constants from four places:
+sampled, `verify` therefore reads constants from five places:
 
 - the compiled model: `evaluate` and every definition of the project that it uses, in any
   module. A closed sum or product such as `10 * 60` counts as 600, and as 10 and 60.
@@ -148,12 +148,16 @@ sampled, `verify` therefore reads constants from four places:
   do not count.
 - the numbers and strings in the scenario rows
 - the numbers in the rule titles
+- the production code that the parity adapter reaches. See
+  [Constants from the code](#constants-from-the-code).
 
 Constants in Lean itself do not count.
 
 From these constants and the scenario rows `verify` builds the **guided inputs**. They are the
 same in every run, and a suite fails if it leaves one out:
 
+- Each number with a [`@range`](gherkin.md#number-ranges) is at both ends of it, and next to them on
+  the inside. No input has a number outside its range.
 - Each number `c` gives `c - 1`, `c` and `c + 1` in each number field, and so does `c / v`
   for every other constant `v`, so `input.minutes * 60 ≥ 3600` is compared at 59, 60 and 61
   minutes. When 100 is a constant, every whole number up to 100 is tried as well.
@@ -176,12 +180,48 @@ same in every run, and a suite fails if it leaves one out:
   field, and so are two number or string fields at a time.
 
 Every kind has its own limit. A feature with a few fields gets between a hundred and 6,000
-guided inputs, and none gets more than 20,000. When a kind has more, the first scenario row and the simplest changes come first,
+guided inputs, and none gets more than 23,000. When a kind has more, the first scenario row and the simplest changes come first,
 and pairs of fields are spread evenly over all of them. Inputs above 1,000 bytes stop at 8 MB
 per feature. With more than 16 constants, combinations use those of the model and the rules.
 Sums, products and other relations between fields use the first eight number fields by name.
 
-`verify` writes them to a JSON file that `BLUFFPROOF_PARITY_INPUTS` names for the suite:
+### Constants from the code
+
+A branch such as `if minutes == 777` on a number that no rule names is found when 777 is an input.
+So `verify` reads the whole numbers and the short strings in the code behind each adapter, and puts
+each of them, and the numbers next to it, into every field of the right type, one field at a time:
+
+- It starts at the parity test, without the generated blocks, and follows the imports that lead to
+  files of the project: relative ones in TypeScript and JavaScript; modules in the project, in
+  `src/` or next to the file in Python; and in Rust the modules of the project's own library, of its
+  `path` dependencies and of theirs, also those declared with `workspace = true`. Rust modules that
+  no path names, such as one with only an `impl`, are read last.
+- It reads at most 64 files and 2 MB for each language of a feature and 64 MB in a run, none above
+  512 KB, and at most 64 manifests. It looks for at most 5,000 file names, and uses the first 32
+  names of a longer path. It never follows a link or leaves the project. It does not follow
+  `#[path]` or `include!`. The report counts all of these as files left out.
+- It does not see path aliases of `tsconfig.json` or an import whose path is computed, and cannot
+  count them.
+- The first 100 numbers and 50 strings count, those closest to the adapter first. A product such as
+  `24 * 60` counts too, and so do the numbers in `f"{...}"` and `` `${...}` ``. Strings have at most
+  64 characters, and one with an inserted expression does not count.
+- They give at most 3,000 inputs. Each constant gets a turn before one is tried in a second field,
+  and the exact constants come before the numbers next to them.
+- These inputs come on top of the others and replace none of them.
+
+Go code and code behind another [adapter](adapter-protocol.md) is not read. Name such a number in a
+scenario or a rule, or save an input with it.
+
+The code is read in each run, so a changed constant needs no `compile`. A file that cannot be read
+is skipped and never fails a run. The report says how many constants and inputs there were, and
+what a limit left out: files, constants that are in no input, and constants that were not tried in
+every field, or without the numbers next to them. `codeConstants` in the JSON report has the numbers
+for each spec, and also counts the constants that no field can hold and the longer strings.
+**Combinations are not tried:** a
+branch on two constants of the code at once, such as `minutes == 777 && unit == "x"`, is found only
+by chance.
+
+`verify` writes the guided inputs to a JSON file that `BLUFFPROOF_PARITY_INPUTS` names for the suite:
 
 ```json
 {"01-clamp":{"inputs":[{"high":10,"low":0,"value":9}],"nats":[9,10,11],"strings":[]}}
@@ -197,10 +237,13 @@ Hypothesis when the project depends on it. Numbers are drawn by size first, so s
 medium and large ones are equally likely, or taken from the constants and from other fields
 of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
 A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run. When an
-[adapter](#adapters) failed, the next run on the same computer uses the seed again.
+[adapter](#adapters) failed, the next run on the same computer uses the seed again and says so in a
+warning, but not with `--fresh` or when `CI` is set.
 
 For a `@stateful` feature, `verify` builds
-[sequences of commands](../guides/stateful.md#5-verify) instead.
+[sequences of commands](../guides/stateful.md#5-verify) instead. The constants from the code go into
+the setup and the arguments of the scenarios, and a number up to 256 also says how often a command is
+repeated.
 
 ## Mistakes parity can miss
 
@@ -217,13 +260,15 @@ others:
 | Case, white space, CRLF, NUL and Unicode normalization | always |
 | A boundary that is wrong for one enum value, or for two or three fields at constants at once | always |
 | Products, percentages computed with floating point, 32-bit overflow | always |
-| One value that no rule mentions, such as `amount == 777` | only by chance |
+| One value that no rule mentions, such as `amount == 777`, written as a number in the code | always, within the limits of [Constants from the code](#constants-from-the-code) |
+| Two such values at once | only by chance |
 | Large numbers with a rare remainder, such as `used % 512 == 77` above a million | only by chance |
 
 These kinds can still pass, so look for them in review:
 
 - a special case for a value or a text that is in neither the model, the theorems nor the
-  feature
+  feature, when the code computes it, reads it from data, or needs another such value with it
+- anything outside a [`@range`](gherkin.md#number-ranges). The report lists every range
 - a rare pattern in large numbers or long text, such as one remainder in many
 - a mistake that needs four or more fields at certain values at once, or three when the model
   has many constants
@@ -236,6 +281,142 @@ These kinds can still pass, so look for them in review:
 - code that is written to deceive the test. It runs in the test's process, so it can ask the
   oracle itself and copy the answers. The record that a test finished stops accidents and
   simple tricks, not that.
+
+## Strength score
+
+A suite can pass because its inputs miss the interesting cases. So after a pass, `verify` makes
+small faults in copies of the model, one at a time, and asks for each: would an input that the
+suite compared have shown the difference?
+
+```text
+Strength: 11 of 12 faults noticed
+  Not noticed: `input.grams ≥ 30000` became `input.grams > 30000`
+    in Specs.Freight.evaluate, formal/Specs/Freight.lean:22
+    Caught by {"grams":30000}: the model gives {"fee":0}, the fault {"fee":7}
+    Add this input to the suite.
+```
+
+If your code had this fault, the suite would still have passed. The input that catches it is not
+a guess: `verify` ran the model and the changed model on it and asked the built oracle again.
+
+These are the faults:
+
+| Part of the model | Fault |
+|---|---|
+| `≤`, `<`, `≥`, `>`, `=`, `≠`, `==`, `!=` | The neighbouring or opposite comparison |
+| `∧`, `∨`, `&&`, `\|\|`, `List.any`, `List.all` | The other one |
+| A condition | Always true, always false |
+| `+`, `-`, `*`, `/`, `%`, `min`, `max` | Another operation |
+| A number | One more, one less |
+| A text, a character, an enum value, `some` | Another text, character or value, `none` |
+| `{ s with field := value }` | The field keeps its old value |
+| A case of a `match` | The result of another case |
+
+Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
+not what a `deriving` clause writes. For a `@stateful` feature these are `init`, `observe`, the
+functions of the commands and what they use. An input is then a whole sequence. Up to 100 faults are tried for each spec, spread evenly over
+the model.
+
+A change can break a proof next to it, as in `if h : n < 5 then ...`. `verify` runs such a copy
+without its proofs, so the fault is tried like any other.
+
+A fault counts as **noticed** when the changed model gives another answer than the model on an
+input that the suite compared, and as **missed** when only another input shows the difference. All
+others are **undecided**, and `11 of 12 faults noticed` leaves them out:
+
+| `reason` | Meaning |
+|---|---|
+| `noInput` | No tried input shows a difference. The change may mean the same, or `verify` did not find the input that shows it. |
+| `didNotFinish` | The changed model took more than 20 times the steps of the model on an input, mostly in a loop, and no other input shows a difference |
+| `rejected` | The changed model breaks a proof, and it is not safe to run it without that proof |
+| `crashed` | The changed model crashed or needed too much memory |
+| `notBuilt` | Lean could not compile the changed model |
+
+`verify` could not test the last three. The report names them, because an input may well show them:
+
+```text
+  Not tested, rejected by Lean: `i < rates.size` became `i ≤ rates.size`
+    in Specs.Freight.evaluate, formal/Specs/Freight.lean:22
+  Undecided and left out: 2 without an input that shows a difference
+```
+
+To find an input that shows a fault, `verify` changes the compared inputs, and looks for the limit of
+each condition between two inputs where the condition differs. It can overlook a limit when all
+inputs it tried lie on one side of it. An input outside a [`@range`](gherkin.md#number-ranges)
+never counts, because the oracle refuses it.
+
+With several suites, each has its own score, and a fault is listed when any of them misses it. The
+report lists five faults of each kind, and the [JSON report](json-report.md#strength-score) all of them.
+
+### Threshold
+
+A lower score is information. To make it a requirement, set a threshold:
+
+```toml
+[strength]
+min_percent = 90
+```
+
+Each suite then has to reach it for each feature. Half of the generated inputs change from run to
+run, so the percentage uses only what every run finds out:
+
+- **The inputs that every run compares** are the scenarios, the saved inputs and the inputs built from
+  the constants of the model and of the code, or all combinations where `verify` compares all of them.
+- **The faults that every run decides** are those that such an input shows, or that `verify` shows
+  with an input it builds from them.
+
+The percentage is the number of faults that a suite notices with an input that every run compares,
+divided by the number of faults that every run decides and of those that `verify` could not test,
+without the fraction. In the JSON report it is `noticedEveryRun * 100 / (decidedEveryRun + notRun)`. The two numbers in `11 of 12 faults noticed` are `noticed`
+and `noticed + missed`. They count the inputs of this run too, so they can differ a little.
+
+A fault that `verify` could not test counts as not noticed: nothing says that the suite would notice it. The
+other undecided faults are not in the percentage. Many of them change nothing that an input could
+show, so with them even a perfect suite could miss the threshold. Faults that were not tried because
+the model has more than 100 are not in it either. So 100 percent does not mean that every
+fault is noticed. The report shows how many were left out.
+
+With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
+cause: there is no score, no suite compared the spec, or no fault was decided. The message names the
+spec and the cause.
+
+A hand-written spec cannot have a threshold. Its test chooses its own inputs, and `verify` cannot
+know which of them come again. The same code could pass once and fail once. So `verify` refuses
+`min_percent` with exit code 2 when a hand-written spec is among the selected ones. In a project with
+both kinds, put the threshold in a second configuration file and check the features with it, for
+example `bluffproof verify --config ci/strength.toml --spec Shipping`.
+
+### When there is no score
+
+The run has no score:
+
+- with `--proof-only`, after a failure, and with `enabled = false`
+- for a spec that no suite compared
+- when `BLUFFPROOF_ORACLE_BIN` or `LEAN_ORACLE_BIN` names a program other than the oracle of this run
+- when the model takes more than 100,000 steps for an input that every run compares
+- when the program that computes it crashes or reaches a limit: 30 seconds without a sign of
+  progress, 2 minutes for one spec, 3 GiB of memory. The report says which.
+
+An input that only this run compared costs no score. When the model takes too long for it, the
+score goes on without it.
+
+Without a threshold, none of this changes the result of the run.
+
+The program runs in up to four processes, one for each core, and in fewer when the computer has less
+than 3 GiB of memory for each. Their number changes no score. On Linux the limit counts the memory of
+the process without the files it maps. macOS tells only both together, and leaves out what it has
+compressed. There `verify` takes off 2 GiB for the files of Lean, so the limit is approximate.
+
+What a full score does not show: that the code is right, that the rules are right, or that other
+faults would be noticed. A fault in your code that resembles no small change in the model, such as
+a special case for one value, is not among them.
+
+### What it costs
+
+On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
+about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
+take about 30 seconds more on four cores. Turn it off with `[strength] enabled = false` where that is
+too long.
 
 ## Saved failing inputs
 

@@ -75,6 +75,7 @@ Write each value like this:
 | Type in the feature | JSON |
 |---|---|
 | `Nat`, `Int` | A whole number without a fraction or an exponent: `5`, not `5.0`. Every digit counts, so do not pass it through a 64-bit float. |
+| A number with `@range` | The same. Every input is inside the range, and both ends are always among them. An output outside it cannot agree with the model. |
 | `Bool` | `true` or `false` |
 | `String` | A string. Every character counts, also invisible ones. |
 | Enum | A string: the variant as the feature writes it |
@@ -272,7 +273,8 @@ answer it sends simpler inputs, for at most 20 seconds, and reports the simplest
 
 After a failure `verify` saves the reported input to `specs/corpus/`. When the code keeps state or its
 process ended, it also reports and saves the input before it. The next run on the same computer
-sends the same inputs again, until the feature passes. Their seed is in `formal/.lake/bluffproof/`.
+sends the same inputs again, until the feature passes, and names their seed in a warning. The seed is
+in `formal/.lake/bluffproof/failed-seeds.json`. Runs with `--fresh` or with `CI` set ignore it.
 
 ## Versions
 

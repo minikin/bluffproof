@@ -4,7 +4,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -14,9 +13,15 @@ fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// Another process writes the file. A child that another test starts would inherit a file open for
+/// writing here, and Linux does not run such a file.
 fn executable(path: &Path, source: &str) {
-    fs::write(path, source).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    let written = std::process::Command::new("sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(source)
+        .status();
+    assert!(written.expect("write script").success());
 }
 
 /// A `curl` that writes `$FAKE_DOWNLOAD` to the `-o` destination and never uses the network.
@@ -157,6 +162,18 @@ fn elan_is_pinned_to_a_release_with_a_checksum_per_target() {
     let action = fs::read_to_string(repository().join("action.yml")).expect("action.yml");
     assert!(action.contains("crates/bluffproof/src/elan-install.sh"));
     assert!(!action.contains("elan-init.sh"));
+    // A Lean file can run code during a build that no source check came before.
+    let builds = |line: &str| !line.trim().starts_with('#') && line.contains("lake build");
+    assert!(
+        !action.lines().any(builds),
+        "the Action builds unchecked files"
+    );
+    // A build output that `verify` refused must not come back from the cache.
+    let checked = action
+        .find("if \"$CLI\" \"${args[@]}\"")
+        .expect("the build");
+    let marked = action.find("built=true").expect("the mark");
+    assert!(checked < marked && action.contains("steps.build.outputs.built == 'true'"));
 }
 
 #[test]

@@ -131,6 +131,22 @@ impl<'a> InputSampler<'a> {
 @option@            Shape::Option(inner) => {
 @option@                if self.below(4) == 0 { Json::Null } else { self.sample(inner) }
 @option@            }
+@range@            Shape::Range(min, max, inner) => {
+@range@                let placed = self.nats.len();
+@range@                let drawn = self.sample(inner);
+@range@                if self.below(4) != 0 && in_range(*min, *max, &drawn) {
+@range@                    return drawn;
+@range@                }
+@range@                self.nats.truncate(placed);
+@range@                let count = (max - min).unsigned_abs() + 1;
+@range@                let value = match self.below(4) {
+@range@                    0 => *min,
+@range@                    1 => *max,
+@range@                    _ => min + i64::try_from(self.below(count)).unwrap_or(0),
+@range@                };
+@range@                self.nats.push(value.unsigned_abs());
+@range@                number_of(inner, value)
+@range@            }
             Shape::Bool => Json::Bool(self.below(2) == 0),
             Shape::String => {
                 let value = self.string();
@@ -148,6 +164,27 @@ impl<'a> InputSampler<'a> {
     }
 }
 
+@range@#[rustfmt::skip]
+@range@/// Whether `value` is a number from `min` to `max`.
+@range@fn in_range(min: i64, max: i64, value: &Json) -> bool {
+@range@    let number = match value {
+@range@        Json::Nat(value) => i64::try_from(*value).ok(),
+@range@@int@        Json::Int(value) => Some(*value),
+@range@        _ => None,
+@range@    };
+@range@    number.is_some_and(|number| (min..=max).contains(&number))
+@range@}
+@range@
+@range@#[rustfmt::skip]
+@range@/// `value` as JSON of the shape `Nat` or `Int`.
+@range@@no-int@fn number_of(_shape: &Shape, value: i64) -> Json {
+@range@@int@fn number_of(shape: &Shape, value: i64) -> Json {
+@range@@int@    if matches!(shape, Shape::Int) {
+@range@@int@        return Json::Int(value);
+@range@@int@    }
+@range@    Json::Nat(value.unsigned_abs())
+@range@}
+@range@
 #[rustfmt::skip]
 /// The runs of neighbours in `length` items, longest runs first.
 fn windows(length: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
@@ -187,6 +224,7 @@ fn plainest(shape: &Shape) -> Json {
         Shape::Nat => Json::Nat(0),
 @int@        Shape::Int => Json::Int(0),
 @option@        Shape::Option(_) => Json::Null,
+@range@        Shape::Range(min, max, inner) => number_of(inner, 0.clamp(*min, *max)),
         Shape::Bool => Json::Bool(false),
         Shape::String => Json::String(String::new()),
         Shape::Enum(variants) => Json::String(variants[0].into()),
@@ -215,6 +253,9 @@ fn simpler_values<'a>(shape: &'a Shape, value: &'a Json) -> Box<dyn Iterator<Ite
 @int@                .map(move |step| Json::Int(value - value.signum() * step))
 @int@                .chain((*value < 0).then_some(Json::Int(-value))),
 @int@        ),
+@range@        (Shape::Range(min, max, inner), value) => {
+@range@            Box::new(simpler_values(inner, value).filter(|new| in_range(*min, *max, new)))
+@range@        }
 @option@        (Shape::Option(_), Json::Null) => Box::new(std::iter::empty()),
 @option@        (Shape::Option(inner), value) => {
 @option@            Box::new(std::iter::once(Json::Null).chain(simpler_values(inner, value)))

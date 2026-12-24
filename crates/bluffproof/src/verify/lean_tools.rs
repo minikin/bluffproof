@@ -4,44 +4,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::json;
 
+use super::native::{self, AUDIT, MEANING, Program, Programs, SOURCE};
 use super::source_check::SourceFile;
-use super::{TempDirGuard, lake_name, suite_process};
+use super::{LeanCheck, TempDirGuard, lake_name, suite_process};
 use crate::gherkin::compiler::GeneratedBlocks;
 use crate::lake_policy::LakePackage;
-use crate::lean_audit::{AuditedModule, DiscoveredSpec};
+use crate::lean_audit::DiscoveredSpec;
+#[cfg(test)]
+use crate::proof_cache::CacheOptions;
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// For the results of a model that an error message names.
 const MODEL_TIMEOUT: Duration = Duration::from_secs(60);
 const TIMEOUT_VAR: &str = "BLUFFPROOF_LEAN_TIMEOUT";
-
-const AUDIT_PROGRAM: &str = concat!(
-    include_str!("../lean_audit/common.lean"),
-    include_str!("../lean_audit/audit.lean")
-);
-const SOURCE_PROGRAM: &str = concat!(
-    include_str!("../lean_audit/common.lean"),
-    include_str!("../lean_audit/source.lean"),
-    include_str!("../lean_audit/gate.lean")
-);
-const MEANING_PROGRAM: &str = concat!(
-    include_str!("../lean_audit/common.lean"),
-    include_str!("../lean_audit/source.lean"),
-    include_str!("../lean_audit/vacuity.lean"),
-    include_str!("../lean_audit/meaning.lean")
-);
 
 /// The limit for one Lean process: the default, or `BLUFFPROOF_LEAN_TIMEOUT` in seconds.
 fn timeout(default: Duration) -> Result<Duration, String> {
@@ -56,7 +43,7 @@ fn timeout(default: Duration) -> Result<Duration, String> {
 }
 
 fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, String> {
-    suite_process::tool_output(cmd, timeout(default_timeout)?, what).map_err(|err| {
+    suite_process::tool_output(cmd, timeout(default_timeout)?, what, None).map_err(|err| {
         if err.contains("timed out") {
             format!("{err}\nSet {TIMEOUT_VAR} to a number of seconds to allow more time.")
         } else {
@@ -69,7 +56,7 @@ fn run(cmd: Command, default_timeout: Duration, what: &str) -> Result<Output, St
 pub(crate) const STOPPED: &str = "The process ended with signal";
 
 /// What a failed command printed, and why it ended when it was killed or printed nothing.
-fn failure_text(output: &Output) -> String {
+pub(super) fn failure_text(output: &Output) -> String {
     use std::fmt::Write as _;
 
     let mut text = format!(
@@ -118,6 +105,24 @@ fn damaged_modules(text: &str) -> String {
     )
 }
 
+/// The dynamic loader reads these, and some of them put other code into a program.
+const LOADER_PREFIXES: [&[u8]; 2] = [b"LD_", b"DYLD_"];
+
+/// Keeps the variables of the dynamic loader from a tool of the toolchain. An official release
+/// finds its own libraries without them.
+fn without_loader_variables(cmd: &mut Command, set: impl IntoIterator<Item = OsString>) {
+    for name in set {
+        let read_by_loader = |prefix: &&[u8]| name.as_encoded_bytes().starts_with(prefix);
+        if LOADER_PREFIXES.iter().any(read_by_loader) {
+            cmd.env_remove(&name);
+        }
+    }
+}
+
+fn variables() -> impl Iterator<Item = OsString> {
+    env::vars_os().map(|(name, _)| name)
+}
+
 fn elan_command(
     program: &str,
     formal_dir: &Path,
@@ -129,6 +134,7 @@ fn elan_command(
     if let Some(home) = elan_home {
         cmd.env("ELAN_HOME", home);
     }
+    without_loader_variables(&mut cmd, variables());
     cmd
 }
 
@@ -169,15 +175,17 @@ pub(super) struct Sources<'a> {
 pub(super) struct LeanTools {
     sysroot: PathBuf,
     project_libs: Vec<PathBuf>,
+    programs: Arc<Programs>,
 }
 
 impl LeanTools {
     pub(super) fn resolve(
-        repo_root: &Path,
+        check: &LeanCheck<'_>,
         packages: &[LakePackage],
         path_env: &OsStr,
         elan_home: Option<&Path>,
     ) -> Result<Self, String> {
+        let repo_root = check.repo_root;
         let mut cmd = elan_command("lean", &repo_root.join("formal"), path_env, elan_home);
         cmd.arg("--print-prefix").env_remove("LEAN_SYSROOT");
         let output = run(cmd, CHECK_TIMEOUT, "`lean --print-prefix`")?;
@@ -197,6 +205,7 @@ impl LeanTools {
                 .iter()
                 .map(|package| package.lib_dir.clone())
                 .collect(),
+            programs: Arc::clone(&check.programs),
         };
         for tool in ["lean", "leanchecker"] {
             if !tools.tool(tool).is_file() {
@@ -216,19 +225,7 @@ impl LeanTools {
     /// Names this installation of the toolchain on this computer. A toolchain that was installed
     /// again or replaced gets another name, also in the same place.
     pub(super) fn installation(&self) -> Result<String, String> {
-        use std::fmt::Write as _;
-        use std::os::unix::fs::MetadataExt as _;
-
-        let mut name = self.sysroot.display().to_string();
-        let tools = ["lean", "lake", "leanchecker"].map(|tool| self.tool(tool));
-        for path in tools.iter().chain([&self.sysroot]) {
-            let meta = fs::metadata(path)
-                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-            let (dev, ino) = (meta.dev(), meta.ino());
-            let (size, time, nanos) = (meta.size(), meta.ctime(), meta.ctime_nsec());
-            let _ = write!(name, ":{dev}-{ino}-{size}-{time}-{nanos}");
-        }
-        Ok(name)
+        native::installation(&self.sysroot)
     }
 
     /// The version, commit and platform of this Lean, as it prints them.
@@ -249,7 +246,7 @@ impl LeanTools {
             .join(format!("{name}{}", env::consts::EXE_SUFFIX))
     }
 
-    fn toolchain_lib(&self) -> PathBuf {
+    pub(super) fn toolchain_lib(&self) -> PathBuf {
         self.sysroot.join("lib/lean")
     }
 
@@ -273,12 +270,14 @@ impl LeanTools {
     }
 
     /// Lean picks the first search directory that holds the first part of a module name, so each
-    /// may exist in one directory only.
+    /// may exist in one directory only. On a file system that ignores letter case, `std` is `Std`.
     pub(super) fn check_module_roots(&self) -> Result<(), String> {
         let mut owners: BTreeMap<String, PathBuf> = BTreeMap::new();
         for dir in std::iter::once(self.toolchain_lib()).chain(self.project_libs.iter().cloned()) {
             for root in module_roots(&dir)? {
-                if let Some(owner) = owners.insert(root.clone(), dir.clone()) {
+                // Lowercase alone leaves `ſ` apart from `s`.
+                let folded = root.to_lowercase().to_uppercase();
+                if let Some(owner) = owners.insert(folded, dir.clone()) {
                     return Err(format!(
                         "module root `{root}` is built in both {} and {}, so Lean cannot tell them apart. Rename one, and delete stale build output with `lake clean`.",
                         owner.display(),
@@ -290,9 +289,18 @@ impl LeanTools {
         Ok(())
     }
 
+    pub(super) fn project_libs(&self) -> &[PathBuf] {
+        &self.project_libs
+    }
+
     /// A command for a tool of this toolchain that reads no environment the project can set.
     fn command(&self, tool: &str) -> Result<Command, String> {
         let mut cmd = Command::new(self.tool(tool));
+        self.set_environment(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    fn set_environment(&self, cmd: &mut Command) -> Result<(), String> {
         let path = env::var_os("PATH").unwrap_or_default();
         let path = env::join_paths(
             std::iter::once(self.sysroot.join("bin")).chain(env::split_paths(&path)),
@@ -306,14 +314,15 @@ impl LeanTools {
             .env("LEAN_PATH", modules)
             .env("LEAN_SYSROOT", &self.sysroot)
             .env_remove("LEAN_SRC_PATH");
-        Ok(cmd)
+        without_loader_variables(cmd, variables());
+        Ok(())
     }
 
     /// Runs one audit program over `specs` and returns its records. The program gets its input
     /// from a file in a private directory and imports only the toolchain.
     fn run_program(
         &self,
-        program: &str,
+        program: &Program,
         specs: &[DiscoveredSpec],
         blocks: &BTreeMap<String, GeneratedBlocks>,
         entry: Option<&str>,
@@ -341,10 +350,14 @@ impl LeanTools {
     /// before the build and loads only toolchain modules.
     pub(super) fn check_sources(&self, files: &[SourceFile]) -> Result<String, String> {
         let input = json!({"toolchainLib": self.toolchain_lib(), "files": files});
-        self.run_with_input(SOURCE_PROGRAM, &input)
+        self.run_with_input(&SOURCE, &input)
     }
 
-    fn run_with_input(&self, program: &str, input: &serde_json::Value) -> Result<String, String> {
+    fn run_with_input(
+        &self,
+        program: &Program,
+        input: &serde_json::Value,
+    ) -> Result<String, String> {
         let dir = TempDirGuard::new("bluffproof-audit")?;
         let path = dir.path().join("input.json");
         fs::write(&path, input.to_string())
@@ -352,15 +365,17 @@ impl LeanTools {
         self.run_lean(program, [path], "the Lean audit")
     }
 
-    /// Runs a Lean program that imports only the toolchain and returns what it prints. The
-    /// program runs in a private directory and finds the project's modules through `LEAN_PATH`.
+    /// Runs a program of Bluffproof and returns what it prints. It finds the project's modules
+    /// through `LEAN_PATH`.
     pub(super) fn run_lean(
         &self,
-        program: &str,
+        program: &Program,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         what: &str,
     ) -> Result<String, String> {
-        let output = self.run_script(program, args, CHECK_TIMEOUT, what)?;
+        let (mut cmd, _dir) = self.program(program)?;
+        cmd.args(args);
+        let output = run(cmd, CHECK_TIMEOUT, what)?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
@@ -368,33 +383,38 @@ impl LeanTools {
         }
     }
 
+    /// The command that starts a program of Bluffproof, compiled or interpreted, and the private
+    /// directory it runs in. The caller adds the arguments.
+    pub(super) fn program(&self, program: &Program) -> Result<(Command, TempDirGuard), String> {
+        let Some(compiled) = self.programs.path(&self.sysroot, program) else {
+            return self.interpreted(program.text);
+        };
+        let dir = TempDirGuard::new("bluffproof-lean")?;
+        let mut cmd = Command::new(compiled);
+        self.set_environment(&mut cmd)?;
+        cmd.current_dir(dir.path());
+        Ok((cmd, dir))
+    }
+
+    fn interpreted(&self, text: &str) -> Result<(Command, TempDirGuard), String> {
+        let dir = TempDirGuard::new("bluffproof-lean")?;
+        let script = dir.path().join("program.lean");
+        fs::write(&script, text)
+            .map_err(|err| format!("failed writing {}: {err}", script.display()))?;
+        let mut cmd = self.command("lean")?;
+        cmd.arg("--run").arg(script).current_dir(dir.path());
+        Ok((cmd, dir))
+    }
+
     /// Runs a program made from a model that did not build. Its output only explains the failure.
-    pub(super) fn run_model(&self, program: &str) -> Result<String, String> {
-        let output = self.run_script(program, [""; 0], MODEL_TIMEOUT, "the model")?;
+    pub(super) fn run_model(&self, text: &str) -> Result<String, String> {
+        let (cmd, _dir) = self.interpreted(text)?;
+        let output = run(cmd, MODEL_TIMEOUT, "the model")?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
             Err(failure_text(&output))
         }
-    }
-
-    fn run_script(
-        &self,
-        program: &str,
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-        limit: Duration,
-        what: &str,
-    ) -> Result<Output, String> {
-        let dir = TempDirGuard::new("bluffproof-lean")?;
-        let script = dir.path().join("program.lean");
-        fs::write(&script, program)
-            .map_err(|err| format!("failed writing the program of {what}: {err}"))?;
-        let mut cmd = self.command("lean")?;
-        cmd.arg("--run")
-            .arg(script)
-            .args(args)
-            .current_dir(dir.path());
-        run(cmd, limit, what)
     }
 
     pub(super) fn audit(
@@ -406,7 +426,7 @@ impl LeanTools {
             files: &[],
             options: &serde_json::Map::new(),
         };
-        self.run_program(AUDIT_PROGRAM, specs, &BTreeMap::new(), entry, sources)
+        self.run_program(&AUDIT, specs, &BTreeMap::new(), entry, sources)
     }
 
     /// Elaborates the statements, generated examples and decoders of `specs` again, in a program
@@ -417,21 +437,11 @@ impl LeanTools {
         blocks: &BTreeMap<String, GeneratedBlocks>,
         sources: Sources<'_>,
     ) -> Result<String, String> {
-        self.run_program(MEANING_PROGRAM, specs, blocks, None, sources)
+        self.run_program(&MEANING, specs, blocks, None, sources)
     }
 
-    /// Replays every module of the audit through the kernel, except, when `proofs_only`, those no
-    /// selected proof imports.
-    pub(super) fn check_kernel(
-        &self,
-        modules: &[AuditedModule],
-        proofs_only: bool,
-    ) -> Result<(), String> {
-        let selected: Vec<&str> = modules
-            .iter()
-            .filter(|module| module.declarations > 0 && (!proofs_only || module.proves))
-            .map(|module| module.name.as_str())
-            .collect();
+    /// Replays each of `selected` through the kernel.
+    pub(super) fn check_kernel(&self, selected: &[&str]) -> Result<(), String> {
         let workers = thread::available_parallelism()
             .map_or(1, usize::from)
             .min(selected.len());
@@ -477,7 +487,7 @@ impl LeanTools {
         }
     }
 
-    fn has_submodules(&self, module: &str) -> bool {
+    pub(super) fn has_submodules(&self, module: &str) -> bool {
         let Some(parts) = lake_name(module) else {
             return true;
         };
@@ -512,6 +522,17 @@ fn module_roots(dir: &Path) -> Result<BTreeSet<String>, String> {
     Ok(roots)
 }
 
+#[cfg(test)]
+impl LeanTools {
+    pub(super) fn of(sysroot: PathBuf, project_lib: &Path, programs: Programs) -> Self {
+        Self {
+            sysroot,
+            project_libs: vec![project_lib.to_path_buf()],
+            programs: Arc::new(programs),
+        }
+    }
+}
+
 /// Runs an audit program over fixture modules compiled into `root`.
 #[cfg(test)]
 pub(crate) fn audit_fixture(
@@ -520,16 +541,37 @@ pub(crate) fn audit_fixture(
     specs: &[DiscoveredSpec],
 ) -> Result<String, String> {
     let output = run(print_prefix, CHECK_TIMEOUT, "`lean --print-prefix`")?;
-    let tools = LeanTools {
-        sysroot: PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()),
-        project_libs: vec![root.to_path_buf()],
-    };
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let programs = Programs::new(&CacheOptions::default(), false, root);
+    let tools = LeanTools::of(sysroot, root, programs);
     tools.audit(specs, None)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_roots_that_differ_only_in_letter_case_are_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        for path in ["toolchain/lib/lean/Std", "project/Specs"] {
+            fs::create_dir_all(dir.path().join(path)).expect("create directory");
+        }
+        let tools = LeanTools {
+            sysroot: dir.path().join("toolchain"),
+            project_libs: vec![project.clone()],
+            programs: Arc::new(Programs::new(&CacheOptions::default(), true, dir.path())),
+        };
+        tools.check_module_roots().expect("different names");
+        for name in ["std", "Std", "\u{17f}td"] {
+            let clash = project.join(name);
+            fs::create_dir(&clash).expect("create directory");
+            let err = tools.check_module_roots().expect_err(name);
+            assert!(err.contains(&format!("module root `{name}`")), "{err}");
+            fs::remove_dir(&clash).expect("remove directory");
+        }
+    }
 
     fn failure_of(script: &str) -> String {
         let output = Command::new("sh")

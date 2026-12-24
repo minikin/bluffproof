@@ -14,6 +14,7 @@ exact rules.
 | [Axiom Audit](#axiom-audit) | `Axiom Audit` | A disallowed axiom, code that replaces the model, or a theorem that says nothing |
 | [Scenario replay](#scenario-replay) | `Corpus` | The built oracle answers a scenario wrongly. Only for Gherkin features and OpenSpec capabilities. |
 | [Oracle Parity](#oracle-parity) | `Oracle Parity` | A suite that fails, or that did not compare enough |
+| [Strength](#strength) | `Strength` | A score below `[strength] min_percent`, or none at all. Without that setting it never fails. |
 
 `--proof-only` stops before Oracle Parity. Its build covers every declared library and
 executable, so `Main.lean` and the oracle are compiled too. A passing run prints
@@ -66,7 +67,8 @@ file, the line and what to write instead. A file may hold:
 So `notation`, `infix`, `macro`, `variable`, `include`, `omit`, `export`, `#guard_msgs`,
 `local`, `scoped`, `attribute [-simp]` and `include_str` are all refused. They can make the text of a
 theorem mean something else than a reader sees, hide an error, or read a file that Lake does
-not watch. None of the allowed commands can add syntax, so the build reads each file the same way
+not watch. An `import` names a module: one that is a path, such as `import «/data/Order»`, is refused
+too, because Lean would read a compiled file that nothing checks. None of the allowed commands can add syntax, so the build reads each file the same way
 as this check did. Characters that a reader cannot see and letters of another alphabet that look
 like ASCII letters are refused too. A quoted name such as `«größe»` with a letter outside
 ASCII, with a space at an end, or with other spaces between the words of another name must be a field or an enum value of a feature. The Axiom Audit fails when a module was built from a file
@@ -126,7 +128,8 @@ cannot stand in for either.
 `verify` runs a Lean program that imports only the toolchain and loads the compiled modules
 as data. No code of the project runs in it. The program reports every theorem with the
 axioms it depends on and every declaration that breaks a rule, and ends with a record that
-counts the others, so output that was cut short fails. It takes each theorem from the
+counts the others, so output that was cut short fails. It refuses compiled files that do not
+belong to their module, before the Kernel Check reads them. It takes each theorem from the
 module that declares it, so a private `Shared.sound` in `Specs.Basic` and a public
 `Shared.sound` in `Specs.Other` are audited separately. The axioms of private theorems
 appear in the module's `axioms` in the JSON report. The stage fails when:
@@ -362,3 +365,16 @@ only when all of these hold:
 A suite that targets an unproven route fails with
 `suite "<name>" targets spec "<spec>", but no oracle route can be credited to a spec: <reason>`
 instead of counting replies another spec produced.
+
+## Strength
+
+After every other check has passed, `verify` puts small faults into copies of the model and counts
+how many of them the compared inputs would notice. [Strength score](evidence.md#strength-score)
+says which faults it tries and how to read the result.
+
+The score cannot turn a failure into a pass. It starts only when nothing has failed, runs in a
+process of its own, and changes neither the evidence nor the proof cache. When it cannot be
+computed, the result of the run stays as it was and the report says why there is no score. The one
+way it can fail a run is `[strength] min_percent`: the stage is then `Strength`, the exit code 13, and
+no verification stamp is written. The code is `BP305` for a score that is too low and `BP306` for a
+spec without one. [Threshold](evidence.md#threshold) has the details.

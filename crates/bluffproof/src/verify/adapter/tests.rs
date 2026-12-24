@@ -218,6 +218,11 @@ assert all(d['type'] == 'done' and d['passed'] for d in done), done",
     assert_eq!(observed.compared["01-ship"], 1_002);
     assert_eq!(observed.compared["02-flag"], 3);
     assert!(observed.tested.contains(&("01-ship".into(), "fake".into())));
+    // The strength score reads the inputs with the answers of the oracle.
+    let scored = &observed.inputs["01-ship"];
+    assert_eq!(scored["{\"total\":6000}"], "{\"free\":true}");
+    assert_eq!(scored["{\"total\":10}"], "{\"free\":false}");
+    assert_eq!(observed.inputs["02-flag"].len(), 2);
     assert_eq!(observed.failing, Vec::new());
 }
 
@@ -597,6 +602,13 @@ fn an_input_that_ends_the_process_is_kept() {
     // The input before it is a scenario, which every run compares anyway.
     assert_eq!(observed.before, Vec::new());
     assert_eq!(observed.seeds["01-ship"], (7, false));
+    // Saving an input is not comparing it. It counts for the score once a run agrees on it.
+    assert_eq!(observed.inputs, BTreeMap::new());
+    let (_, observed) = project.run("Adapter().run(ship)");
+    assert_eq!(
+        observed.inputs["01-ship"]["{\"total\":4242}"],
+        "{\"free\":false}"
+    );
 }
 
 #[test]

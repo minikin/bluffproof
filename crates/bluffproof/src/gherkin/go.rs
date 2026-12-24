@@ -291,6 +291,7 @@ impl<'a> Types<'a> {
             KnownWireType::Array(inner) | KnownWireType::Option(inner) => self.name(inner),
             KnownWireType::Nat
             | KnownWireType::Int
+            | KnownWireType::Ranged { .. }
             | KnownWireType::Bool
             | KnownWireType::String => {}
         }
@@ -298,8 +299,8 @@ impl<'a> Types<'a> {
 
     fn reference(&self, ty: &KnownWireType) -> String {
         match ty {
-            KnownWireType::Nat => "uint64".into(),
-            KnownWireType::Int => "int64".into(),
+            KnownWireType::Nat | KnownWireType::Ranged { signed: false, .. } => "uint64".into(),
+            KnownWireType::Int | KnownWireType::Ranged { signed: true, .. } => "int64".into(),
             KnownWireType::Bool => "bool".into(),
             KnownWireType::String => "string".into(),
             KnownWireType::Enum { name, .. }

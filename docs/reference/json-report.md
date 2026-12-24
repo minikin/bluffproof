@@ -64,7 +64,7 @@ The `message` also carries what Lean said, left out here.
 | `schemaVersion` | number | `1`. It changes when a field is removed or changes meaning. New fields and new codes do not change it. |
 | `command` | string | The name of the command. `verify` leaves it out. |
 | `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` leaves it out. |
-| `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved`, `plan` or `proofCache` |
+| `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved`, `plan`, `proofCache` or `strength` |
 | `diagnostics` | array | What failed, the likely cause first. Empty when the run passed. |
 | `nextAction` | string or null | The fix for the first diagnostic and the command that checks it |
 | `logPath` | string or null | The complete log of a failed `verify`, from the project root |
@@ -134,12 +134,13 @@ one counts.
 | `BP001` | 1 | Unexpected error, such as a file that cannot be read or written |
 | `BP002` | 1 | A report file could not be written |
 | `BP003` | 1 | The project changed while `verify` ran, or the verification stamp could not be written |
-| `BP011` | 2 | Invalid configuration, or an unknown `--suite` |
+| `BP011` | 2 | Invalid configuration, or an unknown `--spec` or `--suite` |
 | `BP012` | 2 | Lean, Lake or the pinned toolchain is missing |
 | `BP013` | 2 | A report path is a verification input |
 | `BP014` | 2 | `doctor` found a suite or an oracle that cannot run |
 | `BP015` | 2 | `check-approved` or `plan` could not compare the project with the commit |
 | `BP016` | 2 | `--save-proofs` could not save the proofs |
+| `BP017` | 2 | There is no Bluffproof project in this directory |
 | `BP101` | 2 | A feature or an OpenSpec spec does not parse, or two of them collide |
 | `BP102` | 10 | Generated files do not match the features |
 | `BP103` | 10 | A model or theorem you wrote no longer fits the feature |
@@ -151,14 +152,62 @@ one counts.
 | `BP205` | 11 | The Lean kernel rejected a module |
 | `BP206` | 11 | The Axiom Audit rejected a theorem or a decoder, or could not run |
 | `BP207` | 11 | Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another |
+| `BP208` | 11 | Git tracks a file in a build directory of Lake, which could hold another proof |
+| `BP209` | 11 | The build directory holds a compiled file that Lean would not have written |
 | `BP211` | 12 | The model gives a different result than a scenario |
 | `BP212` | 12 | The compiled oracle gives a different result than a scenario |
 | `BP301` | 13 | The implementation and the model give different results |
 | `BP302` | 13 | A parity suite failed without naming an input |
 | `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
+| `BP305` | 13 | The inputs that a suite compares notice fewer faults than `min_percent` asks for |
+| `BP306` | 13 | `min_percent` is set, but a spec has no strength score |
+| `BP307` | 13 | The model's result for a compared input is too large for the interface to carry |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
 | `BP402` | 15 | `check-approved` found a protected file that differs |
+
+## Strength score
+
+`strength` lists the [strength score](evidence.md#strength-score) of each spec that a suite
+compared. It is left out when the score is off or the run failed before it.
+
+```json
+{
+  "moduleName": "Specs.Freight",
+  "status": "scored",
+  "suites": [{ "suite": "Python", "noticed": 11, "missed": 1 }],
+  "undecided": 0,
+  "notRun": 0,
+  "untried": 0,
+  "faults": [
+    {
+      "status": "missed",
+      "missedBy": ["Python"],
+      "change": "`input.grams ≥ 30000` became `input.grams > 30000`",
+      "definition": "Specs.Freight.evaluate",
+      "file": "formal/Specs/Freight.lean",
+      "line": 22,
+      "catching": {
+        "input": { "grams": 30000 },
+        "model": { "fee": 0 },
+        "fault": { "fee": 7 }
+      }
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `scored`, `noFaults` when no small fault changes the model, or `unavailable` with the cause in `reason` |
+| `suites` | The faults each suite noticed and missed. `noticedEveryRun` counts those that an input of every run notices. It is left out for a hand-written spec, where `verify` does not know which inputs come again. |
+| `decidedEveryRun` | How many faults every run decides, whichever inputs it draws. Left out for a hand-written spec. `min_percent` is compared with `noticedEveryRun * 100 / (decidedEveryRun + notRun)` of each suite, without the fraction. |
+| `undecided` | How many faults no tried input tells from the model, or that `verify` could not test. `noticed` and `missed` leave them out. |
+| `notRun` | How many of the undecided faults `verify` could not test: `rejected`, `notBuilt` and `crashed`. They count as not noticed for `min_percent`. The other undecided faults are not in the percentage. |
+| `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |
+| `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |
+| `file`, `line` | Where the changed text stands. `line` is left out when the text is there more than once. |
+| `catching.savedInputs` | The file of [saved failing inputs](evidence.md#saved-failing-inputs) to add the input to. Left out for a hand-written spec. |
 
 ## Size
 

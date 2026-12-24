@@ -198,6 +198,8 @@ fn a_go_parity_test_finds_planted_mistakes() {
     let text = message(&report);
     assert!(text.contains("still calls notConnected"), "{text}");
     assert!(text.contains("Import your package there"), "{text}");
+    assert_eq!(report["diagnostics"][0]["code"], "BP304", "{report}");
+    assert_eq!(report["lakeBuild"], "pending", "{report}");
 
     write(&cart, ADAPTER);
     write(
@@ -211,8 +213,9 @@ fn a_go_parity_test_finds_planted_mistakes() {
     let first = json!({"value": 1_u64 << 52});
     let found = &report["diagnostics"][0];
     assert_eq!(found["counterexample"]["input"], first, "{report}");
+    assert_eq!(found["code"], "BP307", "{report}");
     let hint = found["hint"].as_str().expect("hint");
-    assert!(hint.contains("Change the model"), "{report}");
+    assert!(hint.contains("what happens for large inputs"), "{report}");
 
     let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
     assert!(passed, "{report}");
@@ -244,6 +247,122 @@ fn a_go_parity_test_finds_planted_mistakes() {
     let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
     assert!(!passed, "{report}");
     assert!(message(&report).contains("undefined: of"), "{report}");
+    let found = &report["diagnostics"][0];
+    assert_eq!(found["code"], "BP302", "{report}");
+    let place = json!({"file": "tests/01_cart_oracle/adapter_test.go", "line": 17});
+    assert_eq!(found["file"], place, "{report}");
+    let hint = "Correct the Go code at tests/01_cart_oracle/adapter_test.go:17.";
+    assert_eq!(found["hint"], hint, "{report}");
+
+    // So is an import that leads nowhere.
+    write(&cart, &ADAPTER.replace("shop/cart", "shop/crat"));
+    let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
+    assert!(!passed, "{report}");
+    let found = &report["diagnostics"][0];
+    assert_eq!(found["code"], "BP302", "{report}");
+    assert_eq!(found["file"]["line"], 3, "{report}");
+    let hint = found["hint"].as_str().expect("hint");
+    assert!(hint.contains("correct the path of that import"), "{report}");
+
+    // Without Go no suite starts.
+    write(
+        &root.join(".bluffproof.toml"),
+        "[suites.Go]\ncommand = [\"go\", \"test\", \"-count=1\", \"./tests/...\"]\nenv = { PATH = \"/nowhere\" }\n",
+    );
+    let (passed, report) = verify(root, "", &["--spec", "Cart"]).expect("Lean toolchain");
+    assert!(!passed, "{report}");
+    assert_eq!(report["diagnostics"][0]["code"], "BP304", "{report}");
+    assert!(message(&report).contains("install Go 1.21"), "{report}");
+}
+
+const TIMER: &str =
+    "@slug(01-timer) @int(offset) @range(minutes, 10..525600) @range(offset, -720..840)
+Feature: Timer
+  Rule: The seconds are the minutes times 60
+    Scenario: One hour
+      Given minutes is 60 and offset is 60
+      Then seconds is 3600 and ahead is true
+";
+
+/// The code takes smaller numbers than the feature's types can hold.
+const TIMER_GO: &str = r#"package timer
+
+import "os"
+
+func Seconds(minutes uint32, offset int16) (uint64, bool) {
+	bug := os.Getenv("BUGS")
+	if bug == "end" && minutes == 525600 || bug == "low" && offset == -720 || bug == "all" {
+		return 1, false
+	}
+	return uint64(minutes) * 60, offset > 0
+}
+"#;
+
+#[test]
+fn numbers_of_a_go_test_stay_in_their_range() {
+    if !has_go() {
+        return;
+    }
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/01-timer.feature"), TIMER);
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    write(&root.join("go.mod"), "module example.com/shop\n\ngo 1.21\n");
+    write(&root.join("timer/timer.go"), TIMER_GO);
+    run(root, &["compile", "--no-agents", "--lang", "go"]);
+    fill_model(
+        root,
+        "Timer",
+        "def evaluate (input : SpecInput) : SpecOutput :=
+  { seconds := input.minutes * 60, ahead := decide (0 < input.offset) }",
+        "theorem rule_1_the_seconds_are_the_minutes_times_60 (input : SpecInput) :
+    (evaluate input).seconds = input.minutes * 60 := rfl",
+    );
+    // Numbers outside the range would lose digits here, and the comparison would fail.
+    write(
+        &root.join("tests/01_timer_oracle/adapter_test.go"),
+        "package oracle
+
+import \"example.com/shop/timer\"
+
+func evaluate(input Input) Output {
+	seconds, ahead := timer.Seconds(uint32(input.Minutes), int16(input.Offset))
+	return Output{Seconds: seconds, Ahead: ahead}
+}
+",
+    );
+    let Some((passed, report)) = verify(root, "", &[]) else {
+        return;
+    };
+    assert!(passed, "{report}");
+    assert_eq!(
+        report["ranges"].as_array().map(Vec::len),
+        Some(2),
+        "{report}"
+    );
+    assert_eq!(report["codeConstants"], Value::Null, "{report}");
+    // Only the proofs are built, so a mistake in the Go code does not show.
+    let built = bluffproof(root)
+        .expect("Lean toolchain")
+        .args(["verify", "--build-only"])
+        .env("BUGS", "all")
+        .output()
+        .expect("run bluffproof");
+    assert!(built.status.success(), "{built:?}");
+    let text = String::from_utf8_lossy(&built.stdout);
+    assert!(text.contains("Nothing is verified yet"), "{text}");
+    assert!(!root.join("specs/corpus").exists());
+    // Both ends are always tried, and a simpler input never leaves the range.
+    for (bug, field, number) in [
+        ("end", "minutes", 525_600),
+        ("low", "offset", -720),
+        ("all", "minutes", 10),
+    ] {
+        let (passed, report) = verify(root, bug, &[]).expect("Lean toolchain");
+        assert!(!passed, "{report}");
+        let input = &report["diagnostics"][0]["counterexample"]["input"];
+        assert_eq!(input[field], number, "{bug}: {report}");
+    }
 }
 
 /// Goes wrong in a different way for each credit.

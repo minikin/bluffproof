@@ -65,6 +65,17 @@ def sample_input(shape, below, guide, nats, strings):
         return strings[-1]
     if isinstance(shape, list):
         return [sample_input(shape[0], below, guide, nats, strings) for _ in range(below(16))]
+@range@    if "$range" in shape:
+@range@        low, high = shape["$range"]
+@range@        placed = len(nats)
+@range@        value = sample_input(shape["$of"], below, guide, nats, strings)
+@range@        if below(4) != 0 and low <= value <= high:
+@range@            return value
+@range@        del nats[placed:]
+@range@        kind = below(4)
+@range@        value = {0: low, 1: high}.get(kind, low + below(high - low + 1))
+@range@        nats.append(abs(value))
+@range@        return value
 @option@    if "$option" in shape:
 @option@        if below(4) == 0:
 @option@            return None
@@ -105,6 +116,9 @@ def plainest(shape):
         return ""
     if isinstance(shape, list):
         return []
+@range@    if "$range" in shape:
+@range@        low, high = shape["$range"]
+@range@        return min(high, max(low, 0))
 @option@    if "$option" in shape:
 @option@        return None
     if isinstance(shape.get("$enum"), list):
@@ -145,6 +159,9 @@ def simpler_values(shape, value):
         for index, old in enumerate(value):
             for new in simpler_values(shape[0], old):
                 yield value[:index] + [new] + value[index + 1:]
+@range@    elif "$range" in shape:
+@range@        low, high = shape["$range"]
+@range@        yield from (new for new in simpler_values(shape["$of"], value) if low <= new <= high)
 @option@    elif "$option" in shape:
 @option@        if value is not None:
 @option@            yield None

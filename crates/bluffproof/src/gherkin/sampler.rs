@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::harness::sample_value;
 use super::machine::sequences;
+use super::ranges::NumberRange;
 use super::{FeatureSpec, Fields, KnownWireType};
 
 const MAX_SAFE_NAT: u64 = 9_007_199_254_740_991;
@@ -155,6 +156,36 @@ impl Sampler<'_> {
         value
     }
 
+    fn integer(&mut self) -> i64 {
+        let size = i64::try_from(self.placed_nat()).unwrap_or(0);
+        if self.below(2) == 0 { size } else { -size }
+    }
+
+    /// Mostly a number like that of any other field, when the range holds it. Otherwise one of the
+    /// ends, or any number between them.
+    fn ranged(&mut self, signed: bool, range: NumberRange) -> i64 {
+        let placed = self.nats.len();
+        let drawn = if signed {
+            self.integer()
+        } else {
+            i64::try_from(self.placed_nat()).unwrap_or(0)
+        };
+        if self.below(4) != 0 && range.contains(drawn.into()) {
+            return drawn;
+        }
+        self.nats.truncate(placed);
+        let value = match self.below(4) {
+            0 => range.min,
+            1 => range.max,
+            _ => {
+                let count = (range.max - range.min).unsigned_abs() + 1;
+                range.min + i64::try_from(self.below(count)).unwrap_or(0)
+            }
+        };
+        self.nats.push(value.unsigned_abs());
+        value
+    }
+
     fn object(&mut self, fields: &Fields) -> Value {
         let fields = fields.iter();
         Value::Object(
@@ -167,10 +198,8 @@ impl Sampler<'_> {
     pub(super) fn value(&mut self, ty: &KnownWireType) -> Value {
         match ty {
             KnownWireType::Nat => json!(self.placed_nat()),
-            KnownWireType::Int => {
-                let size = i64::try_from(self.placed_nat()).unwrap_or(0);
-                json!(if self.below(2) == 0 { size } else { -size })
-            }
+            KnownWireType::Int => json!(self.integer()),
+            KnownWireType::Ranged { signed, range } => json!(self.ranged(*signed, *range)),
             KnownWireType::Bool => json!(self.below(2) == 0),
             KnownWireType::String => {
                 let value = self.string();
@@ -282,6 +311,10 @@ fn simpler_values<'a>(ty: &'a KnownWireType, value: &'a Value) -> Simpler<'a> {
         (KnownWireType::Nat | KnownWireType::Int, Value::Number(number)) => {
             Box::new(number.as_i64().into_iter().flat_map(simpler_integers))
         }
+        (KnownWireType::Ranged { range, .. }, Value::Number(number)) => {
+            let simpler = number.as_i64().into_iter().flat_map(simpler_integers);
+            Box::new(simpler.filter(|new| range.contains(new.as_i64().unwrap_or(0).into())))
+        }
         (KnownWireType::Option(inner), value) if !value.is_null() => {
             Box::new(iter::once(Value::Null).chain(simpler_values(inner, value)))
         }
@@ -344,6 +377,41 @@ Feature: All
                 assert_ne!(simpler, input);
             }
         }
+    }
+
+    #[test]
+    fn numbers_stay_in_their_ranges_and_reach_both_ends() {
+        let feature = feature(
+            "@slug(01-timer) @int(shift, low) @optional(rest) @range(minutes, 10..5000) @range(shift, -720..840) @range(low, -90..-20) @range(rest, 3..4)
+Feature: Timer
+  Rule: Minutes are shifted
+    Scenario: One
+      Given timer
+        \"\"\"
+        {\"shift\": 60, \"low\": -30, \"rest\": 3, \"laps\": [{\"minutes\": 60}]}
+        \"\"\"
+      Then ok is true
+",
+        );
+        let favourites = ParityInputs::default().favourites(&feature);
+        let mut shifts = std::collections::BTreeSet::new();
+        for seed in 0..1_000 {
+            let input = sample_input(&feature, &favourites, seed);
+            ParityInputs::check(&feature, &input).expect("sample");
+            shifts.extend(input["shift"].as_i64());
+            for simpler in simpler_inputs(&feature, &input).take(200) {
+                ParityInputs::check(&feature, &simpler).expect("simpler input");
+                assert_ne!(simpler, input);
+            }
+        }
+        assert_eq!((shifts.first(), shifts.last()), (Some(&-720), Some(&840)));
+        assert!(shifts.len() > 100, "{}", shifts.len());
+        let input = json!({"shift": -700, "low": -80, "rest": 4, "laps": [{"minutes": 4000}]});
+        let fails = |input: &Value| !input["laps"].as_array().expect("laps").is_empty();
+        assert_eq!(
+            shrink(&feature, input, fails),
+            json!({"shift": 0, "low": -20, "rest": null, "laps": [{"minutes": 10}]})
+        );
     }
 
     #[test]

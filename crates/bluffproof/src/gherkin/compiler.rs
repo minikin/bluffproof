@@ -654,12 +654,25 @@ fn compile(root: &Path, opts: &CompileOptions) -> Result<Outcome, Failure> {
     }
 
     if loaded.features.is_empty() {
-        let planned = plan_empty_compile(root, &slugs, opts).map_err(failed(Code::OutOfSync))?;
-        let outcome = Outcome::planned(&planned, std::iter::empty());
-        apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
-        return Ok(outcome);
+        return compile_without_features(root, &slugs, opts);
     }
     write_compiled(root, &loaded, &languages, opts)
+}
+
+/// Removes what features that are gone left behind.
+fn compile_without_features(
+    root: &Path,
+    slugs: &BTreeSet<&str>,
+    opts: &CompileOptions,
+) -> Result<Outcome, Failure> {
+    let planned = plan_empty_compile(root, slugs, opts).map_err(failed(Code::OutOfSync))?;
+    // Without formal/ there is nothing to clean up, and agent files would be all it wrote.
+    if !root.join("formal").is_dir() {
+        return Ok(Outcome::no_feature());
+    }
+    let outcome = Outcome::planned(&planned, std::iter::empty());
+    apply_planned_compile(root, &planned).map_err(failed(Code::Internal))?;
+    Ok(outcome)
 }
 
 /// Writes what the features compile to.
@@ -8011,14 +8024,21 @@ pub(super) fn lean_string(value: &str) -> String {
 /// The type of a field in the summary `compile` prints.
 pub(super) fn describe_type(ty: &KnownWireType) -> String {
     match ty {
+        KnownWireType::Ranged { range, .. } => {
+            format!("{} from {} to {}", type_name(ty), range.min, range.max)
+        }
         KnownWireType::Enum { variants, .. } => variants.join("|"),
         KnownWireType::Object { fields, .. } => format!("{{{}}}", describe_fields(fields)),
         KnownWireType::Array(element) => match &**element {
-            KnownWireType::Enum { .. } => format!("List ({})", describe_type(element)),
+            KnownWireType::Enum { .. } | KnownWireType::Ranged { .. } => {
+                format!("List ({})", describe_type(element))
+            }
             _ => format!("List {}", describe_type(element)),
         },
         KnownWireType::Option(inner) => match &**inner {
-            KnownWireType::Enum { .. } => format!("({}) or null", describe_type(inner)),
+            KnownWireType::Enum { .. } | KnownWireType::Ranged { .. } => {
+                format!("({}) or null", describe_type(inner))
+            }
             _ => format!("{} or null", describe_type(inner)),
         },
         _ => type_name(ty),
@@ -8035,8 +8055,8 @@ pub(super) fn describe_fields(fields: &Fields) -> String {
 
 pub(super) fn type_name(ty: &KnownWireType) -> String {
     match ty {
-        KnownWireType::Nat => "Nat".into(),
-        KnownWireType::Int => "Int".into(),
+        KnownWireType::Nat | KnownWireType::Ranged { signed: false, .. } => "Nat".into(),
+        KnownWireType::Int | KnownWireType::Ranged { signed: true, .. } => "Int".into(),
         KnownWireType::Bool => "Bool".into(),
         KnownWireType::String => "String".into(),
         KnownWireType::Enum { name, .. }
@@ -8197,6 +8217,18 @@ fn validate_node(out: &mut String, ty: &KnownWireType, expr: &str, context: &str
                 ""
             );
         }
+        KnownWireType::Ranged { range, .. } => {
+            let _ = writeln!(
+                out,
+                "{:spaces$}let number ← Lean.fromJson? (α := {}) {expr}\n{:spaces$}unless {} ≤ number ∧ number ≤ {} do\n{:spaces$}  throw s!\"field '{context}' is {{number}}, outside its range {range}\"",
+                "",
+                type_name(ty),
+                "",
+                range.min,
+                range.max,
+                ""
+            );
+        }
         KnownWireType::Option(inner) => {
             let _ = writeln!(out, "{:spaces$}unless {expr}.isNull do", "");
             validate_node(out, inner, expr, context, spaces + 2);
@@ -8237,7 +8269,13 @@ pub(super) fn render_object(
 
 fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
     Ok(match (ty, value) {
-        (KnownWireType::Nat | KnownWireType::Int | KnownWireType::Bool, _) => value.to_string(),
+        (
+            KnownWireType::Nat
+            | KnownWireType::Int
+            | KnownWireType::Ranged { .. }
+            | KnownWireType::Bool,
+            _,
+        ) => value.to_string(),
         (KnownWireType::Option(_), Value::Null) => "none".into(),
         (KnownWireType::Option(inner), _) => {
             let value = render_value(inner, value)?;
@@ -8264,7 +8302,7 @@ fn render_value(ty: &KnownWireType, value: &Value) -> Result<String, String> {
     })
 }
 
-fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
+pub(super) fn render_stub(feature: &FeatureSpec) -> Result<String, String> {
     if let Some(machine) = &feature.machine {
         return Ok(super::machine::lean::stub(machine));
     }

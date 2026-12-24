@@ -2,70 +2,6 @@
 /-! The main audit. No code of a loaded module runs here: `loadExts := false` keeps Lean from
 evaluating the declarations that attributes and `initialize` register. -/
 
-/-- Extensions whose entries are plain data in any project module. An entry anywhere else can make
-Lean run project code, compile a definition to something else or give text another meaning, so it
-fails the audit. -/
-private def dataExtensions : Std.HashSet String := .ofList [
-  "Lean.protectedExt", "Lean.errorExplanationExt", "_private.Lean.Namespace.0.Lean.namespacesExt",
-  "Lean.auxRecExt", "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt",
-  "Lean.noConfusionExt", "Lean.declRangeExt", "Lean.docStringExt",
-  "_private.Lean.DocString.Extension.0.Lean.inheritDocStringExt",
-  "_private.Lean.DocString.Extension.0.Lean.moduleDocExt", "Lean.noncomputableExt",
-  "_private.Lean.Compiler.MetaAttr.0.Lean.metaExt", "_private.Lean.Compiler.MetaAttr.0.Lean.declMetaExt",
-  "Lean.classExtension", "reducibilityCore", "reducibilityExtra", "recExt", "Lean.Compiler.inlineAttrs",
-  "_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt",
-  "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt", "Lean.projectionFnInfoExt",
-  "Lean.auxParentProjInfoExt", "_private.Lean.Structure.0.Lean.structureExt", "Lean.Linter.linterSetsExt",
-  "envLinterSnapshotExt", "_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt", "Lean.matchPatternAttr",
-  "Lean.Meta.Match.Extension.extension", "Lean.Meta.matcherLikeExt", "Lean.Meta.instanceExtension",
-  "Lean.Compiler.nospecializeAttr", "Lean.Compiler.weakSpecializeAttr",
-  "Lean.Compiler.specializeAttr", "Lean.IR.declMapExt", "Lean.indirectModUseExt",
-  "_private.Lean.ExtraModUses.0.Lean.extraModUses", "_private.Lean.ExtraModUses.0.Lean.isExtraRevModUseExt",
-  "Lean.ppUsingAnonymousConstructorAttr", "Lean.ppNoDotAttr",
-  "Lean.Meta.coeExt", "Lean.Parser.Term.Doc.recommendedSpellingByNameExt", "Lean.Parser.Term.Doc.recommendedSpellingExt",
-  "Lean.Meta.coeDeclAttr", "Lean.Linter.deprecatedAttr", "Lean.Elab.deprecatedSyntaxExt",
-  "Lean.neverExtractAttr", "Lean.IR.UnboxResult.unboxAttr",
-  "_private.Lean.Compiler.LCNF.MonoTypes.0.Lean.Compiler.LCNF.trivialStructureInfoExt",
-  "Lean.Compiler.LCNF.monoTypeExt", "Lean.Compiler.LCNF.baseExt", "Lean.Compiler.LCNF.monoExt",
-  "Lean.Compiler.LCNF.impureSigExt",
-  "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTypeExt",
-  "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTrivialStructureInfoExt",
-  "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.ctorLayoutExt",
-  "Lean.Compiler.LCNF.specExtension",
-  "_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.specCacheExt",
-  "Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt",
-  "Lean.Compiler.LCNF.postponedCompileDeclsExt", "Lean.Parser.Tactic.Doc.tacticAlternativeExt",
-  "Lean.Parser.Tactic.Doc.knownTacticTagExt", "Lean.Parser.Tactic.Doc.tacticTagExt",
-  "Lean.Parser.Tactic.Doc.tacticDocExtExt", "Lean.Parser.Tactic.Doc.tacticNameExt",
-  "Lean.deprecatedModuleExt", "Lean.backwardDefeqAttr", "Lean.defeqAttr", "Lean.Meta.recursorAttribute",
-  "Lean.Meta.eqnOptionsExt", "Lean.Meta.congrKindsExt", "Lean.Meta.congrExtension",
-  "Lean.Meta.simpExtension", "Lean.Meta.sevalSimpExtension", "Lean.Meta.completionBlackListExt",
-  "_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt",
-  "Lean.Linter.lintLogExt", "Lean.Linter.codeQualityLogExt",   "Lean.identifierSuggestForAttr.existingToIncorrect", "Lean.identifierSuggestForAttr.incorrectToExisting",
-  "Lean.Elab.deprecatedArgExt",   "Lean.Elab.Structural.eqnInfoExt", "Lean.Elab.WF.eqnInfoExt",
-  "_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsAttr",
-  "_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsSimpExtension", "Lean.Elab.WF.wfPreprocessSimpExtension",
-  "Lean.Elab.PartialFixpoint.eqnInfoExt", "Lean.Meta.Monotonicity.monotoneExt", "Lean.Meta.funIndInfoExt",
-  "_private.Lean.Elab.Tactic.Grind.Annotated.0.Lean.Elab.Tactic.Grind.grindAnnotatedExt",
-  "Lean.LibrarySuggestions.moduleDenyListExt", "Lean.LibrarySuggestions.nameDenyListExt",
-  "Lean.LibrarySuggestions.typePrefixDenyListExt", "cbvOpaqueExt", "cbvEvalExt",
-  "Lean.Meta.Sym.Simp.symSimpExtension", "symSimpVariantExtension", "symDSimpVariantExtension",
-  "_private.Lean.Meta.Tactic.Grind.EMatchTheorem.0.Lean.Meta.Grind.symbolPrioExt",
-  "Lean.Meta.Ext.extExtension", "Lean.Meta.Grind.homoExt", "Lean.Meta.Grind.homoSourceTypesExt",
-  "Lean.Meta.Grind.homoPredExt", "Lean.Meta.Grind.normExt", "Lean.Meta.Grind.grindExt",
-  "Lean.Meta.Grind.liaExt", "Lean.Elab.Tactic.Omega.bitvec_to_nat", "Lean.Meta.NormCast.pushCastExt",
-  "Lean.Meta.NormCast.normCastExt.up", "Lean.Meta.NormCast.normCastExt.down",
-  "Lean.Meta.NormCast.normCastExt.squash", "Lean.Meta.Symm.symmExt", "Lean.Meta.Rfl.reflExt",
-  "Lean.Meta.Tactic.BVDecide.bvNormalizeExt", "Lean.Meta.Tactic.BVDecide.symIntToBitVecExt",
-  "Lean.Meta.Tactic.BVDecide.metaIntToBitVecExt", "Lean.bool_to_prop",
-  "_private.Lean.Elab.Tactic.Grind.Lint.0.Lean.Elab.Tactic.Grind.skipExt",
-  "_private.Lean.Elab.Tactic.Grind.Lint.0.Lean.Elab.Tactic.Grind.skipSuffixExt",
-  "_private.Lean.Elab.Tactic.Grind.Lint.0.Lean.Elab.Tactic.Grind.muteExt", "Std.Internal.treeTacExt",
-  "Lean.Elab.Tactic.Do.SpecAttr.mvcgenSimpExt", "specMap", "internalSpecMap",
-  "Lean.Elab.Tactic.Do.SpecAttr.specInvariantAttr", "Lean.Elab.Command.assertExistsExt",
-    "_private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.triggerDenyListExt"
-]
-
 private def isInductiveCtorIdxPair (env : Environment) (idx implementation : Name) : Bool :=
   match idx with
   | .str ind "ctorIdx" =>
@@ -260,6 +196,15 @@ private def axiomUsers (env : Environment) (roots : Array Name) :
     marks := marks.push (names[ax]!, marked)
   return (ids, marks)
 
+/-- The modules outside the toolchain that `data` imports itself. `checkParts` has made sure that
+each part of the module names the same ones, because `leanchecker` reads those of another part. -/
+private def projectImports (env : Environment) (fromToolchain : Array Bool) (data : ModuleData) :
+    Json :=
+  .arr <| data.imports.filterMap fun used => match env.getModuleIdx? used.module with
+    | some index => if fromToolchain[index.toNat]! then none else some (jsonName used.module)
+    -- An import that is not loaded is named, so that nobody takes the list for complete.
+    | none => some (jsonName used.module)
+
 /-- The modules `roots` import, themselves included. -/
 private def importClosure (env : Environment) (roots : Array Name) : NameSet := Id.run do
   let mut seen : NameSet := {}
@@ -272,6 +217,68 @@ private def importClosure (env : Environment) (roots : Array Name) : NameSet := 
       for used in env.header.moduleData[index.toNat]!.imports do
         pending := pending.push used.module
   return seen
+
+/-- Refuses compiled files beside a module that do not belong to it. A `module` has three `.olean`
+parts, which repeat the header of the main one, and any other file has one. `leanchecker` takes the
+declarations from the last part that exists and the imports from the main part, while Lean imports
+the last part of a `module` and only the main part of any other file. So where the parts do not fit
+together, the kernel would check something else than what this audit reads. Lake's own record of
+the files does not help here: whoever adds a part can change that too. -/
+private def checkParts (module : Name) (data : ModuleData) : IO Unit := do
+  let main ← findOLean module
+  let refuse (file : System.FilePath) (reason : String) : IO Unit := throw <| IO.userError
+    s!"{file} does not belong to the compiled module {module}, {reason}. Something other than Lean wrote it, so nothing is proved. Run `lake clean` in formal/, or `bluffproof verify --fresh`, which does not use the build directory."
+  let parts := #[main, main.addExtension "server", main.addExtension "private"]
+  if data.isModule then
+    for file in parts, (part, _) in ← readModuleDataParts parts do
+      unless part.isModule && part.imports == data.imports do
+        refuse file "whose parts name different imports"
+  else
+    for file in #[parts[1]!, parts[2]!, main.withExtension "ir.sig", main.withExtension "ir"] do
+      if ← file.pathExists then refuse file "which is not a `module` and has one file only"
+
+/-- Refuses what `leanchecker` would take from a compiled module without a check. It replays each
+declaration in the kernel, but it leaves some to a comparison at the end or does not compare them:
+
+- It looks constructors and recursors up by the name inside the entry, while Lean imports the name
+  of the entry. So one under another name is never looked at.
+- It adds `Quot` for each quotient entry and ignores what the entry says.
+- It replays an inductive type from its name, type and constructors, together with whatever its
+  list of mutual types names. It does not compare the number of indices or whether the type is
+  recursive, by which the kernel decides when two values are equal. The recursor holds the number of
+  indices too, and that one it compares.
+
+Lean writes none of this, but someone who can write to the build directory can. -/
+private def checkDeclarations (env : Environment) (module : Name) (index : ModuleIdx)
+    (data : ModuleData) : IO Unit := do
+  let refuse (name : Name) (reason : String) : IO Unit := throw <| IO.userError
+    s!"the compiled module {module} holds a declaration that the kernel check would not read: {name} {reason}. Something other than Lean wrote it, so nothing is proved. Run `lake clean` in formal/, or `bluffproof verify --fresh`, which does not use the build directory."
+  let own? (name : Name) : Option ConstantInfo :=
+    if env.getModuleIdxFor? name == some index then env.find? name else none
+  unless data.constNames.size == data.constants.size do refuse module "has names without declarations"
+  for name in data.constNames, info in data.constants do
+    unless info.name == name do refuse name s!"stands for {info.name}"
+    if info matches .quotInfo _ then refuse name "is a quotient"
+    let .inductInfo type := info | continue
+    for other in type.all do
+      let fits := match own? other with
+        | some (.inductInfo mutualType) => mutualType.all == type.all
+        | _ => false
+      unless fits do refuse name s!"is defined together with {other}, which does not say so"
+    let some (.recInfo recursor) := own? (mkRecName name) | refuse name "has no recursor"
+    unless recursor.numParams == type.numParams && recursor.numIndices == type.numIndices do
+      refuse name "has other indices than its recursor"
+    for constructor in type.ctors do
+      let some (.ctorInfo constructor) := own? constructor
+        | refuse name s!"names {constructor}, which is no constructor"
+      if !type.isRec && takesOneOf type.all constructor.type then
+        refuse name "is recursive and does not say so"
+where
+  takesOneOf (types : List Name) : Expr → Bool
+    | .forallE _ field rest _ =>
+      (field.find? fun part => part.isConst && types.contains part.constName!).isSome
+        || takesOneOf types rest
+    | _ => false
 
 /-- What the compiled `main` can run, by the names in its definitions. Lean compiles a recursive
 definition from `f._unsafe_rec`. The walk stops at each spec's `evalWireJson`, and what it finds
@@ -303,11 +310,16 @@ def main (args : List String) : IO UInt32 := do
   let selected := importClosure env proofs
   let mut roots := #[]
   let mut modules : Nat := 0
+  for module in env.header.moduleNames, data in env.header.moduleData, isToolchain in fromToolchain do
+    if isToolchain then continue
+    checkParts module data
+    let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
+    checkDeclarations env module index data
   for module in env.header.moduleNames, data in env.header.moduleData, position in [0:env.header.moduleNames.size] do
     if fromToolchain[position]! then continue
     modules := modules + 1
     emit "module" [("name", jsonName module), ("proves", selected.contains module),
-      ("declarations", data.constNames.size)]
+      ("declarations", data.constNames.size), ("imports", projectImports env fromToolchain data)]
     let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
     let audit : ModuleAudit := { env, fromToolchain, index, isEntry := input.entry? == some module }
     audit.extensions data

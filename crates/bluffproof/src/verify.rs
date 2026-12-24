@@ -7,13 +7,17 @@ mod fresh;
 mod lake_outputs;
 mod lean_tools;
 mod model_values;
+mod native;
 mod outputs;
 mod parity;
+mod results;
 mod source_check;
+mod strength;
 mod suite_process;
 mod temporary;
 mod toolchain;
 
+pub(crate) use strength::RouteInputs;
 pub(crate) use temporary::TempDirGuard;
 pub(crate) use toolchain::run_toolchain;
 
@@ -24,6 +28,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,32 +38,34 @@ use std::os::unix::fs::PermissionsExt;
 
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, StrengthConfig};
 use crate::diagnostics::{self, Code, CommandReport, Failure, Stage, SuiteFacts};
 use crate::gherkin::FeatureSpec;
 use crate::gherkin::inputs::{self, ParityInputs};
 use crate::lean_audit::{
     AuditRecords, DiscoveredSpec, canonical_lean_ident_segment, discover_specs,
-    format_spec_module_name, module_axioms, parse_audit, scan_forbidden_tokens_with_main,
-    verify_audit, verify_meaning,
+    format_spec_module_name, listed_names, module_axioms, parse_audit,
+    scan_forbidden_tokens_with_main, verify_audit, verify_meaning,
 };
 use crate::project_fs::ProjectRoot;
 use crate::report::TOOLCHAIN_IN_PROJECT;
 use crate::report::{
-    GateStatus, OutputFormat, SpecReportEntry, SuiteReportEntry, VerifyReport, suite_failure_header,
+    GateStatus, OutputFormat, RangeReport, SpecReportEntry, SuiteReportEntry, VerifyReport,
+    suite_failure_header,
 };
 use crate::repository::Repository;
 use crate::{agents, gherkin, lake_policy, proof_cache};
 
 use cached::{ProofCache, SpecAxioms};
 use lake_outputs::{
-    LibraryModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
+    LibraryModules, TargetModules, all_lake_targets, lake_outputs, lake_targets, require_snapshot,
     snapshot_excluding_lake_outputs, source_dir,
 };
 #[cfg(test)]
 pub(crate) use lean_tools::audit_fixture;
 use lean_tools::{LeanTools, run_lake_build};
 pub(crate) use lean_tools::{STOPPED, UNREADABLE};
+use native::{Preparation, Programs};
 use outputs::{finalize_verify, reject_report_outputs, validate_report_outputs};
 pub(crate) use parity::canonical_json;
 #[cfg(test)]
@@ -84,6 +91,13 @@ pub(crate) enum InstallScope {
     Global,
 }
 
+/// The last stage to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Until {
+    Build,
+    End,
+}
+
 pub(crate) struct VerifyOptions {
     pub(crate) format: OutputFormat,
     pub(crate) output_path: Option<PathBuf>,
@@ -92,6 +106,7 @@ pub(crate) struct VerifyOptions {
     pub(crate) comment_marker: String,
     pub(crate) spec_filter: Option<String>,
     pub(crate) proof_only: bool,
+    pub(crate) until: Until,
     pub(crate) github_annotations: bool,
     /// Build from a copy of the sources instead of trusting `formal/.lake`.
     pub(crate) fresh: bool,
@@ -116,6 +131,7 @@ struct SuitePlan {
     left_out: Vec<String>,
     max_parallel: usize,
     suites: Vec<Suite>,
+    strength: StrengthConfig,
 }
 
 struct Suite {
@@ -188,22 +204,7 @@ impl SuitePlan {
             None => (None, Config::default()),
         };
 
-        if !options.names.is_empty() {
-            let configured = config
-                .suites
-                .as_ref()
-                .filter(|suites| !suites.is_empty())
-                .ok_or("--suite requires at least one configured suite")?;
-            for name in &options.names {
-                if !configured.contains_key(name) {
-                    return Err(format!(
-                        "unknown suite {name:?}; configured suites: {}",
-                        configured.keys().cloned().collect::<Vec<_>>().join(", ")
-                    ));
-                }
-            }
-        }
-
+        check_suite_names(&config, &options.names)?;
         let left_out = match &config.suites {
             Some(configured) if !options.names.is_empty() => configured
                 .keys()
@@ -253,8 +254,29 @@ impl SuitePlan {
                     usize::try_from(limit.get()).unwrap_or(usize::MAX)
                 }),
             suites,
+            strength: config.strength.unwrap_or_default(),
         })
     }
+}
+
+fn check_suite_names(config: &Config, names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let configured = config
+        .suites
+        .as_ref()
+        .filter(|suites| !suites.is_empty())
+        .ok_or("--suite requires at least one configured suite")?;
+    for name in names {
+        if !configured.contains_key(name) {
+            return Err(format!(
+                "unknown suite {name:?}; configured suites: {}",
+                listed_names(&configured.keys().cloned().collect::<Vec<_>>())
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Half the cores, at least one. Test runners use several threads each, and a suite starved of
@@ -649,6 +671,11 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions, json: bool) -
         println!("Repository: {}", repo_root.display());
         println!("Pinned Lean toolchain: {toolchain}");
     }
+    let missing = missing_project(repo_root);
+    if let Some(failure) = &missing {
+        doctor.check("Project", &failure.message);
+        doctor.block(failure.code, failure.message.clone());
+    }
     toolchain::check(
         repo_root,
         &path_env,
@@ -673,15 +700,31 @@ pub(crate) fn run_doctor(repo_root: &Path, options: &SuiteOptions, json: bool) -
     doctor_openspec(repo_root, options, &mut doctor);
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
-    match oracle_build_readiness(repo_root, bluffproof_bin.as_deref(), legacy_bin.as_deref()) {
+    if missing.is_none() {
+        doctor_oracle(
+            repo_root,
+            bluffproof_bin.as_deref(),
+            legacy_bin.as_deref(),
+            &mut doctor,
+        );
+    }
+    doctor_suites(&plan, &path_env, &mut doctor);
+    doctor.verdict(repo_root, &toolchain)
+}
+
+fn doctor_oracle(
+    repo_root: &Path,
+    bluffproof_bin: Option<&OsStr>,
+    legacy_bin: Option<&OsStr>,
+    doctor: &mut Doctor,
+) {
+    match oracle_build_readiness(repo_root, bluffproof_bin, legacy_bin) {
         Ok(status) => doctor.check("Oracle", &status),
         Err(err) => {
             doctor.check("Oracle", &err);
             doctor.block(Code::Setup, err);
         }
     }
-    doctor_suites(&plan, &path_env, &mut doctor);
-    doctor.verdict(repo_root, &toolchain)
 }
 
 /// Looks for the program of each suite. None of them runs.
@@ -1190,11 +1233,13 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
         left_out: Vec::new(),
         max_parallel: 1,
         suites: Vec::new(),
+        strength: StrengthConfig::default(),
     };
     if let Err(err) = validate_report_outputs(repo_root, opts, plan.as_ref().unwrap_or(&fallback)) {
         return reject_report_outputs(&mut report, opts, err);
     }
     match plan {
+        Ok(plan) if opts.until == Until::Build => build_proofs(repo_root, opts, &plan, &mut report),
         Ok(plan) => {
             report.not_run.suites.clone_from(&plan.left_out);
             verify_and_stamp(repo_root, opts, &plan, &mut report, started)
@@ -1209,6 +1254,24 @@ pub(crate) fn run_verify(repo_root: &Path, opts: &VerifyOptions) -> i32 {
             finalize_verify(&mut report, opts, code, || Ok(()))
         }
     }
+}
+
+/// `verify --build-only`. It writes no stamp and never says that something is verified.
+fn build_proofs(
+    root: &Path,
+    opts: &VerifyOptions,
+    plan: &SuitePlan,
+    report: &mut VerifyReport,
+) -> i32 {
+    let code = verify_project(root, opts, plan, &lake_policy::load(root), report);
+    if report.lake_build == GateStatus::Passed {
+        println!(
+            "Checked the sources and built the proofs. Nothing is verified yet: run `bluffproof verify`."
+        );
+        return 0;
+    }
+    let code = diagnostics::conclude(root, plan.config_path.as_deref(), report, code);
+    finalize_verify(report, opts, code, || Ok(()))
 }
 
 /// The runner reads workflow commands from both streams, and the report goes to stdout.
@@ -1256,7 +1319,10 @@ fn verify_and_stamp(
     if let Some(Ok(snapshot)) = &before {
         warn_about_unread(&snapshot.unread);
     }
-    let mut code = verify_project(root, opts, plan, &lake_config, report);
+    let mut code = match missing_project(root) {
+        Some(failure) => refuse(report, failure),
+        None => verify_project(root, opts, plan, &lake_config, report),
+    };
     if let Err(err) = validate_report_outputs(root, opts, plan) {
         return reject_report_outputs(report, opts, err);
     }
@@ -1414,6 +1480,11 @@ fn lean_environment(
     Ok((path_env, elan_home, lean_path))
 }
 
+/// Whether Git tracks `path`, or cannot say so. `verify` did not write such a file here.
+pub(crate) fn comes_with_a_commit(repo_root: &Path, path: &Path) -> bool {
+    !matches!(toolchain::tracked_at(repo_root, &[path]), Ok(None))
+}
+
 /// The top of the Git repository that holds the project, or the project directory outside of one,
 /// with its links resolved.
 fn project_top(repo_root: &Path) -> PathBuf {
@@ -1466,7 +1537,7 @@ fn verify_project(
     // The copy of a fresh run holds the oracle, so it lives until the suites are done.
     let Some((_fresh, gates)) = lean_gates_in_place(
         repo_root,
-        opts,
+        (opts, plan),
         lakefile,
         &lean_path,
         elan_home.as_deref(),
@@ -1479,10 +1550,11 @@ fn verify_project(
         report.passed = true;
         return 0;
     }
-    let inputs = match plan_parity_inputs(repo_root, plan, &gates) {
+    let inputs = match plan_parity_inputs(repo_root, opts.fresh, plan, &gates) {
         Ok(inputs) => inputs,
         Err(err) => return parity_failed(report, err),
     };
+    report.code_constants.clone_from(&inputs.code);
     let parity_specs = ParityFeatures {
         selected: &gates.checked.features,
         inputs: &inputs,
@@ -1495,6 +1567,11 @@ fn verify_project(
             support: &gates.support_stems,
         }),
     };
+    if let Err(err) = check_threshold(plan.strength.min_percent, parity_specs) {
+        report.preflight_failure = Some("Config");
+        report.failure_excerpt = Some(err);
+        return 2;
+    }
     let bluffproof_bin = env::var_os("BLUFFPROOF_ORACLE_BIN");
     let legacy_bin = env::var_os("LEAN_ORACLE_BIN");
     let oracle = parity_oracle_binary(
@@ -1502,17 +1579,19 @@ fn verify_project(
         bluffproof_bin.as_deref(),
         legacy_bin.as_deref(),
     );
+    let oracle_path = oracle
+        .as_ref()
+        .map(|oracle| oracle.path.clone())
+        .map_err(Clone::clone);
     let override_used = oracle
         .as_ref()
         .ok()
         .filter(|o| o.override_var.is_some())
         .cloned();
-    if let Some(oracle) = &override_used {
-        report.oracle_override_unmatched = !matches_built_oracle(oracle, &gates.oracle);
-        if plan.require_suites && !plan.suites.is_empty() && report.oracle_override_unmatched {
-            mark_oracle_override(report, oracle);
-            return parity_failed(report, unmatched_override_error(oracle, &gates.oracle));
-        }
+    if let Some(oracle) = &override_used
+        && let Err(err) = check_override(oracle, &gates.oracle, plan, report)
+    {
+        return parity_failed(report, err);
     }
     let code = run_parity(
         repo_root,
@@ -1523,36 +1602,132 @@ fn verify_project(
         elan_home.as_deref(),
         report,
     );
-    if let Some(oracle) = &override_used {
-        if report.suites.is_empty() {
-            report.oracle_override_unmatched = false;
-        } else {
-            mark_oracle_override(report, oracle);
-        }
+    note_override(override_used.as_ref(), report);
+    if code != 0 || plan.strength.enabled == Some(false) {
+        return code;
     }
-    code
+    // Every check has passed. From here on only a threshold of the project can fail the run.
+    let context = strength::Context {
+        root: repo_root,
+        sources: spec_sources(repo_root, lakefile),
+        tools: &gates.tools,
+        oracle: strength_oracle(repo_root, oracle_path, report),
+    };
+    let jobs = strength::jobs(parity_specs, report);
+    report.strength = strength::score(&context, &jobs);
+    check_strength(plan.strength.min_percent, parity_specs, report)
+}
+
+/// Refuses an oracle that this run did not build when the project requires suites.
+fn check_override(
+    oracle: &ParityOracle,
+    built: &Result<OracleTarget, String>,
+    plan: &SuitePlan,
+    report: &mut VerifyReport,
+) -> Result<(), String> {
+    report.oracle_override_unmatched = !matches_built_oracle(oracle, built);
+    if plan.require_suites && !plan.suites.is_empty() && report.oracle_override_unmatched {
+        mark_oracle_override(report, oracle);
+        return Err(unmatched_override_error(oracle, built));
+    }
+    Ok(())
+}
+
+/// Names the oracle that the suites asked, when it is not the one of this run.
+fn note_override(oracle: Option<&ParityOracle>, report: &mut VerifyReport) {
+    let Some(oracle) = oracle else {
+        return;
+    };
+    if report.suites.is_empty() {
+        report.oracle_override_unmatched = false;
+    } else {
+        mark_oracle_override(report, oracle);
+    }
+}
+
+/// The directory of the module `Specs.X` without `Specs/X.lean`.
+fn spec_sources(repo_root: &Path, lakefile: &Result<toml::Table, String>) -> Option<PathBuf> {
+    let specs = specs_source_dir(&repo_root.join("formal"), lakefile.as_ref().ok()?).ok()?;
+    specs.parent().map(Path::to_path_buf)
+}
+
+/// The oracle that confirms the advice of the score, or why there cannot be a score.
+fn strength_oracle(
+    repo_root: &Path,
+    path: Result<PathBuf, String>,
+    report: &VerifyReport,
+) -> Result<TrustedOracle, String> {
+    if report.oracle_override_unmatched {
+        return Err("the suites asked an oracle that this run did not build".into());
+    }
+    TrustedOracle::new(repo_root, path?)
+}
+
+/// Refuses a threshold for hand-written specs, before any suite runs.
+fn check_threshold(min_percent: Option<u8>, specs: ParityFeatures<'_>) -> Result<(), String> {
+    match (min_percent, classic_modules(specs).next()) {
+        (Some(_), Some(stem)) => Err(format!(
+            "[strength] min_percent cannot be used with a hand-written spec such as {}. Its test chooses its own inputs, and they can change from run to run, so the same code could pass once and fail once. Remove `min_percent`, or check the features alone with `--spec` and a configuration file of their own.",
+            format_spec_module_name(stem)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Fails the run when a suite notices less than the project asks for, and when nobody can tell,
+/// because a spec has no score.
+fn check_strength(
+    min_percent: Option<u8>,
+    specs: ParityFeatures<'_>,
+    report: &mut VerifyReport,
+) -> i32 {
+    let Some(min_percent) = min_percent else {
+        return 0;
+    };
+    let found = crate::strength::shortfall(&report.strength, &compared_modules(specs), min_percent);
+    let code = match (found.unscored.is_empty(), found.below.is_empty()) {
+        (true, true) => return 0,
+        (true, false) => Code::Strength,
+        (false, _) => Code::Unscored,
+    };
+    let message = [found.unscored, found.below].concat().join("\n");
+    report.passed = false;
+    report.preflight_failure = Some("Strength");
+    report.failure_excerpt = Some(message.clone());
+    report.failure = Some(Failure::at(Stage::Strength, code)(message));
+    1
 }
 
 fn plan_parity_inputs(
     repo_root: &Path,
+    fresh: bool,
     plan: &SuitePlan,
     gates: &LeanGateResult,
 ) -> Result<ParityInputs, String> {
     if plan.suites.is_empty() {
         return Ok(ParityInputs::default());
     }
-    ParityInputs::plan(
+    let inputs = ParityInputs::plan(
         repo_root,
         &gates.checked.features,
         &gates.checked.all_slugs,
         |sampled| {
             inputs::model_constants(sampled, |modules| {
-                gates
-                    .tools
-                    .run_lean(inputs::EXTRACTOR, modules, "the model constant extractor")
+                let tools = &gates.tools;
+                let extract =
+                    || tools.run_lean(&native::CONSTANTS, modules, "the model constant extractor");
+                match &gates.cache {
+                    Some(cache) => cache.constants(tools, modules, extract),
+                    None => extract(),
+                }
             })
         },
-    )
+    )?;
+    // A seed in a checkout would give every such run the same inputs.
+    if fresh || proof_cache::in_ci() {
+        return Ok(inputs);
+    }
+    Ok(inputs.repeat_failed(repo_root))
 }
 
 fn unmatched_override_error(oracle: &ParityOracle, built: &Result<OracleTarget, String>) -> String {
@@ -1570,7 +1745,7 @@ fn unmatched_override_error(oracle: &ParityOracle, built: &Result<OracleTarget, 
 /// Runs the Lean stages in the project or, with `--fresh`, in the returned copy of it.
 fn lean_gates_in_place(
     repo_root: &Path,
-    opts: &VerifyOptions,
+    (opts, plan): (&VerifyOptions, &SuitePlan),
     lakefile: &Result<toml::Table, String>,
     lean_path: &OsStr,
     elan_home: Option<&Path>,
@@ -1591,7 +1766,7 @@ fn lean_gates_in_place(
     };
     let gates = run_lean_gates(
         fresh.as_ref().map_or(repo_root, fresh::FreshProject::root),
-        opts,
+        (opts, plan),
         lakefile,
         (lean_path, elan_home),
         &mut cache,
@@ -1694,6 +1869,182 @@ impl<'a> ParityFeatures<'a> {
     }
 }
 
+/// What to say when `verify` or `doctor` runs where no project is.
+fn missing_project(root: &Path) -> Option<Failure> {
+    let formal = fs::symlink_metadata(root.join("formal"));
+    if !formal.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    let features = gherkin::compiler::specs_dir_state(root)
+        == gherkin::compiler::SpecsDirState::HasRegularFeatures;
+    let step = if matches!(gherkin::openspec::configured(root), Ok(Some(_))) {
+        "`.bluffproof.toml` selects OpenSpec capabilities, so run `bluffproof compile`."
+    } else if features {
+        "`specs/` holds features, so run `bluffproof compile`."
+    } else {
+        "Run `bluffproof init <slug> --bdd` to start one, or change to the directory of your project."
+    };
+    Some(Failure::at(Stage::Config, Code::Project)(format!(
+        "no Bluffproof project here: {} has no formal/ directory. {step}",
+        root.display()
+    )))
+}
+
+fn refuse(report: &mut VerifyReport, failure: Failure) -> i32 {
+    report.preflight_failure = Some("Config");
+    report.failure_excerpt = Some(failure.message.clone());
+    report.failure = Some(failure);
+    1
+}
+
+/// A check module out of step with its spec, or a mistyped `--spec`, is no fault of a feature.
+fn discovery_failure(err: &str) -> Option<Failure> {
+    let code = if err.starts_with("no spec is called") {
+        Code::Config
+    } else if !err.contains("missing `#print axioms")
+        && !err.contains("missing paired check module")
+    {
+        return None;
+    } else if err.contains("Run `bluffproof compile`") {
+        Code::OutOfSync
+    } else {
+        Code::StaleEdit
+    };
+    Some(Failure::at(Stage::SpecDiscovery, code)(err))
+}
+
+/// The checks of the suites that need no Lean, run before the proofs so that a slow build does
+/// not hide them. `run_parity` checks again, since files can change in between.
+fn preflight_suites(
+    root: &Path,
+    plan: &SuitePlan,
+    checked: &gherkin::compiler::CheckedFeatures,
+) -> Result<(), String> {
+    if plan.suites.is_empty() {
+        return Ok(());
+    }
+    // In the order of `prepare_suites`, so the same problem is named first.
+    let features = &checked.features;
+    check_cargo_targets(root, features)?;
+    let active: BTreeSet<&str> = checked.all_slugs.iter().map(String::as_str).collect();
+    gherkin::harness::check_no_orphan_harnesses(root, &active)?;
+    let aliases = slug_aliases(features.iter().map(|feature| feature.slug.as_str()));
+    let mut covered = BTreeMap::new();
+    for suite in &plan.suites {
+        let targets = suite_targets(suite, features, &aliases);
+        if !targets.is_empty() {
+            check_cargo_lock(suite)?;
+        }
+        covered.extend(targets.into_iter().map(|feature| (&feature.slug, feature)));
+    }
+    if !covered.is_empty() {
+        let covered: Vec<&FeatureSpec> = covered.into_values().collect();
+        gherkin::harness::check_production_adapters(root, &covered, plan.config_path.as_deref())?;
+    }
+    Ok(())
+}
+
+/// `cargo test --locked` cannot write the lock file it lacks. Cargo decides again when the
+/// suite runs, so this refuses only a project it is sure about.
+fn check_cargo_lock(suite: &Suite) -> Result<(), String> {
+    let mut args = suite.argv.iter().map(String::as_str);
+    let cargo_test = args.next() == Some("cargo") && args.next() == Some("test");
+    let options: Vec<_> = args.take_while(|arg| *arg != "--").collect();
+    let locked = options
+        .iter()
+        .any(|arg| matches!(*arg, "--locked" | "--frozen"));
+    if cargo_test && locked && !moves_the_lock_file(&options, suite) && lacks_lock_file(&suite.cwd)
+    {
+        return Err(format!(
+            "suite {:?} runs `cargo test` with --locked, and there is no Cargo.lock in {} or above it. Run `cargo generate-lockfile` there, commit Cargo.lock, then run `bluffproof verify` again.",
+            suite.name,
+            suite.cwd.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an option, a variable or a Cargo configuration can put the manifest or the lock file
+/// elsewhere.
+fn moves_the_lock_file(options: &[&str], suite: &Suite) -> bool {
+    let option = options.iter().any(|arg| {
+        ["--manifest-path", "--lockfile-path", "--config", "-C", "-Z"]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+    });
+    let moves = |name: &str| {
+        ["CARGO_RESOLVER_", "CARGO_UNSTABLE_", "__CARGO_TEST_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    };
+    let variable = suite.env.keys().any(|name| moves(name))
+        || env::vars_os().any(|(name, _)| name.to_str().is_some_and(moves));
+    option || variable || configured_elsewhere(suite)
+}
+
+fn configured_elsewhere(suite: &Suite) -> bool {
+    let home = suite
+        .env
+        .get("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("CARGO_HOME").map(PathBuf::from))
+        .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")));
+    let local = suite.cwd.ancestors().map(|dir| dir.join(".cargo"));
+    local.chain(home).any(|dir| {
+        ["config", "config.toml"].iter().any(|name| {
+            read_table(&dir.join(name)).map_or(true, |table| {
+                table.is_some_and(|table| {
+                    ["include", "resolver", "unstable"]
+                        .iter()
+                        .any(|key| table.contains_key(*key))
+                })
+            })
+        })
+    })
+}
+
+/// The TOML table in `path`. `Ok(None)` when there is no file.
+fn read_table(path: &Path) -> Result<Option<toml::Table>, ()> {
+    match fs::read_to_string(path) {
+        Ok(text) => text.parse().map(Some).map_err(|_| ()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Whether the package at `cwd` surely has no lock file: none above it, and none in the
+/// workspace its manifest names.
+fn lacks_lock_file(cwd: &Path) -> bool {
+    // Cargo sees where a link leads.
+    let Ok(cwd) = fs::canonicalize(cwd) else {
+        return false;
+    };
+    let manifests: Result<Vec<_>, ()> = cwd
+        .ancestors()
+        .map(|dir| Ok(read_table(&dir.join("Cargo.toml"))?.map(|table| (dir, table))))
+        .collect();
+    let Ok(manifests) = manifests else {
+        return false;
+    };
+    let Some((package, manifest)) = manifests.into_iter().flatten().next() else {
+        return false;
+    };
+    let named = manifest
+        .get("package")
+        .and_then(|table| table.get("workspace"));
+    let workspace = match named.map(|path| path.as_str()) {
+        None => None,
+        Some(Some(path)) => match fs::canonicalize(package.join(path)) {
+            Ok(dir) => Some(dir),
+            Err(_) => return false,
+        },
+        Some(None) => return false,
+    };
+    !cwd.ancestors()
+        .chain(workspace.iter().flat_map(|dir| dir.ancestors()))
+        .any(|dir| dir.join("Cargo.lock").exists())
+}
+
 fn empty_suite_parity(root: &Path, require_suites: bool, report: &mut VerifyReport) -> i32 {
     if require_suites {
         report.oracle_parity = GateStatus::Failed;
@@ -1707,8 +2058,10 @@ fn empty_suite_parity(root: &Path, require_suites: bool, report: &mut VerifyRepo
                 manifest.display()
             );
             if manifest.ends_with("go.mod") {
-                message.push_str(
-                    ". The generated tests need a module of their own in tests/. The section \"Other layouts\" of the Go guide shows both files: https://github.com/minikin/bluffproof/blob/main/docs/guides/go.md#other-layouts",
+                let _ = write!(
+                    message,
+                    ". The generated tests need a module of their own in tests/. The section \"Other layouts\" of the Go guide shows both files: {}",
+                    diagnostics::GO_LAYOUTS
                 );
             }
         }
@@ -1864,6 +2217,7 @@ fn record_suites(
     report: &mut VerifyReport,
 ) -> BTreeSet<(String, String)> {
     let mut tested = BTreeSet::new();
+    report.warnings.extend(repeated_seeds(specs, &runs));
     let seeds = runs.iter().flat_map(|(_, observed)| &observed.seeds);
     if let Err(err) = inputs::remember_seeds(root, seeds) {
         eprintln!("warning: the next run cannot repeat the inputs of this one: {err}");
@@ -1885,10 +2239,25 @@ fn record_suites(
             entry.detail.push_str(&note);
         }
         count_comparisons(report, specs, &observed.compared);
+        report.suite_inputs.push(observed.inputs);
         tested.extend(observed.tested);
         report.suites.push(entry);
     }
     tested
+}
+
+/// Says which features got the random inputs of the last failed run again.
+fn repeated_seeds(
+    specs: ParityFeatures<'_>,
+    runs: &[(SuiteReportEntry, SuiteObservations)],
+) -> BTreeSet<String> {
+    let seeds = runs.iter().flat_map(|(_, observed)| &observed.seeds);
+    seeds
+        .filter(|(slug, (seed, _))| specs.inputs.failed_seed(slug) == Some(*seed))
+        .map(|(slug, (seed, _))| {
+            format!("{slug}: the random inputs use the seed {seed} again, because the last run failed with it. They change again after a run that passes.")
+        })
+        .collect()
 }
 
 /// The output of every suite that failed.
@@ -1899,29 +2268,43 @@ fn failed_suites(report: &VerifyReport) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+/// The stems of the selected hand-written specs, without the modules that only support others.
+fn classic_modules(specs: ParityFeatures<'_>) -> impl Iterator<Item = &String> {
+    specs.classic_scope.into_iter().flat_map(|classic| {
+        let selected = classic.selected.iter();
+        selected.filter(|stem| !classic.support.contains(*stem))
+    })
+}
+
+/// The selected modules that a suite has to compare.
+fn compared_modules(specs: ParityFeatures<'_>) -> BTreeSet<String> {
+    let features = specs.selected.iter().map(|feature| &feature.module);
+    features
+        .chain(classic_modules(specs))
+        .map(|stem| format_spec_module_name(stem))
+        .collect()
+}
 
 /// The specs that no passing suite compared, which `--suite` allows. A module that only supports
 /// other specs needs no comparison.
 fn uncompared(specs: ParityFeatures<'_>, report: &VerifyReport) -> Vec<String> {
-    let classic = specs.classic_scope.into_iter().flat_map(|classic| {
-        classic
-            .selected
-            .iter()
-            .filter(|stem| !classic.support.contains(*stem))
-    });
-    let expected: BTreeSet<_> = specs
-        .selected
-        .iter()
-        .map(|feature| &feature.module)
-        .chain(classic)
-        .map(|stem| format_spec_module_name(stem))
-        .collect();
+    let expected = compared_modules(specs);
     report
         .specs
         .iter()
         .filter(|spec| spec.comparisons == 0 && expected.contains(&spec.module_name))
         .map(|spec| spec.module_name.clone())
         .collect()
+}
+
+/// The spec module that a route of the oracle evaluates.
+fn route_module(specs: ParityFeatures<'_>, route: &str) -> Option<String> {
+    let feature = specs.selected.iter().find(|feature| feature.slug == route);
+    let owner = feature.map(|feature| feature.module.as_str()).or_else(|| {
+        let routes = &specs.classic_scope?.routes.routes;
+        routes.get(route)?.as_deref()
+    });
+    owner.map(format_spec_module_name)
 }
 
 /// Adds what a passing suite compared to the report and to the spec each route evaluates.
@@ -1932,12 +2315,7 @@ fn count_comparisons(
 ) {
     for (route, count) in compared {
         report.comparisons += count;
-        let feature = specs.selected.iter().find(|feature| feature.slug == *route);
-        let owner = feature.map(|feature| feature.module.as_str()).or_else(|| {
-            let routes = &specs.classic_scope?.routes.routes;
-            routes.get(route)?.as_deref()
-        });
-        let module = owner.map(format_spec_module_name);
+        let module = route_module(specs, route);
         if let Some(spec) = report
             .specs
             .iter_mut()
@@ -2404,7 +2782,7 @@ fn specs_left_out(formal_dir: &Path, specs_root: &Path, specs: &[DiscoveredSpec]
 /// `lakefile` is the effective Lake configuration this run read, or the error reading it.
 fn run_lean_gates(
     repo_root: &Path,
-    opts: &VerifyOptions,
+    (opts, plan): (&VerifyOptions, &SuitePlan),
     lakefile: &Result<toml::Table, String>,
     (path_env, elan_home): (&OsStr, Option<&Path>),
     cache: &mut ProofCache,
@@ -2442,19 +2820,11 @@ fn run_lean_gates(
             return None;
         }
     };
-    let discovered = specs_source_dir(&formal_dir, lakefile).and_then(|specs_root| {
-        discover_specs(&formal_dir, &specs_root, spec_filter).map(|specs| (specs_root, specs))
-    });
-    let (specs_root, specs) = match discovered {
-        Ok(found) => found,
-        Err(err) => {
-            report.failure_excerpt = Some(format!("Spec discovery failed:\n{err}"));
-            return None;
-        }
-    };
-    report.specs_total = specs.len();
-    if spec_filter.is_some() {
-        report.not_run.specs = specs_left_out(&formal_dir, &specs_root, &specs);
+    let (specs_root, specs) = find_specs(&formal_dir, lakefile, spec_filter, report)?;
+
+    if let Err(err) = preflight_suites(repo_root, plan, &checked) {
+        parity_failed(report, err);
+        return None;
     }
 
     let entry = oracle.as_ref().ok().map(|target| target.module.clone());
@@ -2469,11 +2839,12 @@ fn run_lean_gates(
         entry_path: &main_path,
         lakefile,
         filtered: spec_filter.is_some(),
+        programs: Arc::new(Programs::new(&opts.cache, opts.fresh, repo_root)),
     };
     let tool_env = (path_env, elan_home);
     let proofs = reuse_or_check_proofs(&check, opts, tool_env, &mut oracle, cache, report)?;
 
-    replay_scenarios(&formal_dir, &oracle, &checked.features, report)?;
+    replay_checked_build(&formal_dir, &oracle, &checked.features, cache, report)?;
     if let Err(err) = cache.keep(&check, opts, &proofs.0, &proofs.1) {
         return save_proofs_failed(report, &err);
     }
@@ -2487,6 +2858,48 @@ fn run_lean_gates(
         oracle,
         report,
     ))
+}
+
+/// The directory of the specs and those that this run checks. Notes the others in the report.
+fn find_specs(
+    formal_dir: &Path,
+    lakefile: &toml::Table,
+    spec_filter: Option<&str>,
+    report: &mut VerifyReport,
+) -> Option<(PathBuf, Vec<DiscoveredSpec>)> {
+    let discovered = specs_source_dir(formal_dir, lakefile).and_then(|specs_root| {
+        discover_specs(formal_dir, &specs_root, spec_filter).map(|specs| (specs_root, specs))
+    });
+    let (specs_root, specs) = match discovered {
+        Ok(found) => found,
+        Err(err) => {
+            report.failure = discovery_failure(&err);
+            report.failure_excerpt = Some(format!("Spec discovery failed:\n{err}"));
+            return None;
+        }
+    };
+    report.specs_total = specs.len();
+    if spec_filter.is_some() {
+        report.not_run.specs = specs_left_out(formal_dir, &specs_root, &specs);
+    }
+    Some((specs_root, specs))
+}
+
+/// Replays the scenarios, and fails when the modules are not those that were checked.
+fn replay_checked_build(
+    formal_dir: &Path,
+    oracle: &Result<OracleTarget, String>,
+    features: &[FeatureSpec],
+    cache: &ProofCache,
+    report: &mut VerifyReport,
+) -> Option<()> {
+    replay_scenarios(formal_dir, oracle, features, report)?;
+    if let Err(err) = cache.build_unchanged() {
+        report.lake_build = GateStatus::Failed;
+        report.failure_excerpt = Some(err);
+        return None;
+    }
+    Some(())
 }
 
 /// Scans the project and its dependencies for forbidden Lean, and records the result.
@@ -2507,6 +2920,17 @@ fn scan_sources(
     Some(())
 }
 
+fn ranges_of(feature: &gherkin::FeatureSpec) -> impl Iterator<Item = RangeReport> {
+    feature.ranges.iter().map(|(field, declared)| RangeReport {
+        spec: feature.module.clone(),
+        field: field.clone(),
+        min: declared.range.min,
+        max: declared.range.max,
+        input: declared.input,
+        output: declared.output,
+    })
+}
+
 /// Reads the features and checks that their compiled files are current.
 fn check_features(
     repo_root: &Path,
@@ -2524,6 +2948,7 @@ fn check_features(
     match checked {
         Ok(checked) => {
             report.openspec.clone_from(&checked.openspec);
+            report.ranges = checked.features.iter().flat_map(ranges_of).collect();
             Some(checked)
         }
         Err(err) => {
@@ -2549,7 +2974,18 @@ fn reuse_or_check_proofs(
     cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<(SpecAxioms, LeanTools)> {
-    match cache.find(check, opts, (path_env, elan_home), oracle) {
+    if let Err(err) = toolchain::refuse_tracked_builds(check.packages, check.lakefile) {
+        report.forbidden_scan = GateStatus::Failed;
+        report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
+        report.failure = Some(Failure::at(Stage::ForbiddenScan, Code::TrackedBuild)(err));
+        return None;
+    }
+    let saved = if opts.until == Until::Build {
+        Ok(None)
+    } else {
+        cache.find(check, opts, (path_env, elan_home), oracle)
+    };
+    match saved {
         Ok(Some(hit)) => {
             report.lake_build = GateStatus::Passed;
             report.kernel_check = GateStatus::Passed;
@@ -2567,17 +3003,36 @@ fn reuse_or_check_proofs(
             return None;
         }
     };
+    // The checks after the build need these, and compiling them can use the time that Lake takes.
+    let preparation = Preparation::start(&check.programs, &needed_programs(check, opts));
     let binary = oracle.as_ref().ok().map(|target| target.binary.as_path());
     let built = build_modules(check, binary, path_env, elan_home);
     if let Err(err) = built {
+        drop(preparation);
         report.lake_build = GateStatus::Failed;
         report.model_values = model_values::read(check, &err, path_env, elan_home);
         report.failure_excerpt = Some(format!("lake build --wfail failed:\n{err}"));
         return None;
     }
     report.lake_build = GateStatus::Passed;
+    if opts.until == Until::Build {
+        return None;
+    }
     cache.built(check.packages, oracle);
-    run_proof_checks(check, &sources, path_env, elan_home, report)
+    let proofs = run_proof_checks(check, &sources, path_env, elan_home, cache, report)?;
+    preparation.finish();
+    Some(proofs)
+}
+
+fn needed_programs(check: &LeanCheck<'_>, opts: &VerifyOptions) -> Vec<&'static native::Program> {
+    if opts.until == Until::Build {
+        return Vec::new();
+    }
+    let mut needed = vec![&native::MEANING, &native::AUDIT];
+    if !opts.proof_only && !check.features.is_empty() {
+        needed.push(&native::CONSTANTS);
+    }
+    needed
 }
 
 fn build_modules(
@@ -2599,6 +3054,11 @@ fn build_modules(
         eprintln!(
             "warning: {discarded} build outputs in formal/ differ from Lake's record of them. Something else changed them, so Lake builds them again."
         );
+    }
+    // The build loads modules too, and takes one of the project before one of Lean. The checks after
+    // the build report a toolchain that cannot be used.
+    if let Ok(tools) = LeanTools::resolve(check, check.packages, path_env, elan_home) {
+        tools.check_module_roots()?;
     }
     run_lake_build(&formal_dir, path_env, elan_home, &targets)?;
     oracle.map_or(Ok(()), build_output::check_linked)
@@ -2663,6 +3123,7 @@ struct LeanCheck<'a> {
     lakefile: &'a toml::Table,
     /// Whether `--spec` limits the run.
     filtered: bool,
+    programs: Arc<Programs>,
 }
 
 /// Audits the built modules and replays them through the kernel. The audit runs first because it
@@ -2672,18 +3133,20 @@ fn run_proof_checks(
     sources: &source_check::CheckedSources,
     path_env: &OsStr,
     elan_home: Option<&Path>,
+    cache: &mut ProofCache,
     report: &mut VerifyReport,
 ) -> Option<(SpecAxioms, LeanTools)> {
     let audit_failed = |report: &mut VerifyReport, message: String| {
         report.axiom_audit = GateStatus::Failed;
         report.failure_excerpt = Some(message);
     };
-    let audited = LeanTools::resolve(check.repo_root, check.packages, path_env, elan_home)
-        .and_then(|tools| {
+    let audited =
+        LeanTools::resolve(check, check.packages, path_env, elan_home).and_then(|tools| {
             tools.check_module_roots()?;
             let output = tools.audit(check.specs, check.entry)?;
             let records = parse_audit(&output, check.specs.len())?;
             sources.cover(&records.modules)?;
+            source_check::one_library_each(&records.modules, check.packages, check.entry)?;
             sources.list_theorems(check.specs)?;
             Ok((tools, records))
         });
@@ -2697,7 +3160,7 @@ fn run_proof_checks(
             return None;
         }
     };
-    if let Err(err) = tools.check_kernel(&records.modules, check.filtered) {
+    if let Err(err) = cache.check_kernel(&records.modules, check.filtered, &tools) {
         report.kernel_check = GateStatus::Failed;
         report.failure_excerpt = Some(format!("leanchecker failed:\n{err}"));
         return None;
@@ -3226,21 +3689,9 @@ fn push_unique_target(targets: &mut Vec<String>, target: &str) {
 
 /// Two targets that find one module in different files make Lake pick one of them, which need not
 /// be the file the source checks read.
-fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
-    let package = toml::Value::Table(lakefile.clone());
-    let base = source_dir(formal_dir, &package, "the package")?;
+fn one_source_per_module(package_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
     let mut sources: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
-    for (kind, target) in all_lake_targets(lakefile) {
-        let raw = config_text(target, "name", "", "a Lake target")?;
-        let owner = format!("the `{raw}` target");
-        let dir = source_dir(&base, target, &owner)?;
-        let modules = if kind == "lean_lib" {
-            LibraryModules::of(target, &raw)
-        } else {
-            let root = config_text(target, "root", &raw, &owner)?;
-            LibraryModules::of(&toml::Value::Table(toml::Table::new()), &root)
-        };
-        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+    for TargetModules { dir, modules, .. } in target_modules(package_dir, lakefile)? {
         for module in modules.under(&dir)? {
             let shown = module.join(".");
             if let Some(other) = sources.insert(module, dir.clone())
@@ -3255,6 +3706,32 @@ fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<()
         }
     }
     Ok(())
+}
+
+/// The modules of each target of a package, and where their sources are.
+fn target_modules(
+    package_dir: &Path,
+    lakefile: &toml::Table,
+) -> Result<Vec<TargetModules>, String> {
+    let package = toml::Value::Table(lakefile.clone());
+    let base = source_dir(package_dir, &package, "the package")?;
+    let modules = |(kind, target)| {
+        let raw = config_text(target, "name", "", "a Lake target")?;
+        let owner = format!("the `{raw}` target");
+        let dir = source_dir(&base, target, &owner)?;
+        let modules = if kind == "lean_lib" {
+            LibraryModules::of(target, &raw)
+        } else {
+            LibraryModules::of_executable(&config_text(target, "root", &raw, &owner)?)
+        };
+        let modules = modules.ok_or_else(|| format!("cannot resolve the modules of {owner}"))?;
+        Ok(TargetModules {
+            library: kind == "lean_lib",
+            dir,
+            modules,
+        })
+    };
+    all_lake_targets(lakefile).map(modules).collect()
 }
 
 /// Every target the run builds: the package defaults and each declared library and executable,
@@ -3312,6 +3789,94 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn only_a_locked_cargo_test_of_a_package_without_a_lock_file_is_refused_early() {
+        let dir = tempfile::tempdir().expect("package");
+        let check = |argv: &[&str]| check_cargo_lock(&Suite::new("Rust", dir.path(), argv));
+        let locked = ["cargo", "test", "--locked"];
+        assert_eq!(check(&locked), Ok(()), "no Cargo.toml");
+        fs::write(dir.path().join("Cargo.toml"), "[package]\n").expect("manifest");
+        assert!(check(&locked).is_err());
+        assert!(check(&["cargo", "test", "--frozen"]).is_err());
+        for argv in [
+            &["cargo", "test"][..],
+            &["cargo", "test", "--", "--locked"],
+            &[
+                "cargo",
+                "test",
+                "--locked",
+                "--manifest-path",
+                "a/Cargo.toml",
+            ],
+            &["cargo", "nextest", "run", "--locked"],
+            &["pytest", "--locked"],
+        ] {
+            assert_eq!(check(argv), Ok(()), "{argv:?}");
+        }
+        fs::write(dir.path().join("Cargo.lock"), "").expect("lock file");
+        assert_eq!(check(&locked), Ok(()));
+    }
+
+    #[test]
+    fn a_lock_file_that_cargo_finds_elsewhere_is_not_missed() {
+        let dir = tempfile::tempdir().expect("projects");
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            fs::write(path, text).expect("file");
+        };
+        let check = |cwd: &str| {
+            let cwd = dir.path().join(cwd);
+            check_cargo_lock(&Suite::new("Rust", &cwd, &["cargo", "test", "--locked"]))
+        };
+        write(
+            "root/Cargo.toml",
+            "[workspace]\nmembers = [\"../app\", \"member\"]\n",
+        );
+        write("root/Cargo.lock", "");
+        write("app/Cargo.toml", "[package]\nworkspace = \"../root\"\n");
+        write("root/member/Cargo.toml", "[package]\n");
+        std::os::unix::fs::symlink(dir.path().join("root/member"), dir.path().join("link"))
+            .expect("link");
+        for cwd in ["app", "root/member", "link"] {
+            assert_eq!(check(cwd), Ok(()), "{cwd}");
+        }
+        fs::remove_file(dir.path().join("root/Cargo.lock")).expect("remove lock");
+        for cwd in ["app", "root/member", "link"] {
+            assert!(check(cwd).is_err(), "{cwd}");
+        }
+        // Where it cannot tell, cargo decides.
+        write(
+            "app/.cargo/config.toml",
+            "[resolver]\nlockfile-path = \"x/Cargo.lock\"\n",
+        );
+        assert_eq!(check("app"), Ok(()));
+        write("app/.cargo/config.toml", "[build]\njobs = 1\n");
+        assert!(check("app").is_err());
+        write("root/Cargo.toml", "not toml [");
+        assert_eq!(check("root/member"), Ok(()));
+        write("app/Cargo.toml", "[package]\nworkspace = \"../gone\"\n");
+        assert_eq!(check("app"), Ok(()));
+    }
+
+    #[test]
+    fn a_check_module_out_of_step_is_not_blamed_on_a_feature() {
+        let code = |err: &str| discovery_failure(err).map(|failure| failure.code);
+        assert_eq!(
+            code("A.lean: missing `#print axioms Specs.A.b`. Add that line."),
+            Some(Code::StaleEdit)
+        );
+        assert_eq!(
+            code("A.lean: missing `#print axioms Specs.A.b`. Run `bluffproof compile`."),
+            Some(Code::OutOfSync)
+        );
+        assert_eq!(
+            code("A.lean: missing paired check module"),
+            Some(Code::StaleEdit)
+        );
+        assert_eq!(code("no matching spec modules discovered"), None);
+    }
 
     pub(super) fn temp_test_dir(suffix: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
@@ -3652,14 +4217,15 @@ command = ["broken"]
         fs::remove_dir_all(root).expect("remove test directory");
     }
 
+    /// Another process writes the script. A child that another test starts would inherit a file open
+    /// for writing here, and Linux does not run such a file.
     pub(super) fn write_script(path: &Path, body: &str) {
-        fs::write(path, body).expect("write test script");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(path, perms).unwrap();
-        }
+        let written = Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status();
+        assert!(written.expect("write test script").success());
     }
 
     #[test]
@@ -3672,6 +4238,7 @@ command = ["broken"]
             filtered_by_name: false,
             left_out: Vec::new(),
             max_parallel: 1,
+            strength: StrengthConfig::default(),
         };
         let mut report = VerifyReport::default();
         let exit_code = run_parity(
