@@ -20,9 +20,9 @@ use serde_json::{Map, Value};
 
 use super::lean_tools::run_open_lake_build;
 use super::{
-    LeanCheck, LeanTools, TempDirGuard, build_output, lean_environment, preflight_specs_dir,
-    prepare_build, read_toolchain, resolve_oracle_target, source_check, specs_source_dir,
-    suite_process, toolchain,
+    LeanCheck, LeanTools, TempDirGuard, build_output, lean_environment, missing_project,
+    preflight_specs_dir, prepare_build, read_toolchain, resolve_oracle_target, source_check,
+    specs_source_dir, suite_process, toolchain,
 };
 use crate::diagnostics::{Code, Failure, Stage};
 use crate::gherkin::FeatureSpec;
@@ -32,9 +32,9 @@ use crate::gherkin::compiler::{
 use crate::gherkin::inputs::{Samples, samples};
 use crate::lake_policy::{self, LakePackage};
 use crate::lean_audit::{
-    collect_lean_files, discover_specs, format_spec_module_name, public_theorems,
-    scan_forbidden_tokens_with_main, strip_lean_comments, strip_lean_comments_and_literals,
-    trivial_theorems,
+    collect_lean_files, discover_specs, format_spec_module_name, nothing_discovered,
+    public_theorems, scan_forbidden_tokens_with_main, strip_lean_comments,
+    strip_lean_comments_and_literals, trivial_theorems,
 };
 use crate::project_fs::ProjectRoot;
 use crate::report::VerifyReport;
@@ -121,6 +121,9 @@ struct Done {
 
 fn prove(root: &Path, opts: &ProveOptions, progress: &Progress) -> Result<Done, Failure> {
     let internal = Failure::at::<String>(Stage::LakeBuild, Code::Internal);
+    if let Some(failure) = missing_project(root) {
+        return Err(failure);
+    }
     suite_process::handle_termination().map_err(&internal)?;
     // `verify` writes its stamp there, and refuses a link in the way.
     (ProjectRoot::new(root).existing_parent(&root.join("formal/.lake/build")))
@@ -142,8 +145,13 @@ fn prove(root: &Path, opts: &ProveOptions, progress: &Progress) -> Result<Done, 
         progress.step("Starting Lean");
         let selected: Vec<&Target> = ready.iter().map(|&at| &targets[at]).collect();
         let mut show = |record: &Record| live.show(record);
-        let results =
-            program::run(&project.tools, &options, &selected, &mut show).map_err(&internal)?;
+        let results = program::run(
+            (&project.tools, &project.packages),
+            &options,
+            &selected,
+            &mut show,
+        )
+        .map_err(&internal)?;
         for (at, result) in ready.into_iter().zip(results) {
             found[at] = result;
         }
@@ -270,7 +278,10 @@ fn check_project(root: &Path, opts: &ProveOptions) -> Result<Project, Failure> {
     let tools = LeanTools::resolve(root, &packages, &path_env, elan_home.as_deref())
         .map_err(&no_toolchain)?;
     // `prepare_build` asks again. Here the refusal gets the stage and the code that it has in `verify`.
-    toolchain::refuse_tracked_builds(&packages, &lakefile).map_err(&forbidden)?;
+    toolchain::refuse_tracked_builds(&packages, &lakefile).map_err(Failure::at::<String>(
+        Stage::ForbiddenScan,
+        Code::TrackedBuild,
+    ))?;
     let sources = check_sources(
         &LeanCheck {
             repo_root: root,
@@ -414,8 +425,9 @@ fn targets(
         let blocks = checked.blocks.get(&module).cloned();
         found.push(target(root, project, (module, path), Some(feature), blocks).map_err(&failed)?);
     }
-    for stem in classic_spec_stems(&project.specs_root, &checked.all_modules) {
-        let module = format_spec_module_name(&stem);
+    let classic = classic_spec_stems(&project.specs_root, &checked.all_modules);
+    for stem in &classic {
+        let module = format_spec_module_name(stem);
         let selected =
             (needle.as_ref()).is_none_or(|needle| module.to_lowercase().contains(needle));
         if selected {
@@ -424,10 +436,12 @@ fn targets(
         }
     }
     if found.is_empty() {
-        let message = filter.map_or_else(
-            || "there is no spec to prove".to_owned(),
-            |filter| format!("no spec matches --spec {filter:?}"),
-        );
+        let names: Vec<String> = checked.all_modules.into_iter().chain(classic).collect();
+        let message = if names.is_empty() {
+            "there is no spec to prove. Run `bluffproof init <slug> --bdd` to start one.".into()
+        } else {
+            nothing_discovered(filter, &names)
+        };
         return Err(Failure::at::<String>(Stage::Config, Code::Config)(message));
     }
     Ok(found)

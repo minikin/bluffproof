@@ -1152,7 +1152,7 @@ fn unprinted_theorems(
 }
 
 /// Why no spec is left: the name given to `--spec` matches none, or there is none at all.
-fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
+pub(crate) fn nothing_discovered(filter: Option<&str>, stems: &[String]) -> String {
     match filter {
         Some(name) if !stems.is_empty() => format!(
             "no spec is called `{name}`. `--spec` takes one of these names, or a part of it: {}.",

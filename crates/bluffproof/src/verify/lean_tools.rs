@@ -453,11 +453,13 @@ impl LeanTools {
     pub(super) fn prover_input(
         &self,
         specs: &[serde_json::Value],
+        library_modules: &[Vec<String>],
         options: &serde_json::Map<String, serde_json::Value>,
     ) -> serde_json::Value {
         json!({
             "toolchainLib": self.toolchain_lib(),
             "projectLibs": self.project_libs,
+            "libraryModules": library_modules,
             "options": options,
             "specs": specs,
         })

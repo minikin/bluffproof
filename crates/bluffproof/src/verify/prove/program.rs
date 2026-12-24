@@ -17,7 +17,10 @@ use serde_json::{Map, Value, json};
 
 use super::super::TempDirGuard;
 use super::super::lean_tools::LeanTools;
+use super::super::source_check::{library_modules, one_library_each};
 use super::Target;
+use crate::lake_policy::LakePackage;
+use crate::lean_audit::AuditedModule;
 
 /// One line of the program's output.
 #[derive(Clone, Debug, Deserialize)]
@@ -38,6 +41,12 @@ pub(super) enum Record {
     Empty(Refusal),
     /// A command other than a theorem or an example that Lean refuses. The program reads no further.
     Broken(Message),
+    /// The spec imports a module, itself or through another one, that no library holds. The program
+    /// reads no further.
+    Stray {
+        module: String,
+        import: String,
+    },
     Example(Message),
     Warning(Message),
     Done {
@@ -148,9 +157,10 @@ pub(super) struct Theorem {
 impl Record {
     fn module(&self) -> Option<&str> {
         match self {
-            Self::Begin { module, .. } | Self::Scenarios { module, .. } | Self::Done { module } => {
-                Some(module)
-            }
+            Self::Begin { module, .. }
+            | Self::Scenarios { module, .. }
+            | Self::Stray { module, .. }
+            | Self::Done { module } => Some(module),
             Self::Theorem(theorem) => Some(&theorem.module),
             Self::Empty(refusal) => Some(&refusal.module),
             Self::Broken(found) | Self::Example(found) | Self::Warning(found) => {
@@ -158,6 +168,27 @@ impl Record {
             }
             Self::Stopped { .. } | Self::Complete => None,
         }
+    }
+
+    /// Gives an import that no library holds the message that `verify` has for it.
+    fn explain(self, packages: &[LakePackage]) -> Self {
+        let Self::Stray { module, import } = self else {
+            return self;
+        };
+        let stray = AuditedModule {
+            name: import,
+            proves: true,
+            declarations: 0,
+        };
+        let refused = one_library_each(std::slice::from_ref(&stray), packages, None);
+        let text = refused.err().unwrap_or_else(|| {
+            format!(
+                "Lake did not build the imported module {} from a library. Run `prove` again.",
+                stray.name
+            )
+        });
+        let line = 1;
+        Self::Broken(Message { module, line, text })
     }
 
     fn ends_module(&self) -> bool {
@@ -355,7 +386,7 @@ struct Ended {
 
 /// Runs the program until it has read every target. Calls `show` for each record when it comes.
 pub(super) fn run(
-    tools: &LeanTools,
+    (tools, packages): (&LeanTools, &[LakePackage]),
     options: &Map<String, Value>,
     targets: &[&Target],
     show: &mut impl FnMut(&Record),
@@ -364,14 +395,16 @@ pub(super) fn run(
     let mut left: Vec<(usize, Job<'_>)> = (targets.iter().enumerate())
         .map(|(at, &target)| (at, Job::new(target)))
         .collect();
+    let libraries = library_modules(packages)?;
     while !left.is_empty() {
         let specs: Vec<Value> = left.iter().map(|(_, job)| job.input()).collect();
-        let ended = run_once(tools, &tools.prover_input(&specs, options), show)?;
+        let input = tools.prover_input(&specs, &libraries, options);
+        let ended = run_once(tools, &input, show)?;
         let mut progress = false;
         left.retain_mut(|(at, job)| {
             let own: Vec<Record> = (ended.records.iter())
                 .filter(|record| record.module() == Some(&job.target.module))
-                .cloned()
+                .map(|record| record.clone().explain(packages))
                 .collect();
             let done = own.last().is_some_and(Record::ends_module);
             if !own.is_empty() {

@@ -486,10 +486,9 @@ fn wrong_arguments_and_projects_say_what_is_wrong() {
     };
     let text = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(2), "{text}");
-    assert!(
-        text.contains("no spec matches --spec \"Nothing\""),
-        "{text}"
-    );
+    let known = "BP011 no spec is called `Nothing`. `--spec` takes one of these names, or a part of it: Parking.";
+    assert!(text.contains(known), "{text}");
+    assert!(text.contains("\nNext: Correct"), "{text}");
 
     write(
         &root.join("specs/parking.feature.md"),
@@ -497,6 +496,13 @@ fn wrong_arguments_and_projects_say_what_is_wrong() {
     );
     let report = proved(root, &[], 10).expect("Lean was there");
     assert_eq!(report["diagnostics"][0]["code"], "BP102", "{report:#}");
+
+    let empty = tempfile::tempdir().expect("directory");
+    let output = prove(empty.path(), &[]).expect("Lean was there");
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("BP017 no Bluffproof project here"), "{text}");
+    assert_eq!(fs::read_dir(empty.path()).expect("directory").count(), 0);
 }
 
 /// `MODEL` with the limit that the second rule asks for.
@@ -1023,13 +1029,14 @@ fn build_without_a_target(root: &Path, module: &str, source: &str) {
 }
 
 /// The message of a run that ends before anything is examined.
-fn refused(root: &Path) -> String {
+fn refused(root: &Path, code: &str) -> String {
     let output = prove(root, &["--check", "--format", "json"]).expect("Lean was there");
     let report = report(&output);
     assert!(!output.status.success(), "{report:#}");
     assert_eq!(report["result"], "error", "{report:#}");
-    let message = report["diagnostics"][0]["message"].as_str().expect("text");
-    message.to_owned()
+    let first = &report["diagnostics"][0];
+    assert_eq!(first["code"], code, "{report:#}");
+    first["message"].as_str().expect("text").to_owned()
 }
 
 /// Loading a compiled module runs its initializers, and Lake uses a compiled file again when the
@@ -1064,7 +1071,7 @@ fn compiled_files_that_a_commit_brought_do_not_run() {
     };
     git(&["init", "-q"]);
     git(&["add", "-f", "formal/.lake/build/lib/lean/Specs"]);
-    let message = refused(root);
+    let message = refused(root, "BP208");
     assert!(!ran.exists(), "the initializer ran\n{message}");
     assert!(message.contains("Git tracks formal/.lake/"), "{message}");
 }
@@ -1086,7 +1093,7 @@ fn a_compiled_module_in_place_of_one_of_lean_does_not_run() {
 
     // Lean loads the module when Lake builds the helper.
     import_helper(root, "import Lake.Version\n");
-    let message = refused(root);
+    let message = refused(root, "BP202");
     assert!(!ran.exists(), "the initializer ran\n{message}");
     assert!(message.contains("module root `Lake`"), "{message}");
 }
@@ -1125,6 +1132,30 @@ fn a_compiled_module_without_a_target_proves_nothing() {
     proves_nothing("Main.Old");
 }
 
+/// Lake builds the root of an executable, but not when a module imports it. Lean finds the compiled
+/// file of the older source.
+#[test]
+fn an_import_that_no_library_holds_proves_nothing() {
+    let project = project(&capped(), RULES);
+    let root = project.path();
+    if bluffproof(root).is_none() {
+        return;
+    }
+    build(root, "Main", "def main : IO Unit := pure ()\n");
+    let compiled = root.join("formal/.lake/build/lib/lean/Main.olean");
+    assert!(compiled.is_file(), "Lake moved its output");
+    let source = read(root);
+    write(&root.join(SPEC), &format!("import Main\n{source}"));
+    let output = prove(root, &["--check"]).expect("Lean was there");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(11), "{text}");
+    assert!(
+        text.contains("the module Main is imported, but no library"),
+        "{text}"
+    );
+    assert!(!text.contains("provable"), "{text}");
+}
+
 /// Lets the spec import a helper with this text.
 fn import_helper(root: &Path, helper: &str) {
     write(&root.join("formal/Specs/Helper.lean"), helper);
@@ -1142,7 +1173,7 @@ fn a_command_in_a_module_that_the_build_reads_does_not_run() {
     let ran = root.join("ran");
     let helper = format!("#eval show IO Unit from IO.FS.writeFile {ran:?} \"\"\n");
     import_helper(root, &helper);
-    let message = refused(root);
+    let message = refused(root, "BP201");
     assert!(!ran.exists(), "the command ran\n{message}");
     assert!(
         message.contains("#eval") && message.contains("Specs/Helper.lean"),

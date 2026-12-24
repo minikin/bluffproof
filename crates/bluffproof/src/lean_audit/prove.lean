@@ -64,6 +64,8 @@ structure Spec where
 structure Input where
   toolchainLib : System.FilePath
   projectLibs : List System.FilePath
+  /-- The modules that one library holds, so that Lake built them for this run. -/
+  libraryModules : NameSet
   options : Options
   specs : Array Spec
 
@@ -115,6 +117,9 @@ def readInput (path : System.FilePath) : IO Input := do
       toolchainLib := ⟨← (← json.getObjVal? "toolchainLib").getStr?⟩
       projectLibs := (← (← (← json.getObjVal? "projectLibs").getArr?).mapM
         fun path => return ⟨← path.getStr?⟩).toList
+      libraryModules := ← (← (← json.getObjVal? "libraryModules").getArr?).foldlM (init := {})
+        fun (modules : NameSet) parts => return modules.insert <|
+          (← (← parts.getArr?).mapM (·.getStr?)).foldl .str .anonymous
       options
       specs := ← (← (← json.getObjVal? "specs").getArr?).mapM readSpec }
 
@@ -865,9 +870,10 @@ unsafe def Reader.run (reader : Reader) (input : Parser.InputContext) (state : C
 the memory of an import back. -/
 abbrev Imported := IO.Ref (Option (String × Environment))
 
-/-- Fails when one of `modules`, or a module that they import, is a path. It reads them as data,
-because loading a module runs its initializers. -/
-partial def requireModuleNames (toolchainLib : System.FilePath) (modules : Array Name) : IO Unit := do
+/-- Finds a module that no library holds among `modules` and those they import. Lake did not build
+it, so its compiled file can come from an older source. Fails when one of the modules is a path. It
+reads them as data, because loading a module runs its initializers. -/
+partial def strayImport? (input : Input) (modules : Array Name) : IO (Option Name) := do
   let mut pending := modules
   let mut seen : NameSet := {}
   while let some module := pending.back? do
@@ -875,9 +881,11 @@ partial def requireModuleNames (toolchainLib : System.FilePath) (modules : Array
     if seen.contains module then continue
     seen := seen.insert module
     requireModuleName module
-    if (← SearchPath.findModuleWithExt [toolchainLib] "olean" module).isSome then continue
+    if (← SearchPath.findModuleWithExt [input.toolchainLib] "olean" module).isSome then continue
+    unless input.libraryModules.contains module do return module
     let (data, _) ← readModuleData (← findOLean module)
     pending := pending ++ data.imports.map (·.module)
+  return none
 
 unsafe def runSpec (watch : Watch) (input : Input) (imported : Imported) (spec : Spec) : IO Unit := do
   let context := Parser.mkInputContext spec.source spec.file
@@ -890,9 +898,12 @@ unsafe def runSpec (watch : Watch) (input : Input) (imported : Imported) (spec :
   let imports := HeaderSyntax.imports header
   let key := toString (repr imports)
   let env ← try
-      match ← imported.get with
-      | some (known, env) => if known == key then pure env else load imports key
-      | none => load imports key
+      match ← known? key with
+      | some env => pure env
+      | none =>
+        if let some stray ← strayImport? input (imports.map (·.module)) then
+          return ← watch.emit "stray" [("module", .str spec.module.toString), ("import", jsonName stray)]
+        load imports key
     catch error => return ← fail 1 error.toString
   let env := env.setMainModule spec.module
   let fromToolchain ← env.header.moduleNames.mapM fun module => do
@@ -904,8 +915,9 @@ unsafe def runSpec (watch : Watch) (input : Input) (imported : Imported) (spec :
   let state := Command.mkState env {} input.options
   { watch, spec, options := input.options, isProject : Reader }.run context state parser
 where
+  known? (key : String) : IO (Option Environment) :=
+    return (← imported.get).bind fun (known, env) => if known == key then some env else none
   load (imports : Array Import) (key : String) : IO Environment := do
-    requireModuleNames input.toolchainLib (imports.map (·.module))
     let env ← importModules imports input.options (loadExts := true)
     imported.set (some (key, env))
     return env

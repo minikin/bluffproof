@@ -703,10 +703,14 @@ impl Report {
 
 /// Reports an error that left nothing to say about the specs.
 pub(super) fn fail(root: &Path, failure: &Failure, json: bool) -> i32 {
-    eprintln!("error: {failure}");
+    let diagnostics = failure.diagnostics(root);
+    let next = (diagnostics.first()).map_or_else(String::new, |first| first.hint.clone());
+    let next_action = format!("{next} Then run `bluffproof prove`.");
+    for found in &diagnostics {
+        eprintln!("{}", found.human());
+    }
+    eprintln!("\nNext: {next_action}");
     if json {
-        let diagnostics = failure.diagnostics(root);
-        let next = (diagnostics.first()).map_or_else(String::new, |first| first.hint.clone());
         let report = Report {
             schema_version: SCHEMA_VERSION,
             command: "prove",
@@ -716,7 +720,7 @@ pub(super) fn fail(root: &Path, failure: &Failure, json: bool) -> i32 {
             specs: Vec::new(),
             proof_stages: ProofStages::NotRun,
             diagnostics,
-            next_action: format!("{next} Then run `bluffproof prove`."),
+            next_action,
         };
         println!("{}", diagnostics::to_json(&report));
     }
