@@ -24,12 +24,12 @@ jobs:
 ```
 
 `@v1` points at the newest `v0.x` or `v1.x` release and downloads its build. It moves with each
-release, also one that the changelog marks as breaking. `@v0.1.0` or a commit SHA of a release
+release, also one that the changelog marks as breaking. `@v0.2.0` or a commit SHA of a release
 keeps one build.
 
-This page describes `main`. The newest release is 0.1.0. It has no spec diff, no annotations,
-no `fail-on-weakening` or `lake-cache` input, and no `decision`, `comparisons` or `spec-diff`
-output.
+This page describes `main`, which can be ahead of the newest release. Release 0.1.0 has no spec
+diff, no annotations, no `fail-on-weakening` or `lake-cache` input, and no `decision`,
+`comparisons` or `spec-diff` output.
 
 To run an unreleased commit of `main`, pin the Action to that commit SHA and set its
 `binary` input to a CLI built from the same commit in an earlier step:

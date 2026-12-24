@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+Bluffproof now checks its own evidence. After a pass, `verify` breaks the model on purpose and says
+which small mistakes your inputs and your rules would miss. This release also adds Go, features that
+describe a sequence of commands, OpenSpec projects, number ranges and `bluffproof prove`, which helps
+with the proofs. Repeated runs are much faster, and errors say what to do next.
+
+Many checks are stricter, so a project that passed with 0.1.0 can fail. Start with the breaking
+changes.
+
 ### Breaking changes
 
 After an update, run `bluffproof compile` and `bluffproof agents`, then
@@ -475,5 +485,6 @@ project's own test runner.
 - The Lean theorem audit accepts satisfiable enum guards and requires a
   kernel-checked proof before it reports a contradiction.
 
-[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/minikin/bluffproof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/minikin/bluffproof/releases/tag/v0.1.0

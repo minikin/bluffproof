@@ -9,7 +9,7 @@ Writes ci.svg, crates.svg, languages.svg and license.svg into OUT_DIR
 the version comes from crates/bluffproof/Cargo.toml, then from the root
 Cargo.toml, and is shown with a leading "v". The Badges workflow passes the
 version crates.io reports once the crate is published. --languages defaults
-to the three harness languages. Without --license the SPDX id comes from the
+to the four harness languages. Without --license the SPDX id comes from the
 root Cargo.toml, then from the first line of LICENSE. Each SVG follows
 prefers-color-scheme, so one file serves GitHub's light and dark themes.
 Ported from minikin/cargo-crap's scripts/badges/render.py.
@@ -81,7 +81,7 @@ TEAL = "#40c8e0"
 
 # Any other status (unknown, cancelled) is not a verdict, so it stays orange.
 CI_COLORS = {"passing": GREEN, "failing": RED}
-LANGUAGES = "Rust · TS · Python"
+LANGUAGES = "Rust · TS · Python · Go"
 MANIFESTS = (ROOT / "crates" / "bluffproof" / "Cargo.toml", ROOT / "Cargo.toml")
 
 

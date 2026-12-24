@@ -98,6 +98,7 @@ tool can check that they are what you meant.
 | The scenarios match the model | Lean checks each one, then the built oracle replays them | Only the scenarios you wrote |
 | Your code gives the model's answers | Your test suite, on generated inputs and on the values next to each constant in the model | Only the inputs tried |
 | The inputs would notice a small mistake | After a pass, `verify` breaks the model on purpose and counts how many faults the inputs notice | A score, not a proof. It fails a run only if you set a threshold. |
+| Your theorems exclude a small mistake | After a pass, `verify` looks for faults in the model that no theorem excludes, and shows an input | A warning, which fails no run. It cannot judge every rule. |
 | The test calls your real code | Not checked | You write the adapter, the few lines that call your code |
 | The rules are what you meant | Not checked | A person reviews the spec and the theorems |
 
@@ -210,11 +211,10 @@ The hooks prevent accidents. They are not a sandbox: see
       - uses: minikin/bluffproof@v1
 ```
 
-`@v1` is the newest release, 0.1.0 today, and moves with each new 0.x or 1.x release.
-`@v0.1.0` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
-your test runner. On `main`, it also lists removed and changed rules on a pull request. Release
-0.1.0 does not. [GitHub Action](docs/guides/github-action.md) has the whole workflow file and
-shows how to run `main`.
+`@v1` is the newest release and moves with each new 0.x or 1.x release.
+`@v0.2.0` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
+your test runner. On a pull request, it also lists removed and changed rules.
+[GitHub Action](docs/guides/github-action.md) has the whole workflow file and shows how to run `main`.
 
 ## Examples and spec library
 
