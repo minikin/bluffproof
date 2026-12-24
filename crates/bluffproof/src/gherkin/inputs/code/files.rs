@@ -306,6 +306,7 @@ impl Search<'_> {
         match self.language {
             InitLanguage::Rust => self.follow_rust(from, tokens),
             InitLanguage::TypeScript => self.follow_script(&dir, tokens),
+            InitLanguage::Go => {}
             InitLanguage::Python => {
                 let imports = python_imports(tokens);
                 self.skipped += imports.cut;

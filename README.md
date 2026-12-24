@@ -113,8 +113,8 @@ tested and trusted, and what an author who wants to cheat could do. The
 - You cannot state the rules more simply than the code. Then the model only repeats the code.
 - You need a proof about the production code itself. Use a verifier for your language.
 - Nobody will review the spec and the theorems.
-- The code is not Rust, TypeScript or Python, and you do not want to write a small
-  [JSON lines client](docs/reference/wire-protocol.md) for your test framework.
+- The code is not Rust, TypeScript, Python or Go, and you do not want to write a small
+  [adapter](docs/reference/adapter-protocol.md) for your test framework.
 - You work on native Windows. Use WSL2.
 
 ## Install
@@ -187,6 +187,7 @@ agent that opens the project later knows the workflow. `--no-agents` skips them.
 | Check the setup | `bluffproof doctor` |
 | Update generated files after a feature edit | `bluffproof compile` |
 | Fail when generated files are out of date | `bluffproof compile --check` |
+| Find proofs, or an input on which a rule is false | `bluffproof prove --spec Shipping` |
 | Check one spec quickly while editing it | `bluffproof verify --proof-only --spec Shipping` |
 | Full check, required before you finish | `bluffproof verify --require-suites` |
 | The same result as JSON | `bluffproof verify --require-suites --format json` |
@@ -216,8 +217,9 @@ shows how to run `main`.
 
 ## Examples and spec library
 
-[examples/](examples) holds six standalone projects. Two start from a Gherkin feature
-([bdd-access](examples/bdd-access), [bdd-rate-limit](examples/bdd-rate-limit)), one from an
+[examples/](examples) holds seven standalone projects. Three start from a Gherkin feature
+([bdd-access](examples/bdd-access), [bdd-rate-limit](examples/bdd-rate-limit),
+[go-rate-limit](examples/go-rate-limit)), one from an
 OpenSpec capability ([openspec-shipping](examples/openspec-shipping)), and three check a
 published package against a hand-written spec
 ([typescript-lru-cache](examples/typescript-lru-cache),

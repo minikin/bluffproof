@@ -33,13 +33,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          # The CRAP check compares with the merge base.
+          # The scorecard compares the specs with the base commit.
           fetch-depth: 0
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: rustfmt, clippy, llvm-tools-preview
+          components: rustfmt, clippy
           toolchain: stable
 
       - name: Cache Cargo dependencies
@@ -53,6 +53,13 @@ jobs:
 
       - name: Install Node dependencies
         run: npm ci
+
+      - name: Setup Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.27"
+          # The Go code here has no dependencies.
+          cache: false
 
       - name: Setup uv and Python test environment
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
@@ -86,6 +93,92 @@ jobs:
           require-suites: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Verify standalone open-source examples
+        run: ./scripts/verify-examples.sh
+
+  tests:
+    # All Rust tests, in parts that run at the same time. In a pull request they also record the
+    # coverage for the CRAP check.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [parity, proofs, rest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: llvm-tools-preview
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Setup Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.27"
+          cache: false
+      - name: Setup uv and Python test environment
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+      - name: Install Python package and test dependencies
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+      - name: Install Lean
+        run: |
+          sh crates/bluffproof/src/elan-install.sh "$(cat formal/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build the corpus oracle
+        working-directory: formal
+        run: lake build
+      - name: Install cargo-llvm-cov
+        if: github.event_name == 'pull_request'
+        run: |
+          archive="$RUNNER_TEMP/cargo-llvm-cov.tar.gz"
+          curl -fsSL --retry 3 --proto '=https' -o "$archive" \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$CARGO_LLVM_COV_VERSION/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$CARGO_LLVM_COV_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar xzf "$archive" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Run the Rust tests
+        if: github.event_name != 'pull_request'
+        run: ./scripts/test-part.sh "${{ matrix.part }}"
+      - name: Run the Rust tests with coverage
+        if: github.event_name == 'pull_request'
+        run: ./scripts/test-part.sh "${{ matrix.part }}" "coverage-${{ matrix.part }}.lcov"
+      - name: Keep the coverage for the CRAP check
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-${{ matrix.part }}
+          path: coverage-${{ matrix.part }}.lcov
+          if-no-files-found: error
+          retention-days: 1
+
+  crap:
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # The check compares with the merge base.
+          fetch-depth: 0
       # Also on main, because a pull request restores only its own caches and those of main.
       - name: Restore cargo-crap
         id: cargo-crap
@@ -100,38 +193,32 @@ jobs:
           cargo install --locked --root ~/.local/cargo-crap
           --git https://github.com/minikin/cargo-crap --rev "$CARGO_CRAP_REV" cargo-crap
 
-      - name: Install cargo-llvm-cov
+      - name: Load the coverage of all parts
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: coverage-*
+          path: coverage
+          merge-multiple: true
+      - name: Run the CRAP check
         if: github.event_name == 'pull_request'
         run: |
-          archive="$RUNNER_TEMP/cargo-llvm-cov.tar.gz"
-          curl -fsSL --retry 3 --proto '=https' -o "$archive" \
-            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$CARGO_LLVM_COV_VERSION/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
-          echo "$CARGO_LLVM_COV_SHA256  $archive" | sha256sum -c -
-          tar xzf "$archive" -C ~/.local/cargo-crap/bin cargo-llvm-cov
-          echo "$HOME/.local/cargo-crap/bin" >> "$GITHUB_PATH"
-
-      # After the verify step, which installs Lean, and with the oracle that it built.
-      - name: Run the Rust tests and the CRAP check
-        if: github.event_name == 'pull_request'
-        run: ./scripts/crap.sh "origin/$GITHUB_BASE_REF"
-
-      - name: Run the Rust tests
-        if: github.event_name != 'pull_request'
-        run: cargo test --workspace --locked
-
-      - name: Verify standalone open-source examples
-        run: ./scripts/verify-examples.sh
+          export PATH="$HOME/.local/cargo-crap/bin:$PATH"
+          # cargo-crap adds up the counts of a line that several parts ran. The files end without a
+          # newline, so `cat` would lose the first source file of the next one. `awk 1` adds it.
+          awk 1 coverage/coverage-{parity,proofs,rest}.lcov > lcov.info
+          cargo crap --workspace --lcov lcov.info --base "origin/$GITHUB_BASE_REF" --fail-changed
 
   macos:
     # Release archives ship for macOS, so the Rust tests and the Action run there too.
     # Its machines are slow and scarce. A pull request runs what depends on the operating
-    # system, and `main`, which every release needs green, runs everything on two machines.
+    # system, and `main`, which every release needs green, runs everything on three machines.
     # GitHub is often short of ARM Macs, so a pull request takes an Intel one. That tests the
     # Intel archive's platform too.
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(github.event_name == 'pull_request' && '["system"]' || '["parity", "rest"]') }}
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["system"]' || '["parity", "proofs", "rest"]') }}
     runs-on: ${{ matrix.part == 'system' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 60
     permissions:
@@ -149,6 +236,11 @@ jobs:
           node-version: "22"
       - name: Install Node dependencies
         run: npm ci
+      - name: Setup Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.27"
+          cache: false
       - name: Setup uv and Python test environment
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:

@@ -63,7 +63,7 @@ The `message` also carries what Lean said, left out here.
 |---|---|---|
 | `schemaVersion` | number | `1`. It changes when a field is removed or changes meaning. New fields and new codes do not change it. |
 | `command` | string | The name of the command. `verify` leaves it out. |
-| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` leaves it out. |
+| `passed` | bool | Whether the command exits 0. For `verify`, read `decision` instead. `plan` and `prove` leave it out. |
 | `failedStage` | string or null | The stage that failed: `config`, `toolchain`, `specDiscovery`, `forbiddenScan`, `lakeBuild`, `kernelCheck`, `axiomAudit`, `bddScenarios`, `oracleParity`, `output`, `stamp`, `compile`, `doctor`, `agents`, `checkApproved`, `plan`, `proofCache` or `strength` |
 | `diagnostics` | array | What failed, the likely cause first. Empty when the run passed. |
 | `nextAction` | string or null | The fix for the first diagnostic and the command that checks it |
@@ -76,6 +76,8 @@ type it was read as, such as `Nat`, `List String`, `String or null` or `read|wri
 `doctor` adds `toolchain` and `checks`, a list of `name` and `status`. `agents` adds
 `agentFiles`. [`check-approved`](cli.md#check-approved) and [`plan`](cli.md#plan) list their own
 fields and decisions.
+
+[`prove`](#prove) has a report of its own.
 
 Arguments that cannot be parsed print a message on stderr and no JSON, with exit code 2.
 
@@ -106,6 +108,36 @@ not accept anything less should check that `decision` is `passed`.
 
 `comparisons` counts what the passing suites compared, and each entry of `specs` has its own
 count. A module that only supports other specs can have 0 there in a run that passed.
+
+## prove
+
+`bluffproof prove --format json` has `schemaVersion`, `command`, `diagnostics` and `nextAction` as
+above. It has no `passed` and no `decision`, because it decides nothing.
+
+| Field | Meaning |
+|---|---|
+| `verification` | Always `false` |
+| `result` | `proved` when every theorem has a proof, `missing` is empty, `proofStages` is `passed` and the model matches every scenario, `incomplete` when not, and `error` when `diagnostics` says why nothing was looked at |
+| `written` | The files that got new proofs |
+| `proofStages` | What the proof stages of `verify` say about the whole project: `passed`, `failed` with their finding in `diagnostics` and `nextAction`, or `notRun` when something else is to do first |
+| `specs` | One entry per spec, with `module` and `file` |
+| `specs[].scenarios`, `scenariosCompared` | How many scenarios the feature has, and for how many the model was run |
+| `specs[].mismatches` | `scenario`, `input`, `expected` and `actual` of each scenario that the model gets wrong |
+| `specs[].rules` | One entry per theorem, see below |
+| `specs[].problems` | What keeps Lean from reading the file, and examples that do not build |
+| `specs[].missing` | What `verify` asks for besides the proofs, such as a check module |
+| `specs[].placeholderModel` | Whether the model is still the one that `compile` wrote |
+
+| Field of a rule | Meaning |
+|---|---|
+| `theorem`, `line` | The full name and the line in `file` |
+| `rule` | The title of the rule in the feature |
+| `status` | `proved` before this run, `written` by it, `found` and not written, `false`, `unproved`, `unstated`, `empty` when it says nothing about the model, or `notExamined` when Lean stopped before it |
+| `proof` | The proof that `prove` found. With `unproved`, it would take the place of the one in the file. |
+| `counterexample` | With `false`: `values` of the variables, `input` and what the `model` gives for it, the `part` of the conclusion that is false with its `left` and `right` side, and `confirmedBy`: `kernel` or `evaluation` |
+| `reason` | Why there is no proof |
+| `conditionsMet` | Whether an input that was tried meets the conditions of the rule. Left out when nothing was tried, the rule has no conditions, or it says that nothing meets them. |
+| `search` | What the search for an input covered. Finding none is not evidence. For a proved rule, only that no input tried meets its conditions. |
 
 ## Fields of a diagnostic
 
@@ -153,6 +185,7 @@ one counts.
 | `BP206` | 11 | The Axiom Audit rejected a theorem or a decoder, or could not run |
 | `BP207` | 11 | Lean text means something else than it says, for example through an instance, a hidden hypothesis or a name that hides another |
 | `BP208` | 11 | Git tracks a file in a build directory of Lake, which could hold another proof |
+| `BP209` | 11 | The build directory holds a compiled file that Lean would not have written |
 | `BP211` | 12 | The model gives a different result than a scenario |
 | `BP212` | 12 | The compiled oracle gives a different result than a scenario |
 | `BP301` | 13 | The implementation and the model give different results |
@@ -160,7 +193,7 @@ one counts.
 | `BP303` | 13 | A suite passed without comparing enough inputs with the oracle |
 | `BP304` | 13 | The parity suites could not start, or do not cover every spec |
 | `BP305` | 13 | The inputs that a suite compares notice fewer faults than `min_percent` asks for |
-| `BP306` | 13 | `min_percent` is set, but a spec has no strength score, or a condition that no fault could be tried in |
+| `BP306` | 13 | `min_percent` is set, but a spec has no strength score, or a part of the model without a fault that was compared |
 | `BP307` | 13 | The model's result for a compared input is too large for the interface to carry |
 | `BP401` | 14 | `diff --fail-on-weakening` found something removed, changed or loosened |
 | `BP402` | 15 | `check-approved` found a protected file that differs |
@@ -209,7 +242,7 @@ compared. It is left out when the score is off or the run failed before it.
 | `leftOut` | How many of the undecided faults do not fit the types around them: `doesNotFit`. They are not in the percentage. |
 | `harmless` | How many faults change no answer. `verify` knows it only where a suite compares all inputs. |
 | `notRun` | How many of the undecided faults `verify` could not test: `rejected`, `notBuilt` and `crashed`. They count as not noticed for `min_percent`. The other undecided faults are not in the percentage. |
-| `untestedConditions` | The conditions that no fault could be tried in, each with its `condition`, `definition`, `file` and `line`. With a threshold they fail the run. Left out when there are none. |
+| `untestedParts` | The parts of the model with a fault that does not fit or could not be tested, and without one that was compared. Each has its `part`, `definition`, `file` and `line`. With a threshold they fail the run. Left out when there are none. |
 | `minPercent` | The threshold of the project. Only in a run where every spec reaches it. |
 | `untried` | How many faults were left out because the model has more than 100. They are not in the percentage. |
 | `faults` | The missed and the undecided faults. An undecided one has a `reason` in place of `missedBy` and `catching`. |

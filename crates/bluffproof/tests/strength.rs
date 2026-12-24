@@ -13,7 +13,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lean_support::{bluffproof, report, write};
+use lean_support::{bluffproof, has_tool, report, write};
 use report_schema::assert_matches_schema;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -320,7 +320,7 @@ while os.path.exists("suite.py") and time.time() < end:
     time.sleep(0.02)
 """
     # The brackets keep the pattern from matching the process that looks for it.
-    target = os.path.join(os.path.basename(os.environ["TMPDIR"]), "[b]luffproof-strength.*run.lean")
+    target = os.path.join(os.path.basename(os.environ["TMPDIR"]), "[b]luffproof-strength.*input.json")
     quiet = subprocess.DEVNULL
     subprocess.Popen([sys.executable, "-c", code, signal, target], start_new_session=True,
                      stdin=quiet, stdout=quiet, stderr=quiet)
@@ -331,7 +331,12 @@ struct Feature {
     dir: TempDir,
     /// The temporary directory of `verify`, so that one test does not reach the processes of another.
     temporary: TempDir,
+    /// The table of the suite in `.bluffproof.toml`.
+    suite: &'static str,
 }
+
+const PYTHON_SUITE: &str = "[suites.Python]\ncommand = [\"python3\", \"suite.py\"]\n";
+const GO_SUITE: &str = "[suites.Go]\ncommand = [\"go\", \"test\", \"-count=1\", \"./tests/...\"]\n";
 
 /// What a project says about its feature.
 struct Parts<'a> {
@@ -359,6 +364,7 @@ impl Feature {
                 .prefix("strength-test-")
                 .tempdir()
                 .expect("temporary directory"),
+            suite: PYTHON_SUITE,
         };
         let root = project.dir.path();
         write(&root.join("specs/01-bonus.feature.md"), parts.feature);
@@ -403,8 +409,40 @@ impl Feature {
         Some(project)
     }
 
+    /// The same feature, compared by the generated Go test instead of the Python one.
+    fn with_go() -> Option<Self> {
+        if !has_tool("Go", Command::new("go").arg("version").output().is_ok()) {
+            return None;
+        }
+        let mut project = Self::new()?;
+        project.suite = GO_SUITE;
+        project.config("");
+        let root = project.dir.path();
+        fs::remove_file(root.join("tests/test_01_bonus_oracle.py"))
+            .expect("remove the Python test");
+        write(&root.join("go.mod"), "module example.com/shop\n\ngo 1.21\n");
+        let output = bluffproof(root)?
+            .args(["compile", "--no-agents", "--lang", "go"])
+            .output()
+            .expect("run compile");
+        assert!(output.status.success(), "{output:?}");
+        write(
+            &root.join("tests/01_bonus_oracle/adapter_test.go"),
+            "package oracle
+
+func evaluate(input Input) Output {
+	if input.Total >= 300 {
+		return Output{Bonus: 0}
+	}
+	return Output{Bonus: 7}
+}
+",
+        );
+        Some(project)
+    }
+
     fn config(&self, more: &str) {
-        let suite = "[suites.Python]\ncommand = [\"python3\", \"suite.py\"]\n";
+        let suite = self.suite;
         write(
             &self.dir.path().join(".bluffproof.toml"),
             &format!("{suite}{more}"),
@@ -458,9 +496,57 @@ fn below_threshold<'a>(failed: &'a Value, code: &str) -> &'a str {
 
 #[test]
 fn a_threshold_fails_until_the_advised_input_is_saved() {
-    let Some(project) = Feature::new() else {
+    if let Some(project) = Feature::new() {
+        check_threshold(&project);
+    }
+}
+
+/// `verify` sends the inputs of a Go test itself. They count like those of another suite.
+#[test]
+fn a_go_suite_has_a_score_and_can_have_a_threshold() {
+    let Some(project) = Feature::with_go() else {
         return;
     };
+    let second = check_threshold(&project);
+    assert_eq!(second["suites"][0]["comparisonMode"], "runner");
+    let suite = &second["strength"][0]["suites"][0];
+    assert_eq!(suite["suite"], "Go", "{second:#}");
+    assert!(suite["noticed"].as_u64() > Some(0), "{second:#}");
+}
+
+/// A seed that a checkout holds must not decide the inputs of every run in it.
+#[test]
+fn a_kept_seed_is_repeated_and_named_but_not_in_ci_or_a_fresh_run() {
+    let Some(project) = Feature::with_go() else {
+        return;
+    };
+    let kept = project
+        .dir
+        .path()
+        .join("formal/.lake/bluffproof/failed-seeds.json");
+    let run = |ci: &str, more: &[&str]| {
+        write(&kept, "{\"00-bad\":\"x\",\"01-bonus\":5}");
+        let mut command = project.command();
+        command.args(more).env("CI", ci);
+        let output = command.env_remove("BLUFFPROOF_PARITY_SEED").output();
+        let report = report(&output.expect("run verify"));
+        assert_eq!(report["decision"], "passed", "{report:#}");
+        assert_matches_schema(&report);
+        let warnings = report["warnings"].to_string();
+        let used = warnings.contains("01-bonus: the random inputs use the seed 5 again");
+        assert_eq!(used, warnings.contains("seed"), "{warnings}");
+        // Only a run that repeated the seed can say that it passes now.
+        let left = fs::read_to_string(&kept).expect("kept seeds");
+        assert_eq!(left.contains("01-bonus"), !used, "{left}");
+        used
+    };
+    assert!(run("", &[]));
+    assert!(!run("true", &[]));
+    assert!(!run("", &["--fresh"]));
+}
+
+/// Returns the report of the run that reaches the threshold.
+fn check_threshold(project: &Feature) -> Value {
     let first = project.verify(0);
     let spec = &first["strength"][0];
     let missed = faults(&first, "missed");
@@ -500,6 +586,7 @@ fn a_threshold_fails_until_the_advised_input_is_saved() {
         spec["decidedEveryRun"]
     );
     assert_eq!(second["decision"], "passed");
+    second
 }
 
 /// Runs `verify` with a program that `signal` reaches, without and with a threshold.
@@ -858,22 +945,24 @@ fn a_condition_that_types_repeat_is_changed_in_all_places_at_once() {
     below_threshold(&project.verify(13), "BP305");
 }
 
-/// The type of `top` holds its condition, so a change needs another type at every call.
-const IN_A_SIGNATURE: &str =
+/// The types of `top` and `strip` both hold the condition, so no change of `top` alone fits.
+const IN_SIGNATURES: &str =
     "def top (n : Nat) : Fin ((if n * n + 3 * n ≥ 90900 then 0 else 7) + 1) :=
   Fin.last (if n * n + 3 * n ≥ 90900 then 0 else 7)
 
+def strip (n : Nat) (value : Fin ((if n * n + 3 * n ≥ 90900 then 0 else 7) + 1)) : Nat := value.val
+
 def evaluate (input : SpecInput) : SpecOutput :=
-  { bonus := (top input.total).val }";
+  { bonus := strip input.total (top input.total) }";
 
 #[test]
-fn a_condition_without_a_tried_fault_reaches_no_threshold() {
+fn a_part_without_a_compared_fault_reaches_no_threshold() {
     let Some(project) = Feature::with(&Parts {
         feature: &feature(&[(40, &[("bonus", 7)]), (2500, &[("bonus", 0)])]),
-        model: IN_A_SIGNATURE,
+        model: IN_SIGNATURES,
         rule: "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
     (evaluate input).bonus < 10 := by
-  simp only [evaluate, top, Fin.val_last]
+  simp only [evaluate, strip, top, Fin.val_last]
   split <;> simp",
         adapter: BONUS_ADAPTER,
     }) else {
@@ -882,9 +971,11 @@ fn a_condition_without_a_tried_fault_reaches_no_threshold() {
     let report = project.verify(0);
     let spec = &report["strength"][0];
     let condition = "n * n + 3 * n ≥ 90900";
-    let untested = spec["untestedConditions"].as_array().expect("conditions");
-    assert_eq!(untested.len(), 1, "{spec:#}");
-    assert_eq!(untested[0]["condition"], condition);
+    let untested = spec["untestedParts"].as_array().expect("parts");
+    let parts: Vec<_> = untested.iter().map(|part| &part["part"]).collect();
+    // The second one stands for its two numbers.
+    let whole = format!("if {condition} then 0 else 7");
+    assert_eq!(parts, [condition, &whole], "{spec:#}");
     assert_eq!(untested[0]["definition"], "Specs.Bonus.top");
     // The call in `evaluate` repeats the type of `top`, which is no fault of its own.
     let mut changes: Vec<_> = faults(&report, "undecided")
@@ -903,7 +994,7 @@ fn a_condition_without_a_tried_fault_reaches_no_threshold() {
     let failed = project.verify(13);
     let message = below_threshold(&failed, "BP306");
     assert!(
-        message.contains(&format!("No fault in the condition `{condition}`"))
+        message.contains(&format!("No fault in `{condition}` could be compared"))
             && message.contains("returns `Bool`"),
         "{message}"
     );
@@ -912,15 +1003,240 @@ fn a_condition_without_a_tried_fault_reaches_no_threshold() {
     let module = project.dir.path().join("formal/Specs/Bonus.lean");
     let source = fs::read_to_string(&module).expect("model");
     let advised = source
-        .replace(&format!("if {condition} then"), "if isFree n then")
+        .replace(&whole, "size n")
         .replace(
             "def top",
-            &format!("def isFree (n : Nat) : Bool := decide ({condition})\n\ndef top"),
-        );
+            &format!("def size (n : Nat) : Nat := {whole}\n\ndef top"),
+        )
+        .replace("Fin.val_last]", "Fin.val_last, size]");
     write(&module, &advised);
     let failed = project.verify(13);
     let message = below_threshold(&failed, "BP305");
     assert!(message.contains(" faults in Specs.Bonus"), "{message}");
+}
+
+/// A model whose type repeats what it computes, and an implementation of it.
+struct Shape {
+    name: &'static str,
+    /// The definitions, with the expression in the place of `X`.
+    model: &'static str,
+    expression: &'static str,
+    rule: &'static str,
+}
+
+const TOP: &str = "def top (n : Nat) : Fin ((X) + 1) := Fin.last (X)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := (top input.total).val }";
+const IS_BELOW_EIGHT: &str = "exact Nat.lt_of_lt_of_le (Fin.isLt _) (Nat.le_trans (Nat.succ_le_succ (Nat.sub_le _ _)) (by decide))";
+const SPLITS: &str = "exact Nat.lt_of_lt_of_le (Fin.isLt _) (by split <;> decide)";
+const ARITHMETIC: &str = "7 - min ((n * n + 3 * n) / 90900) 1 * 7";
+const CONDITION: &str = "if n * n + 3 * n ≥ 90900 then 0 else 7";
+
+const SHAPES: [Shape; 6] = [
+    Shape {
+        name: "arithmetic",
+        model: TOP,
+        expression: ARITHMETIC,
+        rule: IS_BELOW_EIGHT,
+    },
+    Shape {
+        name: "a function of Lean",
+        model: TOP,
+        expression: "bif Nat.ble 90900 (n * n + 3 * n) then 0 else 7",
+        rule: "exact Nat.lt_of_lt_of_le (Fin.isLt _)
+    (by cases Nat.ble 90900 (input.total * input.total + 3 * input.total) <;> decide)",
+    },
+    Shape {
+        name: "an argument of a function that has faults of its own",
+        model: "def big (x : Nat) : Bool := decide (x ≥ 1)
+
+def top (n : Nat) : Fin ((X) + 1) := Fin.last (X)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := (top input.total).val }",
+        expression: "if big ((n * n + 3 * n) / 90900) then 0 else 7",
+        rule: SPLITS,
+    },
+    Shape {
+        name: "the same condition where it changes nothing",
+        model: "def pad (n : Nat) : Nat := if n * n + 3 * n ≥ 90900 then 0 else 0
+
+def top (n : Nat) : Fin ((X) + 1) := Fin.last (X)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := (top input.total).val + pad input.total }",
+        expression: CONDITION,
+        rule: "have none : pad input.total = 0 := by simp [pad]
+  simp only [evaluate, none]
+  exact Nat.lt_of_lt_of_le (Fin.isLt _) (by split <;> decide)",
+    },
+    Shape {
+        name: "a size of its own",
+        model: "def size (n : Nat) : Nat := X
+
+def top (n : Nat) : Fin (size n + 1) := Fin.last (size n)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := (top input.total).val }",
+        expression: ARITHMETIC,
+        rule: IS_BELOW_EIGHT,
+    },
+    Shape {
+        name: "a number that only its type changes",
+        model: "def top (n : Nat) : Nat := (7 : Fin ((X) + 1)).val
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := top input.total }",
+        expression: ARITHMETIC,
+        rule: IS_BELOW_EIGHT,
+    },
+];
+
+/// Runs `verify` on a model that is free from 300 on, with a threshold of 100 percent.
+fn at_full_strength(shape: &Shape, adapter: &str, code: i32) -> Option<Value> {
+    let project = Feature::with(&Parts {
+        feature: &feature(&[(40, &[("bonus", 7)]), (2500, &[("bonus", 0)])]),
+        model: &shape.model.replace('X', shape.expression),
+        rule: &format!(
+            "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  {}",
+            shape.rule
+        ),
+        adapter,
+    })?;
+    project.config(ALL);
+    Some(project.verify(code))
+}
+
+#[test]
+fn what_a_type_repeats_is_tested_like_the_rest() {
+    for shape in &SHAPES {
+        // Wrong at 300, which nothing compares, because the code does not name it.
+        let wrong = BONUS_ADAPTER.replace(">=", ">");
+        let Some(failed) = at_full_strength(shape, &wrong, 13) else {
+            return;
+        };
+        below_threshold(&failed, "BP305");
+
+        // This one names 300, so every run compares it.
+        let right = "return {\"bonus\": 0 if value[\"total\"] >= 300 else 7}";
+        let passed = at_full_strength(shape, right, 0).expect("toolchain");
+        let spec = &passed["strength"][0];
+        assert_eq!(spec["leftOut"], 0, "{}: {spec:#}", shape.name);
+        assert_eq!(spec["suites"][0]["missed"], 0, "{}: {spec:#}", shape.name);
+    }
+}
+
+#[test]
+fn a_part_that_no_fault_fits_fails_a_threshold_whatever_it_is() {
+    for shape in &SHAPES[..4] {
+        let model = shape.model.replace(
+            "def evaluate",
+            "def strip (n : Nat) (value : Fin ((X) + 1)) : Nat := value.val
+
+private theorem strip_lt (n : Nat) (value : Fin ((X) + 1)) : strip n value < (X) + 1 := value.isLt
+
+def evaluate",
+        );
+        let shape = Shape {
+            model: String::leak(model.replace(
+                "(top input.total).val",
+                "strip input.total (top input.total)",
+            )),
+            rule: String::leak(shape.rule.replace("(Fin.isLt _)", "(strip_lt _ _)")),
+            ..*shape
+        };
+        let wrong = BONUS_ADAPTER.replace(">=", ">");
+        let Some(failed) = at_full_strength(&shape, &wrong, 13) else {
+            return;
+        };
+        let message = below_threshold(&failed, "BP306");
+        assert!(message.contains("It is in Specs.Bonus.top"), "{message}");
+    }
+}
+
+/// A model, the proof of its rule, the answer in Python and the scenarios.
+type Bounded = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [(u32, u32)],
+);
+
+/// Honest models with bounds, a proof about an index and a recursion that ends.
+#[test]
+fn bounds_and_recursion_do_not_fail_a_threshold() {
+    let cases: [Bounded; 4] = [
+        (
+            "def cap (n : Nat) : { x : Nat // x ≤ 9 } := if h : n ≤ 9 then ⟨n, h⟩ else ⟨9, by decide⟩
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := (cap input.total).val }",
+            "exact Nat.lt_succ_of_le (cap input.total).property",
+            "min(n, 9)",
+            &[(0, 0), (8, 8), (9, 9), (10, 9), (11, 9), (300, 9)],
+        ),
+        (
+            "def rates : Vector Nat 3 := #v[9, 5, 2]
+
+def rate (n : Nat) : Nat := if h : n < 3 then rates[n] else 1
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := rate input.total }",
+            "simp only [evaluate, rate, rates]
+  split
+  · rename_i h
+    match h2 : input.total, h with
+    | 0, _ => simp
+    | 1, _ => simp
+    | 2, _ => simp
+  · decide",
+            "[9, 5, 2][n] if n < 3 else 1",
+            &[(0, 9), (1, 5), (2, 2), (3, 1), (4, 1), (300, 1)],
+        ),
+        (
+            "def last (n : Nat) : Fin 10 := ⟨if n ≥ 300 then 0 else n % 10, by split <;> omega⟩
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := (last input.total).val }",
+            "exact Fin.isLt _",
+            "0 if n >= 300 else n % 10",
+            &[(0, 0), (9, 9), (10, 0), (11, 1), (299, 9), (300, 0), (301, 0), (12345, 0)],
+        ),
+        (
+            "def digits (n : Nat) : Nat := if _h : n < 10 then 1 else 1 + digits (n / 10)
+termination_by n
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := digits input.total % 10 }",
+            "exact Nat.mod_lt _ (by decide)",
+            "len(str(n)) % 10",
+            &[(0, 1), (9, 1), (10, 2), (11, 2), (99, 2), (100, 3), (12345, 5), (123_456_789, 9), (1_234_567_890, 0)],
+        ),
+    ];
+    for (model, rule, answer, rows) in cases {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|&(n, answer)| (n, [("bonus", answer)]))
+            .collect();
+        let rows: Vec<_> = rows.iter().map(|(n, answers)| (*n, &answers[..])).collect();
+        let Some(project) = Feature::with(&Parts {
+            feature: &feature(&rows),
+            model,
+            rule: &format!(
+                "theorem rule_1_the_bonus_is_below_ten (input : SpecInput) :
+    (evaluate input).bonus < 10 := by
+  {rule}"
+            ),
+            adapter: &format!("n = value[\"total\"]\n    return {{\"bonus\": {answer}}}"),
+        }) else {
+            return;
+        };
+        project.config(ALL);
+        project.verify(0);
+    }
 }
 
 /// Both changes of the instances fit nowhere, and `evaluate` tries the same conditions.
@@ -956,13 +1272,13 @@ fn a_condition_that_is_tried_elsewhere_does_not_fail_a_threshold() {
     let report = project.verify(0);
     let spec = &report["strength"][0];
     assert_ne!(spec["leftOut"], 0, "{spec:#}");
-    assert_eq!(spec["untestedConditions"], Value::Null, "{spec:#}");
+    assert_eq!(spec["untestedParts"], Value::Null, "{spec:#}");
     project.config("[strength]\nmin_percent = 1\n");
     project.verify(0);
 }
 
 /// Conditions that a definition, an argument, a `∀` or an instance holds, and a case whose result needs
-/// a variable that no other case has.
+/// variables that the other case does not have.
 const ELSEWHERE: &str = "def Good (n : Nat) : Prop := n * n + 3 * n ≥ 90900
 
 instance (n : Nat) : Decidable (Good n) := by unfold Good; infer_instance
@@ -1020,11 +1336,9 @@ fn a_condition_is_changed_wherever_it_is_written() {
         let fault = fault.unwrap_or_else(|| panic!("{change}: {report:#}"));
         assert_eq!(fault["catching"]["input"], json!({ "total": total }));
     }
-    let undecided = faults(&report, "undecided");
-    let case = "case 1 of 2 of the `match` on `values` became `value + rest.length` instead of `3`";
-    let fault = undecided.iter().find(|fault| fault["change"] == case);
-    let fault = fault.unwrap_or_else(|| panic!("{report:#}"));
-    assert_eq!(fault["reason"], "doesNotFit");
+    // The first case has no `value` and no `rest`, so the change of it puts simple ones there. The
+    // scenarios and the drawn inputs notice it.
+    assert_eq!(report["strength"][0]["leftOut"], 0, "{report:#}");
 }
 
 /// The first condition changes at -123456, which no constant tells. The second one changes only at
@@ -1140,7 +1454,7 @@ fn an_interrupted_run_leaves_no_process_behind() {
     };
     // The brackets keep the pattern from matching the process that looks for it.
     let name = project.temporary.path().file_name().expect("name");
-    let pattern = format!("{}/[b]luffproof-strength.*run.lean", name.display());
+    let pattern = format!("{}/[b]luffproof-strength.*input.json", name.display());
     let runs = || {
         let output = Command::new("pgrep").args(["-f", &pattern]).output();
         !output.expect("run pgrep").stdout.is_empty()

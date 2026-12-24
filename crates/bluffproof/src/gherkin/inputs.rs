@@ -3,6 +3,7 @@
 
 pub(crate) mod code;
 mod guided;
+mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -15,10 +16,10 @@ use serde_json::{Value, json};
 use self::code::{CodeConstants, CodeReader};
 use super::harness::exhaustive_inputs;
 use super::ranges::NumberRange;
+use super::sampler::Favourites;
 use super::{FeatureSpec, Fields, KnownWireType};
 use crate::verify::canonical_json;
-
-pub(crate) const EXTRACTOR: &str = include_str!("model_constants.lean");
+pub(crate) use search::{Samples, samples};
 
 const MAX_SAFE_NAT: u64 = 9_007_199_254_740_991;
 
@@ -119,6 +120,7 @@ fn numbers_in(text: &str) -> Vec<u64> {
 pub(crate) struct ParityInputs {
     guides: BTreeMap<String, Value>,
     required: BTreeMap<String, Vec<String>>,
+    failed_seeds: BTreeMap<String, u32>,
     /// What the production code of each feature added.
     pub(crate) code: Vec<CodeConstants>,
 }
@@ -155,7 +157,10 @@ impl ParityInputs {
             inputs.extend(guided::guided_inputs(feature, model));
             let (code, mut report) = reader.read(root, feature, &constants);
             inputs.extend(guided::code_inputs(feature, &code, &inputs, &mut report));
-            planned.code.push(report);
+            // Without a file to read, as for a feature that only Go tests, there is nothing to say.
+            if report.files + report.skipped_files > 0 {
+                planned.code.push(report);
+            }
             planned.required.insert(
                 feature.slug.clone(),
                 inputs.iter().map(canonical_json).collect(),
@@ -183,10 +188,57 @@ impl ParityInputs {
     pub(crate) fn required(&self, slug: &str) -> &[String] {
         self.required.get(slug).map_or(&[], Vec::as_slice)
     }
+
+    /// Repeats the random inputs of the last run for each feature that failed in it.
+    pub(crate) fn repeat_failed(mut self, root: &Path) -> Self {
+        self.failed_seeds = failed_seeds(root);
+        // An adapter gets every input of the other features anyway.
+        let sampled = &self.required;
+        self.failed_seeds
+            .retain(|slug, _| sampled.contains_key(slug));
+        self
+    }
+
+    /// The seed of the last run, if an adapter of the feature failed in it.
+    pub(crate) fn failed_seed(&self, slug: &str) -> Option<u32> {
+        self.failed_seeds.get(slug).copied()
+    }
+
+    /// The values that random inputs of `feature` should often hold.
+    pub(crate) fn favourites(&self, feature: &FeatureSpec) -> Favourites {
+        let own;
+        let guide = if let Some(guide) = self.guides.get(&feature.slug) {
+            guide
+        } else {
+            own = Constants::of_feature(feature).guide(&[]);
+            &own
+        };
+        let list = |key: &str| guide[key].as_array().into_iter().flatten();
+        Favourites {
+            nats: list("nats").filter_map(Value::as_u64).collect(),
+            strings: list("strings")
+                .filter_map(|text| text.as_str().map(str::to_owned))
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_required(slug: &str, inputs: &[&str]) -> Self {
+        let inputs = inputs.iter().map(|input| (*input).to_owned());
+        Self {
+            required: BTreeMap::from([(slug.to_owned(), inputs.collect())]),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check(feature: &FeatureSpec, input: &Value) -> Result<(), String> {
+        check_object(&feature.input, input, "input")
+    }
 }
 
-/// Reads the constants of the compiled modules of `features`. `extract` runs `EXTRACTOR` on the
-/// module names. Any failure is an error, because parity without the model's constants would miss
+/// Reads the constants of the compiled modules of `features`. `extract` runs `model_constants.lean`
+/// on the module names. Any failure is an error, because parity without the model's constants would miss
 /// the bugs next to them.
 pub(crate) fn model_constants(
     features: &[&FeatureSpec],
@@ -367,6 +419,40 @@ fn check_value(ty: &KnownWireType, value: &Value, at: &str) -> Result<(), String
     }
 }
 
+/// The seeds of features whose last run failed. An adapter gets the same inputs again until it
+/// passes, because a failure can depend on more inputs than the saved ones.
+const FAILED_SEEDS: &str = "formal/.lake/bluffproof/failed-seeds.json";
+
+fn failed_seeds(root: &Path) -> BTreeMap<String, u32> {
+    // Without a readable file, the next inputs are as random as those of any other run.
+    let text = fs::read(root.join(FAILED_SEEDS)).unwrap_or_default();
+    let kept: BTreeMap<String, Value> = serde_json::from_slice(&text).unwrap_or_default();
+    kept.into_iter()
+        .filter_map(|(slug, seed)| Some((slug, u32::try_from(seed.as_u64()?).ok()?)))
+        .collect()
+}
+
+/// Notes the seed of each feature that failed, and forgets the one of a feature that passed with it.
+pub(crate) fn remember_seeds<'a>(
+    root: &Path,
+    ran: impl Iterator<Item = (&'a String, &'a (u32, bool))> + Clone,
+) -> Result<(), String> {
+    let old = failed_seeds(root);
+    let mut seeds = old.clone();
+    for (slug, (seed, _)) in ran.clone().filter(|(_, (_, passed))| *passed) {
+        if seeds.get(slug) == Some(seed) {
+            seeds.remove(slug);
+        }
+    }
+    let failed = ran.filter(|(_, (_, passed))| !passed);
+    seeds.extend(failed.map(|(slug, (seed, _))| (slug.clone(), *seed)));
+    if seeds == old {
+        return Ok(());
+    }
+    let text = json!(seeds).to_string();
+    crate::agents::write_in_project(root, Path::new(FAILED_SEEDS), text.as_bytes())
+}
+
 /// Adds the failing `inputs` a suite reported to the feature's corpus, and returns the note for
 /// the report. Only a failed run saves inputs, so a run that passes never changes `specs/`.
 /// Existing lines are never changed or removed.
@@ -401,8 +487,12 @@ pub(crate) fn save_failing_inputs(
     crate::project_fs::ProjectRoot::new(root)
         .append(&path, added.as_bytes())
         .map_err(|err| format!("writing {name}: {err}"))?;
+    let saved = match added.trim().lines().count() {
+        1 => "the failing input".to_owned(),
+        count => format!("{count} inputs that led to the failure"),
+    };
     Ok(format!(
-        "Saved the failing input to {name}. Commit that file: every later run compares it first."
+        "Saved {saved} to {name}. Commit that file: every later run compares it first."
     ))
 }
 
@@ -443,6 +533,32 @@ Feature: Rate limit
             .iter()
             .map(|feature| (feature.module.clone(), Constants::default()))
             .collect()
+    }
+
+    #[test]
+    fn a_failed_seed_is_used_until_the_feature_passes_with_it() {
+        let directory = tempfile::tempdir().expect("project");
+        let root = directory.path();
+        fs::create_dir(root.join("formal")).expect("formal");
+        let note = |slug: &str, seed: u32, passed: bool| {
+            let ran = BTreeMap::from([(slug.to_owned(), (seed, passed))]);
+            remember_seeds(root, ran.iter()).expect("write");
+            failed_seeds(root)
+        };
+        assert_eq!(note("a", 1, true), BTreeMap::new());
+        assert!(!root.join(FAILED_SEEDS).exists());
+        let failed = BTreeMap::from([("a".to_owned(), 5)]);
+        assert_eq!(note("a", 5, false), failed);
+        // Another seed, or another feature, says nothing about this one.
+        assert_eq!(note("a", 6, true), failed);
+        assert_eq!(note("b", 5, true), failed);
+        assert_eq!(note("a", 5, true), BTreeMap::new());
+        // An invalid entry costs only itself.
+        let mixed = r#"{"a": 5, "b": "7", "c": 4294967296, "d": -1, "e": null}"#;
+        fs::write(root.join(FAILED_SEEDS), mixed).expect("entries");
+        assert_eq!(failed_seeds(root), failed);
+        fs::write(root.join(FAILED_SEEDS), "[").expect("damage");
+        assert_eq!(failed_seeds(root), BTreeMap::new());
     }
 
     #[test]

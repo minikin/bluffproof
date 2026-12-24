@@ -36,8 +36,8 @@ use proof_cache::CacheOptions;
 use report::{DEFAULT_MARKER, OutputFormat, validate_comment_marker};
 use spec_diff::{DiffOptions, run_diff};
 use verify::{
-    InitLanguage, InstallScope, SuiteOptions, Until, VerifyOptions, find_init_root, find_repo_root,
-    run_doctor, run_init, run_toolchain, run_verify,
+    InitLanguage, InstallScope, ProveOptions, SuiteOptions, Until, VerifyOptions, find_init_root,
+    find_repo_root, run_doctor, run_init, run_prove, run_toolchain, run_verify,
 };
 
 /// What `bluffproof guide` prints. The README sends coding agents to this file on GitHub.
@@ -383,6 +383,22 @@ fn parse_agents_args(args: &[&str]) -> Result<ParseOutcome<AgentsOptions>, Strin
     Ok(ParseOutcome::Ready(options))
 }
 
+fn parse_prove_args(args: &[&str]) -> Result<ParseOutcome<ProveOptions>, String> {
+    let mut options = ProveOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--spec" => options.spec_filter = Some(next_value(&mut args, arg)?.into()),
+            "--config" => options.config_path = Some(next_value(&mut args, arg)?.into()),
+            "--check" => options.check = true,
+            "--format" => options.json = wants_json("prove", next_value(&mut args, arg)?)?,
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            other => return Err(help::unknown_argument("prove", other)),
+        }
+    }
+    Ok(ParseOutcome::Ready(options))
+}
+
 fn parse_guide_args(args: &[&str]) -> Result<ParseOutcome<()>, String> {
     match args {
         [] => Ok(ParseOutcome::Ready(())),
@@ -547,6 +563,9 @@ fn run(args: &[&str]) -> i32 {
         ["guide", args @ ..] => dispatch("guide", parse_guide_args(args), |()| guide()),
         ["hook", args @ ..] => dispatch("hook", parse_hook_args(args), |(agent, event)| {
             agents::run_hook(&cwd, agent, event)
+        }),
+        ["prove", args @ ..] => dispatch("prove", parse_prove_args(args), |opts| {
+            run_prove(&repo_root, &opts)
         }),
         ["verify", args @ ..] => dispatch("verify", parse_verify_args(args), |opts| {
             run_verify(&repo_root, &opts)

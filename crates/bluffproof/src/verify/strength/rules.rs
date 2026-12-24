@@ -104,26 +104,33 @@ impl Run {
             }
             "checking" => self.checking = Some(super::number(&record, "index")?),
             "gap" => self.gaps.push(super::parse(record)?),
-            "judged" => {
-                let JudgedRecord { index, result } = super::parse(record)?;
-                self.judged.insert(index, result);
-                self.checking = None;
-                self.is_first = false;
-            }
-            "naming" => self.naming = Naming::Running,
-            "named" => {
-                let NamedRecord { index, applying } = super::parse(record)?;
-                self.naming = Naming::Idle;
-                if let Some(gap) = self.gaps.iter_mut().find(|gap| gap.index == index) {
-                    gap.applying = applying;
-                }
-            }
+            "judged" | "naming" | "named" => self.read_fault(kind, record)?,
             "unruled" => return Err(record["reason"].as_str().unwrap_or_default().to_owned()),
             "ruled" if self.outcome.is_none() => {
                 self.outcome = Some(Ok(super::parse(record)?));
                 self.resumes = false;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn read_fault(&mut self, kind: &str, record: Value) -> Result<(), String> {
+        if kind == "naming" {
+            self.naming = Naming::Running;
+            return Ok(());
+        }
+        if kind == "judged" {
+            let JudgedRecord { index, result } = super::parse(record)?;
+            self.judged.insert(index, result);
+            self.checking = None;
+            self.is_first = false;
+            return Ok(());
+        }
+        let NamedRecord { index, applying } = super::parse(record)?;
+        self.naming = Naming::Idle;
+        if let Some(gap) = self.gaps.iter_mut().find(|gap| gap.index == index) {
+            gap.applying = applying;
         }
         Ok(())
     }

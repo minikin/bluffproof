@@ -49,10 +49,11 @@ pub(crate) struct SpecStrength {
     /// The percentage that the project asks for, when all specs of the run reach it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) min_percent: Option<u8>,
-    /// The conditions for which no fault could be tried anywhere. Nobody knows whether a suite would
-    /// notice a mistake in them, so the spec does not reach any `min_percent`.
+    /// The parts of the model with a fault that does not fit and without one that was compared.
+    /// Nobody knows whether a suite would notice a mistake in them, so the spec does not reach any
+    /// `min_percent`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) untested_conditions: Vec<UntestedCondition>,
+    pub(crate) untested_parts: Vec<UntestedPart>,
     /// The faults that a suite missed or that are undecided.
     pub(crate) faults: Vec<FaultReport>,
     /// Whether the rules and scenarios notice the faults.
@@ -62,8 +63,8 @@ pub(crate) struct SpecStrength {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct UntestedCondition {
-    pub(crate) condition: String,
+pub(crate) struct UntestedPart {
+    pub(crate) part: String,
     pub(crate) definition: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<String>,
@@ -202,7 +203,7 @@ impl SpecStrength {
             not_run: 0,
             untried: 0,
             min_percent: None,
-            untested_conditions: Vec::new(),
+            untested_parts: Vec::new(),
             faults: Vec::new(),
             rules: None,
         }
@@ -214,9 +215,9 @@ impl SpecStrength {
             *reason = clip_line(reason, bytes);
         }
         self.suites.truncate(items);
-        self.untested_conditions.truncate(items);
-        for untested in &mut self.untested_conditions {
-            untested.condition = clip_line(&untested.condition, bytes);
+        self.untested_parts.truncate(items);
+        for untested in &mut self.untested_parts {
+            untested.part = clip_line(&untested.part, bytes);
             untested.definition = clip_line(&untested.definition, bytes);
         }
         self.faults.truncate(items);
@@ -491,7 +492,7 @@ fn undecided_lines(specs: &[SpecStrength], lines: &mut Vec<String>) {
 /// Why the scores do not reach `min_percent`, one line for each spec or suite.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Shortfall {
-    /// The specs without a percentage, and the conditions that it says nothing about.
+    /// The specs without a percentage, and the parts of the model that it says nothing about.
     pub(crate) unscored: Vec<String>,
     pub(crate) below: Vec<String>,
 }
@@ -506,11 +507,11 @@ pub(crate) fn shortfall(
     let mut found = Shortfall::default();
     for module in modules {
         let spec = specs.iter().find(|spec| spec.module_name == *module);
-        let untested = spec.map_or(&[][..], |spec| &spec.untested_conditions);
+        let untested = spec.map_or(&[][..], |spec| &spec.untested_parts);
         let untested = untested.iter().take(LISTED);
         found
             .unscored
-            .extend(untested.map(|condition| no_test(condition, min_percent)));
+            .extend(untested.map(|part| no_test(part, min_percent)));
         match spec.map_or(Err("no suite compared it"), basis) {
             Ok((spec, decided)) => found.below.extend(below(spec, decided, min_percent)),
             Err(reason) => found.unscored.push(format!(
@@ -521,15 +522,15 @@ pub(crate) fn shortfall(
     found
 }
 
-fn no_test(untested: &UntestedCondition, min_percent: u8) -> String {
+fn no_test(untested: &UntestedPart, min_percent: u8) -> String {
     let place = place(
         &untested.definition,
         untested.file.as_deref(),
         untested.line,
     );
     format!(
-        "No fault in the condition `{}` could be tried, so nothing says whether a suite would notice a mistake in it (`min_percent = {min_percent}`). It is in {place}. A type or a proof there depends on it. Put it in a definition of its own that returns `Bool`, such as `def isFree (total : Nat) : Bool := decide (total ≥ 300)`, and call that instead",
-        clip_line(&untested.condition, VALUE)
+        "No fault in `{}` could be compared, so nothing says whether a suite would notice a mistake in it (`min_percent = {min_percent}`). It is in {place}. A type or a proof there depends on it. Put it in a definition of its own and call that instead. For a condition that is one that returns `Bool`, such as `def isFree (total : Nat) : Bool := decide (total ≥ 300)`",
+        clip_line(&untested.part, VALUE)
     )
 }
 
@@ -622,7 +623,7 @@ mod tests {
             not_run: 0,
             untried: 0,
             min_percent: None,
-            untested_conditions: Vec::new(),
+            untested_parts: Vec::new(),
             faults,
             rules: None,
         }
@@ -807,12 +808,12 @@ mod tests {
     }
 
     #[test]
-    fn a_condition_without_a_tried_fault_reaches_no_threshold() {
+    fn a_part_without_a_compared_fault_reaches_no_threshold() {
         let spec = SpecStrength {
             undecided: 15,
             left_out: 13,
-            untested_conditions: vec![UntestedCondition {
-                condition: "n ≥ 300".into(),
+            untested_parts: vec![UntestedPart {
+                part: "n ≥ 300".into(),
                 definition: "Specs.Fee.top".into(),
                 file: Some("formal/Specs/Fee.lean".into()),
                 line: Some(19),
@@ -829,9 +830,9 @@ mod tests {
             panic!("{found:?}");
         };
         assert!(
-            message.starts_with("No fault in the condition `n ≥ 300` could be tried")
+            message.starts_with("No fault in `n ≥ 300` could be compared")
                 && message.contains("Specs.Fee.top, formal/Specs/Fee.lean:19")
-                && message.contains("a definition of its own that returns `Bool`"),
+                && message.contains("one that returns `Bool`"),
             "{message}"
         );
     }

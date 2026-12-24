@@ -18,6 +18,7 @@ use super::super::harness::{adapter_source, existing_active_languages, path};
 use super::super::{FeatureSpec, MAX_SAFE_INT};
 use super::Constants;
 use super::guided::{Planted, fits};
+use crate::verify::InitLanguage;
 
 /// The most constants of one feature. Those closest to the adapter come first.
 const MAX_NUMBERS: usize = 100;
@@ -79,7 +80,9 @@ impl CodeReader {
         let mut texts = Nearest::new(known.strings.clone(), MAX_TEXTS, |text: &String| {
             fits(&feature.input, Planted::Text(text))
         });
-        for language in existing_active_languages(root, feature) {
+        let languages = existing_active_languages(root, feature);
+        // The packages behind a Go test are not looked up.
+        for language in (languages.into_iter()).filter(|language| *language != InitLanguage::Go) {
             let test = path(root, feature, language);
             let test = test.strip_prefix(root).unwrap_or(&test);
             let Some(source) = self.0.text(test) else {

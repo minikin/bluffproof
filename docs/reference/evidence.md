@@ -17,6 +17,9 @@ names. The generated tests and the starter tests from `init` do this already:
 {"spec":"01-clamp","harness":"rust","input":{"high":10,"low":2,"value":15},"actual":{"result":10}}
 ```
 
+A Go test, and any other test that speaks the [adapter protocol](adapter-protocol.md), needs neither
+the shim nor this file. [Adapters](#adapters) says what `verify` does for them.
+
 `actual` is what your `evaluate` adapter returned. `harness` is `rust`, `typescript` or
 `python`, and only the generated tests set it.
 
@@ -49,9 +52,35 @@ came from your production code: a test that reports the oracle's own reply as `a
 so does code under test that asks the oracle and writes the report itself, because it runs in the
 same process as the test. The adapter is trusted, so read it in review.
 
+### Adapters
+
+`verify` sends the inputs to an [adapter](adapter-protocol.md) itself and compares each output as it
+arrives. So the counts below hold by construction, and what is left to check is that the outputs
+come from the test:
+
+- The adapter must answer every input, one at a time. Each case has a number that cannot be guessed,
+  so an answer sent early, late or twice fails.
+- Only one connection can answer for a spec, and it must send the hash of the fields that the feature
+  has now.
+- The adapter never sees the expected output, also not in the message about a failure.
+- The suite fails when anything in it asks the oracle about a spec that an adapter answers for.
+- The adapter must repeat a token that `verify` gives only to the running suite.
+- A spec with a generated Go test, for which no adapter connects, fails the suite. So does a suite that
+  exits with an error after a good session, and a process that keeps the connection open after the
+  suite has ended.
+
+`verify` cannot see which test is behind a connection. An adapter names its language and its spec
+itself, so another test that the suite's command starts can answer in place of the generated one.
+Read the [command](config.md) in review as well.
+
+A session that agrees on every input is recorded with the `comparisonMode` `runner`. As with every other
+test, code that is written to deceive can start the built oracle under its own path and copy
+the answers. Read the adapter in review.
+
 ## What a suite must show
 
-Every suite must exit 0 and start the oracle through the shim. The minimum depends on the spec.
+Every suite must exit 0, and start the oracle through the shim or connect an adapter. The minimum
+depends on the spec.
 
 ### Gherkin features and OpenSpec capabilities
 
@@ -176,6 +205,9 @@ each of them, and the numbers next to it, into every field of the right type, on
   and the exact constants come before the numbers next to them.
 - These inputs come on top of the others and replace none of them.
 
+Go code and code behind another [adapter](adapter-protocol.md) is not read. Name such a number in a
+scenario or a rule, or save an input with it.
+
 The code is read in each run, so a changed constant needs no `compile`. A file that cannot be read
 is skipped and never fails a run. The report says how many constants and inputs there were, and
 what a limit left out: files, constants that are in no input, and constants that were not tried in
@@ -200,7 +232,9 @@ After the guided inputs, the generated test draws 1,000 more, with proptest, fas
 Hypothesis when the project depends on it. Numbers are drawn by size first, so small,
 medium and large ones are equally likely, or taken from the constants and from other fields
 of the same input. Half of the draws use a fixed seed and half a seed that is new in each run.
-A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run.
+A failure prints that seed, and `BLUFFPROOF_PARITY_SEED=<seed>` repeats the run. When an
+[adapter](#adapters) failed, the next run on the same computer uses the seed again and says so in a
+warning, but not with `--fresh` or when `CI` is set.
 
 ## Mistakes parity can miss
 
@@ -266,7 +300,7 @@ These are the faults:
 | A number | One more, one less |
 | A text, a character, an enum value, `some` | Another text, character or value, `none` |
 | `{ s with field := value }` | The field keeps its old value |
-| A case of a `match` | The result of another case |
+| A case of a `match` | The result of another case, with simple values for variables that only that case has |
 
 Every definition and instance of the project that `evaluate` uses is changed, not those of Lean and
 not what a `deriving` clause writes. A number that is part of a type, such as the 3 in `Vector Nat 3`,
@@ -282,8 +316,9 @@ changed model has no answer, and the fault shows as
 fault that breaks a bound counts as noticed even if the rest of the model does not use that value.
 
 A type can repeat a condition of the model: in `Fin.last (if a ≤ 3 then 0 else 7)` it is also a part
-of the type of the result. `verify` then changes all copies in the definition together. It cannot do
-so when the type of the definition itself holds the condition.
+of the type of the result. The same goes for any other expression, such as the size in `Fin (size n)`.
+`verify` then changes all copies in the definition together, also those in its own type and in the
+types that the calls of the definition repeat.
 
 A fault counts as **noticed** when the changed model gives another answer than the model on an
 input that the suite compared, and as **missed** when only another input shows the difference. All
@@ -363,16 +398,26 @@ Strength: 6 of 6 faults noticed, 2 undecided; 13 more could not be tried and do 
   Every run notices at least 100% of the faults that count (`min_percent = 90`)
 ```
 
-A threshold also fails with the code `BP306` when a condition has faults that do not fit or are
-rejected, and no fault of that condition was tried, there or in another definition with the same
-condition. No score says anything about a mistake in it. The message names the condition. Put it in
-a definition of its own that returns `Bool`, and call that instead:
+A threshold also fails with the code `BP306` when a part of the model has faults that do not fit or
+that could not be tested, and no fault of the same part was compared. No score says anything about
+a mistake there. A part is any expression that faults change: a condition, arithmetic, a case of a
+`match` or a constant. These rules say what counts:
+
+- A fault was compared when an input showed it, noticed or missed, or when it ran on all inputs there
+  are. An undecided fault does not count: it can be in code that changes nothing.
+- A fault inside an expression is one of that expression, too.
+- A fault in a function such as `isFree` is also one of the condition `isFree (n + 1)`, but not of its
+  argument `n + 1`.
+- Two parts that say the same, here or in another definition, count as one.
+
+The message names the part. Put it in a definition of its own, and call that instead. For a
+condition, that is one that returns `Bool`:
 
 ```lean
 def isFree (total : Nat) : Bool := decide (total ≥ 300)
 ```
 
-Without a threshold, the JSON report names such conditions in `untestedConditions`.
+Without a threshold, the JSON report names such parts in `untestedParts`.
 
 With a threshold, a spec without a percentage fails the run with the code `BP306`, whatever the
 cause: there is no score, no suite compared the spec, or no fault was decided. The message names the
@@ -509,7 +554,7 @@ report says that the rules were not checked.
 
 On the examples of this repository, with one spec each, the score adds 1 to 2 seconds to a run, and
 about 4 seconds when nothing is cached. The 36 specs in `specs/`, each compared by three suites,
-take about 30 seconds more on four cores. Checking the rules adds about 25 percent to the
+take about 30 seconds more on four cores. Checking the rules adds about 15 percent to the
 computing time of the score on these specs. Turn both off with `[strength] enabled = false` where that is
 too long.
 

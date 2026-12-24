@@ -828,3 +828,45 @@ fn a_passing_report_keeps_every_entry() {
     assert!(report.get("omitted").is_none(), "{report}");
     assert_matches_schema(&report);
 }
+
+#[test]
+fn every_kind_of_prove_report_matches_the_schema() {
+    let sorry = |fee: u32| {
+        format!(
+            "theorem rule_1_large_orders_ship_free (input : SpecInput) :\n    (evaluate input).fee ≤ {fee} := by\n  sorry"
+        )
+    };
+    for (rule, status, code) in [
+        (sorry(7), "written", 0),
+        (sorry(6), "false", 11),
+        (RULE.to_owned(), "proved", 0),
+        (String::new(), "unstated", 11),
+        (
+            sorry(7).replace("(evaluate input).fee ≤ 7", "0 ≤ (evaluate input).fee"),
+            "empty",
+            11,
+        ),
+    ] {
+        let project = project(FEATURE, MODEL, &rule);
+        let Some(mut prove) = bluffproof(project.path()) else {
+            return;
+        };
+        let output = prove
+            .args(["prove", "--format", "json"])
+            .output()
+            .expect("run prove");
+        let report = report(&output);
+        assert_eq!(output.status.code(), Some(code), "{report:#}");
+        assert_eq!(report["specs"][0]["rules"][0]["status"], status);
+        assert_matches_schema(&report);
+    }
+    let project = project(FEATURE, MODEL, "axiom free : 1 = 2");
+    let output = bluffproof(project.path())
+        .expect("Lean was there")
+        .args(["prove", "--format", "json"])
+        .output()
+        .expect("run prove");
+    let report = report(&output);
+    assert_eq!(report["result"], "error", "{report:#}");
+    assert_matches_schema(&report);
+}

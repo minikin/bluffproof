@@ -25,6 +25,13 @@ structure Swap where
   tried : Nat := 0
   deriving Inhabited
 
+/-- An expression of the model that faults change: `term`, or its argument at `position`. The place
+tells two equal arguments apart, such as two literals. -/
+structure Part where
+  term : Expr
+  position? : Option Nat := none
+  deriving BEq, Hashable, Inhabited
+
 /-- One change, and what a reader needs to see of it. -/
 structure Fault where
   kind : Kind := .replaced
@@ -48,11 +55,19 @@ structure Fault where
   fits : Bool := true
   /-- What to change in all places at once if the change of one place does not fit. -/
   swaps : Array Swap := #[]
-  /-- The condition with the change that the program decides, and the smallest one around the change. -/
-  conditions : Array Expr := #[]
+  /-- The expressions around the change, from the inside to the outside. -/
+  parts : Array Part := #[]
+  /-- The smallest condition around the change, or the argument in it that a function of the project
+  gets. A condition is one part, but a test of that function says nothing about its argument. -/
+  own? : Option Part := none
+  /-- The smallest argument of a function of the project around the change. -/
+  argument? : Option Part := none
   /-- Whether the change is in an implicit argument, which can repeat what another one says. -/
   isImplicit : Bool := false
   deriving Inhabited
+
+/-- The part of the model that the fault changes. -/
+def Fault.own (fault : Fault) : Part := (fault.own? <|> fault.parts[0]?).getD { term := fault.before }
 
 /-- Stands for a proof. The compiled model has no proofs, so a change may leave one without a
 reason, and the model still runs. -/
@@ -67,6 +82,10 @@ private def rebuild (faults : Faults) (wrap : Expr → MetaM Expr) (leavesTerm :
   faults.mapM fun (fault, term) => do
     let alone? ← fault.alone?.mapM fun (alone, always) => return (← wrapAlone alone, ← wrapAlone always)
     return ({ fault with alone?, isBare := fault.isBare && !leavesTerm }, ← wrap term)
+
+/-- Notes that `parts` are around the changes. -/
+private def inParts (faults : Faults) (parts : Array Part) : Faults :=
+  faults.map fun (fault, term) => ({ fault with parts := fault.parts ++ parts }, term)
 
 /-- Shows a changed literal together with the call that it is an argument of. -/
 private def widen (faults : Faults) (whole : Expr) : Faults :=
@@ -87,6 +106,52 @@ private def leftOut (fault : Fault) (term : Expr) : Fault × Expr :=
 def isOfToolchain (env : Environment) (name : Name) : Bool :=
   (env.getModuleIdxFor? name).any fun index =>
     [`Init, `Std, `Lean].contains env.header.moduleNames[index.toNat]!.getRoot
+
+/-- Whether `proposition` holds, or `none` when a computation does not tell. -/
+def holdsByComputation? (proposition : Expr) : MetaM (Option Bool) := do
+  try
+    let value ← whnfD (← mkDecide proposition)
+    return if value.isConstOf ``true then some true else if value.isConstOf ``false then some false else none
+  catch _ => return none
+
+/-- Some value of `type`, as simple as possible, or one of `params`. The code of Lean can work with
+it: a value whose proofs would be wrong could make it read outside of an array. -/
+partial def anyValue? (type : Expr) (params : Array Expr) (depth : Nat := 6) : MetaM (Option Expr) := do
+  let type ← whnf type
+  if depth == 0 || type.isSort then return none
+  if ← isProp type then return some (proofOf type)
+  if type.isForall then
+    return ← forallBoundedTelescope type (some 1) fun inner result => do
+      (← anyValue? result (params ++ inner) (depth - 1)).mapM (mkLambdaFVars inner ·)
+  for param in params do
+    if ← isDefEq (← inferType param) type then return some param
+  let .const name levels := type.getAppFn | return none
+  if let (``Decidable, #[condition]) := type.getAppFnArgs then
+    return some (← mkAppOptM ``Decidable.isFalse #[condition, proofOf (mkNot condition)])
+  let ofLean := isOfToolchain (← getEnv) name
+  if ofLean then
+    if let some instance' ← synthInstance? (← mkAppM ``Inhabited #[type]) then
+      return some (← mkAppOptM ``default #[type, instance'])
+  let some (.inductInfo info) := (← getEnv).find? name | return none
+  for ctor in info.ctors do
+    let mut value := mkAppN (mkConst ctor levels) (type.getAppArgs.extract 0 info.numParams)
+    let mut rest ← whnf (← inferType value)
+    let mut complete := true
+    while complete do
+      let .forallE _ domain result _ := rest | break
+      let field? ← if ← isProp domain then do
+          let holds? ← holdsByComputation? domain
+          pure <| if holds? == some true || (holds?.isNone && !ofLean) then some (proofOf domain) else none
+        -- 0 is in most limits, and a number of the model need not be.
+        else anyValue? domain (if ofLean && domain.isConstOf ``Nat then #[] else params) (depth - 1)
+      match field? with
+      | some field =>
+        value := mkApp value field
+        rest ← whnf (result.instantiate1 field)
+      | none => complete := false
+    if complete then
+      if ← isDefEq rest type then return some value
+  return none
 
 /-- The changes in the definition of a proposition of the project, such as `Good n`. They stand in
 the place of the call, because Lean has to find a new way to decide the changed one. -/
@@ -150,12 +215,15 @@ private def fitProofs (function : Expr) (args : Array Expr) : MetaM Expr := do
     return mkAppN function fitted
   catch _ => return mkAppN function args
 
-/-- Whether `changed` has the type `type`, apart from its proofs. -/
-private def fits (changed type : Expr) : MetaM Bool := do
-  try
-    let changed ← eraseProofs changed
-    isTypeCorrect changed <&&> do isDefEq (← inferType changed) type
-  catch _ => return false
+/-- Whether `changed` has the type `type`, apart from its proofs. Lean can take very long to see that two
+numbers differ, so an answer that takes too many steps is a no. -/
+def fits (changed type : Expr) : MetaM Bool :=
+  let limited := withTheReader Core.Context ({ · with maxHeartbeats := 2000 * 1000 })
+  tryCatchRuntimeEx
+    (withCurrHeartbeats <| limited do
+      let changed ← eraseProofs changed
+      isTypeCorrect changed <&&> do isDefEq (← inferType changed) type)
+    fun _ => return false
 
 /-- How many copies of `old` are in `term`. -/
 private partial def copies (old term : Expr) : Nat := (count term).run' {}
@@ -385,6 +453,15 @@ private def updateFaults (term : Expr) : MetaM Faults := do
       found := found.push ({ kind := .noUpdate, field, before := term, after := changed, lctx, insts }, changed)
   return found
 
+/-- `result` with some value for each of `params`, which only another case has. -/
+private def withAnyValues? (params : Array Expr) (result : Expr) : MetaM (Option Expr) := do
+  let mut values := #[]
+  for param in params do
+    let type := (← inferType param).replaceFVars (params.extract 0 values.size) values
+    let some value ← try anyValue? type #[] catch _ => pure none | return none
+    values := values.push value
+  return some (result.replaceFVars params values)
+
 /-- Gives each case of a `match` the result of the next case that fits. -/
 private def caseFaults (term : Expr) : MetaM Faults := do
   let some name := term.getAppFn.constName? | return #[]
@@ -406,11 +483,14 @@ private def caseFaults (term : Expr) : MetaM Faults := do
             if others.size == params.size then
               let changed := after.replaceFVars others params
               if ← fits changed (← inferType before) then return (changed, true, ← getLCtx)
+            if let some changed ← withAnyValues? others after then
+              if ← fits changed (← inferType before) then return (changed, true, ← getLCtx)
             return (after, false, ← getLCtx)
           return (after, true, ← getLCtx)
         if after == before then continue
         let fault : Fault := {
           kind := .wrongCase (index + 1) count, before, after, subject? := args[info.getFirstDiscrPos]?
+          parts := #[{ term, position? := some (first + index) }]
           lctx, insts := ← getLocalInstances }
         if isWhole then
           let changed ← mkLambdaFVars params after
@@ -446,6 +526,20 @@ private def decidedBy? (type value : Expr) : MetaM (Option Expr) := do
   let isWritten := name == ``ite || name == ``dite || isMatcherCore env name
   return if isWritten then none else some condition
 
+/-- What the types of the terms in `args` say. A type that only an instance knows, as that of the `7` in
+`(7 : Fin (size + 1))`, is not in the list: the instance computes with it. -/
+private def typesIn (args : Array Expr) : MetaM (Array Expr) := do
+  let found ← IO.mkRef #[]
+  for arg in args do
+    arg.forEach fun term => do
+      if term.hasLooseBVars || !(term.isFVar || term.getAppFn.isConst) then return
+      let usesInstance ← forallTelescope (← inferType term.getAppFn) fun params _ =>
+        params.anyM fun param => return (← param.fvarId!.getBinderInfo).isInstImplicit
+      unless usesInstance do
+        let type ← instantiateMVars (← inferType term)
+        if (← isClass? type).isNone then found.modify (·.push type)
+  found.get
+
 mutual
 
 /-- Every fault in `term`, which the compiled model computes. -/
@@ -460,6 +554,7 @@ private partial def partFaults (term : Expr) : MetaM Faults := do
   | .letE name type value body nondep =>
     let inValue ← rebuild (← fitting (← faultsOf type value) type value) (leavesTerm := true) fun value =>
       return .letE name type value body nondep
+    let inValue := inParts inValue #[{ term, position? := some 0 }]
     let inBody ← withLetDecl name type value (nondep := nondep) fun local' => do
       rebuild (← faultsIn (body.instantiate1 local')) (leavesTerm := true)
         (mkLetFVars (usedLetOnly := false) (generalizeNondepLet := false) #[local'] ·)
@@ -493,6 +588,9 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
     | (``Bool.and, #[_, _]) => some ``Bool.true
     | (``Bool.or, #[_, _]) => some ``Bool.false
     | _ => none
+  let env ← getEnv
+  let isCall := function.constName?.any fun name =>
+    !isOfToolchain env name && !isMatcherCore env name && env.find? name matches some (.defnInfo _)
   let mut type ← inferType function
   let mut start := 0
   for position in [0:args.size] do
@@ -523,24 +621,32 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
       | none => args
     let mut inside ← faultsOf domain args[position]!
     -- No program can get a number wrong that is only a part of a type.
-    if isIndex && !(args[position]!.isAppOf ``OfNat.ofNat || args[position]!.isRawNatLit) then
+    let isImplicit := binder.isImplicit || binder.isStrictImplicit
+    let isNumeral := args[position]!.isAppOf ``OfNat.ofNat || args[position]!.isRawNatLit
+    if isIndex && !(isImplicit && isNumeral) then
       inside := inside.map fun (fault, arg) =>
         if !fault.fits then (fault, arg) else
           let swap := { old := args[position]!, new := arg, alone? := fault.alone? }
           ({ fault with swaps := #[swap] ++ fault.swaps }, arg)
     inside ← rebuild inside (put args) (wrapAlone := put others)
     inside := widen inside term
+    let place : Part := { term, position? := some position }
+    inside := (inParts inside #[place]).map fun (fault, changed) =>
+      ({ fault with argument? := if isCall then fault.argument? <|> some place else fault.argument? }, changed)
     if !inside.isEmpty && isIndex then
-      let isImplicit := binder.isImplicit || binder.isStrictImplicit
-      let ofLean := function.constName?.any (isOfToolchain (← getEnv))
+      let ofLean := function.constName?.any (isOfToolchain env)
       if isImplicit && ofLean then
-        -- The `3` of `Vector Nat 3` is a part of a type, where no program can have a mistake. A
-        -- condition in a type can hold one, and the report names it.
-        inside := inside.filter (·.1.alone?.isSome)
+        -- The `3` of `Vector Nat 3` is a part of a type, where no program can have a mistake. Other
+        -- expressions in a type can hold one, unless the type of an argument only repeats them.
+        -- And a constructor such as `Fin.mk` computes nothing with them.
+        let isUnused := isNumeral || function.constName?.any (env.find? · matches some (.ctorInfo _))
+        let types ← if isUnused then pure #[] else typesIn (args.eraseIdx! position)
+        inside := inside.filter fun (fault, _) => !isUnused && !types.any (copies fault.before · > 0)
       inside := (← fitting inside (← inferType term) term).map fun (fault, changed) =>
         ({ fault with isImplicit := isImplicit && (ofLean || !fault.fits) }, changed)
     found := found ++ inside
-  return found
+  -- Now the last part is `term` for each of them, and the first one for a change of `term` itself.
+  return inParts found #[{ term }]
 
 /-- The faults in `value : type`, unless it is a type, a proof or an instance. -/
 private partial def faultsOf (type value : Expr) : MetaM Faults := do
@@ -623,8 +729,10 @@ private partial def decided (term condition : Expr) (build : Expr → Expr → M
       | none => leftOut fault term
   found.mapM fun (fault, term) => do
     let part ← searched (fault.part?.getD condition)
-    let conditions := if fault.conditions.isEmpty then #[condition] ++ fault.part?.toArray else fault.conditions
-    return ({ fault with part? := none, conditions, alone? := (← withDecision? part build).map (·, yes) }, term)
+    let smallest : Part := { term := fault.part?.getD condition }
+    let own? := fault.own? <|> fault.argument? <|> some smallest
+    let parts := fault.parts ++ #[smallest, { term := condition }]
+    return ({ fault with part? := none, own?, parts, alone? := (← withDecision? part build).map (·, yes) }, term)
 
 /-- The faults of the terms that a condition compares, each with the changed condition. -/
 private partial def insideCondition (condition : Expr) : MetaM Faults := do
@@ -634,23 +742,66 @@ private partial def insideCondition (condition : Expr) : MetaM Faults := do
   -- This includes the parts of `∧`, `∨` and `¬`.
   let mut found ← conditionFaults.insideParts condition insideCondition
   found := found ++ (← definitionFaults condition insideCondition)
+  let isCall := function.constName?.any (!isOfToolchain (← getEnv) ·)
   for position in [0:args.size] do
     let arg := args[position]!
     let type ← inferType arg
     if type.isProp || (← isClass? type).isSome then continue
     if condition.isAppOf ``Eq && position == 2 && arg.isConstOf ``Bool.true then continue
+    let place : Part := { term := condition, position? := some position }
     let inside := (← faultsOf type arg).map fun (fault, arg) =>
-      ({ fault with part? := some condition, alone? := none }, mkAppN function (args.set! position arg))
+      ({ fault with part? := some condition, alone? := none, parts := fault.parts.push place
+                    argument? := fault.argument? <|> if isCall then some place else none }, mkAppN function (args.set! position arg))
     found := found ++ widen inside condition
   return found
 
 end
 
+/-! ## A changed type
+
+`def top (n : Nat) : Fin (size + 1) := Fin.last size` computes `size`, and its type repeats it. Such a
+change needs another type of the definition, and with it other types in the definitions that call it. -/
+
+private def severalKey : Name := `Strength.several
+
+/-- Several changed definitions, each with its type, in the one term that stands for a change. -/
+def several (changes : Array (Name × Expr × Expr)) : Expr :=
+  let all := changes.foldr (init := mkConst ``True) fun ((name, type, body) : Name × Expr × Expr) rest => mkLet name type body rest
+  .mdata (KVMap.empty.setBool severalKey true) all
+
+/-- The definitions in a term that `several` made, or none for another term. -/
+partial def separate (term : Expr) : Array (Name × Expr × Expr) :=
+  match term with
+  | .mdata data term => if data.getBool severalKey then all term #[] else #[]
+  | _ => #[]
+where
+  all (term : Expr) (found : Array (Name × Expr × Expr)) : Array (Name × Expr × Expr) := match term with
+    | .letE name type body rest _ => all rest (found.push (name, type, body))
+    | _ => found
+
+/-- Tries the changes that do not fit into `body : type` again, now with the copies in `type`, too. -/
+private def withType (site : Name) (params : Array Expr) (type body : Expr) (faults : Faults) : MetaM Faults :=
+  faults.mapM fun (fault, same) => do
+    if fault.fits then return (fault, same)
+    for swap in fault.swaps do
+      let changed (new : Expr) : MetaM (Option Expr) := do
+        try
+          let type' ← swap.apply new type
+          if type' == type then return none
+          let body' ← swap.apply new body
+          unless ← fits body' type' do return none
+          return some <| several #[(site, ← mkForallFVars params type', ← mkLambdaFVars params body')]
+        catch _ => return none
+      let some term ← changed swap.new | continue
+      let alone? ← swap.alone?.bindM fun (alone, always) => do
+        let some alone ← changed alone | return none
+        return (← changed always).map (alone, ·)
+      return ({ fault with fits := true, alone?, isBare := false }, term)
+    return (fault, same)
+
 /-- The faults in the body of a definition. One that decides `Good n` with the instances of Lean says
 nothing new: every place that uses the decision has the faults of `Good n`. -/
-partial def bodyFaults (body : Expr) : MetaM Faults := do
-  if body.isLambda then return ← lambdaTelescope body fun params body => do
-    rebuild (← bodyFaults body) (mkLambdaFVars params ·) (leavesTerm := true)
+private partial def resultFaults (body : Expr) : MetaM Faults := do
   let (``Decidable, #[own]) := (← whnfR (← inferType body)).getAppFnArgs | return ← faultsIn body
   let mut term := body.consumeMData
   repeat
@@ -666,5 +817,12 @@ partial def bodyFaults (body : Expr) : MetaM Faults := do
     unless ← isDefEq condition own do break
     term := last.consumeMData
   faultsIn body
+
+/-- The faults in the definition `site : type := body`. -/
+def bodyFaults (site : Name) (type body : Expr) : MetaM Faults :=
+  lambdaTelescope body fun params result => do
+    let faults := inParts (← resultFaults result) #[{ term := result }]
+    let wrap (term : Expr) := if (separate term).isEmpty then mkLambdaFVars params term else return term
+    rebuild (← withType site params (← instantiateForall type params) result faults) wrap (leavesTerm := true)
 
 end Strength

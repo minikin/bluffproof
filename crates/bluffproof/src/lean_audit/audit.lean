@@ -112,28 +112,6 @@ private def ModuleAudit.constants (audit : ModuleAudit) (data : ModuleData) : IO
     if let some reason := reason? then
       audit.reject reason name
 
-/-- Whether a proposition holds by its form alone: `True`, `x = x`, or a conclusion that repeats a
-hypothesis. `hyps` are the hypotheses in scope, each with the binder depth it was stated at. -/
-private partial def isTrivial (type : Expr) (hyps : List (Expr × Nat) := []) (depth := 0) : Bool :=
-  let type := type.consumeMData.headBeta
-  if hyps.any fun (hyp, at_) => hyp.liftLooseBVars 0 (depth - at_) == type then true else
-  match type with
-  | .forallE _ domain body _ => isTrivial body ((domain.consumeMData, depth) :: hyps) (depth + 1)
-  | .letE _ _ value body _ => isTrivial (body.instantiate1 value) hyps depth
-  | .const ``True _ => true
-  | _ =>
-    let same (lhs rhs : Expr) := lhs.consumeMData == rhs.consumeMData
-    match type.getAppFnArgs with
-    | (``Eq, #[_, lhs, rhs]) | (``Iff, #[lhs, rhs]) | (``HEq, #[_, lhs, _, rhs])
-    | (``LE.le, #[_, _, lhs, rhs]) | (``GE.ge, #[_, _, lhs, rhs]) =>
-      same lhs rhs || match lhs.consumeMData.getAppFnArgs, rhs.consumeMData with
-        | (``BEq.beq, #[_, _, lhs, rhs]), .const ``Bool.true _ => same lhs rhs
-        | _, _ => false
-    | (``And, #[lhs, rhs]) => isTrivial lhs hyps depth && isTrivial rhs hyps depth
-    | (``Or, #[lhs, rhs]) => isTrivial lhs hyps depth || isTrivial rhs hyps depth
-    | (``Not, #[.const ``False _]) => true
-    | _ => false
-
 /-- The axioms each constant reachable from `roots` depends on. One walk collects the reversed
 dependency graph, then each axiom marks everything that reaches it. -/
 private def axiomUsers (env : Environment) (roots : Array Name) :
@@ -172,6 +150,15 @@ private def axiomUsers (env : Environment) (roots : Array Name) :
           pending := pending.push user
     marks := marks.push (names[ax]!, marked)
   return (ids, marks)
+
+/-- The modules outside the toolchain that `data` imports itself. `checkParts` has made sure that
+each part of the module names the same ones, because `leanchecker` reads those of another part. -/
+private def projectImports (env : Environment) (fromToolchain : Array Bool) (data : ModuleData) :
+    Json :=
+  .arr <| data.imports.filterMap fun used => match env.getModuleIdx? used.module with
+    | some index => if fromToolchain[index.toNat]! then none else some (jsonName used.module)
+    -- An import that is not loaded is named, so that nobody takes the list for complete.
+    | none => some (jsonName used.module)
 
 /-- The modules `roots` import, themselves included. -/
 private def importClosure (env : Environment) (roots : Array Name) : NameSet := Id.run do
@@ -287,7 +274,7 @@ def main (args : List String) : IO UInt32 := do
     if fromToolchain[position]! then continue
     modules := modules + 1
     emit "module" [("name", jsonName module), ("proves", selected.contains module),
-      ("declarations", data.constNames.size)]
+      ("declarations", data.constNames.size), ("imports", projectImports env fromToolchain data)]
     let some index := env.getModuleIdx? module | throw <| IO.userError s!"{module} is not loaded"
     let audit : ModuleAudit := { env, fromToolchain, index, isEntry := input.entry? == some module }
     audit.extensions data

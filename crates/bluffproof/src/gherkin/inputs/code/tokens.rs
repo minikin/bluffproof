@@ -150,7 +150,7 @@ impl Reader<'_> {
             InitLanguage::Rust => rust_quote(prefix, after),
             InitLanguage::Python => python_quote(prefix, after),
             InitLanguage::TypeScript if prefix.is_empty() => script_quote(after),
-            InitLanguage::TypeScript => None,
+            InitLanguage::TypeScript | InitLanguage::Go => None,
         };
         let Some((opening, how)) = opening else {
             return false;

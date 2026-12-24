@@ -1,6 +1,6 @@
 # Bluffproof
 
-> Bluffproof compares code with a second, small implementation of the same rules, written in Lean 4 and proven to follow them. It finds the inputs on which the two disagree. It works with Rust, TypeScript and Python functions whose result depends only on their inputs.
+> Bluffproof compares code with a second, small implementation of the same rules, written in Lean 4 and proven to follow them. It finds the inputs on which the two disagree. It works with Rust, TypeScript, Python and Go functions whose result depends only on their inputs.
 
 To set up or use Bluffproof in a project, read the agent guide. It is complete: installation, every step with a worked example, common failures, and what a human has to approve. `bluffproof guide` prints the copy that fits an installed binary, without network.
 

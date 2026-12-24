@@ -93,3 +93,16 @@ echo "==> Verifying examples/openspec-shipping"
   cargo clippy --all-targets --all-features -- -D warnings
   "$BLUFFPROOF_BIN" verify --require-suites
 )
+
+echo "==> Verifying examples/go-rate-limit"
+(
+  cd "$REPO_ROOT/examples/go-rate-limit"
+  "$BLUFFPROOF_BIN" compile --check
+  unformatted="$(gofmt -l .)"
+  if [[ -n "$unformatted" ]]; then
+    echo "error: run gofmt -w on: $unformatted" >&2
+    exit 1
+  fi
+  go vet ./...
+  "$BLUFFPROOF_BIN" verify --require-suites
+)

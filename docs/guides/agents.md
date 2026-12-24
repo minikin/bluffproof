@@ -23,11 +23,15 @@ adapters and error messages. `bluffproof guide` prints the same text without a n
 ```bash
 bluffproof doctor                                      # is everything installed
 bluffproof compile                                     # after each feature change
+bluffproof prove --spec RateLimit                      # proofs for `sorry`, or an input that breaks a rule
 bluffproof verify --proof-only --spec RateLimit        # fast check of one spec while proving it
 bluffproof verify --require-suites                     # required before finishing
 bluffproof verify --require-suites --format json       # the same result, for a program to read
 bluffproof compile --check                             # changes nothing, exit 10 when out of date
 ```
+
+`prove` is no check at all. When it calls a rule false, the agent fixes the model or asks you about
+the rule, and does not change the theorem.
 
 The fast check is never the last one: it does not run your code. Tell an agent or a script to read
 `decision` in the JSON, not the exit code alone. Only `passed` means that the code was compared.

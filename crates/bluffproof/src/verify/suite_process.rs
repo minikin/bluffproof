@@ -1,4 +1,5 @@
 use std::process::{Command, ExitStatus, Output};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// When to stop a program that computes with a model somebody else wrote.
@@ -26,17 +27,22 @@ mod unix {
     use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, ExitStatus, Output, Stdio};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{Ending, Limits};
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process_group};
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
 
+    use crate::verify::temporary;
+
     static ACTIVE_GROUPS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+    /// Held while files of the project are replaced.
+    static WRITING: Mutex<()> = Mutex::new(());
     static SIGNAL_HANDLER: OnceLock<io::Result<()>> = OnceLock::new();
 
     fn signal_is_trappable(name: &str) -> io::Result<bool> {
@@ -65,7 +71,7 @@ mod unix {
         let _ = kill_process(group, Signal::KILL);
     }
 
-    fn handle_termination() -> Result<(), String> {
+    pub(super) fn handle_termination() -> Result<(), String> {
         SIGNAL_HANDLER
             .get_or_init(|| {
                 let mut trappable = Vec::new();
@@ -87,6 +93,8 @@ mod unix {
                             for &group in groups.iter() {
                                 kill_suite(group);
                             }
+                            let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+                            let _directories = temporary::remove_all();
                             let _ = signal_hook::low_level::emulate_default_handler(signal);
                         }
                     })?;
@@ -97,12 +105,32 @@ mod unix {
             .copied()
     }
 
+    /// Runs `write` to its end when a signal comes meanwhile. The signal ends the process then.
+    pub(in crate::verify) fn uninterrupted<T>(write: impl FnOnce() -> T) -> T {
+        let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+        write()
+    }
+
     struct RunningSuite(Option<Child>);
+
+    /// A program that this process just wrote is busy while a child that another thread starts at
+    /// the same time still holds the file.
+    fn spawn(cmd: &mut Command) -> io::Result<Child> {
+        for _ in 0..100 {
+            match cmd.spawn() {
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        cmd.spawn()
+    }
 
     impl RunningSuite {
         fn spawn(mut cmd: Command) -> io::Result<Self> {
             let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
-            let child = cmd.spawn()?;
+            let child = spawn(&mut cmd)?;
             groups.push(Pid::from_child(&child));
             Ok(Self(Some(child)))
         }
@@ -124,17 +152,40 @@ mod unix {
         }
     }
 
-    impl Drop for RunningSuite {
-        fn drop(&mut self) {
-            let Some(mut child) = self.0.take() else {
+    impl RunningSuite {
+        /// Kills the group and returns its leader, which nobody waited for yet.
+        fn kill(&mut self) -> Option<Child> {
+            let child = self.0.take()?;
+            let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
+            let group = Pid::from_child(&child);
+            kill_suite(group);
+            groups.retain(|&active| active != group);
+            Some(child)
+        }
+
+        /// Kills the group and waits for a moment until it is gone, so that nothing writes to a
+        /// directory that the caller deletes next.
+        fn kill_and_wait(mut self) {
+            let Some(mut child) = self.kill() else {
                 return;
             };
-            {
-                let mut groups = ACTIVE_GROUPS.lock().expect("suite process groups");
-                let group = Pid::from_child(&child);
-                kill_suite(group);
-                groups.retain(|&active| active != group);
+            let group = Pid::from_child(&child);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
+                let reaped = !matches!(child.try_wait(), Ok(None));
+                if reaped && test_kill_process_group(group).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
             }
+        }
+    }
+
+    impl Drop for RunningSuite {
+        fn drop(&mut self) {
+            let Some(mut child) = self.kill() else {
+                return;
+            };
             if matches!(child.try_wait(), Ok(None)) {
                 // Kernel teardown can outlast the suite deadline.
                 let _ = thread::Builder::new()
@@ -185,16 +236,24 @@ mod unix {
         }
     }
 
+    fn is_set(stop: Option<&AtomicBool>) -> bool {
+        stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
     fn wait(
         child: &mut RunningSuite,
         stdout: &mut Stream,
         stderr: &mut Stream,
         timeout: Duration,
         what: &str,
+        stop: Option<&AtomicBool>,
     ) -> io::Result<ExitStatus> {
         let start = Instant::now();
         let mut buffer = [0; 8192];
         while let Some(remaining) = timeout.checked_sub(start.elapsed()) {
+            if is_set(stop) {
+                return Err(io::Error::other(format!("{what} was stopped")));
+            }
             let stdout_progress = stdout.read_chunk(&mut buffer)?;
             let stderr_progress = stderr.read_chunk(&mut buffer)?;
             // Keep the leader unreaped while a descendant still holds an output pipe.
@@ -377,6 +436,7 @@ mod unix {
         mut cmd: Command,
         timeout: Duration,
         what: &str,
+        stop: Option<&AtomicBool>,
     ) -> Result<Output, String> {
         let (mut stdout, stdout_writer) = Stream::pipe().map_err(|err| err.to_string())?;
         let (mut stderr, stderr_writer) = Stream::pipe().map_err(|err| err.to_string())?;
@@ -388,7 +448,7 @@ mod unix {
         let mut child =
             RunningSuite::spawn(cmd).map_err(|err| format!("failed spawning {what}: {err}"))?;
 
-        match wait(&mut child, &mut stdout, &mut stderr, timeout, what) {
+        match wait(&mut child, &mut stdout, &mut stderr, timeout, what, stop) {
             Ok(status) => Ok(Output {
                 status,
                 stdout: stdout.bytes,
@@ -397,7 +457,11 @@ mod unix {
             Err(err) => {
                 drop(stdout.reader.take());
                 drop(stderr.reader.take());
-                drop(child);
+                if is_set(stop) {
+                    child.kill_and_wait();
+                } else {
+                    drop(child);
+                }
                 let mut detail = err.to_string();
                 for bytes in [&stdout.bytes, &stderr.bytes] {
                     if !bytes.is_empty() {
@@ -487,8 +551,46 @@ mod unix {
 
     #[cfg(test)]
     mod tests {
-        use super::{Command, handle_termination, signal_is_trappable};
-        use std::env;
+        use super::{Command, handle_termination, signal_is_trappable, uninterrupted};
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::time::Duration;
+        use std::{env, fs, thread};
+
+        #[test]
+        fn a_signal_waits_for_the_end_of_a_write() {
+            const PROBE: &str = "BLUFFPROOF_TEST_WRITE";
+            if let Some(dir) = env::var_os(PROBE) {
+                let staged = std::path::Path::new(&dir).join("staged");
+                handle_termination().expect("install signal handler");
+                uninterrupted(|| {
+                    fs::write(&staged, "").expect("stage");
+                    thread::sleep(Duration::from_millis(500));
+                    fs::remove_file(&staged).expect("commit");
+                });
+                thread::sleep(Duration::from_secs(60));
+                return;
+            }
+
+            let dir = tempfile::tempdir().expect("directory");
+            let staged = dir.path().join("staged");
+            let mut child = Command::new(env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "verify::suite_process::unix::tests::a_signal_waits_for_the_end_of_a_write",
+                ])
+                .env(PROBE, dir.path())
+                .stdout(super::Stdio::null())
+                .spawn()
+                .expect("run the write");
+            while !staged.exists() {
+                assert!(child.try_wait().expect("wait").is_none(), "it ended early");
+                thread::sleep(Duration::from_millis(5));
+            }
+            super::kill_process(super::Pid::from_child(&child), super::Signal::TERM).expect("kill");
+            let status = child.wait().expect("wait");
+            assert_eq!(status.signal(), Some(super::SIGTERM), "{status}");
+            assert!(!staged.exists());
+        }
 
         #[test]
         fn respects_ignored_termination_signals() {
@@ -517,9 +619,26 @@ mod unix {
     }
 }
 
+/// Makes a signal that ends Bluffproof also end its suites and remove its temporary directories.
+#[cfg_attr(not(unix), expect(clippy::unnecessary_wraps))]
+pub(super) fn handle_termination() -> Result<(), String> {
+    #[cfg(unix)]
+    unix::handle_termination()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) use unix::uninterrupted;
+
+/// Only Unix has the signal handler.
+#[cfg(not(unix))]
+pub(super) fn uninterrupted<T>(write: impl FnOnce() -> T) -> T {
+    write()
+}
+
 pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> {
     #[cfg(unix)]
-    return unix::output(cmd, timeout, "suite");
+    return unix::output(cmd, timeout, "suite", None);
     #[cfg(not(unix))]
     {
         let _ = (cmd, timeout);
@@ -527,18 +646,29 @@ pub(crate) fn output(cmd: Command, timeout: Duration) -> Result<Output, String> 
     }
 }
 
+/// Like `output`, but also kills the suite as soon as `stop` is set.
+#[cfg(unix)]
+pub(super) fn output_until(
+    cmd: Command,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Output, String> {
+    unix::output(cmd, timeout, "suite", Some(stop))
+}
+
 /// Runs a Lean tool named `what` like a suite: in its own process group, which is killed on
-/// timeout.
+/// timeout and soon after `stop` is set.
 pub(super) fn tool_output(
     #[cfg_attr(unix, expect(unused_mut))] mut cmd: Command,
     timeout: Duration,
     what: &str,
+    stop: Option<&AtomicBool>,
 ) -> Result<Output, String> {
     #[cfg(unix)]
-    return unix::output(cmd, timeout, what);
+    return unix::output(cmd, timeout, what, stop);
     #[cfg(not(unix))]
     {
-        let _ = timeout;
+        let _ = (timeout, stop);
         cmd.output()
             .map_err(|err| format!("failed spawning {what}: {err}"))
     }

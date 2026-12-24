@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -16,7 +17,7 @@ use serde_json::Value;
 use super::strength::RouteInputs;
 use super::{
     CLASSIC_MIN_REPLIES, REASK_TIMEOUT, Suite, TempDirGuard, elapsed_ms, normalize_env_path,
-    oracle_request, query_oracle, shown, suite_process,
+    oracle_request, query_oracle, shown,
 };
 use crate::diagnostics::DISTRUSTED_REPLY;
 use crate::gherkin::inputs::ParityInputs;
@@ -111,6 +112,23 @@ pub(super) struct ParityRequirements<'a> {
     pub(super) route_groups: Vec<(String, BTreeSet<String>)>,
     /// The suite has no `spec` key, so it has to cover every selected spec.
     pub(super) unscoped: bool,
+}
+
+impl<'a> ParityRequirements<'a> {
+    /// The same for some of the features, when adapters answer for the others.
+    fn only(&self, targets: Vec<&'a FeatureSpec>) -> Self {
+        let minimum = |feature: &&FeatureSpec| comparison_minimum(feature, self.inputs);
+        Self {
+            min_valid_replies: if targets.is_empty() {
+                CLASSIC_MIN_REPLIES
+            } else {
+                targets.iter().map(minimum).sum()
+            },
+            targets,
+            route_groups: self.route_groups.clone(),
+            ..*self
+        }
+    }
 }
 
 impl ParityRequirements<'_> {
@@ -230,7 +248,7 @@ impl TrustedOracle {
 /// An output in canonical form. Two wire errors agree whatever their messages say.
 pub(super) struct Reply {
     pub(super) json: String,
-    rejected: bool,
+    pub(super) rejected: bool,
 }
 
 impl Reply {
@@ -324,6 +342,10 @@ struct FailingInput {
 pub(super) struct SuiteObservations {
     /// The slug and shrunk input of each counterexample.
     pub(super) failing: Vec<(String, Value)>,
+    /// The input before a failing one that may not fail by itself, with its slug.
+    pub(super) before: Vec<(String, Value)>,
+    /// The seed of each feature that an adapter answered for, and whether all its answers agreed.
+    pub(super) seeds: BTreeMap<String, (u32, bool)>,
     /// The slug and language of each generated parity test with enough comparisons.
     pub(super) tested: BTreeSet<(String, String)>,
     /// How often a passing suite compared each oracle route.
@@ -331,15 +353,64 @@ pub(super) struct SuiteObservations {
     /// The accepted inputs behind `compared`, with the oracle's answers.
     pub(super) inputs: RouteInputs,
     pub(super) exited_zero: bool,
+    /// Why `verify` rejected an adapter, or what an adapter got wrong.
+    pub(super) problem: Option<String>,
 }
 
-#[derive(Default)]
-struct VerifiedComparisons {
+impl SuiteObservations {
+    /// `passed` says that the suite ended by itself and with success.
+    fn take_from(&mut self, adapters: &mut AdapterResults, passed: bool) {
+        self.failing.append(&mut adapters.failing);
+        self.before = std::mem::take(&mut adapters.before);
+        self.seeds = std::mem::take(&mut adapters.seeds);
+        // The inputs can also end a suite after its last answer.
+        for (_, agreed) in self.seeds.values_mut() {
+            *agreed &= passed;
+        }
+        self.problem = adapters.problems.first().cloned();
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct VerifiedComparisons {
     count: usize,
     inputs: BTreeMap<String, usize>,
     /// What the oracle answers to each of `inputs`.
     answers: BTreeMap<String, String>,
     harnesses: BTreeMap<String, usize>,
+}
+
+impl VerifiedComparisons {
+    /// Counts one input on which the implementation and the oracle agree on `answer`.
+    pub(super) fn add(&mut self, input: &str, answer: &str, harness: Option<&str>) {
+        self.count += 1;
+        if !self.answers.contains_key(input) {
+            self.answers.insert(input.to_owned(), answer.to_owned());
+        }
+        *self.inputs.entry(input.to_owned()).or_default() += 1;
+        if let Some(harness) = harness {
+            *self.harnesses.entry(harness.to_owned()).or_default() += 1;
+        }
+    }
+}
+
+/// What the adapters that connected during a suite showed.
+#[derive(Debug, Default)]
+pub(super) struct AdapterResults {
+    /// The features whose adapter gave the oracle's answer to every input.
+    pub(super) passed: BTreeMap<String, VerifiedComparisons>,
+    /// The slug and simplest input of each counterexample.
+    pub(super) failing: Vec<(String, Value)>,
+    /// The input before a failing one that may not fail by itself, with its slug.
+    pub(super) before: Vec<(String, Value)>,
+    /// The seed of each feature, and whether all answers agreed.
+    pub(super) seeds: BTreeMap<String, (u32, bool)>,
+    /// Why the suite fails, whatever its exit status says.
+    pub(super) problems: Vec<String>,
+    /// The features that adapters named and this suite does not cover.
+    pub(super) skipped: Vec<String>,
+    /// Why no adapter could connect.
+    pub(super) unavailable: Option<String>,
 }
 
 /// `value` with sorted keys. Numbers keep the digits they were written with, so integers that a
@@ -363,6 +434,15 @@ pub(crate) fn canonical_json(value: &Value) -> String {
     sorted(value).to_string()
 }
 
+/// What the report says about one generated parity test.
+#[derive(Default)]
+struct Tally {
+    started: usize,
+    finished: usize,
+    announced: usize,
+    comparisons: usize,
+}
+
 impl ParityLogs {
     pub(super) fn new(root: &Path) -> Result<Self, String> {
         let logs = Self {
@@ -378,6 +458,11 @@ impl ParityLogs {
                 .map_err(|err| format!("failed creating {}: {err}", path.display()))?;
         }
         Ok(logs)
+    }
+
+    /// Whether the suite started the oracle.
+    fn has_replies(&self) -> bool {
+        fs::read_dir(&self.replies).is_ok_and(|mut entries| entries.next().is_some())
     }
 
     /// The counterexamples the suite reported, whether or not it then failed.
@@ -507,20 +592,11 @@ impl ParityLogs {
         Ok(found)
     }
 
-    /// Checks that every generated parity test ran to its last step. Code under test that ends the
-    /// process with status 0 would otherwise hide the inputs that were still to come.
-    fn check_finished(
+    /// Counts the records of each generated parity test, by its slug and language.
+    fn tally<'r>(
         &self,
-        rows: &SuiteRows,
-        observed: &OracleObservations,
-    ) -> Result<(), String> {
-        #[derive(Default)]
-        struct Tally {
-            started: usize,
-            finished: usize,
-            announced: usize,
-            comparisons: usize,
-        }
+        rows: &'r SuiteRows,
+    ) -> Result<BTreeMap<(&'r str, &'r str), Tally>, String> {
         let mut tests: BTreeMap<(&str, &str), Tally> = BTreeMap::new();
         for record in &rows.records {
             if record.run != self.run {
@@ -538,6 +614,17 @@ impl ParityLogs {
                 }
             }
         }
+        Ok(tests)
+    }
+
+    /// Checks that every generated parity test ran to its last step. Code under test that ends the
+    /// process with status 0 would otherwise hide the inputs that were still to come.
+    fn check_finished(
+        &self,
+        rows: &SuiteRows,
+        observed: &OracleObservations,
+    ) -> Result<(), String> {
+        let mut tests = self.tally(rows)?;
         let mut compared: BTreeMap<&(String, String), usize> = BTreeMap::new();
         for row in &rows.comparisons {
             *compared.entry(&row.key).or_default() += 1;
@@ -548,6 +635,12 @@ impl ParityLogs {
         }
         for ((slug, harness), tally) in tests {
             let name = format!("the {harness} parity test of spec {slug:?}");
+            // Its lines would make a feature count as tested in Go when no Go code ran.
+            if harness == gherkin::harness::report_tag(super::InitLanguage::Go) {
+                return Err(format!(
+                    "{name} wrote to BLUFFPROOF_PARITY_REPORT, but a generated Go test answers over BLUFFPROOF_ADAPTER_SOCKET. Leave `harness` out of the lines of a hand-written test."
+                ));
+            }
             if tally.finished < tally.started {
                 // The oracle answered for the input the code was given last, but no row has it.
                 let last = observed
@@ -617,15 +710,7 @@ impl ParityLogs {
             // A rejection both sides agree on is checked but is not evidence of the rules.
             if !answer.rejected {
                 let evidence = verified.entry(row.key.0).or_default();
-                evidence.count += 1;
-                evidence
-                    .answers
-                    .entry(row.key.1.clone())
-                    .or_insert_with(|| answer.json.clone());
-                *evidence.inputs.entry(row.key.1).or_default() += 1;
-                if let Some(harness) = row.harness {
-                    *evidence.harnesses.entry(harness).or_default() += 1;
-                }
+                evidence.add(&row.key.1, &answer.json, row.harness.as_deref());
             }
         }
         for (key, logged) in &observed.by_input {
@@ -751,62 +836,14 @@ pub(super) fn run_suite(
 ) -> (SuiteReportEntry, SuiteObservations) {
     let start = Instant::now();
     let mut observations = SuiteObservations::default();
-    let result = (|| {
-        suite.check(path_env)?;
-        let shim_dir = TempDirGuard::new("bluffproof-oracle-shim")?;
-        let logs = ParityLogs::new(shim_dir.path())?;
-        fs::write(&logs.inputs, requirements.inputs.file())
-            .map_err(|err| format!("writing {}: {err}", logs.inputs.display()))?;
-        let shim_bin = create_oracle_shim(&shim_dir, &oracle.binary, &logs)?;
-        let mut cmd = Command::new(suite.program());
-        cmd.args(&suite.argv[1..])
-            .current_dir(&suite.cwd)
-            .envs(&suite.env)
-            .env_remove("__BLUFFPROOF_REAL_ORACLE")
-            .env_remove("__BLUFFPROOF_ORACLE_REPLIES")
-            .env("PATH", suite.path_env(path_env))
-            .env("BLUFFPROOF_ORACLE_BIN", &shim_bin)
-            .env("LEAN_ORACLE_BIN", &shim_bin)
-            .env("BLUFFPROOF_PARITY_REPORT", &logs.report)
-            .env("BLUFFPROOF_PARITY_INPUTS", &logs.inputs)
-            .env("BLUFFPROOF_PARITY_FAILURES", &logs.failures)
-            .env("BLUFFPROOF_PARITY_RUN", &logs.run);
-        if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
-            cmd.env("ELAN_HOME", eh);
-        }
-        if let Some(spec) = &suite.spec {
-            cmd.env("BLUFFPROOF_SPEC", spec);
-        }
-        let out = suite_process::output(cmd, suite.timeout)
-            .map_err(|err| format!("{}: {err}", suite.program().display()))?;
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let failing = logs.failing_inputs();
-        if let Ok(failing) = &failing {
-            observations.failing.clone_from(failing);
-        }
-        if !out.status.success() {
-            return Err(combined);
-        }
-        observations.exited_zero = true;
-        let checked = match failing?.first() {
-            None => check_parity_logs(&logs, requirements, oracle),
-            Some((slug, input)) => Err(format!(
-                "the suite exited 0 after its parity test for {slug:?} failed\ncounterexample input: {}",
-                canonical_json(input)
-            )),
-        };
-        checked.map_err(|mut detail| {
-            if !combined.trim().is_empty() {
-                detail.push_str("\n\n");
-                detail.push_str(combined.trim_end());
-            }
-            detail
-        })
-    })();
+    let result = compare_suite(
+        suite,
+        oracle,
+        path_env,
+        elan_home,
+        requirements,
+        &mut observations,
+    );
     let (evidence, detail) = match result {
         Ok(mut evidence) => {
             observations.tested = std::mem::take(&mut evidence.tested);
@@ -824,17 +861,290 @@ pub(super) fn run_suite(
         detail,
         oracle_replies: evidence.as_ref().map(|evidence| evidence.oracle_replies),
         suite_reported_comparisons: evidence.as_ref().map(|evidence| evidence.comparisons),
-        comparison_mode: evidence.map(|_| "suite_reported"),
+        comparison_mode: evidence.map(|evidence| evidence.mode),
     };
     (entry, observations)
 }
 
+/// Runs the suite and returns what it compared, or why that is not enough.
+fn compare_suite(
+    suite: &Suite,
+    oracle: &TrustedOracle,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    requirements: &ParityRequirements<'_>,
+    observations: &mut SuiteObservations,
+) -> Result<SuiteEvidence, String> {
+    suite.check(path_env)?;
+    // First, so that a signal removes the directories from the moment they exist.
+    super::suite_process::handle_termination()?;
+    let shim_dir = TempDirGuard::new("bluffproof-oracle-shim")?;
+    let (logs, shim_bin) = prepare_shim(&shim_dir, oracle, requirements)?;
+    let cmd = suite_command(suite, path_env, elan_home, &logs, &shim_bin);
+    let (out, mut adapters) = run_with_adapters(cmd, suite, requirements, oracle);
+    let failing = logs.failing_inputs();
+    if let Ok(failing) = &failing {
+        observations.failing.clone_from(failing);
+    }
+    let passed = out.as_ref().is_ok_and(|out| out.status.success());
+    observations.take_from(&mut adapters, passed);
+    let out = out.map_err(|err| {
+        let err = format!("{}: {err}", suite.program().display());
+        adapters.explain(&err).unwrap_or(err)
+    })?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    observations.exited_zero = out.status.success();
+    if let Some(detail) = adapters.explain(&combined) {
+        return Err(detail);
+    }
+    if !out.status.success() {
+        return Err(combined);
+    }
+    let checked = match failing?.first() {
+        None => check_evidence(&logs, requirements, oracle, adapters),
+        Some((slug, input)) => Err(format!(
+            "the suite exited 0 after its parity test for {slug:?} failed\ncounterexample input: {}",
+            canonical_json(input)
+        )),
+    };
+    checked.map_err(|detail| with_output(detail, &combined))
+}
+
+/// Writes everything into `directory` that the suite reads or writes there.
+fn prepare_shim(
+    directory: &TempDirGuard,
+    oracle: &TrustedOracle,
+    requirements: &ParityRequirements<'_>,
+) -> Result<(ParityLogs, PathBuf), String> {
+    let logs = ParityLogs::new(directory.path())?;
+    fs::write(&logs.inputs, requirements.inputs.file())
+        .map_err(|err| format!("writing {}: {err}", logs.inputs.display()))?;
+    let shim_bin = create_oracle_shim(directory, &oracle.binary, &logs)?;
+    Ok((logs, shim_bin))
+}
+
+fn suite_command(
+    suite: &Suite,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+    logs: &ParityLogs,
+    shim_bin: &Path,
+) -> Command {
+    let mut cmd = Command::new(suite.program());
+    cmd.args(&suite.argv[1..])
+        .current_dir(&suite.cwd)
+        .envs(&suite.env)
+        .env_remove("__BLUFFPROOF_REAL_ORACLE")
+        .env_remove("__BLUFFPROOF_ORACLE_REPLIES")
+        .env("PATH", suite.path_env(path_env))
+        .env("BLUFFPROOF_ORACLE_BIN", shim_bin)
+        .env("LEAN_ORACLE_BIN", shim_bin)
+        .env("BLUFFPROOF_PARITY_REPORT", &logs.report)
+        .env("BLUFFPROOF_PARITY_INPUTS", &logs.inputs)
+        .env("BLUFFPROOF_PARITY_FAILURES", &logs.failures)
+        .env("BLUFFPROOF_PARITY_RUN", &logs.run);
+    if let Some(eh) = elan_home.filter(|_| !suite.env.contains_key("ELAN_HOME")) {
+        cmd.env("ELAN_HOME", eh);
+    }
+    if let Some(spec) = &suite.spec {
+        cmd.env("BLUFFPROOF_SPEC", spec);
+    }
+    cmd
+}
+
+/// `detail`, followed by what the suite printed.
+fn with_output(mut detail: String, output: &str) -> String {
+    if !output.trim().is_empty() {
+        detail.push_str("\n\n");
+        detail.push_str(output.trim_end());
+    }
+    detail
+}
+
+/// Runs the suite with a socket for adapters.
+fn run_with_adapters(
+    cmd: Command,
+    suite: &Suite,
+    requirements: &ParityRequirements<'_>,
+    oracle: &TrustedOracle,
+) -> (Result<Output, String>, AdapterResults) {
+    #[cfg(unix)]
+    {
+        const SEED: &str = "BLUFFPROOF_PARITY_SEED";
+        let seed = suite.env.get(SEED).cloned();
+        let seed = seed.or_else(|| std::env::var(SEED).ok());
+        // Only `go test` is sure to start an adapter. Elsewhere the inputs wait for one.
+        let eager = suite.program().file_name() == Some(OsStr::new("go"));
+        super::adapter::Adapters {
+            requirements,
+            oracle,
+            seed: seed.as_deref(),
+            eager,
+        }
+        .run(cmd, suite.timeout)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (requirements, oracle);
+        (
+            super::suite_process::output(cmd, suite.timeout),
+            AdapterResults::default(),
+        )
+    }
+}
+
+impl AdapterResults {
+    /// The problems of the adapters, followed by what the suite printed.
+    fn explain(&self, output: &str) -> Option<String> {
+        if self.problems.is_empty() {
+            return None;
+        }
+        Some(with_output(self.problems.join("\n\n"), output))
+    }
+
+    fn missing(&self, feature: &FeatureSpec, tests: &str) -> String {
+        let mut message = format!(
+            "no adapter connected for spec {:?}, although {tests} has one. The command of the suite has to run that test: check that it selects the package and does not leave the test out",
+            feature.slug
+        );
+        if let Some(problem) = &self.unavailable {
+            let _ = write!(
+                message,
+                ". No adapter could connect, because Bluffproof {problem}"
+            );
+        }
+        if !self.skipped.is_empty() {
+            let _ = write!(
+                message,
+                ". Adapters connected for {}, which this suite does not cover",
+                self.skipped.join(", ")
+            );
+        }
+        message
+    }
+}
+
+/// Fails when the oracle got a request for a feature that an adapter answers for. An adapter has
+/// no reason to ask it, except to copy the answer.
+fn check_no_queries(
+    logs: &ParityLogs,
+    requirements: &ParityRequirements<'_>,
+    adapters: &AdapterResults,
+) -> Result<(), String> {
+    let requests = fs::read_dir(&logs.requests);
+    for entry in requests.map_err(|err| format!("reading oracle requests: {err}"))? {
+        let entry = entry.map_err(|err| format!("reading oracle requests: {err}"))?;
+        let bytes =
+            fs::read(entry.path()).map_err(|err| format!("reading oracle requests: {err}"))?;
+        let replies = fs::read(logs.replies.join(entry.file_name())).unwrap_or_default();
+        let mut replies = replies.split(|&byte| byte == b'\n');
+        for line in bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let reply = replies
+                .next()
+                .and_then(|reply| serde_json::from_slice(reply).ok());
+            let refused = reply.is_some_and(|reply| is_wire_error(&reply));
+            let request = std::str::from_utf8(line).ok();
+            let request = request.and_then(|line| gherkin::parse_unique_json(line).ok());
+            match request
+                .as_ref()
+                .and_then(|request| request["spec"].as_str())
+            {
+                Some(slug) if !adapters.passed.contains_key(requirements.normalize(slug)) => {}
+                None if refused => {}
+                named => {
+                    return Err(format!(
+                        "the suite asked the oracle about {}, but an adapter answers for that spec. An adapter must return what your code computes. Remove every use of BLUFFPROOF_ORACLE_BIN from the adapter and the code it calls.",
+                        named.map_or_else(
+                            || "a spec it did not name clearly".into(),
+                            |slug| format!("spec {slug:?}")
+                        )
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Joins what the adapters showed with what the tests in the suite reported themselves.
+fn check_evidence(
+    logs: &ParityLogs,
+    requirements: &ParityRequirements<'_>,
+    oracle: &TrustedOracle,
+    adapters: AdapterResults,
+) -> Result<SuiteEvidence, String> {
+    let (driven, rest): (Vec<_>, Vec<_>) = (requirements.targets.iter().copied())
+        .partition(|feature| adapters.passed.contains_key(&feature.slug));
+    if !driven.is_empty() {
+        check_no_queries(logs, requirements, &adapters)?;
+    }
+    for feature in &rest {
+        let tests = gherkin::harness::adapter_directory(&oracle.cwd, feature);
+        if let Some(tests) = tests.filter(|_| !driven.is_empty() || !logs.has_replies()) {
+            return Err(adapters.missing(feature, &tests));
+        }
+    }
+    if driven.is_empty() {
+        return check_parity_logs(logs, requirements, oracle);
+    }
+    let mut evidence = if rest.is_empty() && requirements.route_groups.is_empty() {
+        SuiteEvidence::none()
+    } else {
+        check_parity_logs(logs, &requirements.only(rest), oracle)?
+    };
+    evidence.add_adapters(&driven, adapters.passed, requirements)?;
+    Ok(evidence)
+}
+
 struct SuiteEvidence {
+    /// `runner` when Bluffproof made every comparison itself.
+    mode: &'static str,
     oracle_replies: usize,
     comparisons: usize,
     pub(super) tested: BTreeSet<(String, String)>,
     pub(super) compared: BTreeMap<String, usize>,
     inputs: RouteInputs,
+}
+
+impl SuiteEvidence {
+    fn none() -> Self {
+        Self {
+            mode: "runner",
+            oracle_replies: 0,
+            comparisons: 0,
+            tested: BTreeSet::new(),
+            compared: BTreeMap::new(),
+            inputs: RouteInputs::new(),
+        }
+    }
+
+    fn add_adapters(
+        &mut self,
+        driven: &[&FeatureSpec],
+        mut passed: BTreeMap<String, VerifiedComparisons>,
+        requirements: &ParityRequirements<'_>,
+    ) -> Result<(), String> {
+        for &feature in driven {
+            let found = passed.remove(&feature.slug).unwrap_or_default();
+            // The runner sends every required input. This keeps it to the same minimum as a suite.
+            check_feature_comparisons(feature, &found, requirements.inputs)?;
+            self.oracle_replies += found.count;
+            self.comparisons += found.count;
+            self.compared.insert(feature.slug.clone(), found.count);
+            self.inputs.insert(feature.slug.clone(), found.answers);
+            let names = found.harnesses.into_keys();
+            self.tested
+                .extend(names.map(|name| (feature.slug.clone(), name)));
+        }
+        Ok(())
+    }
 }
 
 /// Checks each route group's minimum and returns the replies counted across all groups.
@@ -950,7 +1260,7 @@ fn check_parity_logs(
     requirements: &ParityRequirements<'_>,
     oracle: &TrustedOracle,
 ) -> Result<SuiteEvidence, String> {
-    if !fs::read_dir(&logs.replies).is_ok_and(|mut entries| entries.next().is_some()) {
+    if !logs.has_replies() {
         return Err("test runner exited 0 without invoking BLUFFPROOF_ORACLE_BIN; ordinary unit tests do not establish Oracle Parity".into());
     }
     let mut observed = logs.observe(requirements)?;
@@ -973,6 +1283,7 @@ fn check_parity_logs(
         tested.extend(enough.map(|(harness, _)| (feature.slug.clone(), harness.clone())));
     }
     Ok(SuiteEvidence {
+        mode: "suite_reported",
         oracle_replies,
         comparisons: comparisons.values().map(|evidence| evidence.count).sum(),
         tested,
@@ -1881,6 +2192,10 @@ values = [value for value in range(120) if value != 13]
                 ),
             ),
             (rows.clone(), Some("wrote no start record")),
+            (
+                lines(&[started, &rows, &finished(1_001)]).replace("\"rust\"", "\"go\""),
+                Some("a generated Go test answers over BLUFFPROOF_ADAPTER_SOCKET"),
+            ),
             (
                 lines(&[started, &rows, &finished(1_001), &finished(0)]),
                 Some("wrote no start record for its final record"),
