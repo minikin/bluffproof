@@ -291,6 +291,9 @@ Files and toolchain:
   `bluffproof verify`, use the new `bluffproof verify --build-only` instead.
   The Action also saves only proofs that this command built. It kept build output that `verify` had
   refused, and the next commit could use it from the cache. Old caches are not used again.
+- `verify` deletes the compiled file of a module that Lake no longer builds, because its source is
+  gone or no target holds it any more. Lean still found that file, so a proof could pass with what
+  an older source said.
 - A shortened failure report always names the input that failed. It could leave out that line and
   keep the seed.
 - The Stop hook ignores a verification stamp that Git tracks. A commit could bring one for sources

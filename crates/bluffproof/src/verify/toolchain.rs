@@ -480,6 +480,7 @@ mod tests {
             lib_dir: formal.join(".lake/build/lib/lean"),
             ir_dir: formal.join(".lake/build/ir"),
             dir: formal.clone(),
+            config: toml::Table::new(),
         }];
         let check = || refuse_tracked_builds(&packages, &toml::Table::new());
         assert_eq!(check().is_err(), same);

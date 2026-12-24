@@ -636,6 +636,35 @@ fn build_output_that_a_commit_brought_is_not_used() {
     assert_rejected(root, "forbiddenScan", &["Git tracks formal/out/"]);
 }
 
+/// Lean finds the compiled file of a module that Lake no longer builds.
+#[test]
+fn a_module_that_lost_its_target_is_not_read_from_an_older_build() {
+    let project = hand_written_project(HONEST);
+    let root = project.path();
+    let lakefile = root.join("formal/lakefile.toml");
+    let limit = |value: u8| {
+        write(
+            &root.join("formal/Low/Def.lean"),
+            &format!("def Low.limit : Nat := {value}\n"),
+        );
+    };
+    let library = "\n[[lean_lib]]\nname = \"Low\"\nglobs = [\"Low.+\"]\n";
+    write(&lakefile, &format!("{LAKEFILE}{library}"));
+    limit(7);
+    write(
+        &root.join("formal/Specs/Basic.lean"),
+        "import Low.Def\n\ntheorem Shared.basic : Low.limit = 7 := rfl\n",
+    );
+    let Some((ok, json)) = proof_only(root) else {
+        return;
+    };
+    assert!(ok, "{json:#}");
+
+    write(&lakefile, LAKEFILE);
+    limit(8);
+    assert_rejected(root, "lakeBuild", &["Low"]);
+}
+
 #[test]
 fn build_only_runs_no_code_and_verifies_nothing() {
     let project = hand_written_project(HONEST);

@@ -2716,7 +2716,6 @@ fn build_modules(
         push_unique_target(&mut targets, &format!("+{}", spec.module_name));
         push_unique_target(&mut targets, &format!("+{}", spec.check_module()));
     }
-    one_source_per_module(&formal_dir, check.lakefile)?;
     let discarded = build_output::discard_unrecorded(&formal_dir, check.packages, oracle)?;
     if discarded > 0 {
         eprintln!(
@@ -3353,8 +3352,11 @@ fn push_unique_target(targets: &mut Vec<String>, target: &str) {
 }
 
 /// Two targets that find one module in different files make Lake pick one of them, which need not
-/// be the file the source checks read.
-fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<(), String> {
+/// be the file the source checks read. Returns the directory of the source of each module.
+fn one_source_per_module(
+    formal_dir: &Path,
+    lakefile: &toml::Table,
+) -> Result<BTreeMap<Vec<String>, PathBuf>, String> {
     let package = toml::Value::Table(lakefile.clone());
     let base = source_dir(formal_dir, &package, "the package")?;
     let mut sources: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
@@ -3382,7 +3384,7 @@ fn one_source_per_module(formal_dir: &Path, lakefile: &toml::Table) -> Result<()
             }
         }
     }
-    Ok(())
+    Ok(sources)
 }
 
 /// Every target the run builds: the package defaults and each declared library and executable,
