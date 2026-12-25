@@ -212,7 +212,7 @@ The hooks prevent accidents. They are not a sandbox: see
 ```
 
 `@v1` is the newest release and moves with each new 0.x or 1.x release.
-`@v0.2.0` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
+`@v0.2.1` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
 your test runner. On a pull request, it also lists removed and changed rules.
 [GitHub Action](docs/guides/github-action.md) has the whole workflow file and shows how to run `main`.
 

@@ -28,7 +28,7 @@ cargo binstall bluffproof
 
 ```bash
 cargo install --locked bluffproof
-cargo install --locked --git https://github.com/minikin/bluffproof --tag v0.2.0 bluffproof
+cargo install --locked --git https://github.com/minikin/bluffproof --tag v0.2.1 bluffproof
 ```
 
 **Release archive**, which needs no Rust toolchain. Each `v*` release carries archives for
@@ -58,7 +58,7 @@ not a replaced one. The attestation is signed separately. The GitHub Action make
 itself when it downloads a release and the runner has a logged-in GitHub CLI 2.49 or later, as
 the runners of GitHub do. Without one it says that the provenance was not checked.
 
-For release `v0.2.0`, this picks the target from `uname`, downloads its archive and
+For release `v0.2.1`, this picks the target from `uname`, downloads its archive and
 `SHA256SUMS`, checks the archive against its line in `SHA256SUMS` with `sha256sum` or
 `shasum`, unpacks the `bluffproof` binary and runs it. On any other OS or CPU, the chain
 stops before the download. Each
@@ -66,7 +66,7 @@ command runs only after the previous one succeeded, so a failed download stops t
 before stale files from an earlier attempt can be checked:
 
 ```bash
-tag=v0.2.0
+tag=v0.2.1
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
   Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;

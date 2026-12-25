@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
+A new description and new keywords on crates.io, and a new description for the GitHub Action.
+The tool works as in 0.2.0.
+
+### Changed
+
+- The description of the crate and of the GitHub Action says in plain words what Bluffproof does.
+- The crate has new keywords on crates.io: `ai-agents`, `lean`, `formal-verification`, `testing` and
+  `bdd`.
+
 ## [0.2.0] - 2026-12-24
 
 Bluffproof now checks its own evidence. After a pass, `verify` breaks the model on purpose and says
@@ -485,6 +496,7 @@ project's own test runner.
 - The Lean theorem audit accepts satisfiable enum guards and requires a
   kernel-checked proof before it reports a contradiction.
 
-[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/minikin/bluffproof/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/minikin/bluffproof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/minikin/bluffproof/releases/tag/v0.1.0

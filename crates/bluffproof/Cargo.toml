@@ -1,6 +1,6 @@
 [package]
 name = "bluffproof"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/minikin/bluffproof"
 homepage = "https://github.com/minikin/bluffproof#readme"
 documentation = "https://github.com/minikin/bluffproof/tree/main/docs"
 readme = "../../README.md"
-keywords = ["lean", "formal-verification", "differential-testing", "fuzzing"]
+keywords = ["ai-agents", "lean", "formal-verification", "testing", "bdd"]
 categories = ["command-line-utilities", "development-tools::testing"]
 description = "Catch the bugs your AI agent's tests miss: compares Rust, TypeScript, Python and Go code with a small Lean 4 model whose rules are proved."
 

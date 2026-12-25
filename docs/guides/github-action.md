@@ -24,7 +24,7 @@ jobs:
 ```
 
 `@v1` points at the newest `v0.x` or `v1.x` release and downloads its build. It moves with each
-release, also one that the changelog marks as breaking. `@v0.2.0` or a commit SHA of a release
+release, also one that the changelog marks as breaking. `@v0.2.1` or a commit SHA of a release
 keeps one build.
 
 This page describes `main`, which can be ahead of the newest release. Release 0.1.0 has no spec
