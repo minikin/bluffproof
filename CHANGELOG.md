@@ -17,6 +17,7 @@ The tool works as in 0.2.0.
 - The description of the crate and of the GitHub Action says in plain words what Bluffproof does.
 - The crate has new keywords on crates.io: `ai-agents`, `lean`, `formal-verification`, `testing` and
   `bdd`.
+- The five-minute start in the README installs the released CLI instead of building it from a clone.
 
 ## [0.2.0] - 2026-12-24
 

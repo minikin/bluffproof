@@ -124,6 +124,7 @@ tested and trusted, and what an author who wants to cheat could do. The
 ```bash
 cargo binstall bluffproof          # pre-built binary
 cargo install --locked bluffproof  # or build from source, with Rust 1.88 or later
+cargo install --locked --git https://github.com/minikin/bluffproof bluffproof  # unreleased, from main
 ```
 
 Without Rust, download a release archive for Linux or macOS and check its SHA-256, as
@@ -132,16 +133,15 @@ which can be ahead of the latest release. The [changelog](CHANGELOG.md) lists th
 
 ## Five-minute start
 
-This runs a finished example. You need Git and Rust, and no Lean knowledge. It builds the CLI from
-the same checkout, so that both match. `bluffproof toolchain` downloads Lean, which is large:
-version 4.36.0 takes 3.1 GB on disk on Linux x86_64, so the first run can take longer than five
-minutes.
+This runs a finished example. You need Git and Rust, and no Lean knowledge. The clone is only for
+the example, and `--branch v1` takes the one that belongs to the newest release.
+`bluffproof toolchain` downloads Lean, which is large: version 4.36.0 takes 3.1 GB on disk on Linux
+x86_64, so the first run can take longer than five minutes.
 
 ```bash
-git clone https://github.com/minikin/bluffproof
-cd bluffproof
-cargo install --locked --path crates/bluffproof
-cd examples/bdd-access
+cargo binstall bluffproof  # or: cargo install --locked bluffproof
+git clone --depth 1 --branch v1 https://github.com/minikin/bluffproof
+cd bluffproof/examples/bdd-access
 bluffproof toolchain --local
 bluffproof verify --require-suites
 ```
@@ -172,7 +172,8 @@ Counterexample (Rust suite)
 
 ## Use it on your code
 
-Give the [prompt](#give-this-to-your-coding-agent) to an agent, or follow the
+This needs no clone, only the [installed](#install) CLI. Give the
+[prompt](#give-this-to-your-coding-agent) to an agent, or follow the
 [tutorial](docs/getting-started.md), which shows every step with every line to copy. In short: write
 the rules in `specs/<slug>.feature.md`, let `bluffproof init` generate the rest, write the model and
 its proofs, connect the test to your code, and run `bluffproof verify --require-suites`. A project
