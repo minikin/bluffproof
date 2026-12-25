@@ -7,7 +7,7 @@ the same answers on many inputs. It finds disagreements. It does not prove your 
 <p align="center">
   <a href="https://github.com/minikin/bluffproof/actions/workflows/ci.yml"><img src="docs/assets/badges/ci.svg" alt="CI"></a>
   <a href="https://crates.io/crates/bluffproof"><img src="docs/assets/badges/crates.svg" alt="crates.io"></a>
-  <a href="#five-minute-start"><img src="docs/assets/badges/languages.svg" alt="languages"></a>
+  <a href="#start-in-your-project"><img src="docs/assets/badges/languages.svg" alt="languages"></a>
   <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="license"></a>
 </p>
 
@@ -121,30 +121,66 @@ tested and trusted, and what an author who wants to cheat could do. The
 
 ## Install
 
+Pick one. The first is the easiest.
+
+**Ready-made binary**, if you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
+
 ```bash
-cargo binstall bluffproof          # pre-built binary
-cargo install --locked bluffproof  # or build from source, with Rust 1.88 or later
-cargo install --locked --git https://github.com/minikin/bluffproof bluffproof  # unreleased, from main
+cargo binstall bluffproof
+```
+
+**Build the latest release yourself**, with Rust 1.88 or later:
+
+```bash
+cargo install --locked bluffproof
+```
+
+**Build what is in `main` now**, if you want changes that are not released yet:
+
+```bash
+cargo install --locked --git https://github.com/minikin/bluffproof bluffproof
 ```
 
 Without Rust, download a release archive for Linux or macOS and check its SHA-256, as
 [Install](docs/install.md) shows. These pages describe the `main` branch,
 which can be ahead of the latest release. The [changelog](CHANGELOG.md) lists the differences.
 
-## Five-minute start
+## Start in your project
 
-This runs a finished example. You need Git and Rust, and no Lean knowledge. The clone is only for
-the example, and `--branch v1` takes the one that belongs to the newest release.
-`bluffproof toolchain` downloads Lean, which is large: version 4.36.0 takes 3.1 GB on disk on Linux
-x86_64, so the first run can take longer than five minutes.
+You do not need to clone this repository. Run this in the root of your project, here for TypeScript:
 
 ```bash
-cargo binstall bluffproof  # or: cargo install --locked bluffproof
+bluffproof init 01-shipping --bdd --lang ts
+bluffproof toolchain --local
+bluffproof doctor
+```
+
+`init` writes a first spec, its Lean files and a test. Use `--lang rust`, `--lang python` or
+`--lang go` for the other languages. `toolchain` downloads Lean, which is large: version 4.36.0 takes
+3.1 GB on disk on Linux x86_64. The last line of `doctor` is `Ready.` or says what is missing.
+
+Then give the [prompt](#give-this-to-your-coding-agent) to an agent, or follow the
+[tutorial](docs/getting-started.md), which shows every step with every line to copy. In short: write
+the rules in `specs/<slug>.feature.md`, write the model and its proofs, connect the test to your code,
+and run `bluffproof verify --require-suites`. A project that uses OpenSpec can
+[compile its requirements in place](docs/guides/openspec.md).
+
+## Try a finished example
+
+This is optional. It shows a complete project that passes, before you write your own. The example is a
+folder of this repository, so you clone the repository to get its files. Nothing is installed from the
+clone: you use the `bluffproof` that you installed above. You also need Rust, because the example is
+written in it.
+
+```bash
 git clone --depth 1 --branch v1 https://github.com/minikin/bluffproof
 cd bluffproof/examples/bdd-access
 bluffproof toolchain --local
 bluffproof verify --require-suites
 ```
+
+`--branch v1` takes the example that belongs to the newest release. Leave it out if you installed
+from `main`.
 
 The output, shortened:
 
@@ -169,15 +205,6 @@ Counterexample (Rust suite)
   Expected: {"issued":false}
   Actual: {"issued":true}
 ```
-
-## Use it on your code
-
-This needs no clone, only the [installed](#install) CLI. Give the
-[prompt](#give-this-to-your-coding-agent) to an agent, or follow the
-[tutorial](docs/getting-started.md), which shows every step with every line to copy. In short: write
-the rules in `specs/<slug>.feature.md`, let `bluffproof init` generate the rest, write the model and
-its proofs, connect the test to your code, and run `bluffproof verify --require-suites`. A project
-that uses OpenSpec can [compile its requirements in place](docs/guides/openspec.md).
 
 ## Day to day
 
