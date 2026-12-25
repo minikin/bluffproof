@@ -10,7 +10,7 @@ documentation = "https://github.com/minikin/bluffproof/tree/main/docs"
 readme = "../../README.md"
 keywords = ["lean", "formal-verification", "differential-testing", "fuzzing"]
 categories = ["command-line-utilities", "development-tools::testing"]
-description = "Test AI-generated code with differential fuzzing against a reference compiled from a formally proven specification."
+description = "Catch the bugs your AI agent's tests miss: compares Rust, TypeScript, Python and Go code with a small Lean 4 model whose rules are proved."
 
 [[bin]]
 name = "bluffproof"

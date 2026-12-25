@@ -1,5 +1,5 @@
 name: "Bluffproof"
-description: "Test AI-generated code with differential fuzzing against a reference compiled from a formally proven specification."
+description: "Catch the bugs your AI agent's tests miss: compares your code with a small Lean 4 model whose rules are proved."
 
 branding:
   icon: shield
