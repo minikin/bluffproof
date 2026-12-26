@@ -274,12 +274,12 @@ The Action installs Lean and the CLI, not Node packages. Set up Node and install
 dependencies first:
 
 ```yaml
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - run: npm ci
-      - uses: minikin/bluffproof@v1
+- uses: actions/checkout@v4
+- uses: actions/setup-node@v4
+  with:
+    node-version: "22"
+- run: npm ci
+- uses: minikin/bluffproof@v1
 ```
 
 For a `web/` package, run `npm ci` there with `working-directory: web` and keep

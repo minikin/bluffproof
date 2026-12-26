@@ -1,8 +1,21 @@
 # Bluffproof
 
-Bluffproof compares your code with a second, small implementation of the same rules, written
-in Lean 4. You prove properties of that model once. Then your tests check that your code gives
-the same answers on many inputs. It finds disagreements. It does not prove your code correct.
+**Catch the bugs that your AI agent's tests miss.**
+
+When one agent writes both the code and its tests, a wrong assumption ends up in both, and the tests
+pass. Bluffproof takes the expected answers from somewhere else: a small model of your rules, with
+mathematical proofs that hold for every input and are checked by
+[Lean 4](https://lean-lang.org/).
+
+You approve the rules in plain language, written in
+[Gherkin](https://cucumber.io/docs/gherkin/reference/) or
+[OpenSpec](https://github.com/Fission-AI/OpenSpec). Bluffproof then tests your Rust, TypeScript, Python
+or Go code against the model and shows you an input where they differ. The rules are proved, your code
+is tested.
+
+You do not need to learn Lean. Your coding agent writes the model and the proofs, and Lean checks every
+proof itself, so a wrong proof is rejected no matter who wrote it. Your part is to check that the rules
+say what you mean.
 
 <p align="center">
   <a href="https://github.com/minikin/bluffproof/actions/workflows/ci.yml"><img src="docs/assets/badges/ci.svg" alt="CI"></a>
@@ -13,8 +26,10 @@ the same answers on many inputs. It finds disagreements. It does not prove your 
 
 ## See it catch a bug
 
-A shop ships orders of at least 100 for free. Smaller orders pay 7. This is the whole spec,
-[Gherkin](docs/reference/gherkin.md) written as Markdown:
+A shop ships orders of at least 100 for free. Smaller orders pay 7. Bluffproof reads such rules from
+[Gherkin](https://cucumber.io/docs/gherkin/reference/) ([supported syntax](docs/reference/gherkin.md)) or from an
+[OpenSpec](https://github.com/Fission-AI/OpenSpec) project ([guide](docs/guides/openspec.md)). This is the
+whole spec, Gherkin written as Markdown:
 
 ```markdown
 `@slug(01-shipping)`
@@ -162,7 +177,8 @@ bluffproof doctor
 Then give the [prompt](#give-this-to-your-coding-agent) to an agent, or follow the
 [tutorial](docs/getting-started.md), which shows every step with every line to copy. In short: write
 the rules in `specs/<slug>.feature.md`, write the model and its proofs, connect the test to your code,
-and run `bluffproof verify --require-suites`. A project that uses OpenSpec can
+and run `bluffproof verify --require-suites`. A project that uses
+[OpenSpec](https://github.com/Fission-AI/OpenSpec) can
 [compile its requirements in place](docs/guides/openspec.md).
 
 ## Try a finished example
@@ -235,23 +251,26 @@ The hooks prevent accidents. They are not a sandbox: see
 ## In CI
 
 ```yaml
-      - uses: actions/checkout@v4
-      - uses: minikin/bluffproof@v1
+steps:
+  - uses: actions/checkout@v4
+  - uses: minikin/bluffproof@v1
 ```
 
 `@v1` is the newest release and moves with each new 0.x or 1.x release.
-`@v0.2.1` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
+`@v0.2.2` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
 your test runner. On a pull request, it also lists removed and changed rules.
 [GitHub Action](docs/guides/github-action.md) has the whole workflow file and shows how to run `main`.
 
 ## Examples and spec library
 
-[examples/](examples) holds eight standalone projects. Four start from a Gherkin feature
+[examples/](examples) holds eight standalone projects. Four start from a
+[Gherkin](https://cucumber.io/docs/gherkin/reference/) feature
 ([bdd-access](examples/bdd-access), [bdd-rate-limit](examples/bdd-rate-limit),
 [go-rate-limit](examples/go-rate-limit), and [python-lease](examples/python-lease), which describes a
 sequence of commands), one from an
-OpenSpec capability ([openspec-shipping](examples/openspec-shipping)), and three check a
-published package against a hand-written spec
+[OpenSpec](https://github.com/Fission-AI/OpenSpec) capability
+([openspec-shipping](examples/openspec-shipping)), and three check a published package against a
+hand-written spec
 ([typescript-lru-cache](examples/typescript-lru-cache),
 [python-cidr-acl](examples/python-cidr-acl), [rust-semver](examples/rust-semver)).
 
