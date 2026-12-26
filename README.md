@@ -4,13 +4,18 @@
 
 When one agent writes both the code and its tests, a wrong assumption ends up in both, and the tests
 pass. Bluffproof takes the expected answers from somewhere else: a small model of your rules, with
-mathematical proofs that hold for every input and are checked by Lean 4.
+mathematical proofs that hold for every input and are checked by
+[Lean 4](https://lean-lang.org/).
 
 You approve the rules in plain language, written in
 [Gherkin](https://cucumber.io/docs/gherkin/reference/) or
 [OpenSpec](https://github.com/Fission-AI/OpenSpec). Bluffproof then tests your Rust, TypeScript, Python
 or Go code against the model and shows you an input where they differ. The rules are proved, your code
-is tested. You do not need to know Lean.
+is tested.
+
+You do not need to learn Lean. Your coding agent writes the model and the proofs, and Lean checks every
+proof itself, so a wrong proof is rejected no matter who wrote it. Your part is to check that the rules
+say what you mean.
 
 <p align="center">
   <a href="https://github.com/minikin/bluffproof/actions/workflows/ci.yml"><img src="docs/assets/badges/ci.svg" alt="CI"></a>
