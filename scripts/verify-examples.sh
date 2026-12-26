@@ -113,3 +113,30 @@ echo "==> Verifying examples/python-lease"
   "$BLUFFPROOF_BIN" compile --check
   "$BLUFFPROOF_BIN" verify --require-suites
 )
+
+echo "==> Verifying examples/openspec-refunds"
+(
+  cd "$REPO_ROOT/examples/openspec-refunds"
+  "$BLUFFPROOF_BIN" compile --check
+  "$BLUFFPROOF_BIN" verify --require-suites
+)
+
+echo "==> Verifying examples/openspec-subscription"
+(
+  cd "$REPO_ROOT/examples/openspec-subscription"
+  "$BLUFFPROOF_BIN" compile --check
+  "$BLUFFPROOF_BIN" verify --require-suites
+)
+
+echo "==> Verifying examples/openspec-permissions"
+(
+  cd "$REPO_ROOT/examples/openspec-permissions"
+  "$BLUFFPROOF_BIN" compile --check
+  unformatted="$(gofmt -l .)"
+  if [[ -n "$unformatted" ]]; then
+    echo "error: run gofmt -w on: $unformatted" >&2
+    exit 1
+  fi
+  go vet ./...
+  "$BLUFFPROOF_BIN" verify --require-suites
+)

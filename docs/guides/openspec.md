@@ -3,7 +3,16 @@
 A project that already keeps its requirements in [OpenSpec](https://github.com/Fission-AI/OpenSpec)
 can compile them where they are, without a copy under `specs/`. Each requirement becomes a
 rule that needs its own Lean theorem, and each scenario becomes a checked example.
-[examples/openspec-shipping](../../examples/openspec-shipping) is a complete project.
+
+Four complete projects show it:
+
+- [Shipping quote](../../examples/openspec-shipping), in Rust, is the smallest.
+- [Shop refunds](../../examples/openspec-refunds), in TypeScript, checks a proposed change before it is
+  archived.
+- [Subscription billing](../../examples/openspec-subscription), in Python, has rules over a sequence of
+  commands.
+- [Document permissions](../../examples/openspec-permissions), in Go, denies a suspended account for
+  every request.
 
 ## 1. List the capabilities
 
@@ -51,7 +60,8 @@ The system SHALL refuse a parcel that weighs more than 30000 grams.
 - `**WHEN**` text without a table or fence is a description. It is an error when it reads as
   a value, such as `weightGrams is 5`, because nothing would check it.
 - Declare an enum on its own line in the Purpose or in a requirement's text, before its first
-  scenario: `` `@enum(zone: domestic, international)` ``.
+  scenario: `` `@enum(zone: domestic, international)` ``. Put it in a requirement if a later change may
+  add a value, because a change cannot edit the Purpose.
 - Declare a field that can be negative or absent in the same places, with
   `` `@int(balance)` `` or `` `@optional(note)` ``, each on its own line. The absent value is
   `null`, as in `note is null`. A tag applies to the whole capability.
@@ -83,7 +93,8 @@ state after it:
 
 ## 3. Compile, prove and verify
 
-Run `bluffproof compile`, then write the model, the proofs and the parity adapter as
+Run `bluffproof compile`. The first run also installs the [files for coding agents](agents.md), unless
+you pass `--no-agents`. Then write the model, the proofs and the parity adapter as
 [for a feature](writing-a-spec.md#3-write-the-model-and-prove-the-rules).
 `bluffproof verify --require-suites` checks them.
 

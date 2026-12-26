@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Three examples for OpenSpec projects: shop refunds with a proposed change (TypeScript), subscription
+  billing as a sequence of commands (Python) and document permissions (Go).
+
 ## [0.2.2] - 2026-12-26
 
 A clearer README. The tool works as in 0.2.1.

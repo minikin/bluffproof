@@ -1,0 +1,11 @@
+{
+  "name": "openspec-refunds-example",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Standalone Bluffproof example verifying a refund policy and a proposed change to it, both kept in OpenSpec",
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

@@ -263,16 +263,25 @@ your test runner. On a pull request, it also lists removed and changed rules.
 
 ## Examples and spec library
 
-[examples/](examples) holds eight standalone projects. Four start from a
-[Gherkin](https://cucumber.io/docs/gherkin/reference/) feature
-([bdd-access](examples/bdd-access), [bdd-rate-limit](examples/bdd-rate-limit),
-[go-rate-limit](examples/go-rate-limit), and [python-lease](examples/python-lease), which describes a
-sequence of commands), one from an
-[OpenSpec](https://github.com/Fission-AI/OpenSpec) capability
-([openspec-shipping](examples/openspec-shipping)), and three check a published package against a
-hand-written spec
-([typescript-lru-cache](examples/typescript-lru-cache),
-[python-cidr-acl](examples/python-cidr-acl), [rust-semver](examples/rust-semver)).
+[examples/](examples) holds eleven standalone projects. Each one is complete and passes.
+
+These read their rules from an [OpenSpec](https://github.com/Fission-AI/OpenSpec) project:
+
+| Example | Language | What it shows |
+|---|---|---|
+| [Shop refunds](examples/openspec-refunds) | TypeScript | A proposed change, checked before it is archived |
+| [Subscription billing](examples/openspec-subscription) | Python | Rules over a sequence of events: trial, failed payment, cancellation |
+| [Document permissions](examples/openspec-permissions) | Go | A rule that holds for every request: a suspended account is always denied |
+| [Shipping quote](examples/openspec-shipping) | Rust | The smallest one to start from |
+
+These start from a [Gherkin](https://cucumber.io/docs/gherkin/reference/) feature:
+[bdd-access](examples/bdd-access) and [bdd-rate-limit](examples/bdd-rate-limit) in Rust,
+[go-rate-limit](examples/go-rate-limit) in Go, and [python-lease](examples/python-lease), which
+describes a sequence of commands in Python.
+
+These check a published package against a hand-written spec:
+[typescript-lru-cache](examples/typescript-lru-cache), [python-cidr-acl](examples/python-cidr-acl)
+and [rust-semver](examples/rust-semver).
 
 The repository also holds a [spec library](specs/README.md) to copy from: 36 specs, 330 theorems
 and 139 examples, each spec with Rust, TypeScript and Python implementations.

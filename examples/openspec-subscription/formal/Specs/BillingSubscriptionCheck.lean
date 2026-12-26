@@ -1,0 +1,8 @@
+import Specs.BillingSubscription
+
+#print axioms Specs.BillingSubscription.rule_1_a_trial_gives_access_for_its_number_of_days
+#print axioms Specs.BillingSubscription.rule_2_a_successful_payment_activates_the_subscription
+#print axioms Specs.BillingSubscription.rule_3_a_failed_payment_starts_the_grace_period
+#print axioms Specs.BillingSubscription.rule_4_only_an_active_subscription_can_start_a_grace_period
+#print axioms Specs.BillingSubscription.rule_5_cancellation_is_final
+#print axioms Specs.BillingSubscription.rule_6_an_access_check_changes_nothing

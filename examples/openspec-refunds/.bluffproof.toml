@@ -1,0 +1,3 @@
+[openspec]
+capabilities = ["orders/refunds"]
+changes = ["refund-damaged-items"]
