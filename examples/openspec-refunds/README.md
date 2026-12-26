@@ -66,19 +66,21 @@ The model, the proofs, the test and the code stay as they are, because they alre
 
 ## Break it
 
-In `src/refund.ts`, change `daysSinceDelivery <= FULL_REFUND_DAYS` to `daysSinceDelivery < FULL_REFUND_DAYS`. A return on day 30 now gets only half. `bluffproof verify --require-suites` exits with 13 and prints this, shortened:
+In `src/refund.ts`, change `reason === 'damaged'` to `reason === 'damaged' && finalSale`. The full refund for damage now covers final-sale items only. All eight scenarios still pass, because the one that refunds a damaged item is about a final-sale item. `bluffproof verify --require-suites` exits with 13 and prints this, shortened:
 
 ```text
 bluffproof verify FAILED: 1/1 specs, 6 theorems, 8 examples (leanprover/lean4:v4.36.0)
 Failed stage: Oracle Parity
   Proofs: passed | Corpus: passed | Parity: failed
   OpenSpec: 1 of 1 capabilities in this run; changes applied: refund-damaged-items
-  [FAIL] TypeScript (337ms): node --test tests/orders_refunds.oracle.test.ts
+  [FAIL] TypeScript (249ms): node --test tests/orders_refunds.oracle.test.ts
 
 Counterexample (TypeScript suite)
-  Input: {"daysSinceDelivery":30,"finalSale":false,"paidCents":4999,"reason":"changedMind"}
-  Expected: {"refundCents":4999}
-  Actual: {"refundCents":2499}
+  Input: {"daysSinceDelivery":31,"finalSale":false,"paidCents":1,"reason":"damaged"}
+  Expected: {"refundCents":1}
+  Actual: {"refundCents":0}
 ```
 
-`Expected` is the answer of the model, and `Actual` is the answer of the code. Change `<` back to `<=`, and the command passes again.
+`Expected` is the answer of the model, and `Actual` is the answer of the code: a damaged item on day 31 gets half of 1 cent, rounded down. Undo the change, and the command passes again.
+
+The failed run also saves the input to `specs/corpus/orders-refunds.jsonl`. In your own project, commit that file, because every later run compares it first. Here, delete it.
