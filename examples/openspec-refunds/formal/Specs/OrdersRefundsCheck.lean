@@ -1,0 +1,8 @@
+import Specs.OrdersRefunds
+
+#print axioms Specs.OrdersRefunds.rule_1_final_sale_items_are_not_refunded
+#print axioms Specs.OrdersRefunds.rule_2_full_refund_up_to_day_30
+#print axioms Specs.OrdersRefunds.rule_3_half_refund_from_day_31_to_day_60
+#print axioms Specs.OrdersRefunds.rule_4_no_refund_after_day_60
+#print axioms Specs.OrdersRefunds.rule_5_a_refund_is_never_above_the_amount_paid
+#print axioms Specs.OrdersRefunds.rule_6_damaged_items_are_refunded_in_full_up_to_day_60
