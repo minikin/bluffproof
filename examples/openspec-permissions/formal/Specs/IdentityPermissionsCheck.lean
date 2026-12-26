@@ -1,0 +1,8 @@
+import Specs.IdentityPermissions
+
+#print axioms Specs.IdentityPermissions.rule_1_a_suspended_account_is_always_denied
+#print axioms Specs.IdentityPermissions.rule_2_every_other_account_may_read
+#print axioms Specs.IdentityPermissions.rule_3_editing_needs_an_editor_an_admin_or_the_owner
+#print axioms Specs.IdentityPermissions.rule_4_deleting_and_sharing_need_an_admin_or_the_owner
+#print axioms Specs.IdentityPermissions.rule_5_a_locked_document_cannot_be_edited_or_deleted
+#print axioms Specs.IdentityPermissions.rule_6_an_archived_document_cannot_be_edited_or_shared
