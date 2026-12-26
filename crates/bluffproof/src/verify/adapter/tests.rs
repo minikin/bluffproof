@@ -615,10 +615,16 @@ fn an_input_that_ends_the_process_is_kept() {
 fn an_earlier_case_can_end_the_process() {
     let project = Project::new("adapter-background", &[SHIP]);
     let (entry, observed) = project.run(
+        // A fast computer could finish all cases before the timer, so a later case waits for it.
         "import threading
+after = []
 def evaluate(value):
     if value['total'] == 6000:
         threading.Timer(0.02, lambda: os._exit(2)).start()
+        after.append(0)
+    elif after:
+        after[0] += 1
+        if after[0] == 20: time.sleep(50)
     return ship(value)
 Adapter().run(evaluate)",
     );
