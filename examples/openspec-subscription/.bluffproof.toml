@@ -1,0 +1,5 @@
+[openspec]
+capabilities = ["billing/subscription"]
+
+[suites.Python]
+command = ["python3", "-m", "unittest", "discover", "-s", "tests"]
