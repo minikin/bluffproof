@@ -55,15 +55,15 @@ before it, on an invalid input or while installing the CLI or Lean, every output
 check the step's `outcome` before reading an empty `failed-stage` as success:
 
 ```yaml
-      - uses: minikin/bluffproof@v1
-        id: bluffproof
-      - if: always()
-        env:
-          OUTCOME: ${{ steps.bluffproof.outcome }}
-          STATUS: ${{ steps.bluffproof.outputs.status }}
-          STAGE: ${{ steps.bluffproof.outputs.failed-stage }}
-        run: |
-          echo "step outcome: $OUTCOME"
-          echo "verify status: ${STATUS:-none, verify did not run}"
-          echo "failed stage: ${STAGE:-none}"
+- uses: minikin/bluffproof@v1
+  id: bluffproof
+- if: always()
+  env:
+    OUTCOME: ${{ steps.bluffproof.outcome }}
+    STATUS: ${{ steps.bluffproof.outputs.status }}
+    STAGE: ${{ steps.bluffproof.outputs.failed-stage }}
+  run: |
+    echo "step outcome: $OUTCOME"
+    echo "verify status: ${STATUS:-none, verify did not run}"
+    echo "failed stage: ${STAGE:-none}"
 ```

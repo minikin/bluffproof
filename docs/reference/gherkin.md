@@ -1,7 +1,7 @@
 # Gherkin reference
 
-A Gherkin feature lists rules, and examples of them as `Given`, `When` and `Then`. `compile` accepts
-this subset of Gherkin, in classic `.feature` files and in Cucumber Markdown `.feature.md` files.
+A [Gherkin](https://cucumber.io/docs/gherkin/reference/) feature lists rules, and examples of them as
+`Given`, `When` and `Then`. `compile` accepts this subset of Gherkin, in classic `.feature` files and in Cucumber Markdown `.feature.md` files.
 Both compile to the same Lean module. The tables below use the classic syntax, and
 [Cucumber Markdown](#cucumber-markdown) shows how each construct looks in Markdown.
 [Write a spec](../guides/writing-a-spec.md) is the guide.

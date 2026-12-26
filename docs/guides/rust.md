@@ -264,8 +264,8 @@ See [Configuration file](../reference/config.md).
 `ubuntu-latest` runners ship `cargo`, so two steps are enough:
 
 ```yaml
-      - uses: actions/checkout@v4
-      - uses: minikin/bluffproof@v1
+- uses: actions/checkout@v4
+- uses: minikin/bluffproof@v1
 ```
 
 [GitHub Action](github-action.md) lists the inputs.

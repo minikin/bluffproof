@@ -24,7 +24,7 @@ jobs:
 ```
 
 `@v1` points at the newest `v0.x` or `v1.x` release and downloads its build. It moves with each
-release, also one that the changelog marks as breaking. `@v0.2.1` or a commit SHA of a release
+release, also one that the changelog marks as breaking. `@v0.2.2` or a commit SHA of a release
 keeps one build.
 
 This page describes `main`, which can be ahead of the newest release. Release 0.1.0 has no spec
@@ -35,11 +35,11 @@ To run an unreleased commit of `main`, pin the Action to that commit SHA and set
 `binary` input to a CLI built from the same commit in an earlier step:
 
 ```yaml
-      - uses: actions/checkout@v4
-      - run: cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit-sha> --root .bluffproof-cli bluffproof
-      - uses: minikin/bluffproof@<commit-sha>
-        with:
-          binary: .bluffproof-cli/bin/bluffproof
+- uses: actions/checkout@v4
+- run: cargo install --locked --git https://github.com/minikin/bluffproof --rev <commit-sha> --root .bluffproof-cli bluffproof
+- uses: minikin/bluffproof@<commit-sha>
+  with:
+    binary: .bluffproof-cli/bin/bluffproof
 ```
 
 `pull-requests: write` lets the Action post a pull request comment on failure and update an
@@ -84,16 +84,16 @@ The Action installs Lean and the CLI, not your test runner. `ubuntu-latest` runn
 before the Bluffproof step:
 
 ```yaml
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - run: npm ci
-      - uses: astral-sh/setup-uv@v5
-      - run: |
-          uv venv .venv
-          uv pip install --python .venv/bin/python pytest hypothesis
-      - uses: minikin/bluffproof@v1
+- uses: actions/checkout@v4
+- uses: actions/setup-node@v4
+  with:
+    node-version: "22"
+- run: npm ci
+- uses: astral-sh/setup-uv@v5
+- run: |
+    uv venv .venv
+    uv pip install --python .venv/bin/python pytest hypothesis
+- uses: minikin/bluffproof@v1
 ```
 
 `verify` puts `.venv/bin` from the project root on `PATH` itself. The
@@ -118,9 +118,9 @@ The spec diff compares text and flags changes for a human. It does not judge wha
 mean, and it does not fail the run. To require a clean diff, set `fail-on-weakening`:
 
 ```yaml
-      - uses: minikin/bluffproof@v1
-        with:
-          fail-on-weakening: "true"
+- uses: minikin/bluffproof@v1
+  with:
+    fail-on-weakening: "true"
 ```
 
 Verification still runs first, so its report is not lost. With this input, a change to an
@@ -173,18 +173,18 @@ GitHub sets `CI`.
 **Proofs only, while the harness is not written yet:**
 
 ```yaml
-      - uses: minikin/bluffproof@v1
-        with:
-          proof-only: "true"
+- uses: minikin/bluffproof@v1
+  with:
+    proof-only: "true"
 ```
 
 **A subdirectory project, with named suites from its config:**
 
 ```yaml
-      - uses: minikin/bluffproof@v1
-        with:
-          working-directory: services/billing
-          suite: core, web
+- uses: minikin/bluffproof@v1
+  with:
+    working-directory: services/billing
+    suite: core, web
 ```
 
 **A CLI built earlier in the same job.** This repository's own
@@ -192,11 +192,11 @@ GitHub sets `CI`.
 hands it to the Action from the same checkout, so every pull request tests both together:
 
 ```yaml
-      - run: cargo build --locked -p bluffproof --bin bluffproof
-      - uses: ./
-        with:
-          binary: target/debug/bluffproof
-          require-suites: "true"
+- run: cargo build --locked -p bluffproof --bin bluffproof
+- uses: ./
+  with:
+    binary: target/debug/bluffproof
+    require-suites: "true"
 ```
 
 [Inputs and outputs](../reference/github-action.md) lists every setting, and shows how a later step

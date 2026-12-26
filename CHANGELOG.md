@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-26
+
+A clearer README. The tool works as in 0.2.1.
+
+### Changed
+
+- The README starts with the problem that Bluffproof solves, and says what is proved and what is
+  tested.
+- The first section of the README says that Bluffproof reads rules from Gherkin or from an OpenSpec
+  project, and links to both.
+- The workflow snippets in the README and the guides have no extra indentation.
+
 ## [0.2.1] - 2026-12-25
 
 A new description and new keywords on crates.io, and a new description for the GitHub Action.
@@ -498,7 +510,8 @@ project's own test runner.
 - The Lean theorem audit accepts satisfiable enum guards and requires a
   kernel-checked proof before it reports a contradiction.
 
-[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/minikin/bluffproof/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/minikin/bluffproof/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/minikin/bluffproof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/minikin/bluffproof/releases/tag/v0.1.0

@@ -289,23 +289,23 @@ The Action installs Lean and the CLI, not Python packages. With uv, `uv sync` cr
 `.venv/` at the root with the dev group installed:
 
 ```yaml
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync
-      - uses: minikin/bluffproof@v1
+- uses: actions/checkout@v4
+- uses: astral-sh/setup-uv@v5
+- run: uv sync
+- uses: minikin/bluffproof@v1
 ```
 
 With pip:
 
 ```yaml
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: |
-          python -m venv .venv
-          .venv/bin/pip install pytest hypothesis
-      - uses: minikin/bluffproof@v1
+- uses: actions/checkout@v4
+- uses: actions/setup-python@v5
+  with:
+    python-version: "3.12"
+- run: |
+    python -m venv .venv
+    .venv/bin/pip install pytest hypothesis
+- uses: minikin/bluffproof@v1
 ```
 
 [GitHub Action](github-action.md) lists the inputs.
