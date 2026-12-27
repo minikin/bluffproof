@@ -220,7 +220,8 @@ jobs:
       matrix:
         part: ${{ fromJSON(github.event_name == 'pull_request' && '["system"]' || '["parity", "proofs", "score", "rest"]') }}
     runs-on: ${{ matrix.part == 'system' && 'macos-15-intel' || 'macos-15' }}
-    timeout-minutes: 60
+    # `score` takes from 49 to more than 60 minutes, depending on the machine.
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
