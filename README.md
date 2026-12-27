@@ -16,8 +16,9 @@ tests pass. Bluffproof gets the expected answers from an independent model in
 1. **You approve the rules** in plain language, in
    [Gherkin](https://cucumber.io/docs/gherkin/reference/) or
    [OpenSpec](https://github.com/Fission-AI/OpenSpec).
-2. **Your coding agent writes the model and the proofs.** You do not need to learn Lean. Lean
-   rejects every wrong proof, whoever wrote it.
+2. **Your coding agent writes the model and the proofs.** You do not need to learn Lean, because
+   the agent writes the Lean code and Lean's checker rejects any wrong proof, whoever wrote it. Your
+   part is only to check that the plain-language rules say what you mean.
 3. **Bluffproof tests your Rust, TypeScript, Python or Go code** against the proved model and gives
    you the smallest input where they disagree. The rules are proved, your code is tested.
 
@@ -252,7 +253,7 @@ steps:
 ```
 
 `@v1` is the newest release and moves with each new 0.x or 1.x release.
-`@v0.2.2` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
+`@v0.2.3` or a release commit SHA stays on one build. The Action installs the CLI and Lean, not
 your test runner. On a pull request, it also lists removed and changed rules.
 [GitHub Action](docs/guides/github-action.md) has the whole workflow file and shows how to run `main`.
 
