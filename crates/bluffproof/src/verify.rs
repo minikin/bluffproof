@@ -1354,9 +1354,12 @@ fn verify_and_stamp(
     finalize_verify(report, opts, code, || {
         if let Some((before, stamp)) = pending {
             let lake_outputs = lake_outputs.clone()?;
-            let final_hash =
-                agents::fingerprint_with(root, config_path, &[], lake_outputs.as_ref())?;
-            require_snapshot(&before, &snapshot, lake_outputs.as_ref())?;
+            let final_hash = if outputs.is_empty() {
+                before.fingerprint
+            } else {
+                require_snapshot(&before, &snapshot, lake_outputs.as_ref())?;
+                agents::fingerprint_with(root, config_path, &[], lake_outputs.as_ref())?
+            };
             stamp.persist(root, config_path, lake_outputs.as_ref(), &final_hash)?;
         }
         Ok(())
@@ -1465,12 +1468,13 @@ fn lean_environment(
         .flatten()
         .chain(&elan_home)
         .any(|path| leads_into(path, &project));
-    let planted = commands
+    let candidates: Vec<&Path> = commands
         .iter()
         .flatten()
         .chain(&elan_home)
-        .try_for_each(|path| toolchain::refuse_tracked(repo_root, path));
-    if let Err(err) = planted {
+        .map(PathBuf::as_path)
+        .collect();
+    if let Err(err) = toolchain::refuse_tracked_any(repo_root, &candidates) {
         report.preflight_failure = Some("Toolchain");
         report.failure_excerpt = Some(err);
         return Err(1);
@@ -1535,7 +1539,7 @@ fn verify_project(
     };
     let (path_env, elan_home, lean_path) = tools;
     // The copy of a fresh run holds the oracle, so it lives until the suites are done.
-    let Some((_fresh, gates)) = lean_gates_in_place(
+    let Some((_fresh, mut gates)) = lean_gates_in_place(
         repo_root,
         (opts, plan),
         lakefile,
@@ -1546,7 +1550,9 @@ fn verify_project(
         return 1;
     };
     note_toolchain(repo_root, &gates.tools, report);
+    let preparation = gates.preparation.take();
     if opts.proof_only {
+        finish_preparation(preparation);
         report.passed = true;
         return 0;
     }
@@ -1603,19 +1609,84 @@ fn verify_project(
         report,
     );
     note_override(override_used.as_ref(), report);
-    if code != 0 || plan.strength.enabled == Some(false) {
+    if code != 0 {
         return code;
     }
+    score_project_strength(
+        repo_root,
+        (opts, plan),
+        lakefile,
+        (&gates, preparation),
+        oracle_path,
+        parity_specs,
+        report,
+    )
+}
+
+fn finish_preparation(preparation: Option<Preparation>) {
+    if let Some(preparation) = preparation {
+        preparation.finish();
+    }
+}
+
+fn score_project_strength(
+    repo_root: &Path,
+    (opts, plan): (&VerifyOptions, &SuitePlan),
+    lakefile: &Result<toml::Table, String>,
+    (gates, preparation): (&LeanGateResult, Option<Preparation>),
+    oracle_path: Result<PathBuf, String>,
+    parity_specs: ParityFeatures<'_>,
+    report: &mut VerifyReport,
+) -> i32 {
+    if plan.strength.enabled == Some(false) {
+        finish_preparation(preparation);
+        return 0;
+    }
     // Every check has passed. From here on only a threshold of the project can fail the run.
+    let sources = spec_sources(repo_root, lakefile);
+    let results = strength_results(
+        repo_root,
+        opts,
+        gates,
+        oracle_path.as_deref().ok(),
+        sources.as_deref(),
+        report,
+    );
     let context = strength::Context {
         root: repo_root,
-        sources: spec_sources(repo_root, lakefile),
+        sources,
         tools: &gates.tools,
         oracle: strength_oracle(repo_root, oracle_path, report),
+        results,
     };
     let jobs = strength::jobs(parity_specs, report);
     report.strength = strength::score(&context, &jobs);
+    finish_preparation(preparation);
     check_strength(plan.strength.min_percent, parity_specs, report)
+}
+
+fn strength_results(
+    repo_root: &Path,
+    opts: &VerifyOptions,
+    gates: &LeanGateResult,
+    oracle: Option<&Path>,
+    sources: Option<&Path>,
+    report: &VerifyReport,
+) -> Option<results::StrengthResults> {
+    if report.oracle_override_unmatched {
+        return None;
+    }
+    report.proof_cache.as_ref()?.key.as_ref()?;
+    let store = proof_cache::Store::choose(&opts.cache, opts.fresh, repo_root)
+        .ok()??
+        .results()?;
+    results::StrengthResults::open(
+        store,
+        &gates.packages,
+        oracle?,
+        (repo_root, sources),
+        &gates.tools,
+    )
 }
 
 /// Refuses an oracle that this run did not build when the project requires suites.
@@ -1808,8 +1879,9 @@ fn lean_gates_in_place(
         Ok(cache) => cache,
         Err(err) => return save_proofs_failed(report, &err),
     };
+    let build_root = fresh.as_ref().map_or(repo_root, fresh::FreshProject::root);
     let gates = run_lean_gates(
-        fresh.as_ref().map_or(repo_root, fresh::FreshProject::root),
+        (repo_root, build_root),
         (opts, plan),
         lakefile,
         (lean_path, elan_home),
@@ -1882,10 +1954,13 @@ struct LeanGateResult {
     all_classic_stems: Vec<String>,
     route_stems: gherkin::compiler::MainRouteMap,
     support_stems: BTreeSet<String>,
+    packages: Vec<lake_policy::LakePackage>,
     oracle: Result<OracleTarget, String>,
     tools: LeanTools,
     /// Holds the oracle and the modules of saved proofs until the suites are done.
     cache: Option<ProofCache>,
+    /// Compiles native Lean checks in the background while suites run; dropped on early failure.
+    preparation: Option<Preparation>,
 }
 
 #[derive(Clone, Copy)]
@@ -2825,7 +2900,7 @@ fn specs_left_out(formal_dir: &Path, specs_root: &Path, specs: &[DiscoveredSpec]
 
 /// `lakefile` is the effective Lake configuration this run read, or the error reading it.
 fn run_lean_gates(
-    repo_root: &Path,
+    (project_root, repo_root): (&Path, &Path),
     (opts, plan): (&VerifyOptions, &SuitePlan),
     lakefile: &Result<toml::Table, String>,
     (path_env, elan_home): (&OsStr, Option<&Path>),
@@ -2852,6 +2927,9 @@ fn run_lean_gates(
     let packages_found = packages.as_deref().unwrap_or_default();
     scan_sources(&formal_dir, &main_path, packages_found, report)?;
     let checked = check_features(repo_root, opts, lakefile.as_ref().ok(), &oracle, report)?;
+    if project_root != repo_root {
+        check_features(project_root, opts, lakefile.as_ref().ok(), &oracle, report)?;
+    }
     let configured = lakefile
         .as_ref()
         .map_err(Clone::clone)
@@ -2866,7 +2944,7 @@ fn run_lean_gates(
     };
     let (specs_root, specs) = find_specs(&formal_dir, lakefile, spec_filter, report)?;
 
-    if let Err(err) = preflight_suites(repo_root, plan, &checked) {
+    if let Err(err) = preflight_suites(project_root, plan, &checked) {
         parity_failed(report, err);
         return None;
     }
@@ -2883,25 +2961,28 @@ fn run_lean_gates(
         entry_path: &main_path,
         lakefile,
         filtered: spec_filter.is_some(),
-        programs: Arc::new(Programs::new(&opts.cache, opts.fresh, repo_root)),
+        programs: Arc::new(Programs::new(&opts.cache, opts.fresh, project_root)),
     };
     let tool_env = (path_env, elan_home);
-    let proofs = reuse_or_check_proofs(&check, opts, tool_env, &mut oracle, cache, report)?;
+    let (proofs, preparation) =
+        reuse_or_check_proofs(&check, (opts, plan), tool_env, &mut oracle, cache, report)?;
 
     replay_checked_build(&formal_dir, &oracle, &checked.features, cache, report)?;
     if let Err(err) = cache.keep(&check, opts, &proofs.0, &proofs.1) {
         return save_proofs_failed(report, &err);
     }
 
-    Some(finish_lean_gates(
-        repo_root,
-        &specs_root,
+    let mut gates = finish_lean_gates(
+        (repo_root, &specs_root),
+        packages,
         checked,
         &specs,
         proofs,
         oracle,
         report,
-    ))
+    );
+    gates.preparation = preparation;
+    Some(gates)
 }
 
 /// The directory of the specs and those that this run checks. Notes the others in the report.
@@ -3012,12 +3093,12 @@ fn check_features(
 /// these stages.
 fn reuse_or_check_proofs(
     check: &LeanCheck<'_>,
-    opts: &VerifyOptions,
+    (opts, plan): (&VerifyOptions, &SuitePlan),
     (path_env, elan_home): (&OsStr, Option<&Path>),
     oracle: &mut Result<OracleTarget, String>,
     cache: &mut ProofCache,
     report: &mut VerifyReport,
-) -> Option<(SpecAxioms, LeanTools)> {
+) -> Option<((SpecAxioms, LeanTools), Option<Preparation>)> {
     if let Err(err) = toolchain::refuse_tracked_builds(check.packages, check.lakefile) {
         report.forbidden_scan = GateStatus::Failed;
         report.failure_excerpt = Some(format!("Forbidden Lean construct scan failed:\n{err}"));
@@ -3034,7 +3115,7 @@ fn reuse_or_check_proofs(
             report.lake_build = GateStatus::Passed;
             report.kernel_check = GateStatus::Passed;
             report.axiom_audit = GateStatus::Passed;
-            return Some((hit.axioms, hit.tools));
+            return Some(((hit.axioms, hit.tools), None));
         }
         Ok(None) => {}
         Err(err) => return save_proofs_failed(report, &err),
@@ -3048,7 +3129,7 @@ fn reuse_or_check_proofs(
         }
     };
     // The checks after the build need these, and compiling them can use the time that Lake takes.
-    let preparation = Preparation::start(&check.programs, &needed_programs(check, opts));
+    let preparation = Preparation::start(&check.programs, &needed_programs(check, opts, plan));
     let binary = oracle.as_ref().ok().map(|target| target.binary.as_path());
     let built = build_modules(check, binary, path_env, elan_home);
     if let Err(err) = built {
@@ -3064,17 +3145,23 @@ fn reuse_or_check_proofs(
     }
     cache.built(check.packages, oracle);
     let proofs = run_proof_checks(check, &sources, path_env, elan_home, cache, report)?;
-    preparation.finish();
-    Some(proofs)
+    Some((proofs, Some(preparation)))
 }
 
-fn needed_programs(check: &LeanCheck<'_>, opts: &VerifyOptions) -> Vec<&'static native::Program> {
+fn needed_programs(
+    check: &LeanCheck<'_>,
+    opts: &VerifyOptions,
+    plan: &SuitePlan,
+) -> Vec<&'static native::Program> {
     if opts.until == Until::Build {
         return Vec::new();
     }
     let mut needed = vec![&native::MEANING, &native::AUDIT];
     if !opts.proof_only && !check.features.is_empty() {
         needed.push(&native::CONSTANTS);
+    }
+    if !opts.proof_only && !plan.suites.is_empty() && plan.strength.enabled != Some(false) {
+        needed.push(&native::STRENGTH);
     }
     needed
 }
@@ -3218,18 +3305,33 @@ fn run_proof_checks(
             return None;
         }
     };
-    if let Err(err) = cache.check_kernel(&records.modules, check.filtered, &tools) {
+    let audited = verify_audit(check.blocks, check.specs, &records);
+    let needs_meaning = audited.is_ok()
+        || audited
+            .as_ref()
+            .is_err_and(|err| err.starts_with("VACUOUS_THM:"));
+    let (kernel, meaning) = thread::scope(|scope| {
+        let meaning =
+            needs_meaning.then(|| scope.spawn(|| check_meaning(&tools, check, sources, &records)));
+        let kernel = cache.check_kernel(&records.modules, check.filtered, &tools);
+        let meaning = meaning.map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        (kernel, meaning)
+    });
+    if let Err(err) = kernel {
         report.kernel_check = GateStatus::Failed;
         report.failure_excerpt = Some(format!("leanchecker failed:\n{err}"));
         return None;
     }
     report.kernel_check = GateStatus::Passed;
 
-    let meaning = || check_meaning(&tools, check, sources, &records);
-    let result = match verify_audit(check.blocks, check.specs, &records) {
-        Ok(map) => meaning().map(|()| map),
-        Err(err) if err.starts_with("VACUOUS_THM:") => Err(with_other_errors(err, meaning())),
-        Err(err) => Err(err),
+    let result = match (audited, meaning) {
+        (Ok(map), Some(meaning)) => meaning.map(|()| map),
+        (Err(err), Some(meaning)) => Err(with_other_errors(err, meaning)),
+        (result, None) => result,
     };
     match result {
         Ok(map) => {
@@ -3524,8 +3626,8 @@ fn parity_oracle_binary(
 }
 
 fn finish_lean_gates(
-    repo_root: &Path,
-    specs_root: &Path,
+    (repo_root, specs_root): (&Path, &Path),
+    packages: Vec<lake_policy::LakePackage>,
     checked: gherkin::compiler::CheckedFeatures,
     specs: &[DiscoveredSpec],
     (mut axioms, tools): (SpecAxioms, LeanTools),
@@ -3568,9 +3670,11 @@ fn finish_lean_gates(
         all_classic_stems,
         route_stems,
         support_stems: gherkin::compiler::support_module_stems(specs_root),
+        packages,
         oracle,
         tools,
         cache: None,
+        preparation: None,
     }
 }
 
@@ -3606,40 +3710,82 @@ fn verify_bdd_scenarios(
             target.entry.display()
         ));
     }
-    let binary = &target.binary;
     let temp = TempDirGuard::new("bluffproof-scenarios")?;
-    for feature in features {
-        let slug = feature.slug.as_str();
-        let alias = strip_numeric_prefix(slug);
-        for route in [slug].into_iter().chain((alias != slug).then_some(alias)) {
-            let probe = json!({"__bluffproof_probe__": null});
-            let requests: Vec<String> = feature
+    let primary: Vec<(&FeatureSpec, &str)> = features
+        .iter()
+        .map(|feature| (feature, feature.slug.as_str()))
+        .collect();
+    verify_route_batch(formal_dir, &target.binary, temp.path(), &primary)?;
+
+    let aliases: Vec<(&FeatureSpec, &str)> = features
+        .iter()
+        .filter_map(|feature| {
+            let slug = feature.slug.as_str();
+            let alias = strip_numeric_prefix(slug);
+            (alias != slug).then_some((feature, alias))
+        })
+        .collect();
+    verify_route_batch(formal_dir, &target.binary, temp.path(), &aliases)
+}
+
+fn verify_route_batch(
+    formal_dir: &Path,
+    binary: &Path,
+    temp: &Path,
+    routes: &[(&FeatureSpec, &str)],
+) -> Result<(), String> {
+    if routes.is_empty() {
+        return Ok(());
+    }
+    let probe = json!({"__bluffproof_probe__": null}).to_string();
+    let mut requests = Vec::new();
+    let mut batches = Vec::with_capacity(routes.len());
+    for &(feature, route) in routes {
+        let start = requests.len();
+        requests.extend(
+            feature
                 .scenarios
                 .iter()
                 .map(|scenario| json!(scenario.input).to_string())
-                .chain([probe.to_string()])
-                .map(|input| oracle_request(route, &input))
-                .collect();
-            let mut replies =
-                query_oracle(formal_dir, binary, temp.path(), &requests, SCENARIO_TIMEOUT)
-                    .map_err(|err| format!("spec {slug:?}, route {route:?}: {err}"))?
-                    .into_iter();
-            for (scenario, actual) in feature.scenarios.iter().zip(&mut replies) {
-                if actual.as_object() != Some(&scenario.output) {
-                    return Err(format!(
-                        "spec {slug:?}, route {route:?}, scenario {:?}: expected {}, got {actual}",
-                        scenario.title,
-                        json!(scenario.output)
-                    ));
-                }
-            }
-            let actual = replies.next().unwrap_or_default();
-            if !is_wire_error(&actual) {
-                return Err(format!(
-                    "spec {slug:?}, route {route:?}, invalid-wire probe: expected a string error, got {actual}"
-                ));
-            }
+                .chain([probe.clone()])
+                .map(|input| oracle_request(route, &input)),
+        );
+        batches.push((feature, route, start..requests.len()));
+    }
+    let replies =
+        query_oracle(formal_dir, binary, temp, &requests, SCENARIO_TIMEOUT).map_err(|err| {
+            let (feature, route, _) = batches
+                .iter()
+                .find(|(_, route, _)| err.contains(&format!("{{\"spec\":{},", json!(route))))
+                .unwrap_or(&batches[0]);
+            format!("spec {:?}, route {route:?}: {err}", feature.slug)
+        })?;
+    for (feature, route, range) in batches {
+        check_scenario_replies(feature, route, &replies[range])?;
+    }
+    Ok(())
+}
+
+fn check_scenario_replies(
+    feature: &FeatureSpec,
+    route: &str,
+    replies: &[Value],
+) -> Result<(), String> {
+    let slug = feature.slug.as_str();
+    for (scenario, actual) in feature.scenarios.iter().zip(replies) {
+        if actual.as_object() != Some(&scenario.output) {
+            return Err(format!(
+                "spec {slug:?}, route {route:?}, scenario {:?}: expected {}, got {actual}",
+                scenario.title,
+                json!(scenario.output)
+            ));
         }
+    }
+    let actual = &replies[feature.scenarios.len()];
+    if !is_wire_error(actual) {
+        return Err(format!(
+            "spec {slug:?}, route {route:?}, invalid-wire probe: expected a string error, got {actual}"
+        ));
     }
     Ok(())
 }
@@ -3678,6 +3824,7 @@ fn query_oracle(
             .stderr(fs::File::create(&stderr_path)?)
             .spawn()?;
         let deadline = Instant::now() + timeout;
+        let mut poll = Duration::from_micros(200);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(Ok(())),
@@ -3688,7 +3835,10 @@ fn query_oracle(
                         String::from_utf8_lossy(&stderr).trim()
                     )));
                 }
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(poll);
+                    poll = (poll * 2).min(Duration::from_millis(5));
+                }
                 result => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -5554,5 +5704,38 @@ def main : IO Unit := do
         let mut expected: Value = serde_json::from_str(EMPTY_LAKE_MANIFEST).expect("template");
         expected["name"] = Value::from("demo");
         assert_eq!(manifest, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn verify_bdd_scenarios_batches_features_into_primary_and_alias_runs() {
+        let dir = tempfile::tempdir().expect("scenario batch dir");
+        let formal = dir.path().join("formal");
+        fs::create_dir_all(&formal).expect("create formal");
+        let binary = formal.join("oracle");
+        write(
+            &binary,
+            "#!/bin/sh\necho start >> \"$0.starts\"\nwhile IFS= read -r req; do\n  case \"$req\" in\n    *'\"__bluffproof_probe__\"'*) printf '{\"error\":\"bad\"}\\n' ;;\n    *) printf '{\"y\":1}\\n' ;;\n  esac\ndone\n",
+        );
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let features: Vec<FeatureSpec> = ["01-a", "02-b", "plain"]
+            .into_iter()
+            .map(|slug| {
+                gherkin::parse_feature(
+                    Some(slug),
+                    "Feature: F\nScenario: S\nGiven x is 1\nThen y is 1\n",
+                )
+                .expect("parse feature")
+            })
+            .collect();
+        let oracle = Ok(OracleTarget {
+            name: "bluffproof-oracle".into(),
+            module: "Main".into(),
+            entry: PathBuf::from("formal/Main.lean"),
+            binary: binary.clone(),
+        });
+        verify_bdd_scenarios(&formal, &oracle, &features).expect("batched scenarios pass");
+        let starts = fs::read_to_string(binary.with_extension("starts")).expect("starts");
+        assert_eq!(starts, "start\nstart\n");
     }
 }

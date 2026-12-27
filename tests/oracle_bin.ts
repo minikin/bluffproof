@@ -23,6 +23,17 @@ export function resolveOracleBin(): string {
   return primary;
 }
 
+const reportFds = new Map<string, number>();
+
+function getReportFd(report: string): number {
+  let fd = reportFds.get(report);
+  if (fd === undefined) {
+    fd = fs.openSync(report, "a");
+    reportFds.set(report, fd);
+  }
+  return fd;
+}
+
 /**
  * Records what the implementation returned for `rawInputJson`. `bluffproof verify` compares every
  * row with the oracle itself. Call this before asserting, so a mismatch is on record even when the
@@ -31,9 +42,14 @@ export function resolveOracleBin(): string {
 export function reportComparison(slug: string, rawInputJson: string, actual: unknown): void {
   const report = process.env.BLUFFPROOF_PARITY_REPORT;
   if (report) {
-    fs.appendFileSync(
-      report,
+    const buf = Buffer.from(
       `{"spec":${JSON.stringify(slug)},"input":${rawInputJson},"actual":${JSON.stringify(actual)}}\n`,
+      "utf8",
     );
+    const fd = getReportFd(report);
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+    }
   }
 }

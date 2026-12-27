@@ -5,7 +5,13 @@ add syntax, so Lean reads each file during the build the same way as this progra
 open Lean
 
 private structure SourceFile extends Source.File where
+  module? : Option Name
   header : Source.Header
+
+private def readModule? (file : Json) : Except String (Option Name) := do
+  match file.getObjValD "module" with
+  | .null => pure none
+  | value => some <$> readName value
 
 /-- The toolchain modules a file imports, also through other project files. -/
 private partial def toolchainImports (files : Array SourceFile) (isToolchain : Name → Bool)
@@ -20,8 +26,7 @@ private partial def toolchainImports (files : Array SourceFile) (isToolchain : N
     for { module, .. } in file.header.imports do
       if isToolchain module then found := found.insert module
       else
-        let suffix := "/" ++ "/".intercalate (module.components.map (·.toString (escape := false))) ++ ".lean"
-        pending := pending ++ files.filter fun file => file.path.toString.endsWith suffix
+        pending := pending ++ files.filter fun file => file.module? == some module
   return found
 
 unsafe def main (args : List String) : IO UInt32 := do
@@ -29,9 +34,12 @@ unsafe def main (args : List String) : IO UInt32 := do
   let json ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
   let toolchainLib : System.FilePath := ← IO.ofExcept do (← json.getObjVal? "toolchainLib").getStr?
   searchPathRef.set [toolchainLib]
-  let files ← (← IO.ofExcept (Source.readFiles json)).mapM fun file => do
+  let rawFiles ← IO.ofExcept do (← json.getObjVal? "files").getArr?
+  let parsedFiles ← IO.ofExcept (Source.readFiles json)
+  let files ← (parsedFiles.zip rawFiles).mapM fun (file, raw) => do
+    let module? ← IO.ofExcept (readModule? raw)
     let header ← Source.readHeader file
-    return { file with header : SourceFile }
+    return { file with module?, header : SourceFile }
   let mut toolchain : NameSet := {}
   for { module, .. } in files.flatMap (·.header.imports) do
     if isModuleName module && (← SearchPath.findModuleWithExt [toolchainLib] "olean" module).isSome then

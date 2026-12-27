@@ -12,7 +12,8 @@ fail() {
 [[ -s formal/lean-toolchain ]] ||
     fail "Bluffproof requires formal/lean-toolchain in the working directory to verify Lean proofs."
 version=$(cat formal/lean-toolchain)
-version=${version%$'\r'}
+version="${version#"${version%%[![:space:]]*}"}"
+version="${version%"${version##*[![:space:]]}"}"
 release='v?[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?'
 nightly='nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}'
 [[ "$version" =~ ^(leanprover/lean4:)?(stable|beta|nightly|$release|$nightly)$ ]] ||

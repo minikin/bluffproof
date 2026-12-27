@@ -12,6 +12,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Three examples for OpenSpec projects: shop refunds with a proposed change (TypeScript), subscription
   billing as a sequence of commands (Python) and document permissions (Go).
 
+### Changed
+
+- The README shows the status badges under the title, shortens the introduction to three steps, and
+  removes a repeated sentence before the example walkthrough.
+- `verify` compiles the strength helper while `lake build` runs, caches strength results per spec,
+  caches oracle answers across parity suites, and runs the kernel and meaning checks together.
+- Parity helpers reuse open report file descriptors and oracle processes across tests, and SHA-256
+  hashing and JSON key ordering avoid extra allocations.
+- The reference docs, agent guide and `mise.toml` list Go prerequisites, `go.mod`, and the
+  `Proof Cache` and `Strength` stage names.
+
+### Fixed
+
+- `verify --fresh` now checks generated parity test files, forwards `--config`, and copies Lake
+  packages whose `buildDir` is `.` or overlaps `srcDir`.
+- Lean source and audit checks match each module's exact Lake source path instead of a path suffix,
+  so an unbuilt `.lean` file cannot collide with a spec module or hide missing generated examples.
+- `verify` starts background compilation for native Lean checks even when the binary cache directory
+  is unavailable, and allows `buildDir = "."` in Lake layouts.
+- OpenSpec Markdown parsing no longer treats an indented code line starting with backticks or tildes
+  as an unclosed fence that hides later `@range`, `@int`, `@optional` or `@enum` tags.
+- `bluffproof-hook.sh` checks `$HOME/.cargo/bin/bluffproof` when `PATH` omits Cargo's `bin`
+  directory.
+- The GitHub Action's `lean-toolchain.sh` trims surrounding whitespace, and `scripts/bench.sh`
+  resets the copy and `XDG_CACHE_HOME` before each clean stage.
+
 ## [0.2.2] - 2026-12-26
 
 A clearer README. The tool works as in 0.2.1.

@@ -238,6 +238,7 @@ fn the_action_accepts_only_official_lean_releases() {
     for toolchain in [
         "leanprover/lean4:v4.36.0\n",
         "leanprover/lean4:v4.37.0-rc1\r\n",
+        "  leanprover/lean4:v4.36.0  \r\n\r\n",
         "leanprover/lean4:4.36.0",
         "v4.36.0",
         "stable",
@@ -245,7 +246,7 @@ fn the_action_accepts_only_official_lean_releases() {
     ] {
         let (passed, printed, outputs) = read_toolchain(toolchain);
         assert!(passed, "{toolchain:?}: {printed}");
-        let version = format!("version={}\n", toolchain.trim_end());
+        let version = format!("version={}\n", toolchain.trim());
         assert!(outputs.starts_with(&version), "{outputs}");
         assert!(outputs.contains("\nelan-version=v"), "{outputs}");
         assert!(outputs.ends_with("\ndirectory-key=a_b\n"), "{outputs}");

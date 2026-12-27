@@ -942,6 +942,7 @@ fn wrappers_dispatch_from_each_agent_working_directory() {
     );
 
     let no_binary = Command::new(&wrapper)
+        .env("HOME", project.path())
         .env("PATH", "/usr/bin:/bin")
         .env_remove("BLUFFPROOF_BIN")
         .args(["codex", "Stop"])
@@ -950,6 +951,7 @@ fn wrappers_dispatch_from_each_agent_working_directory() {
     assert_eq!(response(&no_binary), json!({}));
 
     let no_binary_anti = Command::new(wrapper)
+        .env("HOME", project.path())
         .env("PATH", "/usr/bin:/bin")
         .env_remove("BLUFFPROOF_BIN")
         .args(["antigravity", "PreToolUse"])
@@ -978,6 +980,7 @@ fn wrapper_prefers_local_hook_binary_and_skips_legacy_binaries() {
         let mut command = Command::new(&wrapper);
         command
             .current_dir(root)
+            .env("HOME", root)
             .env("PATH", &path)
             .env_remove("BLUFFPROOF_BIN")
             .args([agent, event]);

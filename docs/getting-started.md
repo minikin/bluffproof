@@ -10,6 +10,7 @@ describes the `main` branch. With an older release, some output looks different.
 - Node.js 22.18 or later, for TypeScript. No npm packages are needed.
 - Python 3
 - Rust 1.88 or later
+- Go 1.21 or later
 
 The text shows TypeScript. [Step 5](#5-connect-your-code) has the Python and Rust versions too.
 The outputs were captured on a busy machine, so your times will differ.

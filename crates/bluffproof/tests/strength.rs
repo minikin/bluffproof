@@ -2234,3 +2234,71 @@ fn a_compiled_model_that_changed_after_the_audit_is_not_run() {
         fs::remove_dir_all(root.join("formal/.lake/build")).expect("remove the build");
     }
 }
+
+#[test]
+fn a_strength_score_is_reused_from_the_local_cache_until_inputs_or_sources_change() {
+    let Some(project) = Project::new(FEE, FEE_ANSWER) else {
+        return;
+    };
+    let cache = tempfile::tempdir().expect("cache dir");
+    let run_cached = || {
+        let output = bluffproof(project.root())
+            .expect("toolchain")
+            .env_remove("CI")
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("BLUFFPROOF_PARITY_SEED", SEED)
+            .args(["verify", "--require-suites", "--format", "json"])
+            .output()
+            .expect("run cached verify");
+        let parsed = report(&output);
+        assert!(output.status.success(), "{parsed:#}");
+        assert_no_fault_is_lost(&parsed);
+        parsed
+    };
+
+    project.values("weak", &[60_000]);
+    let first = run_cached();
+    let results_dir = cache.path().join("bluffproof/results");
+    assert!(results_dir.is_dir(), "results store was created");
+
+    let second = run_cached();
+    assert_eq!(second["proofCache"]["used"], true, "{second:#}");
+    assert_eq!(second["strength"], first["strength"]);
+
+    // Changing only the suite inputs (while ProofCache still hits!) invalidates the cached score.
+    let missed = faults(&first, "missed");
+    let mut advised: Vec<u64> = missed
+        .iter()
+        .filter_map(|fault| fault["catching"]["input"]["value"].as_u64())
+        .collect();
+    assert!(!advised.is_empty(), "{first:#}");
+    advised.push(60_000);
+    project.values("weak", &advised);
+    let updated_inputs = run_cached();
+    assert_eq!(
+        updated_inputs["proofCache"]["used"], true,
+        "{updated_inputs:#}"
+    );
+    assert!(
+        faults(&updated_inputs, "missed").is_empty(),
+        "{updated_inputs:#}"
+    );
+
+    // Shifting line numbers with a comment in the Lean source invalidates and updates fault lines.
+    project.values("weak", &[60_000]);
+    let before_line = faults(&first, "missed")
+        .iter()
+        .find(|fault| fault["change"] == LIMIT_FAULT)
+        .and_then(|fault| fault["line"].as_u64())
+        .expect("initial fault line");
+    let fee_path = project.root().join("formal/Specs/Fee.lean");
+    let fee_source = fs::read_to_string(&fee_path).expect("read Fee.lean");
+    write(&fee_path, &format!("-- shifted by one line\n{fee_source}"));
+    let shifted = run_cached();
+    let after_line = faults(&shifted, "missed")
+        .iter()
+        .find(|fault| fault["change"] == LIMIT_FAULT)
+        .and_then(|fault| fault["line"].as_u64())
+        .expect("shifted fault line");
+    assert_eq!(after_line, before_line + 1, "{shifted:#}");
+}

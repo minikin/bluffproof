@@ -250,6 +250,7 @@ mod unix {
     ) -> io::Result<ExitStatus> {
         let start = Instant::now();
         let mut buffer = [0; 8192];
+        let mut poll = Duration::from_micros(200);
         while let Some(remaining) = timeout.checked_sub(start.elapsed()) {
             if is_set(stop) {
                 return Err(io::Error::other(format!("{what} was stopped")));
@@ -263,8 +264,11 @@ mod unix {
             {
                 return Ok(status);
             }
-            if !stdout_progress && !stderr_progress {
-                thread::sleep(remaining.min(Duration::from_millis(10)));
+            if stdout_progress || stderr_progress {
+                poll = Duration::from_micros(200);
+            } else {
+                thread::sleep(remaining.min(poll));
+                poll = (poll * 2).min(Duration::from_millis(10));
             }
         }
         Err(io::Error::new(
@@ -303,6 +307,7 @@ mod unix {
         let (mut child, mut stdout, mut stderr) = start(cmd)?;
         let mut watch = Watch::new(child.id());
         let mut buffer = [0; 8192];
+        let mut poll = Duration::from_micros(200);
         let ending = loop {
             let progress = read_both(&mut stdout, &mut stderr, &mut buffer)?;
             keep_last(&mut stderr.bytes, MAX_STDERR);
@@ -317,8 +322,11 @@ mod unix {
             if let Some(ending) = watch.reached(limits, too_long) {
                 break ending;
             }
-            if !progress {
-                thread::sleep(Duration::from_millis(5));
+            if progress {
+                poll = Duration::from_micros(200);
+            } else {
+                thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(5));
             }
         };
         Ok((ending, String::from_utf8_lossy(&stderr.bytes).into_owned()))

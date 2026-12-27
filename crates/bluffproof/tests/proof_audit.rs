@@ -761,3 +761,85 @@ fn module_parts_that_do_not_belong_are_refused() {
     let parts = ["not a `module`", "Basic.olean.server", "lake clean"];
     assert_rejected(root, "axiomAudit", &parts);
 }
+
+#[test]
+fn unbuilt_files_with_matching_suffixes_cannot_mask_or_impersonate_specs() {
+    // 1. An unbuilt `formal/scratch/Specs/Basic.lean` with extra `example` commands cannot mask a
+    //    missing `example` command in `formal/Specs/Basic.lean`, while forbidden syntax in the
+    //    unbuilt file is still rejected.
+    let disguised_example = "import Lean\ndef hidden : Lean.MacroM Lean.Syntax := `(\nexample : 1 = 0 := rfl)\ntheorem Shared.basic (n : Nat) : n + 0 = n := rfl\n";
+    let project = hand_written_project(disguised_example);
+    let root = project.path();
+    let scratch_basic = root.join("formal/scratch/Specs/Basic.lean");
+    write(&scratch_basic, "example : 1 = 1 := rfl\n");
+    assert_rejected(
+        root,
+        "forbiddenScan",
+        &["formal/Specs/Basic.lean: it seems to hold 1 examples, but Lean checks 0"],
+    );
+
+    write(&scratch_basic, "notation \"yes\" => true\n");
+    assert_rejected(
+        root,
+        "forbiddenScan",
+        &["scratch/Specs/Basic.lean:1: the command `notation`"],
+    );
+
+    // 2. In a compiled BDD project, an unbuilt `formal/scratch/Specs/Example.lean` does not
+    //    duplicate `Examples` in the meaning check, does not fail `list_theorems` with its own
+    //    helper theorems, and cannot smuggle non-ASCII quoted names via fake GENERATED TYPES.
+    let bdd = tempfile::tempdir().expect("bdd project");
+    let bdd_root = bdd.path();
+    let Some(mut compile) = bluffproof(bdd_root) else {
+        return;
+    };
+    write(
+        &bdd_root.join("specs/01-example.feature"),
+        "@slug(01-example)\nFeature: Round trip\n  Rule: Preserve the input\n    Scenario: Zero\n      Given value is 0\n      When evaluated\n      Then result is 0\n",
+    );
+    let out = compile
+        .args(["compile", "--no-agents"])
+        .output()
+        .expect("compile");
+    assert!(out.status.success(), "{out:?}");
+    let spec_path = bdd_root.join("formal/Specs/Example.lean");
+    let proven = std::fs::read_to_string(&spec_path)
+        .expect("read Example.lean")
+        .replacen("(_input : SpecInput)", "(input : SpecInput)", 1)
+        .replacen(
+            "{ result := 0 : SpecOutput }",
+            "{ result := input.value }",
+            1,
+        )
+        .replacen(
+            "evaluate input = evaluate input := by\n  sorry",
+            "(evaluate input).result = input.value := by\n  rfl",
+            1,
+        );
+    write(&spec_path, &proven);
+    let scratch_example = bdd_root.join("formal/scratch/Specs/Example.lean");
+    write(
+        &scratch_example,
+        "theorem scratch_helper : 1 = 1 := rfl\nexample : 1 = 1 := rfl\n",
+    );
+    let (ok, json) = proof_only(bdd_root).expect("Lean toolchain");
+    assert!(
+        ok,
+        "unbuilt scratch/Specs/Example.lean must not impersonate Specs.Example: {json:#}"
+    );
+
+    // Fake GENERATED TYPES in `formal/scratch/Specs/Example.lean` must not allow foreign non-ASCII
+    // names in `formal/Specs/Example.lean`.
+    write(
+        &scratch_example,
+        "-- BEGIN GENERATED TYPES\ndef «оплачен» : Nat := 1\n-- END GENERATED TYPES\n",
+    );
+    write(
+        &spec_path,
+        &proven.replace(
+            "end Specs.Example",
+            "def «оплачен» : Nat := 1\nend Specs.Example",
+        ),
+    );
+    assert_rejected(bdd_root, "forbiddenScan", &["no feature uses it"]);
+}

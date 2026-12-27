@@ -2084,7 +2084,9 @@ pub(crate) fn verify_meaning(
                 }
             }
             MeaningRecord::Examples { module, count } => {
-                *examples.entry(module.as_str()).or_insert(0) += count;
+                if examples.insert(module.as_str(), *count).is_some() {
+                    return Err(format!("unexpected audit record for module '{module}'"));
+                }
             }
             MeaningRecord::Complete { .. } => {
                 return Err("the audit printed more than one completion record".into());
@@ -2669,6 +2671,10 @@ mod tests {
             (complete.to_owned(), "missing audit record"),
             (
                 format!("{theorem}{theorem}{complete}"),
+                "unexpected audit record",
+            ),
+            (
+                format!("{examples}{examples}{theorem}{complete}"),
                 "unexpected audit record",
             ),
             (

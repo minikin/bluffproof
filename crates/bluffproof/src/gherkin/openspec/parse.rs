@@ -211,13 +211,32 @@ fn scan(source: &str, base: usize) -> Result<Vec<Line>, String> {
     Ok(lines)
 }
 
-/// The marker, its length and the info string of a line that opens a code fence.
-fn fence_marker(text: &str) -> Option<(char, usize, &str)> {
-    let text = text.trim_start();
-    let marker = text.chars().next().filter(|ch| matches!(ch, '`' | '~'))?;
-    let length = text.chars().take_while(|&ch| ch == marker).count();
-    let info = &text[length..];
-    (length >= 3 && !(marker == '`' && info.contains('`'))).then_some((marker, length, info.trim()))
+/// Leading `CommonMark` indentation columns (4-column tab stops) and the rest of `text`.
+fn leading_indent(text: &str) -> (usize, &str) {
+    let mut columns = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b' ' => columns += 1,
+            b'\t' => columns = (columns / 4 + 1) * 4,
+            _ => return (columns, &text[index..]),
+        }
+    }
+    (columns, "")
+}
+
+/// The marker, its length and the info string of a trimmed line that opens a code fence.
+fn fence_marker(trimmed: &str) -> Option<(char, usize, &str)> {
+    let marker = trimmed
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '`' | '~'))?;
+    let length = trimmed.chars().take_while(|&ch| ch == marker).count();
+    let info = &trimmed[length..];
+    (length >= 3 && !(marker == '`' && info.contains('`'))).then_some((
+        marker,
+        length,
+        info.trim_matches([' ', '\t']),
+    ))
 }
 
 fn mark_fences(lines: &mut [Line]) -> Result<(), String> {
@@ -225,11 +244,12 @@ fn mark_fences(lines: &mut [Line]) -> Result<(), String> {
         at: usize,
         marker: char,
         length: usize,
-        indented: bool,
+        indent: usize,
     }
     let mut open: Option<OpenFence> = None;
     for line in lines {
-        let marker = fence_marker(&line.text);
+        let (indent, trimmed) = leading_indent(&line.text);
+        let marker = fence_marker(trimmed);
         let Some(fence) = &open else {
             if let Some((marker, length, info)) = marker {
                 line.fence = Some(Fence::Open(info.to_ascii_lowercase()));
@@ -237,25 +257,31 @@ fn mark_fences(lines: &mut [Line]) -> Result<(), String> {
                     at: line.at,
                     marker,
                     length,
-                    indented: line.text.starts_with([' ', '\t']),
+                    indent,
                 });
             }
             continue;
         };
+        // A list item, an indented code block, and any fence inside them end at a less-indented
+        // line, so a reader sees this line outside the fence although OpenSpec skips it.
+        if !trimmed.is_empty() && indent < fence.indent {
+            return Err(error(
+                line.at,
+                "this line sits inside an indented code fence without its indentation, so a reader sees it outside the fence while OpenSpec skips it; close the fence first, or indent the line",
+            ));
+        }
         if marker.is_some_and(|(marker, length, info)| {
             marker == fence.marker && length >= fence.length && info.is_empty()
         }) {
+            if indent > fence.indent + 3 {
+                return Err(error(
+                    line.at,
+                    "this closing code fence is indented by 4 or more spaces, so CommonMark keeps the fence open while OpenSpec closes it; align it with the opening fence",
+                ));
+            }
             line.fence = Some(Fence::Close);
             open = None;
             continue;
-        }
-        // A list item, and the fence inside it, ends at the next unindented line, so a reader
-        // sees this heading although OpenSpec does not.
-        if fence.indented && line.text.starts_with('#') && looks_like(&line.text).is_some() {
-            return Err(error(
-                line.at,
-                "this heading sits inside an indented code fence but is not indented, so OpenSpec skips it; close the fence first, or indent the line",
-            ));
         }
         line.fence = Some(Fence::Body);
     }
@@ -2060,6 +2086,28 @@ WHEN an order is light the system SHALL say so.
             &format!("{SPEC}\n  ```json\n### Requirement: Swallowed\n  ```\n"),
             22,
             "inside an indented code fence",
+        );
+        for swallowed in [
+            "`@range(weightGrams, 0..499)`",
+            "  `@range(weightGrams, 0..499)`",
+            "`@int(weightGrams)`",
+            "`@enum(zone: a, b)`",
+            "`@stateful`",
+            "- **GIVEN** weightGrams is 1",
+        ] {
+            let source = edited(
+                "Price orders by weight.",
+                &format!("    ```\n    prose\n{swallowed}\n    ```"),
+            );
+            refused(&source, 7, "inside an indented code fence");
+        }
+        refused(
+            &edited(
+                "Price orders by weight.",
+                "```\ncode\n    ```\n### Requirement: Hidden\n```",
+            ),
+            7,
+            "closing code fence",
         );
         refused(
             &format!("{SPEC}\n## Requirements\n"),

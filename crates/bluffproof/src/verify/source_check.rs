@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::lean_tools::{LeanTools, Sources};
-use super::{LeanCheck, lake_name, target_modules};
+use super::{LeanCheck, lake_name, specs_source_dir, target_modules};
 use crate::gherkin::is_invisible;
 use crate::lake_policy::{self, LakePackage};
 use crate::lean_audit::{
-    AuditedModule, DiscoveredSpec, canonical_lean_name, collect_lean_files, restore_escaped_idents,
-    strip_lean_comments_and_literals,
+    AuditedModule, DiscoveredSpec, canonical_lean_ident_segment, canonical_lean_name,
+    collect_lean_files, restore_escaped_idents, strip_lean_comments_and_literals,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -23,11 +23,14 @@ pub(super) struct SourceFile {
     path: PathBuf,
     /// Whether it is the oracle entry, which may hold one `partial` loop.
     entry: bool,
+    /// The Lake module this file builds, when one target module maps to it alone.
+    module: Option<String>,
 }
 
 /// The files the check accepted.
 pub(super) struct CheckedSources {
     files: Vec<SourceFile>,
+    specs_dir: PathBuf,
     /// Why the check did not read every file to its end. The build reports a missing toolchain and
     /// text that does not parse better, so this counts only once the build has passed.
     unfinished: Option<String>,
@@ -79,14 +82,16 @@ pub(super) fn run(
     path_env: &OsStr,
     elan_home: Option<&Path>,
 ) -> Result<CheckedSources, String> {
+    let specs_dir = formal_specs_dir(check)?;
     let files = source_files(check)?;
-    let mut refused = refuse_misleading_text(&files, check.feature_modules)?;
+    let mut refused = refuse_misleading_text(&files, &specs_dir, check.feature_modules)?;
     let options = lake_policy::lean_options(check.lakefile);
     let tools = match LeanTools::resolve(check, check.packages, path_env, elan_home) {
         Ok(tools) => tools,
         Err(err) if refused.is_empty() => {
             return Ok(CheckedSources {
                 files,
+                specs_dir,
                 unfinished: Some(err),
                 theorems: Vec::new(),
                 options,
@@ -95,17 +100,36 @@ pub(super) fn run(
         Err(_) => return Err(refused.trim_end().to_owned()),
     };
     let output = tools.check_sources(&files)?;
+    finish_checked(check, files, specs_dir, &output, &mut refused)
+}
+
+fn formal_specs_dir(check: &LeanCheck<'_>) -> Result<PathBuf, String> {
+    let formal_dir = check
+        .packages
+        .first()
+        .map_or_else(|| check.repo_root.join("formal"), |pkg| pkg.dir.clone());
+    specs_source_dir(&formal_dir, check.lakefile)
+}
+
+fn finish_checked(
+    check: &LeanCheck<'_>,
+    files: Vec<SourceFile>,
+    specs_dir: PathBuf,
+    output: &str,
+    refused: &mut String,
+) -> Result<CheckedSources, String> {
     let mut unparsed = String::new();
     let mut theorems = Vec::new();
-    let examples = read_records(&files, &output, &mut refused, &mut unparsed, &mut theorems)?;
+    let examples = read_records(&files, output, refused, &mut unparsed, &mut theorems)?;
     if !refused.is_empty() {
         return Err(refused.trim_end().to_owned());
     }
     if unparsed.is_empty() {
-        check_example_counts(check.specs, &files, &examples)?;
+        check_example_counts(&specs_dir, check.specs, &files, &examples)?;
     }
     Ok(CheckedSources {
         files,
+        specs_dir,
         theorems,
         unfinished: (!unparsed.is_empty()).then(|| {
             format!(
@@ -113,23 +137,69 @@ pub(super) fn run(
                 unparsed.trim_end()
             )
         }),
-        options,
+        options: lake_policy::lean_options(check.lakefile),
     })
+}
+
+fn same_path(one: &Path, other: &Path) -> bool {
+    one == other || matches!((one.canonicalize(), other.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Each canonical source file that maps to a single Lake target module, and is that module's only
+/// source file across `packages`.
+fn resolved_modules(packages: &[LakePackage]) -> Result<BTreeMap<PathBuf, String>, String> {
+    let mut pairs = Vec::new();
+    for package in packages {
+        for target in target_modules(&package.dir, &package.config)? {
+            for parts in target.modules.under(&target.dir)? {
+                if let Some(source) = target.source(&parts) {
+                    let path = source.canonicalize().unwrap_or(source);
+                    let name = parts
+                        .iter()
+                        .map(|part| canonical_lean_ident_segment(part))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    pairs.push((path, name));
+                }
+            }
+        }
+    }
+    Ok(unique_module_files(pairs))
+}
+
+fn unique_module_files(pairs: Vec<(PathBuf, String)>) -> BTreeMap<PathBuf, String> {
+    let mut by_file: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    let mut by_module: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    for (path, name) in pairs {
+        by_file
+            .entry(path.clone())
+            .or_default()
+            .insert(name.clone());
+        by_module.entry(name).or_default().insert(path);
+    }
+    by_file
+        .into_iter()
+        .filter_map(|(path, mut names)| {
+            let name = (names.len() == 1).then(|| names.pop_first())??;
+            (by_module[&name].len() == 1).then_some((path, name))
+        })
+        .collect()
 }
 
 /// Every Lean file of the project and its dependencies, each once.
 fn source_files(check: &LeanCheck<'_>) -> Result<Vec<SourceFile>, String> {
-    let same = |one: &Path, other: &Path| {
-        one == other
-            || matches!((one.canonicalize(), other.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    };
+    let modules = resolved_modules(check.packages)?;
     let mut paths = BTreeSet::new();
     for package in check.packages {
         paths.extend(collect_lean_files(&package.dir)?);
     }
-    let files = paths.into_iter().map(|path| SourceFile {
-        entry: same(&path, check.entry_path),
-        path,
+    let files = paths.into_iter().map(|path| {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        SourceFile {
+            entry: same_path(&path, check.entry_path),
+            module: modules.get(&canonical).cloned(),
+            path,
+        }
     });
     Ok(files.collect())
 }
@@ -137,6 +207,7 @@ fn source_files(check: &LeanCheck<'_>) -> Result<Vec<SourceFile>, String> {
 /// A line for each file whose text does not mean what a reader sees.
 fn refuse_misleading_text(
     files: &[SourceFile],
+    specs_dir: &Path,
     feature_modules: &BTreeSet<String>,
 ) -> Result<String, String> {
     let mut sources = Vec::with_capacity(files.len());
@@ -145,7 +216,7 @@ fn refuse_misleading_text(
     for file in files {
         let source = fs::read_to_string(&file.path)
             .map_err(|err| format!("failed to read {}: {err}", file.path.display()))?;
-        if is_feature_module(&file.path, feature_modules) {
+        if is_feature_module(&file.path, specs_dir, feature_modules) {
             feature_names.extend(names_of_feature(&source)?);
         }
         let code = strip_lean_comments_and_literals(&source)?;
@@ -162,12 +233,20 @@ fn refuse_misleading_text(
     Ok(refused)
 }
 
-fn is_feature_module(path: &Path, feature_modules: &BTreeSet<String>) -> bool {
-    path.parent().is_some_and(|dir| dir.ends_with("Specs"))
+fn is_feature_module(path: &Path, specs_dir: &Path, feature_modules: &BTreeSet<String>) -> bool {
+    path.parent().is_some_and(|dir| same_path(dir, specs_dir))
         && path
             .file_stem()
             .and_then(OsStr::to_str)
             .is_some_and(|stem| feature_modules.contains(&stem.to_ascii_lowercase()))
+}
+
+fn spec_path(specs_dir: &Path, spec: &DiscoveredSpec) -> PathBuf {
+    let rel = spec
+        .rel_path
+        .strip_prefix("Specs/")
+        .unwrap_or(&spec.rel_path);
+    specs_dir.join(rel)
 }
 
 /// The names in «» that `compile` took from a feature. `verify` compares this block with the
@@ -197,16 +276,16 @@ fn quoted_names(code: &str) -> impl Iterator<Item = (usize, &str)> {
 
 /// Fails when Lean checks fewer examples in a spec than its text seems to hold.
 fn check_example_counts(
+    specs_dir: &Path,
     specs: &[DiscoveredSpec],
     files: &[SourceFile],
     examples: &[usize],
 ) -> Result<(), String> {
     for spec in specs {
-        let suffix = Path::new(&spec.rel_path);
+        let expected = spec_path(specs_dir, spec);
         let parsed = (files.iter().zip(examples))
-            .filter(|(file, _)| file.path.ends_with(suffix))
-            .map(|(_, &examples)| examples)
-            .max();
+            .find(|(file, _)| same_path(&file.path, &expected))
+            .map(|(_, &examples)| examples);
         if parsed.is_none_or(|parsed| parsed < spec.example_count) {
             return Err(format!(
                 "formal/{}: it seems to hold {} examples, but Lean checks {}. Write each `example` as a command of its own.",
@@ -380,9 +459,10 @@ impl CheckedSources {
         for module in modules {
             let parts = lake_name(&module.name);
             let covered = parts.is_some_and(|parts| {
-                let mut suffix: PathBuf = parts.iter().collect();
-                suffix.as_mut_os_string().push(".lean");
-                self.files.iter().any(|file| file.path.ends_with(&suffix))
+                self.files
+                    .iter()
+                    .filter_map(|file| file.module.as_deref().and_then(lake_name))
+                    .any(|known| known == parts)
             });
             if !covered {
                 return Err(format!(
@@ -398,7 +478,7 @@ impl CheckedSources {
     /// audited and can count for a rule, whatever the names, so a theorem it misses would not be.
     pub(super) fn list_theorems(&self, specs: &[DiscoveredSpec]) -> Result<(), String> {
         for spec in specs {
-            let suffix = Path::new(&spec.rel_path);
+            let expected = spec_path(&self.specs_dir, spec);
             for theorem in &self.theorems {
                 let path = &self.files[theorem.file].path;
                 let listed = if theorem.private {
@@ -406,7 +486,7 @@ impl CheckedSources {
                 } else {
                     &spec.theorems
                 };
-                if path.ends_with(suffix) && !listed.contains(&theorem.name) {
+                if same_path(path, &expected) && !listed.contains(&theorem.name) {
                     return Err(format!(
                         "{}:{}: the theorem `{}` is missing from the list of theorems to audit. Write `theorem` at the start of a line, with `open ... in` on a line of its own.",
                         path.display(),
@@ -626,6 +706,7 @@ mod tests {
         let files = [SourceFile {
             path: PathBuf::from("A.lean"),
             entry: false,
+            module: None,
         }];
         let read = |output: &str| {
             read_records(
@@ -648,5 +729,88 @@ mod tests {
         ] {
             assert!(read(&output).is_err(), "{output}");
         }
+    }
+
+    #[test]
+    fn unbuilt_suffix_duplicates_do_not_match_specs_or_modules() {
+        let root = tempfile::tempdir().expect("project");
+        let formal = root.path().canonicalize().expect("canonical");
+        let specs_dir = formal.join("Specs");
+        let real = specs_dir.join("Foo.lean");
+        let scratch = formal.join("scratch/Specs/Foo.lean");
+        for path in [&real, &scratch] {
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, "").expect("write");
+        }
+        let packages = [LakePackage {
+            dir: formal.clone(),
+            lib_dir: formal.join("lib"),
+            ir_dir: formal.join("ir"),
+            config: "[[lean_lib]]\nname = \"Specs\"\n".parse().expect("toml"),
+        }];
+        let modules = resolved_modules(&packages).expect("resolved");
+        assert_eq!(modules.get(&real).map(String::as_str), Some("Specs.Foo"));
+        assert_eq!(modules.get(&scratch), None);
+
+        let features = BTreeSet::from(["foo".to_owned()]);
+        assert!(is_feature_module(&real, &specs_dir, &features));
+        assert!(!is_feature_module(&scratch, &specs_dir, &features));
+
+        let files = vec![
+            SourceFile {
+                path: real,
+                entry: false,
+                module: Some("Specs.Foo".into()),
+            },
+            SourceFile {
+                path: scratch,
+                entry: false,
+                module: None,
+            },
+        ];
+        let spec = DiscoveredSpec {
+            module_name: "Specs.Foo".into(),
+            rel_path: "Specs/Foo.lean".into(),
+            theorems: vec!["Specs.Foo.sound".into()],
+            private_theorems: Vec::new(),
+            example_count: 1,
+        };
+        let err = check_example_counts(&specs_dir, std::slice::from_ref(&spec), &files, &[0, 5])
+            .expect_err("scratch examples must not mask missing spec examples");
+        assert!(err.contains("formal/Specs/Foo.lean"), "{err}");
+        assert_eq!(
+            check_example_counts(&specs_dir, std::slice::from_ref(&spec), &files, &[1, 0]),
+            Ok(())
+        );
+
+        let checked = CheckedSources {
+            files,
+            specs_dir,
+            unfinished: None,
+            theorems: vec![
+                ParsedTheorem {
+                    file: 0,
+                    line: 1,
+                    name: "Specs.Foo.sound".into(),
+                    private: false,
+                },
+                ParsedTheorem {
+                    file: 1,
+                    line: 1,
+                    name: "scratch_only".into(),
+                    private: false,
+                },
+            ],
+            options: serde_json::Map::new(),
+        };
+        assert_eq!(checked.list_theorems(&[spec]), Ok(()));
+        let built = |name: &str| AuditedModule {
+            name: name.into(),
+            proves: true,
+            declarations: 1,
+            imports: Vec::new(),
+        };
+        assert_eq!(checked.cover(&[built("Specs.Foo")]), Ok(()));
+        assert!(checked.cover(&[built("scratch.Specs.Foo")]).is_err());
     }
 }

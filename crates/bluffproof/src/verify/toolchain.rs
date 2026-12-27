@@ -100,8 +100,7 @@ fn check_files(
     home: &Path,
     toolchain: &str,
 ) -> Result<&'static str, String> {
-    refuse_tracked(repo_root, program)?;
-    refuse_tracked(repo_root, home)?;
+    refuse_tracked_any(repo_root, &[program, home])?;
     // The directory elan gives a release such as `leanprover/lean4:v4.36.0`.
     let name = toolchain.replace('/', "--").replace(':', "---");
     let bin = home.join("toolchains").join(name).join("bin");
@@ -133,6 +132,17 @@ fn tool_runs(program: &Path) -> Result<(), String> {
             output.status
         ))
     }
+}
+
+/// Refuses any of `paths` when Git tracks it, querying `git ls-files` at most once when none is tracked.
+pub(super) fn refuse_tracked_any(repo_root: &Path, paths: &[&Path]) -> Result<(), String> {
+    if tracked_at(repo_root, paths)?.is_none() {
+        return Ok(());
+    }
+    for path in paths {
+        refuse_tracked(repo_root, path)?;
+    }
+    Ok(())
 }
 
 /// Refuses a program or an elan home in the project when Git tracks it, a file in it, or a link on
@@ -587,5 +597,29 @@ mod tests {
         fs::write(inside.join("elan"), "").expect("plant");
         let err = refuse_planted(&project, &inside).expect_err("planted");
         assert!(err.contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn refuse_tracked_any_accepts_untracked_paths_and_names_the_first_tracked_path() {
+        let project = tempfile::tempdir().expect("temp dir");
+        let root = project.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git").current_dir(root).args(args).status();
+            assert!(status.expect("run git").success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        let untracked = root.join(".elan/bin/lean");
+        let tracked = root.join("planted/bin/lake");
+        fs::create_dir_all(untracked.parent().expect("parent")).expect("create .elan");
+        fs::create_dir_all(tracked.parent().expect("parent")).expect("create planted");
+        fs::write(&untracked, "").expect("write untracked");
+        fs::write(&tracked, "").expect("write tracked");
+        git(&["add", "-f", "planted"]);
+
+        assert_eq!(refuse_tracked_any(root, &[&untracked]), Ok(()));
+        assert_eq!(
+            refuse_tracked_any(root, &[&untracked, &tracked]),
+            refuse_tracked(root, &tracked)
+        );
     }
 }

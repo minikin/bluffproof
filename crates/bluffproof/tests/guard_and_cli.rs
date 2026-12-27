@@ -838,3 +838,40 @@ fn doctor_asks_for_vitest_only_when_the_project_declares_it() {
     let printed = stdout(&run(root.path(), &["doctor"]));
     assert!(printed.contains("run `npm ci`"), "{printed}");
 }
+
+#[cfg(unix)]
+#[test]
+fn hook_wrapper_finds_bluffproof_in_cargo_home_when_missing_from_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    fs::create_dir(root.join("specs")).expect("specs");
+    write(root, FEATURE, SOURCE);
+    succeeded(&run(root, &["agents"]));
+
+    let home = root.join("home with spaces");
+    let cargo_bin = home.join(".cargo/bin");
+    fs::create_dir_all(&cargo_bin).expect("cargo bin");
+    let fake = cargo_bin.join("bluffproof");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$*\" = 'hook --help' ]; then exit 0; fi\nprintf 'cargo-home: %s\\n' \"$*\"\n",
+    )
+    .expect("write fake bluffproof");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let output = Command::new(root.join(".agents/hooks/bluffproof-hook.sh"))
+        .current_dir(root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .env_remove("BLUFFPROOF_BIN")
+        .args(["codex", "Stop"])
+        .output()
+        .expect("run wrapper");
+    succeeded(&output);
+    assert_eq!(
+        stdout(&output),
+        "cargo-home: hook --agent codex --event Stop\n"
+    );
+}

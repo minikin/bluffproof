@@ -9,7 +9,7 @@ if [ -f "$repo_root/crates/bluffproof/Cargo.toml" ]; then
     local_release="$repo_root/target/release/bluffproof"
     local_debug="$repo_root/target/debug/bluffproof"
 fi
-for candidate in "${BLUFFPROOF_BIN:-}" "$local_release" "$local_debug" bluffproof
+for candidate in "${BLUFFPROOF_BIN:-}" "$local_release" "$local_debug" bluffproof "${HOME:+$HOME/.cargo/bin/bluffproof}"
 do
     [ -n "$candidate" ] || continue
     if command -v "$candidate" >/dev/null 2>&1 \

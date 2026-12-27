@@ -376,8 +376,13 @@ fn a_compiled_program_gives_the_same_answer_as_an_interpreted_one() {
     let mut answers = BTreeMap::new();
     for (order, accepted) in [(HONEST, true), (CHEATING, false)] {
         compile_project(&sysroot, root, order);
-        let files = ["Limit", "Order", "OrderCheck"]
-            .map(|name| json!({"path": root.join(format!("Specs/{name}.lean")), "entry": false}));
+        let files = ["Limit", "Order", "OrderCheck"].map(|name| {
+            json!({
+                "path": root.join(format!("Specs/{name}.lean")),
+                "entry": false,
+                "module": format!("Specs.{name}"),
+            })
+        });
         let input = json!({
             "toolchainLib": sysroot.join("lib/lean"),
             "projectLibs": [root],
@@ -461,4 +466,28 @@ fn a_run_compiles_only_what_it_or_a_later_run_uses_again() {
         assert_eq!(programs.compiles(&HELLO), once, "{compiled:?}");
         assert_eq!(programs.compiles(&repeated), often, "{compiled:?}");
     }
+}
+
+static REPEATED: Program = Program {
+    name: "repeated",
+    text: HELLO.text,
+    repeated: true,
+};
+
+#[test]
+fn a_repeated_program_is_prepared_after_an_uncompiled_one() {
+    let Some(sysroot) = toolchain() else {
+        return;
+    };
+    let programs = Arc::new(Programs::with(Compiled::WhereItPaysOff, None));
+    assert_eq!(programs.path(&sysroot, &HELLO), None);
+    Preparation::start(&programs, &[&SECOND, &REPEATED]).finish();
+    let ready = programs.ready.lock().expect("programs");
+    assert!(!ready.contains_key("second"));
+    let compiled = ready["repeated"]
+        .get()
+        .cloned()
+        .flatten()
+        .expect("prepared");
+    assert_eq!(hello(&compiled), "hello [you]\n");
 }

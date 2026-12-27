@@ -729,18 +729,7 @@ impl Layout {
         let lakefile: toml::Table = source
             .parse()
             .map_err(|err: toml::de::Error| invalid(err.message()))?;
-        let mut problem = None;
-        if let Some(setting) = lakefile.get("buildDir") {
-            let build = setting
-                .as_str()
-                .and_then(|build| resolve(dir, Path::new(build)))
-                .filter(|build| *build != dir && within(build, dir));
-            match build {
-                Some(build) if self.is_build_output(&build) => {}
-                Some(build) => self.builds.push(build),
-                None => problem = Some("`buildDir` must be a directory of its own"),
-            }
-        }
+        let mut problem = self.add_lake_outputs(dir, &lakefile).err();
         let requires = lakefile.get("require").and_then(toml::Value::as_array);
         for require in requires.into_iter().flatten() {
             let target = require
@@ -762,9 +751,82 @@ impl Layout {
         problem.map_or(Ok(()), |problem| Err(invalid(problem)))
     }
 
+    fn add_build_dir(&mut self, dir: RepoPath) {
+        if !self.is_build_output(&dir) {
+            self.builds.retain(|existing| !within(existing, &dir));
+            self.builds.push(dir);
+        }
+    }
+
+    fn add_lake_outputs(&mut self, dir: &[u8], lakefile: &toml::Table) -> Result<(), &'static str> {
+        const OUTPUTS: [(&str, &str, &str); 4] = [
+            (
+                "leanLibDir",
+                "lib/lean",
+                "`leanLibDir` must be a subdirectory of the package",
+            ),
+            (
+                "nativeLibDir",
+                "lib",
+                "`nativeLibDir` must be a subdirectory of the package",
+            ),
+            (
+                "binDir",
+                "bin",
+                "`binDir` must be a subdirectory of the package",
+            ),
+            (
+                "irDir",
+                "ir",
+                "`irDir` must be a subdirectory of the package",
+            ),
+        ];
+        let build = match lakefile.get("buildDir") {
+            None => join(dir, b".lake/build"),
+            Some(setting) => setting
+                .as_str()
+                .and_then(|raw| relative_dir(dir, raw))
+                .ok_or("`buildDir` must stay within the Lake package")?,
+        };
+        let mut outputs = Vec::with_capacity(OUTPUTS.len());
+        for (key, default, err) in OUTPUTS {
+            let raw = match lakefile.get(key) {
+                None => default,
+                Some(setting) => setting.as_str().ok_or(err)?,
+            };
+            let out = relative_dir(&build, raw)
+                .filter(|out| out != dir)
+                .ok_or(err)?;
+            outputs.push(out);
+        }
+        if build == dir {
+            for out in outputs {
+                self.add_build_dir(out);
+            }
+        } else {
+            self.add_build_dir(build);
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_build_output(&self, path: &[u8]) -> bool {
         self.builds.iter().any(|dir| within(path, dir))
     }
+}
+
+fn relative_dir(base: &[u8], raw: &str) -> Option<RepoPath> {
+    let mut parts: Vec<&[u8]> = base
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    for part in Path::new(raw).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) => parts.push(name.as_bytes()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join(&b'/'))
 }
 
 #[cfg(test)]
@@ -849,6 +911,78 @@ mod tests {
         assert_eq!(root_tree(&commit, content.as_bytes()), Ok(tree));
         for bad in ["", "tree b\n", "parent x\n"] {
             assert!(root_tree(&commit, bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn build_dir_at_the_package_root_marks_only_lake_output_directories() {
+        let load = |lakefile: &str| {
+            Layout::load(b"pkg", &|path| match path {
+                b"pkg/formal/lakefile.toml" => Ok(Some(lakefile.as_bytes().to_vec())),
+                _ => Ok(None),
+            })
+        };
+
+        let root_build = load("name = \"formal\"\nbuildDir = \".\"\n").expect("buildDir = .");
+        for source in [
+            &b"pkg/formal"[..],
+            b"pkg/formal/lakefile.toml",
+            b"pkg/formal/lean-toolchain",
+            b"pkg/formal/Main.lean",
+            b"pkg/formal/Specs/A.lean",
+        ] {
+            assert!(
+                !root_build.is_build_output(source),
+                "{} must remain a source",
+                shown(source)
+            );
+        }
+        for output in [
+            &b"pkg/formal/.lake/build"[..],
+            b"pkg/formal/lib/lean/Specs/A.olean",
+            b"pkg/formal/lib/libformal_Specs.a",
+            b"pkg/formal/bin/bluffproof-oracle",
+            b"pkg/formal/ir/Specs/A.c",
+        ] {
+            assert!(
+                root_build.is_build_output(output),
+                "{} must be marked as build output",
+                shown(output)
+            );
+        }
+
+        let custom = load(
+            "buildDir = \"./\"\nleanLibDir = \"out/lean\"\nnativeLibDir = \"out/native\"\nbinDir = \"exe\"\nirDir = \"c\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n",
+        )
+        .expect("custom output directories under buildDir = .");
+        assert_eq!(
+            custom.lake,
+            vec![b"pkg/formal".to_vec(), b"pkg/dep".to_vec()]
+        );
+        assert!(!custom.is_build_output(b"pkg/formal/lib/A.lean"));
+        for output in [
+            &b"pkg/formal/out/lean/A.olean"[..],
+            b"pkg/formal/out/native/libA.a",
+            b"pkg/formal/exe/bluffproof-oracle",
+            b"pkg/formal/c/A.c",
+        ] {
+            assert!(custom.is_build_output(output), "{}", shown(output));
+        }
+
+        for (bad, expected) in [
+            ("buildDir = \"..\"\n", "buildDir"),
+            ("buildDir = \"/tmp\"\n", "buildDir"),
+            ("buildDir = 1\n", "buildDir"),
+            ("buildDir = \".\"\nbinDir = \".\"\n", "binDir"),
+            ("buildDir = \".\"\nleanLibDir = \"..\"\n", "leanLibDir"),
+            ("buildDir = \"out\"\nirDir = \"../c\"\n", "irDir"),
+            (
+                "buildDir = \".\"\n[[require]]\nname = \"dep\"\npath = \"lib/dep\"\n",
+                "in a build directory",
+            ),
+        ] {
+            let err = load(bad).expect_err(bad);
+            assert!(err.contains(expected), "{bad}: {err}");
         }
     }
 }

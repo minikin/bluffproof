@@ -25,38 +25,11 @@ impl FreshProject {
         config_path: Option<&Path>,
         lakefile: &toml::Table,
     ) -> Result<Self, String> {
-        let resolved = |path: &Path| {
-            path.canonicalize()
-                .map_err(|err| format!("resolving {}: {err}", path.display()))
-        };
-        let original = resolved(root)?;
-        let formal = original.join("formal");
-        let mut builds = vec![
-            formal.join(
-                lakefile
-                    .get("buildDir")
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or(".lake"),
-            ),
-        ];
-        let mut sources = vec![original.join("specs"), original.join(".bluffproof.toml")];
-        for package in lake_policy::packages(&original)? {
-            builds.push(package.dir.join(".lake"));
-            sources.push(package.dir);
-        }
-        if let Some((_, config)) = Config::load(&original, config_path)?
-            && let Some(openspec) = config.openspec
-        {
-            sources.push(original.join(openspec.root()));
-        }
-        // The build directory is compared by its parts, so `./out` and `out` are one.
-        let builds: Vec<PathBuf> = builds
-            .iter()
-            .map(|path| path.components().collect())
-            .collect();
+        let original = resolve_path(root)?;
+        let (sources, builds) = project_sources(&original, config_path, lakefile)?;
         let dir = TempDirGuard::new("bluffproof-fresh")?;
         let project = Self {
-            copy: resolved(dir.path())?,
+            copy: resolve_path(dir.path())?,
             _dir: dir,
             original,
         };
@@ -80,6 +53,107 @@ impl FreshProject {
             &self.original.display().to_string(),
         )
     }
+}
+
+fn resolve_path(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize()
+        .map_err(|err| format!("resolving {}: {err}", path.display()))
+}
+
+fn project_sources(
+    original: &Path,
+    config_path: Option<&Path>,
+    lakefile: &toml::Table,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mut builds = build_directories(original, lakefile)?;
+    let mut sources = vec![original.join("specs"), original.join(".bluffproof.toml")];
+    for package in lake_policy::packages(original)? {
+        builds.push(package.dir.join(".lake"));
+        sources.push(package.dir);
+    }
+    add_config_sources(original, config_path, &mut sources)?;
+    // The build directory is compared by its parts, so `./out` and `out` are one.
+    let mut builds: Vec<PathBuf> = builds
+        .iter()
+        .map(|path| path.components().collect())
+        .collect();
+    builds.sort();
+    builds.dedup();
+    Ok((sources, builds))
+}
+
+fn add_config_sources(
+    original: &Path,
+    config_path: Option<&Path>,
+    sources: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let Some((loaded_path, config)) = Config::load(original, config_path)? else {
+        return Ok(());
+    };
+    if let Ok(custom) = resolve_path(&loaded_path)
+        && custom != original.join(".bluffproof.toml")
+        && custom.starts_with(original)
+    {
+        sources.push(custom);
+    }
+    if let Some(openspec) = config.openspec {
+        sources.push(original.join(openspec.root()));
+    }
+    Ok(())
+}
+
+fn build_directories(original: &Path, lakefile: &toml::Table) -> Result<Vec<PathBuf>, String> {
+    let mut builds = vec![original.join("formal/.lake")];
+    let Some(outputs) = super::lake_outputs(original, lakefile)? else {
+        return Ok(builds);
+    };
+    let holds_sources = outputs
+        .source_roots
+        .iter()
+        .any(|src| src.starts_with(&outputs.build_dir))
+        || has_lean_source(&original.join(&outputs.build_dir))?;
+    if holds_sources {
+        for dir in [
+            outputs.lean_lib_dir,
+            outputs.native_lib_dir,
+            outputs.bin_dir,
+            outputs.ir_dir,
+        ] {
+            builds.push(original.join(dir));
+        }
+    } else {
+        builds.push(original.join(outputs.build_dir));
+    }
+    Ok(builds)
+}
+
+fn has_lean_source(dir: &Path) -> Result<bool, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("reading {}: {err}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("reading {}: {err}", dir.display()))?;
+        if entry_has_lean_source(&entry)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn entry_has_lean_source(entry: &fs::DirEntry) -> Result<bool, String> {
+    let path = entry.path();
+    if path.extension().is_some_and(|ext| ext == "lean") {
+        return Ok(true);
+    }
+    let kind = entry
+        .file_type()
+        .map_err(|err| format!("reading {}: {err}", path.display()))?;
+    if kind.is_dir() {
+        return has_lean_source(&path);
+    }
+    Ok(false)
 }
 
 fn copy(from: &Path, to: &Path, builds: &[PathBuf]) -> Result<(), String> {
@@ -200,5 +274,65 @@ mod tests {
             .err()
             .expect("a link is refused");
         assert!(err.contains("L.lean"), "{err}");
+    }
+
+    #[test]
+    fn build_dir_at_package_root_or_overlapping_sources_copies_sources_and_skips_outputs() {
+        for (lakefile_body, source_prefix, build_prefix) in [
+            (
+                "name = \"formal\"\nbuildDir = \".\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
+                "formal",
+                "formal",
+            ),
+            (
+                "name = \"formal\"\nbuildDir = \"out\"\nsrcDir = \"out\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
+                "formal/out",
+                "formal/out",
+            ),
+            (
+                "name = \"formal\"\nbuildDir = \"out\"\nsrcDir = \"out/src\"\n[[lean_lib]]\nname = \"Specs\"\n[[lean_exe]]\nname = \"bluffproof-oracle\"\nroot = \"Main\"\n",
+                "formal/out/src",
+                "formal/out",
+            ),
+        ] {
+            let root = tempfile::tempdir().expect("temp dir");
+            for path in [
+                "specs/a.md",
+                "configs/ci.toml",
+                &format!("{source_prefix}/Main.lean"),
+                &format!("{source_prefix}/Specs/A.lean"),
+                "formal/.lake/build/lib/lean/Specs/A.olean",
+                &format!("{build_prefix}/lib/lean/Specs/A.olean"),
+                &format!("{build_prefix}/lib/libformal_Specs.a"),
+                &format!("{build_prefix}/bin/bluffproof-oracle"),
+                &format!("{build_prefix}/ir/Main.c"),
+            ] {
+                write(root.path(), path);
+            }
+            fs::write(root.path().join("configs/ci.toml"), "version = 1\n").expect("config");
+            fs::write(root.path().join("formal/lakefile.toml"), lakefile_body).expect("lakefile");
+            let parsed: toml::Table = lakefile_body.parse().expect("TOML");
+            let custom_cfg = root.path().join("configs/ci.toml");
+
+            let fresh = FreshProject::copy(root.path(), Some(&custom_cfg), &parsed)
+                .unwrap_or_else(|err| panic!("{lakefile_body}:\n{err}"));
+            for (path, copied) in [
+                ("specs/a.md", true),
+                ("configs/ci.toml", true),
+                ("formal/lakefile.toml", true),
+                (&format!("{source_prefix}/Main.lean"), true),
+                (&format!("{source_prefix}/Specs/A.lean"), true),
+                ("formal/.lake", false),
+                (&format!("{build_prefix}/lib"), false),
+                (&format!("{build_prefix}/bin"), false),
+                (&format!("{build_prefix}/ir"), false),
+            ] {
+                assert_eq!(
+                    fresh.root().join(path).exists(),
+                    copied,
+                    "{path} in:\n{lakefile_body}"
+                );
+            }
+        }
     }
 }

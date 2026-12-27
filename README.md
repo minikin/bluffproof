@@ -1,28 +1,25 @@
 # Bluffproof
 
-**Catch the bugs that your AI agent's tests miss.**
-
-When one agent writes both the code and its tests, a wrong assumption ends up in both, and the tests
-pass. Bluffproof takes the expected answers from somewhere else: a small model of your rules, with
-mathematical proofs that hold for every input and are checked by
-[Lean 4](https://lean-lang.org/).
-
-You approve the rules in plain language, written in
-[Gherkin](https://cucumber.io/docs/gherkin/reference/) or
-[OpenSpec](https://github.com/Fission-AI/OpenSpec). Bluffproof then tests your Rust, TypeScript, Python
-or Go code against the model and shows you an input where they differ. The rules are proved, your code
-is tested.
-
-You do not need to learn Lean. Your coding agent writes the model and the proofs, and Lean checks every
-proof itself, so a wrong proof is rejected no matter who wrote it. Your part is to check that the rules
-say what you mean.
-
-<p align="center">
+<p>
   <a href="https://github.com/minikin/bluffproof/actions/workflows/ci.yml"><img src="docs/assets/badges/ci.svg" alt="CI"></a>
   <a href="https://crates.io/crates/bluffproof"><img src="docs/assets/badges/crates.svg" alt="crates.io"></a>
   <a href="#start-in-your-project"><img src="docs/assets/badges/languages.svg" alt="languages"></a>
   <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="license"></a>
 </p>
+
+**Test your code against rules that Lean 4 proves for every input.**
+
+When one author or coding agent writes the code and its tests, the same mistake enters both, and the
+tests pass. Bluffproof gets the expected answers from an independent model in
+[Lean 4](https://lean-lang.org/), and Lean checks a mathematical proof of each rule.
+
+1. **You approve the rules** in plain language, in
+   [Gherkin](https://cucumber.io/docs/gherkin/reference/) or
+   [OpenSpec](https://github.com/Fission-AI/OpenSpec).
+2. **Your coding agent writes the model and the proofs.** You do not need to learn Lean. Lean
+   rejects every wrong proof, whoever wrote it.
+3. **Bluffproof tests your Rust, TypeScript, Python or Go code** against the proved model and gives
+   you the smallest input where they disagree. The rules are proved, your code is tested.
 
 ## See it catch a bug
 
@@ -80,9 +77,7 @@ Counterexample (TypeScript suite)
 Bluffproof read the number from the Lean model and tried 99, 100 and 101. The
 [tutorial](docs/getting-started.md) builds this project from an empty directory.
 
-The same mistake is easy to miss when one author, a person or a coding agent, writes both the
-code and its tests: a wrong assumption ends up in both. In
-[examples/rust-semver](examples/rust-semver/README.md#a-caught-bluff), the code has 10 passing
+In [examples/rust-semver](examples/rust-semver/README.md#a-caught-bluff), the code has 10 passing
 unit tests of its own and still matches versions that it must reject.
 
 ## Give this to your coding agent

@@ -3,8 +3,8 @@
 //!
 //! It helps with the work before `verify` and decides nothing. It writes no stamp, and `verify`
 //! treats a proof it wrote like any other. When nothing seems to be left, it runs the proof stages
-//! of `verify` themselves, which keep a pass in the proof cache as they always do. It runs the project's Lean code, so
-//! it makes the same checks of the toolchain and the sources first as `verify`.
+//! of `verify` themselves, without reading or writing the proof cache. It runs the project's Lean
+//! code, so it makes the same checks of the toolchain and the sources first as `verify`.
 
 mod program;
 mod progress;

@@ -27,6 +27,18 @@ def resolve_oracle_bin() -> Path:
     return primary
 
 
+_REPORT_FILES: dict[tuple[int, str], Any] = {}
+
+
+def _get_report_file(report: str) -> Any:
+    key = (os.getpid(), report)
+    handle = _REPORT_FILES.get(key)
+    if handle is None or handle.closed:
+        handle = open(report, "ab", buffering=0)
+        _REPORT_FILES[key] = handle
+    return handle
+
+
 def report_comparison(slug: str, raw_input_json: str, actual: Any) -> None:
     """Record what the implementation returned for ``raw_input_json``.
 
@@ -37,8 +49,11 @@ def report_comparison(slug: str, raw_input_json: str, actual: Any) -> None:
     report = os.environ.get("BLUFFPROOF_PARITY_REPORT")
     if report:
         row = f'{{"spec":{json.dumps(slug)},"input":{raw_input_json},"actual":{json.dumps(actual)}}}\n'
-        with open(report, "a", encoding="utf-8") as file:
-            file.write(row)
+        data = memoryview(row.encode("utf-8"))
+        handle = _get_report_file(report)
+        written = 0
+        while written < len(data):
+            written += handle.write(data[written:])
 
 
 def assert_strict_json_equal(actual: Any, expected: Any, path: str = "$") -> None:

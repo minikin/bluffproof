@@ -876,3 +876,83 @@ fn a_fresh_run_reports_a_broken_proof_in_the_project_file() {
     assert!(!text.contains("bluffproof-fresh"), "{json:#}");
     assert!(!project.path().join("formal/.lake/build").exists());
 }
+
+#[test]
+fn a_fresh_run_rejects_a_tampered_generated_parity_harness() {
+    let project = tempfile::tempdir().expect("bdd project");
+    let root = project.path();
+    let Some(mut compile) = bluffproof(root) else {
+        return;
+    };
+    write(
+        &root.join("specs/01-shipping.feature.md"),
+        "# Feature: Shipping\n\n## Rule: Large orders ship free\n\n### Scenario: Large order\n\n* Given total is 2500\n* Then fee is 0\n\n### Scenario: Small order\n\n* Given total is 40\n* Then fee is 7\n",
+    );
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    write(
+        &root.join(".bluffproof.toml"),
+        "[suites.Python]\ncommand = [\"python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"]\n",
+    );
+    let compiled = compile
+        .args(["compile", "--no-agents", "--lang", "python"])
+        .output()
+        .expect("run compile");
+    assert!(compiled.status.success(), "{compiled:?}");
+
+    let spec = root.join("formal/Specs/Shipping.lean");
+    let mut lean = fs::read_to_string(&spec).expect("compiled module");
+    for (begin, end, replacement) in [
+        (
+            "def evaluate",
+            "-- BEGIN GENERATED WIRE",
+            "def evaluate (input : SpecInput) : SpecOutput :=\n  { fee := if input.total ≥ 100 then 0 else 7 }",
+        ),
+        (
+            "theorem rule_1",
+            "end Specs.Shipping",
+            "theorem rule_1_large_orders_ship_free (input : SpecInput) :\n    (evaluate input).fee = 0 ↔ input.total ≥ 100 := by\n  simp only [evaluate]\n  split <;> simp_all",
+        ),
+    ] {
+        let start = lean.find(begin).expect(begin);
+        let finish = lean.rfind(end).expect(end);
+        lean.replace_range(start..finish, &format!("{replacement}\n\n"));
+    }
+    write(&spec, &lean);
+
+    let harness_path = root.join("tests/test_01_shipping_oracle.py");
+    let mut harness = fs::read_to_string(&harness_path).expect("read generated harness");
+    let adapter_start = harness.find("def evaluate").expect("adapter");
+    let adapter_end = harness
+        .find("# BEGIN GENERATED PARITY TESTS")
+        .expect("tests block");
+    harness.replace_range(
+        adapter_start..adapter_end,
+        "def evaluate(value):\n    return {\"fee\": 0 if value[\"total\"] >= 100 else 7}\n\n",
+    );
+    let tampered = harness.replace(
+        "# BEGIN GENERATED PARITY HARNESS\n",
+        "# BEGIN GENERATED PARITY HARNESS\nTAMPERED = True\n",
+    );
+    assert_ne!(tampered, harness);
+    write(&harness_path, &tampered);
+
+    for extra in [&["--proof-only"][..], &["--require-suites"][..]] {
+        let mut cmd = bluffproof(root).expect("toolchain");
+        cmd.args(["verify", "--fresh", "--format", "json"])
+            .args(extra);
+        let output = cmd.output().expect("run verify --fresh");
+        let json = report(&output);
+        assert!(!output.status.success(), "{extra:?}: {json:#}");
+        assert_eq!(
+            json["diagnostics"][0]["stage"], "specDiscovery",
+            "{extra:?}: {json:#}"
+        );
+        assert_eq!(
+            json["diagnostics"][0]["code"], "BP102",
+            "{extra:?}: {json:#}"
+        );
+        let rendered = json.to_string();
+        assert!(!rendered.contains("bluffproof-fresh"), "{json:#}");
+        assert!(rendered.contains("test_01_shipping_oracle.py"), "{json:#}");
+    }
+}

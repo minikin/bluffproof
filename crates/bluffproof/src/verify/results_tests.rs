@@ -328,3 +328,127 @@ fn a_build_that_changes_while_the_kernel_checks_it_fails() {
         }
     }
 }
+
+fn sample_strength(module_name: &str) -> SpecStrength {
+    use crate::strength::{FaultReport, FaultStatus, SuiteStrength};
+
+    SpecStrength {
+        module_name: module_name.into(),
+        status: StrengthStatus::Scored,
+        reason: None,
+        suites: vec![SuiteStrength {
+            suite: "Rust".into(),
+            noticed: 2,
+            missed: 0,
+            noticed_every_run: Some(2),
+        }],
+        decided_every_run: Some(2),
+        candidates: 3,
+        undecided: 1,
+        left_out: 0,
+        harmless: 0,
+        not_run: 0,
+        untried: 0,
+        min_percent: None,
+        untested_parts: Vec::new(),
+        not_covered: Vec::new(),
+        faults: vec![FaultReport {
+            status: FaultStatus::Undecided,
+            missed_by: Vec::new(),
+            reason: Some(Undecided::NoInput),
+            change: "`a` became `b`".into(),
+            definition: format!("{module_name}.evaluate"),
+            file: Some("formal/src/Specs/A.lean".into()),
+            line: Some(2),
+            catching: None,
+        }],
+        rules: Some(crate::strength::rules::RuleCheck {
+            reason: None,
+            inputs: 5,
+            contradicted: 2,
+            accepted: 0,
+            unclear: 0,
+            untried: 1,
+            out_of_time: 0,
+            gaps: Vec::new(),
+            unread: Vec::new(),
+        }),
+    }
+}
+
+#[test]
+fn strength_is_kept_per_spec_and_invalidated_when_any_dependency_changes() {
+    let fixture = Fixture::new();
+    fixture.write("formal/bin/bluffproof-oracle", "oracle-v1");
+    fixture.write("formal/src/Specs/A.lean", "-- line 1\ndef evaluate := 1\n");
+    let oracle = fixture.at("formal/bin/bluffproof-oracle");
+    let sources_dir = fixture.at("formal/src");
+    let open = || {
+        StrengthResults::open(
+            fixture.store(),
+            &fixture.packages,
+            &oracle,
+            (fixture.dir.path(), Some(&sources_dir)),
+            &fixture.tools(),
+        )
+        .expect("open strength cache")
+    };
+
+    let expected = sample_strength("Specs.A");
+    let cache = open();
+    assert_eq!(cache.get("job-1"), None);
+    cache.keep(
+        fixture.dir.path(),
+        Some(&sources_dir),
+        &[("job-1".into(), &expected)],
+    );
+    assert_eq!(open().get("job-1"), Some(expected.clone()));
+    assert_eq!(open().get("job-2"), None, "another job key misses");
+
+    for (path, changed) in [
+        (
+            "formal/src/Specs/A.lean",
+            "-- added comment\n-- line 1\ndef evaluate := 1\n",
+        ),
+        ("formal/lib/Specs/A.olean", "recompiled-a"),
+        ("shared/lib/Specs/Base.olean", "recompiled-base"),
+        ("formal/bin/bluffproof-oracle", "oracle-v2"),
+        ("lean/include/lean.h", "toolchain-v2"),
+    ] {
+        let original = fs::read(fixture.at(path)).expect("read original");
+        fixture.write(path, changed);
+        assert_eq!(open().get("job-1"), None, "{path} must invalidate strength");
+        fs::write(fixture.at(path), original).expect("restore");
+    }
+
+    // Transient / incomplete runs must never poison the cache.
+    let unavailable = SpecStrength::unavailable("Specs.A".into(), "killed");
+    assert!(!is_cacheable_strength(&unavailable));
+
+    let mut crashed = expected.clone();
+    crashed.faults[0].reason = Some(Undecided::Crashed);
+    crashed.not_run = 1;
+    assert!(!is_cacheable_strength(&crashed));
+
+    let mut given_up = expected.clone();
+    given_up.not_run = 1;
+    assert!(!is_cacheable_strength(&given_up));
+
+    let mut timed_out_rules = expected.clone();
+    timed_out_rules.rules.as_mut().expect("rules").out_of_time = 1;
+    assert!(!is_cacheable_strength(&timed_out_rules));
+
+    let mut unclear_rules = expected.clone();
+    unclear_rules.rules.as_mut().expect("rules").unclear = 2;
+    assert!(is_cacheable_strength(&unclear_rules));
+
+    // Mid-run changes to either the compiled modules or the Lean sources prevent storing.
+    let before_source_race = open();
+    fixture.write("formal/src/Specs/A.lean", "-- mutated mid-run\n");
+    before_source_race.keep(
+        fixture.dir.path(),
+        Some(&sources_dir),
+        &[("raced-job".into(), &expected)],
+    );
+    assert_eq!(open().get("raced-job"), None);
+}

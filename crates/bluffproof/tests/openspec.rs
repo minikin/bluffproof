@@ -604,3 +604,15 @@ fn a_struck_through_heading_is_refused() {
         fails(root.path(), &["compile"], "this heading is struck through");
     }
 }
+
+#[test]
+fn an_indented_fence_cannot_swallow_an_unindented_tag_or_step() {
+    let root = project(CONFIG);
+    let spec = fixture("added", "main.md").replacen(
+        "## Requirements",
+        "    ```\n    example\n`@range(weightGrams, 0..100)`\n    ```\n\n## Requirements",
+        1,
+    );
+    write(&root.path().join("openspec/specs/shipping/spec.md"), &spec);
+    fails(root.path(), &["compile"], "inside an indented code fence");
+}

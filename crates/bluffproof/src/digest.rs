@@ -113,83 +113,114 @@ impl Algorithm {
 
 pub(crate) struct Digest {
     algorithm: Algorithm,
-    state: Vec<u32>,
+    state: [u32; 8],
     /// Bytes that do not fill a block yet.
-    tail: Vec<u8>,
+    tail: [u8; 64],
+    tail_len: usize,
     length: u64,
 }
 
 impl Digest {
     pub(crate) fn new(algorithm: Algorithm) -> Self {
+        let state = match algorithm {
+            Algorithm::Sha1 => [
+                SHA1_START[0],
+                SHA1_START[1],
+                SHA1_START[2],
+                SHA1_START[3],
+                SHA1_START[4],
+                0,
+                0,
+                0,
+            ],
+            Algorithm::Sha256 => SHA256_START,
+        };
         Self {
             algorithm,
-            state: match algorithm {
-                Algorithm::Sha1 => SHA1_START.to_vec(),
-                Algorithm::Sha256 => SHA256_START.to_vec(),
-            },
-            tail: Vec::with_capacity(64),
+            state,
+            tail: [0; 64],
+            tail_len: 0,
             length: 0,
         }
     }
 
     pub(crate) fn update(&mut self, mut bytes: &[u8]) {
-        self.length += bytes.len() as u64;
-        if !self.tail.is_empty() {
-            let (head, rest) = bytes.split_at(bytes.len().min(64 - self.tail.len()));
-            self.tail.extend_from_slice(head);
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+        if self.tail_len > 0 {
+            let take = bytes.len().min(64 - self.tail_len);
+            let (head, rest) = bytes.split_at(take);
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(head);
+            self.tail_len += take;
             bytes = rest;
-            if self.tail.len() < 64 {
+            if self.tail_len < 64 {
                 return;
             }
-            let block = std::mem::take(&mut self.tail);
-            self.compress(&block);
+            self.tail_len = 0;
+            compress(self.algorithm, &mut self.state, &self.tail);
         }
         let (blocks, rest) = bytes.as_chunks::<64>();
         for block in blocks {
-            self.compress(block);
+            compress(self.algorithm, &mut self.state, block);
         }
-        self.tail.extend_from_slice(rest);
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.tail_len = rest.len();
     }
 
     pub(crate) fn hex(mut self) -> String {
         let bits = self.length.wrapping_mul(8);
-        let mut end = vec![0x80];
-        end.resize(1 + (119 - self.tail.len()) % 64, 0);
-        end.extend_from_slice(&bits.to_be_bytes());
-        self.update(&end);
-        hex(self.state.iter().flat_map(|word| word.to_be_bytes()))
-    }
-
-    fn compress(&mut self, block: &[u8]) {
-        match self.algorithm {
-            Algorithm::Sha1 => sha1_block(&mut self.state, block),
-            Algorithm::Sha256 => sha256_block(&mut self.state, block),
+        let pad_len = 1 + (119 - self.tail_len) % 64;
+        let mut end = [0_u8; 128];
+        end[0] = 0x80;
+        end[pad_len..pad_len + 8].copy_from_slice(&bits.to_be_bytes());
+        self.update(&end[..pad_len + 8]);
+        let byte_len = self.algorithm.byte_len();
+        let mut out = String::with_capacity(byte_len * 2);
+        for &word in &self.state[..byte_len / 4] {
+            for byte in word.to_be_bytes() {
+                push_hex_byte(&mut out, byte);
+            }
         }
+        out
     }
+}
+
+fn compress(algorithm: Algorithm, state: &mut [u32; 8], block: &[u8; 64]) {
+    match algorithm {
+        Algorithm::Sha1 => sha1_block(state, block),
+        Algorithm::Sha256 => sha256_block(state, block),
+    }
+}
+
+fn push_hex_byte(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
 pub(crate) fn hex(bytes: impl Iterator<Item = u8>) -> String {
-    let digit = |value: u8| char::from(b"0123456789abcdef"[usize::from(value)]);
-    bytes
-        .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
-        .collect()
+    let (lower, _) = bytes.size_hint();
+    let mut out = String::with_capacity(lower.saturating_mul(2));
+    for byte in bytes {
+        push_hex_byte(&mut out, byte);
+    }
+    out
 }
 
-fn words<const N: usize>(block: &[u8]) -> [u32; N] {
+fn words<const N: usize>(block: &[u8; 64]) -> [u32; N] {
     let mut words = [0; N];
-    for (word, bytes) in words.iter_mut().zip(block.as_chunks().0) {
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*bytes);
     }
     words
 }
 
 #[expect(clippy::many_single_char_names, reason = "the names of FIPS 180-4")]
-fn sha1_block(state: &mut [u32], block: &[u8]) {
+fn sha1_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = words::<80>(block);
     for t in 16..80 {
         w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
     }
-    let [mut a, mut b, mut c, mut d, mut e] = [state[0], state[1], state[2], state[3], state[4]];
+    let [mut a, mut b, mut c, mut d, mut e, ..] = *state;
     for (t, word) in w.into_iter().enumerate() {
         let (f, k) = match t {
             0..20 => ((b & c) | (!b & d), 0x5a82_7999),
@@ -205,13 +236,29 @@ fn sha1_block(state: &mut [u32], block: &[u8]) {
             .wrapping_add(word);
         (e, d, c, b, a) = (d, c, b.rotate_left(30), a, next);
     }
-    for (value, add) in state.iter_mut().zip([a, b, c, d, e]) {
+    for (value, add) in state[..5].iter_mut().zip([a, b, c, d, e]) {
         *value = value.wrapping_add(add);
     }
 }
 
+#[inline]
 #[expect(clippy::many_single_char_names, reason = "the names of FIPS 180-4")]
-fn sha256_block(state: &mut [u32], block: &[u8]) {
+fn sha256_step([a, b, c, e, f, g]: [u32; 6], d: &mut u32, h: &mut u32, word: u32, round: u32) {
+    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let choice = (e & f) ^ (!e & g);
+    let first = h
+        .wrapping_add(s1)
+        .wrapping_add(choice)
+        .wrapping_add(round)
+        .wrapping_add(word);
+    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let majority = (a & b) ^ (a & c) ^ (b & c);
+    *d = d.wrapping_add(first);
+    *h = first.wrapping_add(s0).wrapping_add(majority);
+}
+
+#[expect(clippy::many_single_char_names, reason = "the names of FIPS 180-4")]
+fn sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = words::<64>(block);
     for t in 16..64 {
         let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
@@ -221,30 +268,25 @@ fn sha256_block(state: &mut [u32], block: &[u8]) {
             .wrapping_add(w[t - 7])
             .wrapping_add(s1);
     }
-    // The working variables a to h. Each round renames them instead of moving them, and after eight
-    // rounds every name is back in its place.
-    let mut v = [0_u32; 8];
-    v.copy_from_slice(state);
-    let rounds = SHA256_ROUNDS.as_chunks::<8>().0;
-    for (words, rounds) in w.as_chunks::<8>().0.iter().zip(rounds) {
-        for turn in 0..8 {
-            let at = |name: usize| (name + 8 - turn) & 7;
-            let (a, b, c, d) = (at(0), at(1), at(2), at(3));
-            let (e, f, g, h) = (at(4), at(5), at(6), at(7));
-            let s1 = v[e].rotate_right(6) ^ v[e].rotate_right(11) ^ v[e].rotate_right(25);
-            let choice = (v[e] & v[f]) ^ (!v[e] & v[g]);
-            let first = v[h]
-                .wrapping_add(s1)
-                .wrapping_add(choice)
-                .wrapping_add(rounds[turn])
-                .wrapping_add(words[turn]);
-            let s0 = v[a].rotate_right(2) ^ v[a].rotate_right(13) ^ v[a].rotate_right(22);
-            let majority = (v[a] & v[b]) ^ (v[a] & v[c]) ^ (v[b] & v[c]);
-            v[d] = v[d].wrapping_add(first);
-            v[h] = first.wrapping_add(s0).wrapping_add(majority);
-        }
+    // The working variables a to h stay in scalar registers across all eight unrolled turns,
+    // after which every name is back in its original place without moving registers.
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (words, rounds) in w
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(SHA256_ROUNDS.as_chunks::<8>().0)
+    {
+        sha256_step([a, b, c, e, f, g], &mut d, &mut h, words[0], rounds[0]);
+        sha256_step([h, a, b, d, e, f], &mut c, &mut g, words[1], rounds[1]);
+        sha256_step([g, h, a, c, d, e], &mut b, &mut f, words[2], rounds[2]);
+        sha256_step([f, g, h, b, c, d], &mut a, &mut e, words[3], rounds[3]);
+        sha256_step([e, f, g, a, b, c], &mut h, &mut d, words[4], rounds[4]);
+        sha256_step([d, e, f, h, a, b], &mut g, &mut c, words[5], rounds[5]);
+        sha256_step([c, d, e, g, h, a], &mut f, &mut b, words[6], rounds[6]);
+        sha256_step([b, c, d, f, g, h], &mut e, &mut a, words[7], rounds[7]);
     }
-    for (value, add) in state.iter_mut().zip(v) {
+    for (value, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
         *value = value.wrapping_add(add);
     }
 }
@@ -307,6 +349,61 @@ mod tests {
             for at in 0..data.len() {
                 assert_eq!(hash(algorithm, &[&data[..at], &data[at..]]), whole, "{at}");
             }
+        }
+    }
+
+    #[test]
+    fn padding_boundaries_and_arbitrary_chunk_patterns_match() {
+        let data: Vec<u8> = (0..200_u32)
+            .map(|i| u8::try_from((i * 73 + 19) & 0xff).expect("byte"))
+            .collect();
+        for algorithm in [Algorithm::Sha1, Algorithm::Sha256] {
+            for len in 0..=140 {
+                let slice = &data[..len];
+                let expected = hash(algorithm, &[slice]);
+                assert_eq!(expected.len(), algorithm.byte_len() * 2);
+                for step in [1, 3, 7, 31, 63, 64, 65, 128] {
+                    let mut digest = Digest::new(algorithm);
+                    digest.update(&[]);
+                    for chunk in slice.chunks(step) {
+                        digest.update(chunk);
+                        digest.update(&[]);
+                    }
+                    assert_eq!(digest.hex(), expected, "len={len}, step={step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_megabyte_streaming_and_git_object_ids_match() {
+        assert_eq!(Algorithm::of_hex_len(40), Some(Algorithm::Sha1));
+        assert_eq!(Algorithm::of_hex_len(64), Some(Algorithm::Sha256));
+        assert_eq!(Algorithm::of_hex_len(32), None);
+        assert_eq!(hex([0x00, 0x5a, 0xff].into_iter()), "005aff");
+        assert_eq!(
+            object_id(Algorithm::Sha1, "blob", b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            object_id(Algorithm::Sha1, "blob", b"what is up, doc?"),
+            "bd9dbf5aae1a3862dd1526723246b20206e5fc37"
+        );
+
+        let payload: Vec<u8> = (0..=250_u8).cycle().take(2_621_443).collect();
+        let pattern = [1_usize, 13, 64, 65, 127, 128, 4093, 65_537];
+        for algorithm in [Algorithm::Sha1, Algorithm::Sha256] {
+            let single_shot = hash(algorithm, &[&payload]);
+            let mut digest = Digest::new(algorithm);
+            let mut offset = 0;
+            let mut idx = 0;
+            while offset < payload.len() {
+                let take = pattern[idx % pattern.len()].min(payload.len() - offset);
+                digest.update(&payload[offset..offset + take]);
+                offset += take;
+                idx += 1;
+            }
+            assert_eq!(digest.hex(), single_shot, "{algorithm:?}");
         }
     }
 }

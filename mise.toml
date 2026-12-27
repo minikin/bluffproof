@@ -7,7 +7,7 @@ description = "Build Lean 4 proofs/oracle, audit axioms, and run polyglot differ
 run = "./scripts/verify-specs.sh"
 
 [tasks.verify-examples]
-description = "Build and verify standalone open-source examples in Rust, TypeScript, and Python"
+description = "Build and verify standalone open-source examples in Rust, TypeScript, Python, and Go"
 run = "./scripts/verify-examples.sh"
 
 [tasks.pr-comment]

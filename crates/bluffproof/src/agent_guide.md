@@ -37,7 +37,7 @@ Often a pure core can be split out: keep the clock outside and pass the value in
 
 | You find | Do |
 |---|---|
-| No `formal/` directory | Steps 1 to 8, in the directory that holds the code's `Cargo.toml`, `package.json` or `pyproject.toml` |
+| No `formal/` directory | Steps 1 to 8, in the directory that holds the code's `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` |
 | `formal/` and `specs/*.feature.md` | The project uses Bluffproof. Run `bluffproof doctor` and `bluffproof compile --check`. For a new function, start at step 2 with a new slug. For a changed rule, get approval, edit the feature, run `bluffproof compile`, and go on at step 4. To rename a feature, keep `@slug(<old-slug>)` and never delete or move generated files |
 | A Gherkin feature elsewhere | `bluffproof init --from <file>`, after the human agrees it is current. Values must have the form that step 2 shows |
 | An `openspec/` directory | [Compile its requirements in place](https://raw.githubusercontent.com/minikin/bluffproof/main/docs/guides/openspec.md). Steps 4 to 8 stay the same |

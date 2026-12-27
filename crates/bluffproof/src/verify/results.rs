@@ -1,22 +1,26 @@
 //! Keeps the results of Lean programs that depend only on some compiled modules, so that a change
 //! of one spec does not check the others again.
 //!
-//! Only two results are kept. The kernel replays the declarations of one module on top of those it
+//! Three results are kept. The kernel replays the declarations of one module on top of those it
 //! imports, so its answer depends on that module, on everything the module imports, and on Lean.
-//! The search for constants reads the modules it is given and what they import. The source check,
-//! the Axiom Audit and the meaning check compare modules with each other, so they always run over
-//! the whole project.
+//! The search for constants reads the modules it is given and what they import. The strength score
+//! of a spec depends on the built modules, the oracle, the Lean sources and the inputs the suites
+//! compared. The source check, the Axiom Audit and the meaning check compare modules with each
+//! other, so they always run over the whole project.
 //!
 //! A result is found by the hash of all it depends on. The hashes are taken from the files that
 //! are in the build directory now, so a result says as much as running the program again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 use super::{LeanTools, lake_name};
 use crate::digest::{Algorithm, Digest};
 use crate::lake_policy::LakePackage;
-use crate::lean_audit::AuditedModule;
+use crate::lean_audit::{AuditedModule, collect_lean_files};
 use crate::proof_cache::{Build, BuiltFile, Store, checks_id};
+use crate::strength::{SpecStrength, StrengthStatus, Undecided};
 
 /// What the kernel check of one module depends on, as a hash, for each module this is known for.
 pub(super) struct KernelResults<'a> {
@@ -174,6 +178,138 @@ fn named(parts: &[impl AsRef<str>], files: &[&BuiltFile]) -> String {
         feed(&file.hash);
     }
     digest.hex()
+}
+
+/// Kept strength scores of specs, keyed by the built modules, the oracle, the Lean sources and
+/// every input the suites compared.
+pub(super) struct StrengthResults {
+    store: Store,
+    build: Build,
+    sources: Vec<(String, String)>,
+    base: String,
+}
+
+impl StrengthResults {
+    pub(super) fn open(
+        store: Store,
+        packages: &[LakePackage],
+        oracle: &Path,
+        (root, sources_dir): (&Path, Option<&Path>),
+        tools: &LeanTools,
+    ) -> Option<Self> {
+        let build = Build::read(packages, Some(oracle)).ok()?;
+        let sources = read_sources(root, sources_dir).ok()?;
+        let oracle = serde_json::to_string(&build.oracle).ok()?;
+        let shared = shared_inputs(tools).ok()?;
+        let base = strength_base(&shared, sources_dir.is_some(), &sources, &oracle);
+        Some(Self {
+            store,
+            build,
+            sources,
+            base,
+        })
+    }
+
+    pub(super) fn get(&self, job_key: &str) -> Option<SpecStrength> {
+        let bytes = self.store.program(&self.name(job_key))?;
+        serde_json::from_slice::<SpecStrength>(&bytes)
+            .ok()?
+            .counted()
+            .ok()
+    }
+
+    pub(super) fn keep(
+        &self,
+        root: &Path,
+        sources_dir: Option<&Path>,
+        entries: &[(String, &SpecStrength)],
+    ) {
+        if entries.is_empty() || self.build.unchanged().is_err() {
+            return;
+        }
+        if read_sources(root, sources_dir).ok().as_ref() != Some(&self.sources) {
+            return;
+        }
+        let encoded: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .filter(|(_, spec)| is_cacheable_strength(spec))
+            .filter_map(|(job_key, spec)| {
+                Some((self.name(job_key), serde_json::to_vec(spec).ok()?))
+            })
+            .collect();
+        if !encoded.is_empty() {
+            let items = encoded
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()));
+            let _ = self.store.keep_results(items);
+        }
+    }
+
+    fn name(&self, job_key: &str) -> String {
+        let files: Vec<&BuiltFile> = self.build.modules.iter().collect();
+        named(&["strength", &self.base, job_key], &files)
+    }
+}
+
+pub(super) fn is_cacheable_strength(spec: &SpecStrength) -> bool {
+    if spec.status == StrengthStatus::Unavailable {
+        return false;
+    }
+    let crashed = spec
+        .faults
+        .iter()
+        .any(|fault| fault.reason == Some(Undecided::Crashed));
+    let not_run = spec
+        .faults
+        .iter()
+        .filter(|fault| fault.reason.is_some_and(Undecided::is_not_run))
+        .count();
+    let rules_clean = spec
+        .rules
+        .as_ref()
+        .is_none_or(|rules| rules.reason.is_none() && rules.out_of_time == 0);
+    !crashed && spec.not_run == not_run && rules_clean
+}
+
+fn strength_base(
+    shared: &str,
+    has_sources: bool,
+    sources: &[(String, String)],
+    oracle: &str,
+) -> String {
+    let mut digest = Digest::new(Algorithm::Sha256);
+    let mut feed = |value: &str| {
+        digest.update(&(value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    };
+    feed("bluffproof strength result 1");
+    feed(shared);
+    feed(if has_sources { "1" } else { "0" });
+    feed(&sources.len().to_string());
+    for (path, content) in sources {
+        feed(path);
+        feed(content);
+    }
+    feed(oracle);
+    digest.hex()
+}
+
+fn read_sources(root: &Path, sources_dir: Option<&Path>) -> Result<Vec<(String, String)>, String> {
+    let Some(dir) = sources_dir else {
+        return Ok(Vec::new());
+    };
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for path in collect_lean_files(dir)? {
+        let text = fs::read_to_string(&path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        files.push((rel.to_string_lossy().into_owned(), text));
+    }
+    files.sort();
+    Ok(files)
 }
 
 #[cfg(test)]

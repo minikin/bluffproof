@@ -211,7 +211,7 @@ implementation passes.
 | `specs/` | One Markdown spec per spec library entry, indexed in [specs/README.md](specs/README.md) |
 | `src/`, `ts/`, `py/bluffproof_specs/` | Rust, TypeScript and Python implementations of the spec library, and their wire decoders |
 | `tests/` | Corpus differential suites, generators, oracle resolvers and shared fixtures |
-| `examples/` | Six standalone projects that test open-source packages and features against their own specs |
+| `examples/` | Eleven standalone projects that test open-source packages and features against their own specs |
 | `action.yml`, `actions/bluffproof/`, `scripts/action/` | The GitHub Action, its comment script and its installer |
 | `scripts/test-part.sh` | The parts of the Rust tests that CI runs at the same time |
 | `scripts/crap.sh`, `.cargo-crap.toml`, `deny.toml` | The check of complex code without tests, and the rules for dependencies |

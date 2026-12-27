@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -205,6 +205,28 @@ pub(super) struct LeanTools {
     sysroot: PathBuf,
     project_libs: Vec<PathBuf>,
     programs: Arc<Programs>,
+    installed: OnceLock<Result<String, String>>,
+}
+
+fn query_lean_prefix(
+    formal_dir: &Path,
+    path_env: &OsStr,
+    elan_home: Option<&Path>,
+) -> Result<(String, PathBuf), String> {
+    let mut cmd = elan_command("lean", formal_dir, path_env, elan_home);
+    cmd.arg("--print-prefix").env_remove("LEAN_SYSROOT");
+    let output = run(cmd, CHECK_TIMEOUT, "`lean --print-prefix`")?;
+    if !output.status.success() {
+        return Err(format!(
+            "`lean --print-prefix` failed:\n{}",
+            failure_text(&output)
+        ));
+    }
+    let prefix = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let sysroot = Path::new(&prefix)
+        .canonicalize()
+        .map_err(|err| format!("cannot resolve the Lean toolchain directory `{prefix}`: {err}"))?;
+    Ok((prefix, sysroot))
 }
 
 impl LeanTools {
@@ -215,19 +237,21 @@ impl LeanTools {
         elan_home: Option<&Path>,
     ) -> Result<Self, String> {
         let repo_root = check.repo_root;
-        let mut cmd = elan_command("lean", &repo_root.join("formal"), path_env, elan_home);
-        cmd.arg("--print-prefix").env_remove("LEAN_SYSROOT");
-        let output = run(cmd, CHECK_TIMEOUT, "`lean --print-prefix`")?;
-        if !output.status.success() {
-            return Err(format!(
-                "`lean --print-prefix` failed:\n{}",
-                failure_text(&output)
-            ));
-        }
-        let prefix = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let sysroot = Path::new(&prefix).canonicalize().map_err(|err| {
-            format!("cannot resolve the Lean toolchain directory `{prefix}`: {err}")
-        })?;
+        let formal_dir = repo_root.join("formal");
+        let (prefix, sysroot) = if let Some(cached) =
+            check
+                .programs
+                .cached_sysroot(&formal_dir, path_env, elan_home)
+        {
+            cached
+        } else {
+            let resolved = query_lean_prefix(&formal_dir, path_env, elan_home)?;
+            check.programs.remember_sysroot(
+                (&formal_dir, path_env, elan_home),
+                (&resolved.0, &resolved.1),
+            );
+            resolved
+        };
         let tools = Self {
             sysroot,
             project_libs: packages
@@ -235,6 +259,7 @@ impl LeanTools {
                 .map(|package| package.lib_dir.clone())
                 .collect(),
             programs: Arc::clone(&check.programs),
+            installed: OnceLock::new(),
         };
         for tool in ["lean", "leanchecker"] {
             if !tools.tool(tool).is_file() {
@@ -254,7 +279,9 @@ impl LeanTools {
     /// Names this installation of the toolchain on this computer. A toolchain that was installed
     /// again or replaced gets another name, also in the same place.
     pub(super) fn installation(&self) -> Result<String, String> {
-        native::installation(&self.sysroot)
+        self.installed
+            .get_or_init(|| native::installation(&self.sysroot))
+            .clone()
     }
 
     /// The version, commit and platform of this Lean, as it prints them.
@@ -591,6 +618,7 @@ impl LeanTools {
             sysroot,
             project_libs: vec![project_lib.to_path_buf()],
             programs: Arc::new(programs),
+            installed: OnceLock::new(),
         }
     }
 }
@@ -624,6 +652,7 @@ mod tests {
             sysroot: dir.path().join("toolchain"),
             project_libs: vec![project.clone()],
             programs: Arc::new(Programs::new(&CacheOptions::default(), true, dir.path())),
+            installed: OnceLock::new(),
         };
         tools.check_module_roots().expect("different names");
         for name in ["std", "Std", "\u{17f}td"] {
@@ -633,6 +662,54 @@ mod tests {
             assert!(err.contains(&format!("module root `{name}`")), "{err}");
             fs::remove_dir(&clash).expect("remove directory");
         }
+    }
+
+    #[test]
+    fn installation_and_prefix_are_memoized_per_instance() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let toolchain = dir.path().join("toolchain");
+        for path in ["bin/lean", "lib/lean/Init.olean", "include/lean.h"] {
+            let full = toolchain.join(path);
+            fs::create_dir_all(full.parent().expect("parent")).expect("dir");
+            fs::write(full, path).expect("write");
+        }
+        let make_tools = || {
+            let programs = Programs::new(&CacheOptions::default(), true, dir.path());
+            LeanTools::of(toolchain.clone(), &dir.path().join("project"), programs)
+        };
+        let first_tools = make_tools();
+        let initial = first_tools.installation().expect("installation");
+        fs::write(toolchain.join("include/lean.h"), "changed").expect("mutate header");
+        assert_eq!(
+            first_tools.installation().expect("memoized"),
+            initial,
+            "same LeanTools instance reuses memoized installation digest"
+        );
+        let fresh_tools = make_tools();
+        assert_ne!(
+            fresh_tools.installation().expect("recomputed"),
+            initial,
+            "new LeanTools instance observes modified toolchain"
+        );
+
+        let programs = Programs::new(&CacheOptions::default(), true, dir.path());
+        let formal = dir.path().join("formal");
+        assert_eq!(
+            programs.cached_sysroot(&formal, OsStr::new("/bin"), None),
+            None
+        );
+        programs.remember_sysroot(
+            (&formal, OsStr::new("/bin"), None),
+            ("/raw/toolchain", &toolchain),
+        );
+        assert_eq!(
+            programs.cached_sysroot(&formal, OsStr::new("/bin"), None),
+            Some(("/raw/toolchain".into(), toolchain.clone()))
+        );
+        assert_eq!(
+            programs.cached_sysroot(&formal, OsStr::new("/usr/bin"), None),
+            None
+        );
     }
 
     fn failure_of(script: &str) -> String {

@@ -21,8 +21,10 @@ use serde_json::{Value, json};
 use super::lean_tools::LeanTools;
 use super::native::STRENGTH;
 use super::parity::{TrustedOracle, canonical_json};
+use super::results::StrengthResults;
 use super::suite_process::{Ending, Limits, available_memory, watched};
 use super::{ParityFeatures, TempDirGuard, lake_name, route_module, run_in_order};
+use crate::digest::{Algorithm, Digest};
 use crate::gherkin::FeatureSpec;
 use crate::gherkin::harness::exhaustive_inputs;
 use crate::gherkin::inputs::corpus_file;
@@ -88,36 +90,77 @@ pub(super) struct Context<'a> {
     pub(super) sources: Option<PathBuf>,
     pub(super) tools: &'a LeanTools,
     pub(super) oracle: Result<TrustedOracle, String>,
+    pub(super) results: Option<StrengthResults>,
 }
 
 /// The score of each job, in order.
 pub(super) fn score(context: &Context<'_>, jobs: &[Job]) -> Vec<SpecStrength> {
-    let unavailable = |reason: &str| {
-        jobs.iter()
-            .map(|job| SpecStrength::unavailable(job.module.clone(), reason))
-            .collect()
-    };
     if jobs.is_empty() {
         return Vec::new();
     }
     if let Err(reason) = &context.oracle {
-        return unavailable(reason);
+        return jobs
+            .iter()
+            .map(|job| SpecStrength::unavailable(job.module.clone(), reason))
+            .collect();
     }
-    let batches = batches(jobs, workers(available_memory()));
-    let runs = run_in_order(&batches, batches.len(), |batch| {
+    let keys: Vec<Option<String>> = jobs
+        .iter()
+        .map(|job| context.results.as_ref().map(|_| job.cache_key()))
+        .collect();
+    let mut resolved: Vec<Option<SpecStrength>> = keys
+        .iter()
+        .map(|key| {
+            context
+                .results
+                .as_ref()
+                .zip(key.as_deref())
+                .and_then(|(results, key)| results.get(key))
+        })
+        .collect();
+    let pending: Vec<usize> = resolved
+        .iter()
+        .enumerate()
+        .filter_map(|(id, cached)| cached.is_none().then_some(id))
+        .collect();
+    if !pending.is_empty() {
+        score_pending(context, jobs, &pending, &keys, &mut resolved);
+    }
+    resolved
+        .into_iter()
+        .map(|spec| spec.expect("every job has a score"))
+        .collect()
+}
+
+fn score_pending(
+    context: &Context<'_>,
+    jobs: &[Job],
+    pending: &[usize],
+    keys: &[Option<String>],
+    resolved: &mut [Option<SpecStrength>],
+) {
+    let split = batches_of(jobs, pending, workers(available_memory()));
+    let runs = run_in_order(&split, split.len(), |batch| {
         let mut runs: Vec<Run> = batch.iter().map(|&id| Run::new(id, &jobs[id])).collect();
         run_batch(context, jobs, &mut runs);
         runs
     });
     let mut runs: Vec<Run> = runs.into_iter().flatten().collect();
     runs.sort_by_key(|run| run.id);
-    runs.into_iter()
-        .map(|run| {
-            let job = &jobs[run.id];
-            finish(context, job, run)
-                .unwrap_or_else(|reason| SpecStrength::unavailable(job.module.clone(), &reason))
-        })
-        .collect()
+    for run in runs {
+        let id = run.id;
+        let job = &jobs[id];
+        let spec = finish(context, job, run)
+            .unwrap_or_else(|reason| SpecStrength::unavailable(job.module.clone(), &reason));
+        resolved[id] = Some(spec);
+    }
+    if let Some(results) = &context.results {
+        let fresh: Vec<(String, &SpecStrength)> = pending
+            .iter()
+            .filter_map(|&id| Some((keys[id].clone()?, resolved[id].as_ref()?)))
+            .collect();
+        results.keep(context.root, context.sources.as_deref(), &fresh);
+    }
 }
 
 /// The suites are done, so the score can use all cores, as long as every process may reach its
@@ -129,18 +172,24 @@ fn workers(memory: Option<u64>) -> usize {
     cores.min(fitting).clamp(1, MAX_WORKERS)
 }
 
-/// Splits the jobs among at most `workers` processes with about as much input for each. How they
-/// are split changes no score.
+#[cfg(test)]
 fn batches(jobs: &[Job], workers: usize) -> Vec<Vec<usize>> {
+    let all: Vec<usize> = (0..jobs.len()).collect();
+    batches_of(jobs, &all, workers)
+}
+
+/// Splits `pending` jobs among at most `workers` processes with about as much input for each. How
+/// they are split changes no score.
+fn batches_of(jobs: &[Job], pending: &[usize], workers: usize) -> Vec<Vec<usize>> {
     let size = |job: &Job| -> usize {
         let inputs = job.inputs.iter();
         inputs
             .map(|(input, compared)| input.len() + compared.answer.len())
             .sum()
     };
-    let mut order: Vec<_> = jobs.iter().map(size).enumerate().collect();
+    let mut order: Vec<_> = pending.iter().map(|&id| (id, size(&jobs[id]))).collect();
     order.sort_by_key(|&(id, size)| (std::cmp::Reverse(size), id));
-    let mut batches = vec![(0, Vec::new()); workers.min(jobs.len()).max(1)];
+    let mut batches = vec![(0, Vec::new()); workers.min(pending.len()).max(1)];
     for (id, size) in order {
         if let Some((total, ids)) = batches.iter_mut().min_by_key(|(total, _)| *total) {
             *total += size + 1;
@@ -223,6 +272,76 @@ impl Job {
                 .checked_shl(u32::try_from(index).unwrap_or(64))
                 .unwrap_or(0);
         }
+    }
+
+    fn cache_key(&self) -> String {
+        let mut digest = Digest::new(Algorithm::Sha256);
+        let mut feed = |value: &str| {
+            digest.update(&(value.len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
+        };
+        feed("bluffproof strength job 1");
+        for field in [
+            self.module.as_str(),
+            self.route.as_str(),
+            if self.complete { "1" } else { "0" },
+            if self.knows_fixed() { "1" } else { "0" },
+        ] {
+            feed(field);
+        }
+        feed_strings(&mut feed, &self.suites);
+        feed_strings(&mut feed, &self.generated);
+        feed_option_set(&mut feed, self.fixed.as_ref());
+        feed_option_str(&mut feed, self.saved_inputs.as_deref());
+        feed_option_list(&mut feed, self.rules.as_deref());
+        feed(&self.inputs.len().to_string());
+        for (input, compared) in &self.inputs {
+            feed(input);
+            feed(&compared.answer);
+            feed(&compared.suites.to_string());
+            feed(if compared.every_run { "1" } else { "0" });
+        }
+        digest.hex()
+    }
+}
+
+fn feed_strings(feed: &mut impl FnMut(&str), items: &[String]) {
+    feed(&items.len().to_string());
+    for item in items {
+        feed(item);
+    }
+}
+
+fn feed_option_str(feed: &mut impl FnMut(&str), item: Option<&str>) {
+    match item {
+        Some(value) => {
+            feed("1");
+            feed(value);
+        }
+        None => feed("0"),
+    }
+}
+
+fn feed_option_list(feed: &mut impl FnMut(&str), items: Option<&[String]>) {
+    match items {
+        Some(values) => {
+            feed("1");
+            feed_strings(feed, values);
+        }
+        None => feed("0"),
+    }
+}
+
+fn feed_option_set(feed: &mut impl FnMut(&str), items: Option<&BTreeSet<String>>) {
+    match items {
+        Some(values) => {
+            feed("1");
+            feed(&values.len().to_string());
+            for value in values {
+                feed(value);
+            }
+        }
+        None => feed("0"),
     }
 }
 
@@ -1502,5 +1621,61 @@ mod tests {
         let typed = quoted.replace("a≤3", "a <= 3 /\\ b >= 4");
         assert_eq!(changed_line(&typed, 1, 4, "a ≤ 3 ∧ b ≥ 4"), Some(4));
         assert_eq!(changed_line(text, 0, 3, "3"), None);
+    }
+
+    #[test]
+    fn every_part_of_a_job_changes_its_cache_key() {
+        let base = || {
+            let mut item = job();
+            item.fixed = Some(BTreeSet::from(["{\"x\":1}".into()]));
+            item.saved_inputs = Some("specs/corpus/fee.jsonl".into());
+            item.rules = Some(vec!["Rule 1".into()]);
+            item.generated = vec!["Specs.Fee.SpecInput".into()];
+            item.add("Rust", BTreeMap::from([("{\"x\":1}".into(), "7".into())]));
+            item
+        };
+        let baseline = base().cache_key();
+        assert_eq!(base().cache_key(), baseline);
+
+        let mut variants = Vec::new();
+        let mut v = base();
+        v.module = "Specs.Other".into();
+        variants.push(v);
+
+        let mut v = base();
+        v.route = "other".into();
+        variants.push(v);
+
+        let mut v = base();
+        v.complete = true;
+        variants.push(v);
+
+        let mut v = base();
+        v.suites.push("Python".into());
+        variants.push(v);
+
+        let mut v = base();
+        v.generated.push("Specs.Fee.SpecOutput".into());
+        variants.push(v);
+
+        let mut v = base();
+        v.fixed = None;
+        variants.push(v);
+
+        let mut v = base();
+        v.saved_inputs = None;
+        variants.push(v);
+
+        let mut v = base();
+        v.rules = Some(vec!["Rule 2".into()]);
+        variants.push(v);
+
+        let mut v = base();
+        v.add("Rust", BTreeMap::from([("{\"x\":2}".into(), "0".into())]));
+        variants.push(v);
+
+        for variant in variants {
+            assert_ne!(variant.cache_key(), baseline);
+        }
     }
 }

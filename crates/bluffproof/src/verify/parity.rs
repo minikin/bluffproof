@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -165,6 +166,7 @@ pub(super) struct TrustedOracle {
     binary: PathBuf,
     pub(super) cwd: PathBuf,
     identity: OracleIdentity,
+    cache: Mutex<BTreeMap<(String, String), Reply>>,
 }
 
 #[cfg(unix)]
@@ -201,6 +203,7 @@ impl TrustedOracle {
             binary,
             cwd: root.to_path_buf(),
             identity,
+            cache: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -214,17 +217,9 @@ impl TrustedOracle {
         ))
     }
 
-    /// Asks the oracle directly, without the shim, for each route and canonical input.
-    pub(super) fn answers(
-        &self,
-        questions: BTreeSet<(String, String)>,
-    ) -> Result<BTreeMap<(String, String), Reply>, String> {
-        if questions.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        self.check_unchanged()?;
+    fn query_missing(&self, missing: &[(String, String)]) -> Result<Vec<Value>, String> {
         let temp = TempDirGuard::new("bluffproof-evidence")?;
-        let requests: Vec<String> = questions
+        let requests: Vec<String> = missing
             .iter()
             .map(|(route, input)| oracle_request(route, input))
             .collect();
@@ -239,14 +234,42 @@ impl TrustedOracle {
             format!("asking the oracle again for the inputs the suite reported: {err}")
         })?;
         self.check_unchanged()?;
+        Ok(replies)
+    }
+
+    /// Asks the oracle directly, without the shim, for each route and canonical input.
+    pub(super) fn answers(
+        &self,
+        questions: BTreeSet<(String, String)>,
+    ) -> Result<BTreeMap<(String, String), Reply>, String> {
+        self.check_unchanged()?;
+        if questions.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let missing: Vec<(String, String)> = questions
+            .iter()
+            .filter(|question| !cache.contains_key(*question))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let replies = self.query_missing(&missing)?;
+            for (question, reply) in missing.into_iter().zip(&replies) {
+                cache.insert(question, Reply::new(reply));
+            }
+        }
         Ok(questions
             .into_iter()
-            .zip(replies.iter().map(Reply::new))
+            .map(|question| {
+                let reply = cache[&question].clone();
+                (question, reply)
+            })
             .collect())
     }
 }
 
 /// An output in canonical form. Two wire errors agree whatever their messages say.
+#[derive(Clone, Debug)]
 pub(super) struct Reply {
     pub(super) json: String,
     pub(super) rejected: bool,
@@ -414,25 +437,37 @@ pub(super) struct AdapterResults {
     pub(super) unavailable: Option<String>,
 }
 
+fn keys_are_sorted(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.keys().is_sorted() && object.values().all(keys_are_sorted),
+        Value::Array(values) => values.iter().all(keys_are_sorted),
+        _ => true,
+    }
+}
+
+fn sort_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let ordered: BTreeMap<_, _> = object.iter().collect();
+            Value::Object(
+                ordered
+                    .into_iter()
+                    .map(|(key, val)| (key.clone(), sort_keys(val)))
+                    .collect(),
+            )
+        }
+        Value::Array(values) => Value::Array(values.iter().map(sort_keys).collect()),
+        other => other.clone(),
+    }
+}
+
 /// `value` with sorted keys. Numbers keep the digits they were written with, so integers that a
 /// 64-bit float cannot tell apart stay different.
 pub(crate) fn canonical_json(value: &Value) -> String {
-    fn sorted(value: &Value) -> Value {
-        match value {
-            Value::Object(object) => {
-                let ordered: BTreeMap<_, _> = object.iter().collect();
-                Value::Object(
-                    ordered
-                        .into_iter()
-                        .map(|(key, val)| (key.clone(), sorted(val)))
-                        .collect(),
-                )
-            }
-            Value::Array(values) => Value::Array(values.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
+    if keys_are_sorted(value) {
+        return serde_json::to_string(value).expect("JSON value serializes");
     }
-    sorted(value).to_string()
+    serde_json::to_string(&sort_keys(value)).expect("JSON value serializes")
 }
 
 /// What the report says about one generated parity test.
@@ -2570,6 +2605,113 @@ done
             write_script(&binary, &format!("#!/bin/sh\n{script}\n"));
             let error = query(limit).expect_err("query must reject malformed execution");
             assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn trusted_oracle_memoizes_answers_and_still_detects_modified_binary() {
+        let root = temp_test_dir("trusted-oracle-memo");
+        let binary = root.join("oracle");
+        let seen = root.join("seen.ndjson");
+        write_script(
+            &binary,
+            &format!(
+                "#!/usr/bin/env python3\nimport json, sys\nwith open({:?}, 'a', encoding='utf-8') as log:\n    for line in sys.stdin:\n        log.write(line)\n        req = json.loads(line)\n        v = req['input']['v']\n        out = {{'error': 'neg'}} if v < 0 else {{'spec': req['spec'], 'out': v * 10}}\n        print(json.dumps(out), flush=True)\n",
+                seen.display()
+            ),
+        );
+        let oracle = TrustedOracle::new(&root, binary.clone()).expect("stat oracle");
+        assert!(oracle.answers(BTreeSet::new()).expect("empty").is_empty());
+        let q1 = ("a".to_owned(), r#"{"v":1}"#.to_owned());
+        let q2 = ("a".to_owned(), r#"{"v":2}"#.to_owned());
+        let q3 = ("b".to_owned(), r#"{"v":-1}"#.to_owned());
+        let q4 = ("a".to_owned(), r#"{"v":3}"#.to_owned());
+
+        let first = oracle
+            .answers(BTreeSet::from([q1.clone(), q2.clone(), q3.clone()]))
+            .expect("first query");
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[&q1].json, r#"{"out":10,"spec":"a"}"#);
+        assert!(!first[&q1].rejected);
+        assert_eq!(first[&q2].json, r#"{"out":20,"spec":"a"}"#);
+        assert!(first[&q3].rejected);
+        assert_eq!(
+            fs::read_to_string(&seen).expect("seen log").lines().count(),
+            3
+        );
+
+        // 100% cached subset must not invoke the binary again.
+        let cached = oracle
+            .answers(BTreeSet::from([q1.clone(), q3.clone()]))
+            .expect("cached query");
+        assert_eq!(cached.len(), 2);
+        assert_eq!(cached[&q1].json, r#"{"out":10,"spec":"a"}"#);
+        assert!(cached[&q3].rejected);
+        assert_eq!(
+            fs::read_to_string(&seen).expect("seen log").lines().count(),
+            3
+        );
+
+        // Overlapping query must only ask the binary for unseen (route, input) pairs.
+        let mixed = oracle
+            .answers(BTreeSet::from([q2.clone(), q4.clone()]))
+            .expect("mixed query");
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[&q2].json, r#"{"out":20,"spec":"a"}"#);
+        assert_eq!(mixed[&q4].json, r#"{"out":30,"spec":"a"}"#);
+        assert_eq!(
+            fs::read_to_string(&seen).expect("seen log").lines().count(),
+            4
+        );
+
+        // Modifying the binary on disk must fail check_unchanged() even when 100% cached or empty.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&binary)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"# touched\n"))
+            .expect("modify oracle binary");
+        let err = oracle
+            .answers(BTreeSet::from([q1]))
+            .expect_err("modified oracle must fail even on cache hit");
+        assert!(err.contains("changed while the suites ran"), "{err}");
+        let empty_err = oracle
+            .answers(BTreeSet::new())
+            .expect_err("modified oracle must fail even on empty set");
+        assert!(
+            empty_err.contains("changed while the suites ran"),
+            "{empty_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonical_json_preserves_exact_numbers_and_sorts_nested_keys() {
+        let mut map = serde_json::Map::new();
+        map.insert("z".into(), Value::Null);
+        map.insert("a".into(), Value::Null);
+        map.insert("m".into(), Value::Null);
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["a", "m", "z"]);
+
+        for (raw, expected) in [
+            ("-0", "-0"),
+            ("-0.0", "-0.0"),
+            ("0", "0"),
+            ("0.0", "0.0"),
+            ("9007199254740991", "9007199254740991"),
+            ("9007199254740992", "9007199254740992"),
+            ("18446744073709551617", "18446744073709551617"),
+            ("1.25e+30", "1.25e+30"),
+            (
+                r#"{"z":[{"d":1,"a":-0.0},{"c":-0,"b":9007199254740991}],"a":{"y":true,"x":null,"s":"hi\n\ufffd"}}"#,
+                "{\"a\":{\"s\":\"hi\\n\u{fffd}\",\"x\":null,\"y\":true},\"z\":[{\"a\":-0.0,\"d\":1},{\"b\":9007199254740991,\"c\":-0}]}",
+            ),
+        ] {
+            let parsed: Value = serde_json::from_str(raw).expect("valid JSON");
+            let actual = canonical_json(&parsed);
+            assert_eq!(actual, expected, "raw: {raw}");
+            assert_eq!(actual, sort_keys(&parsed).to_string(), "raw: {raw}");
         }
     }
 }

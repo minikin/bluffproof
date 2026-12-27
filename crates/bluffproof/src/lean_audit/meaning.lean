@@ -829,7 +829,13 @@ unsafe def main (args : List String) : IO UInt32 := do
   let [path] := args | throw <| IO.userError "expected one input file"
   let input ← readInput path
   let json ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
-  let sources ← IO.ofExcept (Source.readFiles json)
+  let rawFiles ← IO.ofExcept do (← json.getObjVal? "files").getArr?
+  let sources ← IO.ofExcept do
+    (← Source.readFiles json).zip rawFiles |>.mapM fun (source, raw) => do
+      let module? ← match raw.getObjValD "module" with
+        | .null => pure none
+        | value => some <$> readName value
+      return (source, module?)
   let options : Options ← IO.ofExcept do
     (← (← json.getObjVal? "options").getObj?).toList.foldlM (init := {}) fun options (name, value) =>
       match value with
@@ -856,11 +862,13 @@ unsafe def main (args : List String) : IO UInt32 := do
   let scopes ← IO.mkRef ({} : Meaning.Scopes)
   for module in env.header.moduleNames, position in [0:env.header.moduleNames.size] do
     if fromToolchain[position]! then continue
-    let suffix := "/" ++ "/".intercalate (module.components.map (·.toString (escape := false))) ++ ".lean"
-    for source in sources.filter (·.path.toString.endsWith suffix) do
-      let header ← Source.readHeader source
-      let file := { module, spec? := input.specs.find? (·.module == module), header }
-      Meaning.checkFile env options file scopes (table.checkText file)
+    let matched := sources.filterMap fun (source, module?) =>
+      if module? == some module then some source else none
+    let #[source] := matched
+      | throw <| IO.userError s!"expected one source file for {module}, found {matched.size}"
+    let header ← Source.readHeader source
+    let file := { module, spec? := input.specs.find? (·.module == module), header }
+    Meaning.checkFile env options file scopes (table.checkText file)
   let scopes ← scopes.get
   for module in env.header.moduleNames, position in [0:env.header.moduleNames.size] do
     if fromToolchain[position]! then continue

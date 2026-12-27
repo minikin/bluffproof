@@ -117,6 +117,8 @@ pub(super) struct Programs {
     compiled: Compiled,
     /// Where programs stay for later runs.
     store: Option<Store>,
+    /// The toolchain directory resolved by `lean --print-prefix` for this run.
+    prefix: OnceLock<(PathBuf, OsString, Option<PathBuf>, String, PathBuf)>,
     /// The toolchain that the first program was compiled with.
     sysroot: OnceLock<PathBuf>,
     /// The name of that toolchain, from before anything was compiled.
@@ -141,6 +143,7 @@ impl Programs {
         Self {
             compiled,
             store,
+            prefix: OnceLock::new(),
             sysroot: OnceLock::new(),
             installed: OnceLock::new(),
             dir: OnceLock::new(),
@@ -149,6 +152,31 @@ impl Programs {
             told: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn cached_sysroot(
+        &self,
+        formal_dir: &Path,
+        path_env: &OsStr,
+        elan_home: Option<&Path>,
+    ) -> Option<(String, PathBuf)> {
+        let (dir, path, home, prefix, sysroot) = self.prefix.get()?;
+        (dir == formal_dir && path == path_env && home.as_deref() == elan_home)
+            .then(|| (prefix.clone(), sysroot.clone()))
+    }
+
+    pub(super) fn remember_sysroot(
+        &self,
+        (formal_dir, path_env, elan_home): (&Path, &OsStr, Option<&Path>),
+        (prefix, sysroot): (&str, &Path),
+    ) {
+        let _ = self.prefix.set((
+            formal_dir.to_path_buf(),
+            path_env.to_os_string(),
+            elan_home.map(Path::to_path_buf),
+            prefix.to_owned(),
+            sysroot.to_path_buf(),
+        ));
     }
 
     fn compiles(&self, program: &Program) -> bool {
@@ -162,8 +190,11 @@ impl Programs {
     /// The compiled `program`, or `None` when Lean has to interpret it. Waits while another thread
     /// compiles it.
     pub(super) fn path(&self, sysroot: &Path, program: &Program) -> Option<PathBuf> {
-        if !self.compiles(program) || self.sysroot.get_or_init(|| sysroot.to_path_buf()) != sysroot
-        {
+        if self.compiled == Compiled::None {
+            return None;
+        }
+        let same_sysroot = self.sysroot.get_or_init(|| sysroot.to_path_buf()) == sysroot;
+        if !self.compiles(program) || !same_sysroot {
             return None;
         }
         let ready = {

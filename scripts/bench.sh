@@ -102,13 +102,25 @@ copy_project() {
 }
 
 bench() {
-  local name="$1" source="$2" copy="$work/$1" run
-  copy_project "$source" "$copy"
+  local name="$1" source="$2" copy="$work/$1" cache="$work/cache/$1"
+  export XDG_CACHE_HOME="$cache"
   echo "$name (load before: $(load))"
-  for run in clean no-change; do
-    stage "$run" "lake build" "$copy/formal" lake build
-    stage "$run" "verify --proof-only" "$copy" "$bin" verify --proof-only
-    if [[ "$suites" == 1 ]]; then
+
+  rm -rf "$copy" "$cache"
+  copy_project "$source" "$copy"
+  stage "clean" "lake build" "$copy/formal" lake build
+  stage "no-change" "lake build" "$copy/formal" lake build
+
+  rm -rf "$copy" "$cache"
+  copy_project "$source" "$copy"
+  stage "clean" "verify --proof-only" "$copy" "$bin" verify --proof-only
+  stage "no-change" "verify --proof-only" "$copy" "$bin" verify --proof-only
+
+  if [[ "$suites" == 1 ]]; then
+    rm -rf "$copy" "$cache"
+    copy_project "$source" "$copy"
+    local run
+    for run in clean no-change; do
       stage "$run" "verify --require-suites" "$copy" \
         env CARGO_TARGET_DIR="$copy/target" PATH="$copy/.venv/bin:$PATH" \
         "$bin" verify --require-suites --json-output "$work/report.json"
@@ -117,8 +129,8 @@ bench() {
         /"durationMs":/ && name != "" { gsub(/,/, ""); printf "  %-10s   suite %-20s wall %8.1fs\n", run, name, $2 / 1000; name = "" }' \
         run="$run" "$work/report.json" 2>/dev/null || true
       rm -f "$work/report.json"
-    fi
-  done
+    done
+  fi
 }
 
 failed=0

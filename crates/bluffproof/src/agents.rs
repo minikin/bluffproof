@@ -947,15 +947,24 @@ fn snapshot_within(
     };
     let mut files = BTreeMap::new();
     let mut unread = Vec::new();
-    for (path, input) in walk_inputs(root, config_path, lake_outputs, budget.entries)? {
-        if left_out.contains(&path) {
+    let inputs = walk_inputs(root, config_path, lake_outputs, budget.entries)?;
+    let links: Vec<&Path> = inputs
+        .iter()
+        .filter(|(_, input)| **input != Input::File)
+        .map(|(path, _)| path.as_path())
+        .collect();
+    for (path, input) in &inputs {
+        let may_alias = *input != Input::File
+            || !path.starts_with(root)
+            || links.iter().any(|link| path.starts_with(link));
+        if left_out.contains(path, may_alias) {
             continue;
         }
-        let label = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+        let label = path.strip_prefix(root).unwrap_or(path).to_path_buf();
         // A configuration that cannot be read is reported by whatever needs it.
         let optional = config_path.is_none() && label == Path::new(".bluffproof.toml");
-        let digest = snapshot.input(&path, &label, input, optional)?;
-        if input == Input::Unread {
+        let digest = snapshot.input(path, &label, *input, optional)?;
+        if *input == Input::Unread {
             unread.push(label.clone());
         }
         files.insert(label, digest);
@@ -1013,15 +1022,14 @@ impl<'a> LeftOut<'a> {
         })
     }
 
-    fn contains(&self, file: &Path) -> bool {
+    fn contains(&self, file: &Path, resolve_link: bool) -> bool {
         if self.excluded.is_empty() && self.lake_outputs.is_none() {
             return false;
         }
-        let target = fs::canonicalize(file).ok();
-        [Some(file), target.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|path| self.excluded.iter().any(|dir| path.starts_with(dir)) || self.built(path))
+        let matches =
+            |path: &Path| self.excluded.iter().any(|dir| path.starts_with(dir)) || self.built(path);
+        matches(file)
+            || (resolve_link && fs::canonicalize(file).is_ok_and(|target| matches(&target)))
     }
 
     fn built(&self, path: &Path) -> bool {
@@ -1893,5 +1901,33 @@ mod tests {
         let stamp: Value = serde_json::from_slice(&fs::read(root.join(STAMP)).expect("read stamp"))
             .expect("stamp");
         assert!(stamp.get(LAKE_OUTPUTS).is_none(), "{stamp}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excluded_paths_leave_out_direct_files_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let project = tempfile::tempdir().expect("create project");
+        let root = project.path();
+        write_file(root, "src/model.rs", b"v1");
+        write_file(root, "reports/verify.json", b"old");
+        write_file(root, "target/out/report.json", b"old");
+        symlink(
+            root.join("reports/verify.json"),
+            root.join("linked_report.json"),
+        )
+        .expect("file symlink");
+        symlink(root.join("target/out"), root.join("linked_out")).expect("dir symlink");
+
+        let excluded = vec![
+            root.join("reports/verify.json"),
+            root.join("target/out/report.json"),
+        ];
+        let before = snapshot_with(root, None, &excluded, None).expect("snapshot");
+        write_file(root, "reports/verify.json", b"new");
+        write_file(root, "target/out/report.json", b"new");
+        let after = snapshot_with(root, None, &excluded, None).expect("snapshot");
+        assert_eq!(before.changes(&after), Vec::<PathBuf>::new());
     }
 }
