@@ -1000,4 +1000,72 @@ mod tests {
             .expect("dangling");
         assert!(workspace_parity_digest(&root, &[], None, &[]).is_err());
     }
+
+    #[test]
+    fn package_json_and_requirements_path_deps_extract_local_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("package.json");
+        fs::write(
+            &pkg,
+            r#"{
+              "dependencies": { "a": "file:../a", "remote": "^1.0.0" },
+              "devDependencies": { "b": "link:./b" },
+              "overrides": { "c": "portal:../c" }
+            }"#,
+        )
+        .expect("write package.json");
+        let js_deps = package_json_path_deps(&pkg);
+        assert_eq!(js_deps.len(), 3);
+        assert_eq!(
+            package_json_path_deps(&dir.path().join("missing.json")),
+            Vec::<PathBuf>::new()
+        );
+
+        let bad_pkg = dir.path().join("bad.json");
+        fs::write(&bad_pkg, "{not json").expect("write bad.json");
+        assert_eq!(package_json_path_deps(&bad_pkg), Vec::<PathBuf>::new());
+
+        let req = dir.path().join("requirements.txt");
+        fs::write(
+            &req,
+            "# comment\n-e ./local_a\n--editable ../local_b # inline\n/abs/pkg\nfile:///tmp/pkg_c\nrequests==2.32.0\n",
+        )
+        .expect("write requirements.txt");
+        let py_deps = requirements_path_deps(&req);
+        assert_eq!(py_deps.len(), 4);
+        assert_eq!(
+            requirements_path_deps(&dir.path().join("missing.txt")),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity_walker_walk_root_covers_files_symlinks_dirs_and_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("proj");
+        fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("lib.rs");
+        fs::write(&file, "fn main() {}\n").expect("write");
+        let link = root.join("alias.rs");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+
+        let mut walker = ParityWalker {
+            root: &root,
+            excluded: Vec::new(),
+            lake_outputs: None,
+            visited_dirs: BTreeSet::new(),
+            pending_roots: VecDeque::new(),
+            queued_roots: BTreeSet::new(),
+            entries: Vec::new(),
+            seen_labels: BTreeSet::new(),
+            bytes_left: PARITY_MAX_BYTES,
+        };
+        walker.walk_root(&file, "").expect("file empty prefix");
+        walker.walk_root(&file, "ext:0").expect("file named prefix");
+        walker.walk_root(&link, "").expect("link empty prefix");
+        walker.walk_root(&link, "ext:1").expect("link named prefix");
+        walker.walk_root(&root, "").expect("dir");
+        assert!(walker.walk_root(&root.join("missing"), "").is_err());
+    }
 }

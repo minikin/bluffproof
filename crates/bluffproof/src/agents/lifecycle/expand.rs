@@ -414,3 +414,15 @@ pub(super) fn opens_ansi_quote(bytes: &[u8], i: usize) -> bool {
     let escaped = run > 0 && i > run && bytes[i - run - 1] == b'\\';
     (run - usize::from(escaped)) % 2 == 1
 }
+
+#[cfg(test)]
+mod tests {
+    use super::skip_backtick_subst;
+
+    #[test]
+    fn skip_backtick_subst_handles_closed_escaped_and_unterminated() {
+        assert_eq!(skip_backtick_subst(b"`echo hi`rest", 0), 9);
+        assert_eq!(skip_backtick_subst(b"`a\\`b`rest", 0), 6);
+        assert_eq!(skip_backtick_subst(b"`unterminated", 0), 13);
+    }
+}

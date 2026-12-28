@@ -146,20 +146,9 @@ pub(super) fn create_owned_temp_dir(label: &str) -> Result<PathBuf, String> {
     ))
 }
 
-// A write past RLIMIT_FSIZE raises SIGXFSZ, which kills the process before rollback can run.
-// Probing in a child that ignores the signal turns the limit into an ordinary error up front.
 #[cfg(unix)]
-fn preflight_file_size_limit(max_bytes: u64) -> Result<(), String> {
+fn probe_file_size_limit(max_bytes: u64) -> Result<(), String> {
     use std::process::Command;
-    if max_bytes == 0 {
-        return Ok(());
-    }
-    let Ok(limit) = Command::new("/bin/sh").args(["-c", "ulimit -f"]).output() else {
-        return Ok(());
-    };
-    if !limit.status.success() || String::from_utf8_lossy(&limit.stdout).trim() == "unlimited" {
-        return Ok(());
-    }
     let dir = create_owned_temp_dir("fsize")?;
     let probe = dir.join("probe");
     let status = Command::new("/bin/sh")
@@ -179,6 +168,23 @@ fn preflight_file_size_limit(max_bytes: u64) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+// A write past RLIMIT_FSIZE raises SIGXFSZ, which kills the process before rollback can run.
+// Probing in a child that ignores the signal turns the limit into an ordinary error up front.
+#[cfg(unix)]
+fn preflight_file_size_limit(max_bytes: u64) -> Result<(), String> {
+    use std::process::Command;
+    if max_bytes == 0 {
+        return Ok(());
+    }
+    let Ok(limit) = Command::new("/bin/sh").args(["-c", "ulimit -f"]).output() else {
+        return Ok(());
+    };
+    if !limit.status.success() || String::from_utf8_lossy(&limit.stdout).trim() == "unlimited" {
+        return Ok(());
+    }
+    probe_file_size_limit(max_bytes)
 }
 
 #[cfg(not(unix))]
@@ -1082,5 +1088,17 @@ pub(super) fn probe_writable(
                 ));
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{preflight_file_size_limit, probe_file_size_limit};
+
+    #[test]
+    fn file_size_limit_preflight_and_probe_succeed_for_small_writes() {
+        preflight_file_size_limit(0).expect("zero bytes");
+        preflight_file_size_limit(16).expect("small limit check");
+        probe_file_size_limit(16).expect("small probe");
     }
 }

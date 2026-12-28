@@ -185,16 +185,18 @@ fn assert_well_formed(comment: &str) {
 /// Drops fenced code so prose checks do not trip on quoted logs.
 fn strip_fences(comment: &str) -> String {
     let mut inside = false;
-    let mut out = String::new();
-    for line in comment.lines() {
-        if line.trim_start_matches("> ").starts_with("```") {
-            inside = !inside;
-        } else if !inside {
+    comment
+        .lines()
+        .filter(|line| {
+            let is_fence = line.trim_start_matches("> ").starts_with("```");
+            inside ^= is_fence;
+            !is_fence && !inside
+        })
+        .fold(String::new(), |mut out, line| {
             out.push_str(line);
             out.push('\n');
-        }
-    }
-    out
+            out
+        })
 }
 
 #[test]

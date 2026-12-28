@@ -821,19 +821,24 @@ const TAR_NOOP_LONG_FLAGS: [&str; 38] = [
     "absolute-paths",
 ];
 
+const TAR_LONG_LETTERS: &[(&str, char)] = &[
+    ("extract", 'x'),
+    ("get", 'x'),
+    ("create", 'c'),
+    ("append", 'r'),
+    ("update", 'u'),
+    ("catenate", 'A'),
+    ("concatenate", 'A'),
+    ("delete", 'd'),
+    ("list", 't'),
+    ("file", 'f'),
+    ("directory", 'C'),
+];
+
 fn tar_long_letter(name: &str) -> Option<char> {
-    Some(match name {
-        "extract" | "get" => 'x',
-        "create" => 'c',
-        "append" => 'r',
-        "update" => 'u',
-        "catenate" | "concatenate" => 'A',
-        "delete" => 'd',
-        "list" => 't',
-        "file" => 'f',
-        "directory" => 'C',
-        _ => return None,
-    })
+    TAR_LONG_LETTERS
+        .iter()
+        .find_map(|&(long, letter)| (long == name).then_some(letter))
 }
 
 impl<'w> TarArgs<'w> {
@@ -3810,5 +3815,103 @@ pub(super) fn extend_shell_kinds(kinds: &mut Vec<Kind>, root: &Path, analyzed: &
             );
             kinds.extend(resolved.targets.iter().map(|target| target.kind));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::shell_scan::{RedirectFd, WordRole};
+    use super::{OptionWord, StdinInterpreter, Word, edit_in_place_operands, tar_long_letter};
+
+    fn words(items: &[&str]) -> Vec<Word> {
+        items
+            .iter()
+            .map(|s| Word {
+                text: (*s).to_owned(),
+                raw: (*s).to_owned(),
+                role: WordRole::Bare,
+                redirect: RedirectFd::default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tar_long_letter_maps_known_and_unknown_options() {
+        assert_eq!(tar_long_letter("extract"), Some('x'));
+        assert_eq!(tar_long_letter("concatenate"), Some('A'));
+        assert_eq!(tar_long_letter("directory"), Some('C'));
+        assert_eq!(tar_long_letter("unknown"), None);
+    }
+
+    #[test]
+    fn edit_in_place_operands_covers_sed_perl_ruby_awk_and_readonly() {
+        let mut out = Vec::new();
+        let sed_args = words(&["--in-place=.bak", "-e", "s/a/b/", "file.txt"]);
+        edit_in_place_operands("sed", &sed_args, &mut out);
+        assert_eq!(out.len(), 1);
+
+        out.clear();
+        let perl_args = words(&["-i", "-e", "s/a/b/", "file.txt"]);
+        edit_in_place_operands("perl", &perl_args, &mut out);
+        assert_eq!(out.len(), 1);
+
+        out.clear();
+        let ruby_args = words(&["-i", "-e", "gsub", "file.txt"]);
+        edit_in_place_operands("ruby", &ruby_args, &mut out);
+        assert_eq!(out.len(), 1);
+
+        out.clear();
+        let awk_args = words(&["-i", "inplace", "-f", "prog.awk", "file.txt"]);
+        edit_in_place_operands("gawk", &awk_args, &mut out);
+        assert_eq!(out.len(), 1);
+
+        out.clear();
+        let readonly = words(&["-e", "s/a/b/", "file.txt"]);
+        edit_in_place_operands("sed", &readonly, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn stdin_interpreter_option_handles_long_and_short_forms() {
+        assert!(matches!(
+            StdinInterpreter::Node.option("--eval"),
+            OptionWord::Code
+        ));
+        assert!(matches!(
+            StdinInterpreter::Node.option("--print=1"),
+            OptionWord::Code
+        ));
+        assert!(matches!(
+            StdinInterpreter::Node.option("--require"),
+            OptionWord::Switches {
+                takes_next: true,
+                moves_dir: false
+            }
+        ));
+        assert!(matches!(
+            StdinInterpreter::Node.option("--require=mod"),
+            OptionWord::Switches {
+                takes_next: false,
+                moves_dir: false
+            }
+        ));
+        assert!(matches!(
+            StdinInterpreter::Python.option("--check-hash-based-pycs"),
+            OptionWord::Switches {
+                takes_next: true,
+                moves_dir: false
+            }
+        ));
+        assert!(matches!(
+            StdinInterpreter::Ruby.option("--verbose"),
+            OptionWord::Switches {
+                takes_next: false,
+                moves_dir: false
+            }
+        ));
+        assert!(matches!(
+            StdinInterpreter::Perl.option("-E"),
+            OptionWord::Code
+        ));
     }
 }

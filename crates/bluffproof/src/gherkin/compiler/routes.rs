@@ -4958,3 +4958,26 @@ pub(super) fn arm_uses_outer_input_json(rhs_code: &str, initial_col: usize) -> b
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{consume_open_attr_depth, track_attr_brackets};
+
+    #[test]
+    fn attr_bracket_helpers_track_nested_and_unclosed_depths() {
+        let mut depth = 1;
+        assert_eq!(
+            consume_open_attr_depth("foo[bar]]rest", &mut depth),
+            Some("rest")
+        );
+        assert_eq!(depth, 0);
+
+        let mut depth = 1;
+        assert_eq!(consume_open_attr_depth("still[open", &mut depth), None);
+        assert_eq!(depth, 2);
+
+        let mut depth = 0;
+        track_attr_brackets("[a[b]c", &mut depth);
+        assert_eq!(depth, 1);
+    }
+}

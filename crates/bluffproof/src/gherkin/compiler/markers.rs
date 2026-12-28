@@ -301,3 +301,42 @@ pub(super) fn legacy_regions(source: &str) -> Result<Option<(&str, &str, &str, &
         &source[examples.end..],
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_regions;
+
+    #[test]
+    fn legacy_regions_splits_valid_and_rejects_non_legacy_layouts() {
+        let valid = "\
+-- header
+-- BEGIN GENERATED TYPES AND WIRE
+structure S where x : Nat
+-- END GENERATED TYPES AND WIRE
+def f := 1
+end
+-- BEGIN GENERATED EXAMPLES
+example : True := trivial
+-- END GENERATED EXAMPLES
+-- tail
+";
+        let regions = legacy_regions(valid)
+            .expect("valid legacy")
+            .expect("matched legacy");
+        assert!(regions.0.contains("-- header"));
+        assert!(regions.1.contains("def f := 1"));
+        assert!(regions.3.contains("-- tail"));
+
+        let missing_end = "\
+-- BEGIN GENERATED TYPES AND WIRE
+structure S where x : Nat
+-- END GENERATED TYPES AND WIRE
+def f := 1
+-- BEGIN GENERATED EXAMPLES
+example : True := trivial
+-- END GENERATED EXAMPLES
+";
+        assert!(legacy_regions(missing_end).expect("no err").is_none());
+        assert!(legacy_regions("-- plain file\n").expect("no err").is_none());
+    }
+}
