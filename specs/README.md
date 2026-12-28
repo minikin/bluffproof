@@ -8,7 +8,7 @@ compiled model.
 | Measure | Count | Source |
 |---|---|---|
 | Specs | 36 | `formal/Specs/<Name>.lean`, one per document below |
-| Theorems | 330 | `#print axioms` lines across the 36 `*Check.lean` files |
+| Theorems | 334 | `#print axioms` lines across the 36 `*Check.lean` files |
 | Worked examples | 139 | `example` declarations, checked by `lake build --wfail` |
 | Generated differential cases | 108,000 | 1,000 per spec in each of Rust, TypeScript and Python |
 | Shared wire fixtures | 44 | 42 rejections and 2 acceptances in [shared_wire_rejections.json](../tests/fixtures/shared_wire_rejections.json) |
@@ -29,7 +29,7 @@ The numbered form, such as `01-token-bucket`, is accepted too.
 | 04 | [Integer-Scaled Sliding Window Counter](04-sliding-window.md) | `sliding-window` | `Specs.SlidingWindow` | 8 | 3 |
 | 05 | [Circuit Breaker State Machine](05-circuit-breaker.md) | `circuit-breaker` | `Specs.CircuitBreaker` | 11 | 4 |
 | 06 | [RFC 5681 AIMD Congestion Window and Exponential Backoff](06-aimd-backoff.md) | `aimd-backoff` | `Specs.AimdBackoff` | 7 | 4 |
-| 07 | [RFC 4632 IPv4 CIDR Arithmetic](07-ipv4-cidr.md) | `ipv4-cidr` | `Specs.Ipv4Cidr` | 10 | 4 |
+| 07 | [RFC 4632 IPv4 CIDR Arithmetic](07-ipv4-cidr.md) | `ipv4-cidr` | `Specs.Ipv4Cidr` | 14 | 4 |
 | 08 | [SemVer 2.0.0 Comparator and Caret Matcher](08-semver.md) | `semver` | `Specs.Semver` | 13 | 4 |
 | 09 | [DWARF Canonical Unsigned LEB128 Codec](09-leb128.md) | `leb128` | `Specs.Leb128` | 12 | 4 |
 | 10 | [RFC 3629 UTF-8 Validator and Codepoint Decoder](10-utf8-validator.md) | `utf8-validator` | `Specs.Utf8Validator` | 11 | 6 |

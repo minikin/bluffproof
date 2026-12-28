@@ -7,10 +7,11 @@
 #   system  what depends on the operating system: files, paths, links and processes
 #   parity  the slow test files that compare real code with a model
 #   proofs  the slow test files about the proof checks
-#   score   the slow test files about the strength score, weak rules and `prove`
-#   rest    every test that `parity`, `proofs` and `score` leave out, new files included
+#   score   the slow test file about the strength score
+#   rules   the slow test files about weak rules and `prove`
+#   rest    every test that `parity`, `proofs`, `score` and `rules` leave out, new files included
 #
-# `parity`, `proofs`, `score` and `rest` together are all tests. `system` repeats some of them for a quick answer.
+# `parity`, `proofs`, `score`, `rules` and `rest` together are all tests. `system` repeats some of them for a quick answer.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -19,14 +20,15 @@ system=" check_approved compile_snapshot compile_transaction docs feature_readin
 parity=" go_parity oracle_parity_layouts parity_bugs parity_evidence parity_inputs typed_fields "
 # `proof_cache` alone takes from 13 to 30 minutes, depending on the machine.
 proofs=" proof_audit proof_cache ranges stateful_audit "
-score=" prove strength weak_rules "
+score=" strength "
+rules=" prove weak_rules "
 
 part="${1:-}"
 coverage="${2:-}"
 case "$part" in
-    system | parity | proofs | score | rest) ;;
+    system | parity | proofs | score | rules | rest) ;;
     *)
-        echo "usage: $0 system|parity|proofs|score|rest [LCOV_FILE]" >&2
+        echo "usage: $0 system|parity|proofs|score|rules|rest [LCOV_FILE]" >&2
         exit 2
         ;;
 esac
@@ -49,7 +51,8 @@ for file in crates/bluffproof/tests/*.rs; do
         parity) listed_in "$parity" "$name" || continue ;;
         proofs) listed_in "$proofs" "$name" || continue ;;
         score) listed_in "$score" "$name" || continue ;;
-        rest) if listed_in "$parity$proofs$score" "$name"; then continue; fi ;;
+        rules) listed_in "$rules" "$name" || continue ;;
+        rest) if listed_in "$parity$proofs$score$rules" "$name"; then continue; fi ;;
     esac
     targets+=(--test "$name")
 done

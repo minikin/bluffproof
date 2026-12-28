@@ -5,6 +5,8 @@ on:
     workflows: ["CI"]
     branches: [main]
     types: [completed]
+  release:
+    types: [published]
   schedule:
     - cron: "23 5 * * *"
   workflow_dispatch:
@@ -24,7 +26,7 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 20
@@ -34,8 +36,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           conclusion=unknown
+          candidates=()
           for candidate in $(git rev-list --max-count=20 HEAD); do
             git diff --quiet "$candidate" HEAD -- . ':!docs/assets/badges/' || break
+            candidates+=("$candidate")
             found=$(gh run list --workflow ci.yml --branch main --commit "$candidate" --event push --status completed --limit 1 \
               --json conclusion --jq '.[0].conclusion // ""')
             if [[ -n "$found" ]]; then
@@ -43,6 +47,17 @@ jobs:
               break
             fi
           done
+          ci_pending=false
+          if [[ "$conclusion" == "unknown" ]]; then
+            for candidate in "${candidates[@]}"; do
+              active=$(gh run list --workflow ci.yml --branch main --commit "$candidate" --event push --limit 10 \
+                --json status --jq '[.[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "pending" or .status == "requested")] | length')
+              if [[ -n "$active" && "$active" -gt 0 ]]; then
+                ci_pending=true
+                break
+              fi
+            done
+          fi
           case "$conclusion" in
             success) ci=passing ;;
             failure|timed_out|action_required|startup_failure) ci=failing ;;
@@ -55,7 +70,14 @@ jobs:
           if [[ -n "$ver" ]]; then
             version_args=(--version "v$ver")
           fi
-          python3 scripts/badges/render.py docs/assets/badges --ci "$ci" "${version_args[@]}"
+          if [[ "$conclusion" == "unknown" && "$ci_pending" == "true" && -f docs/assets/badges/ci.svg ]]; then
+            tmp_badges=$(mktemp -d)
+            python3 scripts/badges/render.py "$tmp_badges" --ci "$ci" "${version_args[@]}"
+            cp "$tmp_badges/crates.svg" "$tmp_badges/languages.svg" "$tmp_badges/license.svg" docs/assets/badges/
+            rm -rf "$tmp_badges"
+          else
+            python3 scripts/badges/render.py docs/assets/badges --ci "$ci" "${version_args[@]}"
+          fi
       - name: Commit changed badges
         env:
           GH_TOKEN: ${{ github.token }}

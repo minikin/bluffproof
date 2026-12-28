@@ -155,7 +155,7 @@ runs:
     # nothing that verification runs can write into it.
     - name: Restore elan toolchain cache
       id: elan-cache
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.BLUFFPROOF_ELAN_HOME || env.ELAN_HOME || '~/.elan' }}
         key: ${{ runner.os }}-${{ runner.arch }}-elan-${{ steps.lean-toolchain.outputs.elan-version }}-${{ steps.lean-toolchain.outputs.version }}
@@ -184,7 +184,7 @@ runs:
 
     - name: Save elan toolchain cache
       if: ${{ steps.elan-cache.outputs.cache-hit != 'true' }}
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.BLUFFPROOF_ELAN_HOME || env.ELAN_HOME || '~/.elan' }}
         key: ${{ steps.elan-cache.outputs.cache-primary-key }}
@@ -220,7 +220,7 @@ runs:
     - name: Restore formal Lake build cache
       id: lake-cache
       if: ${{ inputs.lake-cache == 'true' }}
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.working-directory }}/formal/.lake
         key: ${{ runner.os }}-${{ runner.arch }}-lake3-${{ steps.lean-toolchain.outputs.directory-key }}-${{ steps.lean-toolchain.outputs.version }}-${{ hashFiles(format('{0}/formal/lake*.toml', inputs.working-directory), format('{0}/formal/lake-manifest.json', inputs.working-directory), format('{0}/formal/**/*.lean', inputs.working-directory)) }}
@@ -251,7 +251,7 @@ runs:
     # could use it from the cache. A cancel can leave a partly written one.
     - name: Save formal Lake build cache
       if: ${{ !cancelled() && steps.build.outputs.built == 'true' }}
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.working-directory }}/formal/.lake
         key: ${{ steps.lake-cache.outputs.cache-primary-key }}
@@ -313,7 +313,7 @@ runs:
 
     - name: Upsert sticky PR comment
       if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.validate-inputs.outcome == 'success' && steps.validate-inputs.outputs.comment-mode != 'never' }}
-      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         ACTION_PATH: ${{ github.action_path }}
         DEFAULT_TOKEN: ${{ inputs.github-token == github.token }}

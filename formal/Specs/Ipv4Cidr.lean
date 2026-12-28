@@ -424,4 +424,53 @@ theorem evaluate_probe_valid_iff (input : SpecInput) :
   rw [evaluate_probeStatus, ← isValidAddr_iff]
   cases h : isValidAddr input.probeIp <;> simp [validateAddr, h]
 
+/-- Containment holds exactly when `primary` and `probeIp` are valid and `toU32 probeIp` lies in `[networkU32, broadcastU32]`. -/
+theorem evaluate_containsProbe_iff (input : SpecInput) :
+    (evaluate input).containsProbe = true ↔
+      (evaluate input).primaryStatus = CidrStatus.valid ∧
+      (evaluate input).probeStatus = AddrStatus.valid ∧
+      (evaluate input).networkU32 ≤ toU32 input.probeIp ∧
+      toU32 input.probeIp ≤ (evaluate input).broadcastU32 := by
+  unfold evaluate
+  dsimp only
+  cases hprim : validateCidr input.primary <;>
+    simp [cidrNetU32, cidrBcastU32, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- An invalid probe address is never contained in `primary`. -/
+theorem evaluate_containsProbe_invalid_probe (input : SpecInput)
+    (hinvalid : (evaluate input).probeStatus ≠ AddrStatus.valid) :
+    (evaluate input).containsProbe = false := by
+  cases h : (evaluate input).containsProbe
+  · rfl
+  · exfalso
+    exact hinvalid ((evaluate_containsProbe_iff input).mp h).2.1
+
+/-- Overlap holds exactly when `primary` and `other` are valid and their 32-bit ranges intersect. -/
+theorem evaluate_overlapsOther_iff (input : SpecInput) :
+    (evaluate input).overlapsOther = true ↔
+      (evaluate input).primaryStatus = CidrStatus.valid ∧
+      (evaluate input).otherStatus = CidrStatus.valid ∧
+      (evaluate input).networkU32 ≤ cidrBcastU32 input.other ∧
+      cidrNetU32 input.other ≤ (evaluate input).broadcastU32 := by
+  unfold evaluate
+  dsimp only
+  cases hprim : validateCidr input.primary <;>
+    simp [Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- An invalid `primary` block zeros the derived range and disables containment and overlap. -/
+theorem evaluate_invalid_primary (input : SpecInput)
+    (hinvalid : (evaluate input).primaryStatus ≠ CidrStatus.valid) :
+    let out := evaluate input
+    out.network = zeroAddr ∧
+    out.networkU32 = 0 ∧
+    out.broadcast = zeroAddr ∧
+    out.broadcastU32 = 0 ∧
+    out.size = 0 ∧
+    out.containsProbe = false ∧
+    out.overlapsOther = false := by
+  have hprim : validateCidr input.primary ≠ CidrStatus.valid := by
+    rw [← evaluate_primaryStatus input]
+    exact hinvalid
+  simp [evaluate, hprim]
+
 end Specs.Ipv4Cidr
