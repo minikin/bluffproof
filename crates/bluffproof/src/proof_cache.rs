@@ -8,7 +8,7 @@
 //! Neither is protected from someone who can write to the directory. The checks here notice
 //! damage and accidents.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
@@ -28,7 +28,7 @@ use crate::lake_policy::LakePackage;
 use crate::repository::Repository;
 
 /// Bump it as well when `verify` accepts less than before, so that older entries do not count.
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 const TRUSTED_VAR: &str = "BLUFFPROOF_PROOF_CACHE";
 const CHUNK: u64 = 4 << 20;
 const MAX_ENTRY_BYTES: u64 = 16 << 20;
@@ -113,6 +113,8 @@ pub(crate) struct Entry {
     pub(crate) modules: Vec<BuiltFile>,
     pub(crate) oracle: Option<BuiltOracle>,
     pub(crate) specs: Vec<ProvenSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) module_imports: BTreeMap<String, Vec<String>>,
 }
 
 /// What a run showed, before it is known where it is stored.
@@ -121,6 +123,7 @@ pub(crate) struct Proven {
     pub(crate) lean: String,
     pub(crate) toolchain: Option<String>,
     pub(crate) specs: Vec<ProvenSpec>,
+    pub(crate) module_imports: BTreeMap<String, Vec<String>>,
 }
 
 impl Entry {
@@ -135,6 +138,7 @@ impl Entry {
             modules: build.modules.clone(),
             oracle: build.oracle.clone(),
             specs: proven.specs,
+            module_imports: proven.module_imports,
         })
     }
 
@@ -1080,6 +1084,7 @@ mod tests {
                 lean: "Lean".into(),
                 toolchain: None,
                 specs: Vec::new(),
+                module_imports: BTreeMap::new(),
             };
             Entry::new(proven, &self.build()).expect("entry")
         }

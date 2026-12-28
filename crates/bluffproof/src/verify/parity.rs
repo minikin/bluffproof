@@ -207,7 +207,11 @@ impl TrustedOracle {
         })
     }
 
-    fn check_unchanged(&self) -> Result<(), String> {
+    pub(super) fn binary(&self) -> &Path {
+        &self.binary
+    }
+
+    pub(super) fn check_unchanged(&self) -> Result<(), String> {
         if oracle_identity(&self.binary).ok() == Some(self.identity) {
             return Ok(());
         }
@@ -218,8 +222,28 @@ impl TrustedOracle {
     }
 
     fn query_missing(&self, missing: &[(String, String)]) -> Result<Vec<Value>, String> {
+        const PARALLEL_ORACLE_THRESHOLD: usize = 2000;
+        const MAX_ORACLE_WORKERS: usize = 4;
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_ORACLE_WORKERS);
+        if missing.len() <= PARALLEL_ORACLE_THRESHOLD || workers <= 1 {
+            return self.query_chunk(missing);
+        }
+        let chunk_size = missing.len().div_ceil(workers);
+        let chunks: Vec<&[(String, String)]> = missing.chunks(chunk_size).collect();
+        let results = super::run_in_order(&chunks, workers, |chunk| self.query_chunk(chunk));
+        let mut all = Vec::with_capacity(missing.len());
+        for chunk_replies in results {
+            all.extend(chunk_replies?);
+        }
+        Ok(all)
+    }
+
+    fn query_chunk(&self, chunk: &[(String, String)]) -> Result<Vec<Value>, String> {
         let temp = TempDirGuard::new("bluffproof-evidence")?;
-        let requests: Vec<String> = missing
+        let requests: Vec<String> = chunk
             .iter()
             .map(|(route, input)| oracle_request(route, input))
             .collect();
@@ -311,8 +335,6 @@ pub(super) struct OracleAnswer {
     remaining: usize,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Comparison {
     spec: String,
     /// The language of the generated parity test that wrote the row.
@@ -322,8 +344,6 @@ struct Comparison {
 }
 
 /// What a generated parity test writes before its first comparison and as its last step.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HarnessRecord {
     spec: String,
     harness: String,
@@ -338,6 +358,164 @@ struct HarnessRecord {
 enum HarnessEvent {
     Started,
     Finished,
+}
+
+enum ReportLine {
+    Record(HarnessRecord),
+    Comparison(Comparison),
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum ReportField {
+    Spec,
+    Harness,
+    Input,
+    Actual,
+    Run,
+    Event,
+    Comparisons,
+}
+
+#[derive(Default)]
+enum OptionalField<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<T> OptionalField<T> {
+    fn is_present(&self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Missing | Self::Null => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReportLineFields {
+    spec: Option<String>,
+    harness: OptionalField<String>,
+    input: Option<Value>,
+    actual: Option<Value>,
+    run: Option<String>,
+    event: Option<HarnessEvent>,
+    comparisons: OptionalField<usize>,
+}
+
+fn take_once<'de, T: serde::Deserialize<'de>, A: serde::de::MapAccess<'de>>(
+    slot: &mut Option<T>,
+    map: &mut A,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(serde::de::Error::duplicate_field(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+fn take_optional<'de, T: serde::Deserialize<'de>, A: serde::de::MapAccess<'de>>(
+    slot: &mut OptionalField<T>,
+    map: &mut A,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_present() {
+        return Err(serde::de::Error::duplicate_field(name));
+    }
+    *slot = match map.next_value::<Option<T>>()? {
+        Some(value) => OptionalField::Value(value),
+        None => OptionalField::Null,
+    };
+    Ok(())
+}
+
+impl ReportLineFields {
+    fn take_field<'de, A: serde::de::MapAccess<'de>>(
+        &mut self,
+        field: ReportField,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match field {
+            ReportField::Spec => take_once(&mut self.spec, map, "spec"),
+            ReportField::Harness => take_optional(&mut self.harness, map, "harness"),
+            ReportField::Input => take_once(&mut self.input, map, "input"),
+            ReportField::Actual => take_once(&mut self.actual, map, "actual"),
+            ReportField::Run => take_once(&mut self.run, map, "run"),
+            ReportField::Event => take_once(&mut self.event, map, "event"),
+            ReportField::Comparisons => take_optional(&mut self.comparisons, map, "comparisons"),
+        }
+    }
+
+    fn finish<E: serde::de::Error>(self) -> Result<ReportLine, E> {
+        if self.event.is_some() || self.run.is_some() || self.comparisons.is_present() {
+            self.finish_record()
+        } else {
+            self.finish_comparison()
+        }
+    }
+
+    fn finish_record<E: serde::de::Error>(self) -> Result<ReportLine, E> {
+        const RECORD_FIELDS: &[&str] = &["spec", "harness", "run", "event", "comparisons"];
+        if self.input.is_some() {
+            return Err(E::unknown_field("input", RECORD_FIELDS));
+        }
+        if self.actual.is_some() {
+            return Err(E::unknown_field("actual", RECORD_FIELDS));
+        }
+        Ok(ReportLine::Record(HarnessRecord {
+            spec: self.spec.ok_or_else(|| E::missing_field("spec"))?,
+            harness: self
+                .harness
+                .into_option()
+                .ok_or_else(|| E::missing_field("harness"))?,
+            run: self.run.ok_or_else(|| E::missing_field("run"))?,
+            event: self.event.ok_or_else(|| E::missing_field("event"))?,
+            comparisons: self.comparisons.into_option(),
+        }))
+    }
+
+    fn finish_comparison<E: serde::de::Error>(self) -> Result<ReportLine, E> {
+        Ok(ReportLine::Comparison(Comparison {
+            spec: self.spec.ok_or_else(|| E::missing_field("spec"))?,
+            harness: self.harness.into_option(),
+            input: self.input.ok_or_else(|| E::missing_field("input"))?,
+            actual: self.actual.ok_or_else(|| E::missing_field("actual"))?,
+        }))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ReportLine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ReportLineVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ReportLineVisitor {
+            type Value = ReportLine;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a parity comparison or harness lifecycle JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut fields = ReportLineFields::default();
+                while let Some(key) = map.next_key::<ReportField>()? {
+                    fields.take_field(key, &mut map)?;
+                }
+                fields.finish()
+            }
+        }
+
+        deserializer.deserialize_map(ReportLineVisitor)
+    }
 }
 
 /// Everything the suite wrote to `BLUFFPROOF_PARITY_REPORT`.
@@ -605,25 +783,25 @@ impl ParityLogs {
             return Ok(found);
         }
         for (index, line) in body.split(|&byte| byte == b'\n').enumerate() {
-            let invalid = |err: serde_json::Error| {
+            let row: ReportLine = serde_json::from_slice(line).map_err(|err| {
                 format!("invalid BLUFFPROOF_PARITY_REPORT line {}: {err}", index + 1)
-            };
-            let row: Value = serde_json::from_slice(line).map_err(invalid)?;
-            if row.get("event").is_some() {
-                let record: HarnessRecord = serde_json::from_value(row).map_err(invalid)?;
-                let spec = requirements.normalize(&record.spec).to_owned();
-                found.records.push(HarnessRecord { spec, ..record });
-                continue;
+            })?;
+            match row {
+                ReportLine::Record(record) => {
+                    let spec = requirements.normalize(&record.spec).to_owned();
+                    found.records.push(HarnessRecord { spec, ..record });
+                }
+                ReportLine::Comparison(row) => {
+                    found.comparisons.push(ReportedRow {
+                        key: (
+                            requirements.normalize(&row.spec).to_owned(),
+                            canonical_json(&row.input),
+                        ),
+                        harness: row.harness,
+                        actual: Reply::new(&row.actual),
+                    });
+                }
             }
-            let row: Comparison = serde_json::from_value(row).map_err(invalid)?;
-            found.comparisons.push(ReportedRow {
-                key: (
-                    requirements.normalize(&row.spec).to_owned(),
-                    canonical_json(&row.input),
-                ),
-                harness: row.harness,
-                actual: Reply::new(&row.actual),
-            });
         }
         Ok(found)
     }
@@ -2713,5 +2891,97 @@ done
             assert_eq!(actual, expected, "raw: {raw}");
             assert_eq!(actual, sort_keys(&parsed).to_string(), "raw: {raw}");
         }
+    }
+
+    #[test]
+    fn report_line_parses_directly_without_value_round_trip() {
+        let cmp: ReportLine = serde_json::from_str(
+            r#"{"spec":"01-a","harness":"rust","input":{"n":18446744073709551617},"actual":{"ok":true}}"#,
+        )
+        .expect("comparison");
+        match cmp {
+            ReportLine::Comparison(row) => {
+                assert_eq!(row.spec, "01-a");
+                assert_eq!(row.harness.as_deref(), Some("rust"));
+                assert_eq!(canonical_json(&row.input), r#"{"n":18446744073709551617}"#);
+            }
+            ReportLine::Record(_) => panic!("expected comparison"),
+        }
+
+        let rec: ReportLine = serde_json::from_str(
+            r#"{"spec":"01-a","harness":"rust","run":"abc","event":"finished","comparisons":1000}"#,
+        )
+        .expect("record");
+        match rec {
+            ReportLine::Record(record) => {
+                assert_eq!(record.comparisons, Some(1000));
+                assert!(record.event == HarnessEvent::Finished);
+            }
+            ReportLine::Comparison(_) => panic!("expected record"),
+        }
+
+        let null_harness: ReportLine = serde_json::from_str(
+            r#"{"spec":"01-a","harness":null,"input":{"v":1},"actual":{"ok":true}}"#,
+        )
+        .expect("comparison with null harness");
+        match null_harness {
+            ReportLine::Comparison(row) => assert_eq!(row.harness, None),
+            ReportLine::Record(_) => panic!("expected comparison"),
+        }
+
+        let null_cmp: ReportLine = serde_json::from_str(
+            r#"{"spec":"01-a","harness":"python","run":"abc","event":"started","comparisons":null}"#,
+        )
+        .expect("record with null comparisons");
+        match null_cmp {
+            ReportLine::Record(record) => {
+                assert_eq!(record.comparisons, None);
+                assert!(record.event == HarnessEvent::Started);
+            }
+            ReportLine::Comparison(_) => panic!("expected record"),
+        }
+
+        for bad in [
+            r#"{"spec":"a","input":{},"actual":{},"extra":1}"#,
+            r#"{"spec":"a","harness":"rust","run":"r","event":"started","input":{}}"#,
+            r#"{"spec":"a","spec":"b","input":{},"actual":{}}"#,
+            r#"{"spec":"a","harness":null,"harness":null,"input":{},"actual":{}}"#,
+            r#"{"spec":"a","harness":null,"run":"r","event":"started","comparisons":null}"#,
+            r#"{"spec":"a","harness":"python","run":"r","event":"started","comparisons":null,"comparisons":null}"#,
+        ] {
+            assert!(serde_json::from_str::<ReportLine>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trusted_oracle_shards_large_queries_in_order() {
+        let root = temp_test_dir("trusted-oracle-sharded");
+        let binary = root.join("oracle");
+        write_script(
+            &binary,
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({'echo': req['input']['i']}), flush=True)\n",
+        );
+        let oracle = TrustedOracle::new(&root, binary.clone()).expect("stat oracle");
+        let missing: Vec<(String, String)> = (0..2500)
+            .map(|i| ("a".to_owned(), format!("{{\"i\":{i}}}")))
+            .collect();
+        let replies = oracle.query_missing(&missing).expect("sharded replies");
+        assert_eq!(replies.len(), 2500);
+        for (idx, reply) in replies.iter().enumerate() {
+            assert_eq!(reply["echo"].as_u64(), Some(idx as u64));
+        }
+
+        // Verify deterministic error reporting when one shard fails.
+        write_script(
+            &binary,
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req['input']['i'] == 10:\n        sys.exit(2)\n    print(json.dumps({'echo': req['input']['i']}), flush=True)\n",
+        );
+        let oracle = TrustedOracle::new(&root, binary).expect("stat oracle");
+        let err = oracle
+            .query_missing(&missing)
+            .expect_err("failing shard must error");
+        assert!(err.contains("asking the oracle again"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

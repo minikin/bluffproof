@@ -185,11 +185,18 @@ fn named(parts: &[impl AsRef<str>], files: &[&BuiltFile]) -> String {
 pub(super) struct StrengthResults {
     store: Store,
     build: Build,
+    packages: Vec<LakePackage>,
+    modules: Vec<AuditedModule>,
     sources: Vec<(String, String)>,
+    source_by_module: BTreeMap<String, (String, String)>,
+    has_sources: bool,
+    shared: String,
+    oracle: String,
     base: String,
 }
 
 impl StrengthResults {
+    #[cfg(test)]
     pub(super) fn open(
         store: Store,
         packages: &[LakePackage],
@@ -197,21 +204,45 @@ impl StrengthResults {
         (root, sources_dir): (&Path, Option<&Path>),
         tools: &LeanTools,
     ) -> Option<Self> {
+        Self::open_for_modules(store, packages, oracle, (root, sources_dir), tools, &[])
+    }
+
+    pub(super) fn open_for_modules(
+        store: Store,
+        packages: &[LakePackage],
+        oracle: &Path,
+        (root, sources_dir): (&Path, Option<&Path>),
+        tools: &LeanTools,
+        modules: &[AuditedModule],
+    ) -> Option<Self> {
         let build = Build::read(packages, Some(oracle)).ok()?;
         let sources = read_sources(root, sources_dir).ok()?;
-        let oracle = serde_json::to_string(&build.oracle).ok()?;
+        let source_by_module = index_sources(root, sources_dir, packages, &sources);
+        let oracle_json = serde_json::to_string(&build.oracle).ok()?;
         let shared = shared_inputs(tools).ok()?;
-        let base = strength_base(&shared, sources_dir.is_some(), &sources, &oracle);
+        let has_sources = sources_dir.is_some();
+        let base = strength_base(&shared, has_sources, &sources, &oracle_json);
         Some(Self {
             store,
             build,
+            packages: packages.to_vec(),
+            modules: modules.to_vec(),
             sources,
+            source_by_module,
+            has_sources,
+            shared,
+            oracle: oracle_json,
             base,
         })
     }
 
+    #[cfg(test)]
     pub(super) fn get(&self, job_key: &str) -> Option<SpecStrength> {
-        let bytes = self.store.program(&self.name(job_key))?;
+        self.get_for("", job_key)
+    }
+
+    pub(super) fn get_for(&self, module: &str, job_key: &str) -> Option<SpecStrength> {
+        let bytes = self.store.program(&self.name_for(module, job_key))?;
         serde_json::from_slice::<SpecStrength>(&bytes)
             .ok()?
             .counted()
@@ -234,7 +265,8 @@ impl StrengthResults {
             .iter()
             .filter(|(_, spec)| is_cacheable_strength(spec))
             .filter_map(|(job_key, spec)| {
-                Some((self.name(job_key), serde_json::to_vec(spec).ok()?))
+                let name = self.name_for(&spec.module_name, job_key);
+                Some((name, serde_json::to_vec(spec).ok()?))
             })
             .collect();
         if !encoded.is_empty() {
@@ -245,10 +277,169 @@ impl StrengthResults {
         }
     }
 
-    fn name(&self, job_key: &str) -> String {
+    fn name_for(&self, module: &str, job_key: &str) -> String {
+        if let Some((spec_base, files)) = self.per_module_deps(module) {
+            return named(&["strength-spec", &spec_base, module, job_key], &files);
+        }
         let files: Vec<&BuiltFile> = self.build.modules.iter().collect();
         named(&["strength", &self.base, job_key], &files)
     }
+
+    fn per_module_deps(&self, module: &str) -> Option<(String, Vec<&BuiltFile>)> {
+        if self.modules.is_empty() || module.is_empty() {
+            return None;
+        }
+        let target = self.modules.iter().find(|entry| entry.name == module)?;
+        let files = files_below(target, &self.modules, &self.build.modules)?;
+        let closure = transitive_module_names(target, &self.modules)?;
+        let mut spec_sources = Vec::new();
+        if self.has_sources {
+            for name in &closure {
+                let source = self.source_by_module.get(name)?;
+                spec_sources.push(source.clone());
+            }
+            spec_sources.sort();
+        }
+        let ileans = collect_ilean_hashes(&self.packages, &files);
+        let base = spec_strength_base(
+            &self.shared,
+            self.has_sources,
+            &spec_sources,
+            &ileans,
+            &self.oracle,
+        );
+        Some((base, files))
+    }
+}
+
+fn transitive_module_names(
+    root_module: &AuditedModule,
+    modules: &[AuditedModule],
+) -> Option<Vec<String>> {
+    let known: BTreeMap<&str, &AuditedModule> = modules
+        .iter()
+        .map(|module| (module.name.as_str(), module))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![root_module.name.as_str()];
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let module = known.get(name)?;
+        pending.extend(module.imports.iter().map(String::as_str));
+    }
+    Some(seen.into_iter().collect())
+}
+
+fn index_sources(
+    root: &Path,
+    sources_dir: Option<&Path>,
+    packages: &[LakePackage],
+    sources: &[(String, String)],
+) -> BTreeMap<String, (String, String)> {
+    let mut map = BTreeMap::new();
+    if let Some(dir) = sources_dir {
+        let base = dir.strip_prefix(root).unwrap_or(dir);
+        for (rel, content) in sources {
+            if let Some(name) = module_name_from_rel(Path::new(rel), base) {
+                map.insert(name, (rel.clone(), content.clone()));
+            }
+        }
+    }
+    for package in packages {
+        add_package_sources(root, package, &mut map);
+    }
+    map
+}
+
+fn add_package_sources(
+    root: &Path,
+    package: &LakePackage,
+    map: &mut BTreeMap<String, (String, String)>,
+) {
+    let Ok(paths) = collect_lean_files(&package.dir) else {
+        return;
+    };
+    let mut src_roots = vec![package.dir.clone()];
+    if let Some(src_dir) = package.config.get("srcDir").and_then(toml::Value::as_str) {
+        src_roots.insert(0, package.dir.join(src_dir));
+    }
+    for path in paths {
+        let Some(name) = src_roots
+            .iter()
+            .find_map(|base| module_name_from_rel(&path, base))
+        else {
+            continue;
+        };
+        if map.contains_key(&name) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            map.insert(name, (rel.to_string_lossy().into_owned(), content));
+        }
+    }
+}
+
+fn module_name_from_rel(path: &Path, base: &Path) -> Option<String> {
+    let rel = path.strip_prefix(base).ok()?;
+    let stem = rel.with_extension("");
+    let parts: Vec<&str> = stem
+        .components()
+        .map(|part| part.as_os_str().to_str())
+        .collect::<Option<_>>()?;
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+fn collect_ilean_hashes(packages: &[LakePackage], files: &[&BuiltFile]) -> Vec<(String, String)> {
+    let mut hashes = Vec::new();
+    for file in files {
+        let Some(stem) = file.path.strip_suffix(".olean") else {
+            continue;
+        };
+        let ilean_rel = format!("{stem}.ilean");
+        let Some(package) = packages.get(file.package) else {
+            continue;
+        };
+        let path = package.lib_dir.join(&ilean_rel);
+        if let Ok(bytes) = fs::read(&path) {
+            let mut digest = Digest::new(Algorithm::Sha256);
+            digest.update(&bytes);
+            hashes.push((format!("{}:{}", file.package, ilean_rel), digest.hex()));
+        }
+    }
+    hashes.sort();
+    hashes
+}
+
+fn spec_strength_base(
+    shared: &str,
+    has_sources: bool,
+    sources: &[(String, String)],
+    ileans: &[(String, String)],
+    oracle: &str,
+) -> String {
+    let mut digest = Digest::new(Algorithm::Sha256);
+    let mut feed = |value: &str| {
+        digest.update(&(value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    };
+    feed("bluffproof strength spec result 1");
+    feed(shared);
+    feed(if has_sources { "1" } else { "0" });
+    feed(&sources.len().to_string());
+    for (path, content) in sources {
+        feed(path);
+        feed(content);
+    }
+    feed(&ileans.len().to_string());
+    for (path, hash) in ileans {
+        feed(path);
+        feed(hash);
+    }
+    feed(oracle);
+    digest.hex()
 }
 
 pub(super) fn is_cacheable_strength(spec: &SpecStrength) -> bool {
@@ -310,6 +501,121 @@ fn read_sources(root: &Path, sources_dir: Option<&Path>) -> Result<Vec<(String, 
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::super::native::Programs;
+    use super::*;
+    use crate::proof_cache::CacheOptions;
+
+    fn write_file(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    }
+
+    fn sample(module_name: &str) -> SpecStrength {
+        SpecStrength {
+            module_name: module_name.into(),
+            status: StrengthStatus::Scored,
+            reason: None,
+            suites: Vec::new(),
+            decided_every_run: Some(0),
+            candidates: 0,
+            undecided: 0,
+            left_out: 0,
+            harmless: 0,
+            not_run: 0,
+            untried: 0,
+            min_percent: None,
+            untested_parts: Vec::new(),
+            not_covered: Vec::new(),
+            faults: Vec::new(),
+            rules: None,
+        }
+    }
+
+    fn module(name: &str, imports: &[&str]) -> AuditedModule {
+        AuditedModule {
+            name: name.into(),
+            proves: true,
+            declarations: 1,
+            imports: imports.iter().map(|&s| s.to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn editing_one_spec_invalidates_only_that_spec_and_dependents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let pkg = LakePackage {
+            dir: root.join("formal"),
+            lib_dir: root.join("formal/lib"),
+            ir_dir: root.join("formal/ir"),
+            config: toml::Table::new(),
+        };
+        for path in [
+            "formal/Specs/Base.lean",
+            "formal/Specs/A.lean",
+            "formal/Specs/B.lean",
+            "formal/lib/Specs/Base.olean",
+            "formal/lib/Specs/Base.ilean",
+            "formal/lib/Specs/A.olean",
+            "formal/lib/Specs/A.ilean",
+            "formal/lib/Specs/B.olean",
+            "formal/lib/Specs/B.ilean",
+            "formal/oracle",
+            "lean/bin/leanchecker",
+            "lean/lib/lean/Init.olean",
+            "lean/include/lean.h",
+        ] {
+            write_file(&root.join(path), path);
+        }
+        let modules = vec![
+            module("Specs.Base", &[]),
+            module("Specs.A", &["Specs.Base"]),
+            module("Specs.B", &[]),
+        ];
+        let tools = LeanTools::of(
+            root.join("lean"),
+            &pkg.lib_dir,
+            Programs::new(&CacheOptions::default(), true, Path::new("/")),
+        );
+        let oracle = root.join("formal/oracle");
+        let sources_dir = root.join("formal");
+        let open = || {
+            StrengthResults::open_for_modules(
+                Store::at(&root.join("cache/results")),
+                std::slice::from_ref(&pkg),
+                &oracle,
+                (root, Some(&sources_dir)),
+                &tools,
+                &modules,
+            )
+            .expect("open")
+        };
+
+        let a = sample("Specs.A");
+        let b = sample("Specs.B");
+        open().keep(
+            root,
+            Some(&sources_dir),
+            &[("job-a".into(), &a), ("job-b".into(), &b)],
+        );
+        assert_eq!(open().get_for("Specs.A", "job-a"), Some(a.clone()));
+        assert_eq!(open().get_for("Specs.B", "job-b"), Some(b.clone()));
+
+        // Edit independent Specs.B -> Specs.A stays cached.
+        write_file(&root.join("formal/Specs/B.lean"), "def b := 2\n");
+        assert_eq!(open().get_for("Specs.A", "job-a"), Some(a.clone()));
+        assert_eq!(open().get_for("Specs.B", "job-b"), None);
+        write_file(&root.join("formal/Specs/B.lean"), "formal/Specs/B.lean");
+
+        // Edit Specs.Base.ilean -> Specs.A invalidates, Specs.B stays cached.
+        write_file(&root.join("formal/lib/Specs/Base.ilean"), "ilean-v2");
+        assert_eq!(open().get_for("Specs.A", "job-a"), None);
+        assert_eq!(open().get_for("Specs.B", "job-b"), Some(b));
+    }
 }
 
 #[cfg(test)]

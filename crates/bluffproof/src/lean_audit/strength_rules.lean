@@ -347,6 +347,105 @@ private def step? (isNew : FVarId → Bool) (proof left right : Expr) : MetaM (O
     let names := getStructureFields (← getEnv) ctor.induct
     return some <| .instead (← (names.zip args).mapM fun (field, side) => both (mkProjection · field) side)
 
+/-- If `term` is a singleton list `[var]` or array `#[var]`, returns `(isArray, var)`. -/
+private def singletonElem? (term : Expr) : Option (Bool × Expr) :=
+  match term.consumeMData.getAppFnArgs with
+  | (``List.cons, #[_, x, tail]) =>
+    if tail.consumeMData.isAppOf ``List.nil then some (false, x) else none
+  | (``List.toArray, #[_, xs]) | (``Array.mk, #[_, xs]) =>
+    match xs.consumeMData.getAppFnArgs with
+    | (``List.cons, #[_, x, tail]) =>
+      if tail.consumeMData.isAppOf ``List.nil then some (true, x) else none
+    | _ => none
+  | _ => none
+
+/-- Projects a uniquely determined payload `var` from `opt = Option.some var` into a guarded
+`opt.isSome = true` hypothesis and `var = opt.get hs`, substituting `var` out of the goal. -/
+private def projectOptionVar (goal : MVarId) (hypId : FVarId) (extraConds : Array (Expr × Expr))
+    (opt var eqOptSomeVar : Expr) : MetaM (Option MVarId) := do
+  try
+    let optTy ← inferType opt
+    let someV ← mkAppM ``Option.some #[var]
+    let isSomeTy ← mkEq (← mkAppM ``Option.isSome #[opt]) (mkConst ``true)
+    let isSomeProof ← do
+      let motive ← withLocalDeclD `o optTy fun o => do
+        mkLambdaFVars #[o] (← mkEq (← mkAppM ``Option.isSome #[o]) (mkConst ``true))
+      mkEqNDRec motive (← mkEqRefl (mkConst ``true)) (← mkEqSymm eqOptSomeVar)
+    let goal ← if extraConds.isEmpty then pure goal else
+      let hyps := extraConds.map fun (type, value) => { userName := `fact, type, value : Hypothesis }
+      pure (← goal.assertHypotheses hyps).2
+    let (hsId, goal) ← (← goal.assert `fact isSomeTy isSomeProof).intro1P
+    goal.withContext do
+      let eqVarTy ← mkEq var (← mkAppM ``Option.get #[opt, .fvar hsId])
+      let motive2 ← withLocalDeclD `o optTy fun o => do
+        let hsTy ← mkEq (← mkAppM ``Option.isSome #[o]) (mkConst ``true)
+        withLocalDeclD `ho hsTy fun ho => do
+          mkLambdaFVars #[o] (← mkForallFVars #[ho] (← mkEq var (← mkAppM ``Option.get #[o, ho])))
+      let baseTy ← mkEq (← mkAppM ``Option.isSome #[someV]) (mkConst ``true)
+      let baseProof ← withLocalDeclD `ho baseTy fun ho => do
+        mkLambdaFVars #[ho] (← mkEqRefl var)
+      let eqVarProof := mkApp (← mkEqNDRec motive2 baseProof (← mkEqSymm eqOptSomeVar)) (.fvar hsId)
+      let (hvId, goal) ← (← goal.assert `fact eqVarTy eqVarProof).intro1P
+      let goal ← goal.clear hypId
+      let (_, goal) ← substCore goal hvId (symm := false)
+      return some goal
+  catch _ =>
+    return none
+
+/-- Handles uniquely determined wrapped variables (`Option.some var`, `Option.some [var]`,
+`Option.some #[var]`, `Except.ok var`, `Except.ok [var]`, `Except.ok #[var]`, and `Except.ok`
+of structures) via guarded projection verified by Lean's typechecker. -/
+private def projectWrapped? (isNew : FVarId → Bool) (goal : MVarId) (hyp : LocalDecl)
+    (left right : Expr) : MetaM (Option MVarId) := do
+  let trySide (proof value rhs : Expr) : MetaM (Option MVarId) := do
+    let isFreeVar (e : Expr) := e.isFVar && isNew e.fvarId! && !value.containsFVar e.fvarId!
+    match rhs.consumeMData.getAppFnArgs with
+    | (``Option.some, #[_, item]) =>
+      if isFreeVar item then
+        return ← projectOptionVar goal hyp.fvarId #[] value item proof
+      if let some (isArr, var) := singletonElem? item then
+        if isFreeVar var then
+          try
+            let optTy ← inferType value
+            let collTy ← inferType item
+            let (lenFn, headFn) ← if isArr then
+                let lf ← withLocalDeclD `xs collTy fun xs => do mkLambdaFVars #[xs] (← mkAppM ``Array.size #[xs])
+                let hf ← withLocalDeclD `xs collTy fun xs => do
+                  mkLambdaFVars #[xs] (← mkAppM ``List.head? #[← mkAppM ``Array.toList #[xs]])
+                pure (lf, hf)
+              else
+                let lf ← withLocalDeclD `xs collTy fun xs => do mkLambdaFVars #[xs] (← mkAppM ``List.length #[xs])
+                let hf ← withLocalDeclD `xs collTy fun xs => do mkLambdaFVars #[xs] (← mkAppM ``List.head? #[xs])
+                pure (lf, hf)
+            let mapLenFn ← withLocalDeclD `o optTy fun o => do mkLambdaFVars #[o] (← mkAppM ``Option.map #[lenFn, o])
+            let lenEq ← mkEq (← mkAppM ``Option.map #[lenFn, value]) (← mkAppM ``Option.some #[mkNatLit 1])
+            let lenProof ← mkExpectedTypeHint (← mkCongrArg mapLenFn proof) lenEq
+            let bindHeadFn ← withLocalDeclD `o optTy fun o => do mkLambdaFVars #[o] (← mkAppM ``Option.bind #[o, headFn])
+            let opt1 ← mkAppM ``Option.bind #[value, headFn]
+            let eq1 ← mkEq opt1 (← mkAppM ``Option.some #[var])
+            let p1 ← mkExpectedTypeHint (← mkCongrArg bindHeadFn proof) eq1
+            return ← projectOptionVar goal hyp.fvarId #[(lenEq, lenProof)] opt1 var p1
+          catch _ => return none
+      return none
+    | (``Except.ok, #[_, _, item]) =>
+      let isStruct ← match ← shape? item with
+        | some (inner, _) => pure (isStructure (← getEnv) inner.induct)
+        | none => pure false
+      let isSingleton := (singletonElem? item).any fun (_, v) => isFreeVar v
+      unless isFreeVar item || isSingleton || isStruct do return none
+      try
+        let exTy ← inferType value
+        let toOptFn ← withLocalDeclD `e exTy fun e => do mkLambdaFVars #[e] (← mkAppM ``Except.toOption #[e])
+        let optVal ← mkAppM ``Except.toOption #[value]
+        let optEq ← mkEq optVal (← mkAppM ``Option.some #[item])
+        let optProof ← mkExpectedTypeHint (← mkCongrArg toOptFn proof) optEq
+        let (_, goal) ← goal.assertHypotheses #[{ userName := `fact, type := optEq, value := optProof }]
+        return some (← goal.clear hyp.fvarId)
+      catch _ => return none
+    | _ => return none
+  if let some next ← trySide hyp.toExpr left right then return some next
+  trySide (← mkEqSymm hyp.toExpr) right left
+
 /-- Uses the equations among the conditions of a goal to find its variables, as often as it can. Each
 step is one of Lean, so the last goal implies the first one. -/
 private partial def solve (isOld : FVarId → Bool) (goal : MVarId) (fuel : Nat := 400) : MetaM MVarId := goal.withContext do
@@ -366,7 +465,7 @@ private partial def solve (isOld : FVarId → Bool) (goal : MVarId) (fuel : Nat 
         let step? ← if simpler != type then pure (some (.instead #[(simpler, hypothesis.toExpr)]))
           else step? isNew hypothesis.toExpr left right
         match step? with
-        | none => pure none
+        | none => projectWrapped? isNew goal hypothesis left right
         | some .drop => some <$> goal.clear hypothesis.fvarId
         | some (.replace onLeft) => (some ·.2) <$> substCore goal hypothesis.fvarId (symm := !onLeft)
         | some (.open var) =>
@@ -530,8 +629,18 @@ private def Reader.check (reader : Reader) (claim : Claim) : MetaM (Except Strin
       let others := subjects.flatMap fun (other, places) => if type.containsFVar other.fvarId! then places else #[]
       subjects := subjects.push (condition, own ++ others.filter (!own.contains ·))
     -- First those about one value, because the others then do not hide that they fail.
-    let (first, rest) := subjects.partition (·.2.size ≤ 1)
-    for (condition, places) in (first ++ rest).reverse do
+    let mut isMulti : Array Bool := subjects.map (fun item => decide (item.2.size > 1))
+    for idx in (Array.range subjects.size).reverse do
+      if isMulti[idx]! then
+        let condType ← inferType subjects[idx]!.1
+        for prev in [0:idx] do
+          if !isMulti[prev]! && condType.containsFVar subjects[prev]!.1.fvarId! then
+            isMulti := isMulti.set! prev true
+    let mut singleConds := #[]
+    let mut multiConds := #[]
+    for (item, multi) in subjects.zip isMulti do
+      if multi then multiConds := multiConds.push item else singleConds := singleConds.push item
+    for (condition, places) in (singleConds ++ multiConds).reverse do
       let type ← inferType condition
       let some (prop, instance') ← reader.decide? type
         | return .error s!"Lean has no way to decide the condition {← clipped type}"
@@ -576,6 +685,9 @@ private partial def gather (isProject : Name → Bool) (target value : Expr) (de
   if name == ``Array then return ← inItems (← mkAppM ``Array.toList #[value])
   if name == ``Option then return ← inItems (← mkAppM ``Option.toList #[value])
   if name == ``String && target.isConstOf ``Char then return some (← mkAppM ``String.toList #[value])
+  if name == ``String then
+    if ← isDefEq target (← mkAppM ``List #[mkConst ``Char]) then
+      return some (← mkListLit target [← mkAppM ``String.toList #[value]])
   unless isStructure (← getEnv) name && (isProject name || name == ``Prod) do return none
   let mut found := none
   for field in getStructureFields (← getEnv) name do
@@ -585,22 +697,89 @@ private partial def gather (isProject : Name → Bool) (target value : Expr) (de
     if let some all := found then found := some (← mkAppM ``List.append #[all, more]) else found := some more
   return found
 
-/-- Values of `type` that do not depend on an input. -/
-private def constants (type : Expr) (numbers : Array Int) (texts : Array String) : MetaM (List Expr) := do
-  let some name := type.constName? | return []
+/-- Values of `type` that do not depend on an input. When `forPool` is true, also builds bounded
+probe pools for `List`, `Option`, and single-constructor structures (non-finite types remain
+marked non-finite in `areFinite`). -/
+private partial def constants (type : Expr) (numbers : Array Int) (texts : Array String)
+    (forPool : Bool := false) (depth : Nat := 3) : MetaM (List Expr) := do
+  let type ← whnfR type
   let naturals := (numbers.filter (· ≥ 0)).toList.map Int.toNat
-  if name == ``Nat then return ((0 :: 1 :: naturals).eraseDups).map mkNatLit
-  if name == ``Bool then return [mkConst ``false, mkConst ``true]
-  if name == ``String then return ("" :: texts.toList).map mkStrLit
-  let some info := enum? (← getEnv) name | return []
-  return info.ctors.map (mkConst ·)
+  match type.getAppFnArgs with
+  | (``Nat, #[]) => return ((0 :: 1 :: naturals).eraseDups).map mkNatLit
+  | (``Int, #[]) => return ((0 :: 1 :: (-1) :: numbers.toList).eraseDups).map toExpr
+  | (``Bool, #[]) => return [mkConst ``false, mkConst ``true]
+  | (``Char, #[]) =>
+    let fromTexts := texts.toList.flatMap String.toList
+    let chars := (['a', '0', '9', '~', '/', ' '] ++ fromTexts).eraseDups.take 12
+    return chars.map toExpr
+  | (``String, #[]) => return ("" :: texts.toList).map mkStrLit
+  | (``List, #[elemTy]) =>
+    if !forPool then return []
+    if depth == 0 then return [← mkListLit elemTy []]
+    let elems := (← constants elemTy numbers texts true (depth - 1)).take 4
+    let empty ← mkListLit elemTy []
+    let singles ← elems.mapM fun e => mkListLit elemTy [e]
+    let pairs ← match elems with
+      | a :: b :: _ => do pure [← mkListLit elemTy [a, b], ← mkListLit elemTy [b, a]]
+      | _ => pure []
+    let triple ← match elems with
+      | a :: b :: c :: _ => do pure [← mkListLit elemTy [a, b, c]]
+      | _ => pure []
+    return [empty] ++ singles ++ pairs ++ triple
+  | (``Option, #[elemTy]) =>
+    if !forPool then return []
+    let levels := type.getAppFn.constLevels!
+    let noneExpr := mkApp (mkConst ``Option.none levels) elemTy
+    if depth == 0 then return [noneExpr]
+    let elems := (← constants elemTy numbers texts true (depth - 1)).take 3
+    let somes ← elems.mapM fun e => mkAppM ``Option.some #[e]
+    return noneExpr :: somes
+  | (name, typeArgs) =>
+    if let some info := enum? (← getEnv) name then
+      return info.ctors.map (mkConst ·)
+    if !forPool || depth == 0 then return []
+    let env ← getEnv
+    let some (.inductInfo info) := env.find? name | return []
+    unless info.ctors.length == 1 && info.numIndices == 0 do return []
+    let ctorName := info.ctors[0]!
+    let levels := type.getAppFn.constLevels!
+    let params := typeArgs.extract 0 info.numParams
+    let some (.ctorInfo ctor) := env.find? ctorName | return []
+    let ctorApp := mkAppN (mkConst ctorName levels) params
+    let ctorType ← whnf (← inferType ctorApp)
+    let mut fieldTypes := #[]
+    let mut rest := ctorType
+    let mut hasProp := false
+    for _ in [0:ctor.numFields] do
+      let .forallE _ domain body _ ← whnf rest | hasProp := true; break
+      if (← isProp domain) || domain.hasLooseBVars || domain.isSort || (← isTypeFormerType domain) then
+        hasProp := true; break
+      fieldTypes := fieldTypes.push domain
+      rest := body
+    if hasProp then return []
+    let mut fieldChoices : Array (List Expr) := #[]
+    for ft in fieldTypes do
+      let vals := (← constants ft numbers texts true (depth - 1)).take 4
+      if vals.isEmpty then return []
+      fieldChoices := fieldChoices.push vals
+    let baseFields := fieldChoices.map (·.head!)
+    let mut found := [mkAppN ctorApp baseFields]
+    let altFields := fieldChoices.map fun vs => vs[1]?.getD vs.head!
+    if altFields != baseFields then found := found ++ [mkAppN ctorApp altFields]
+    for i in [0:fieldChoices.size] do
+      for val in fieldChoices[i]!.drop 1 do
+        let fields := baseFields.set! i val
+        found := found ++ [mkAppN ctorApp fields]
+    return found.eraseDups
 
 /-- A function from an input and its result to the values to try for a variable of `type`. -/
 private def Reader.pool (reader : Reader) (type : Expr) (numbers : Array Int) (texts : Array String) :
     MetaM (Except String Expr) :=
   withLocalDeclD `input reader.input fun input => withLocalDeclD `output reader.output fun output => do
-    let found := #[← gather reader.isProject type input, ← gather reader.isProject type output].filterMap id
-    let fixed ← constants type numbers texts
+    let found := (#[← gather reader.isProject type input, ← gather reader.isProject type output].filterMap id).filter
+      fun e => !e.getUsedConstants.contains ``lcProof
+    let fixed := (← constants type numbers texts (forPool := true)).filter
+      fun e => !e.getUsedConstants.contains ``lcProof
     let mut lists := found
     unless fixed.isEmpty do lists := lists.push (← mkListLit type fixed)
     let some first := lists[0]? | return .error s!"no input holds a value of the type {← clipped type}"
@@ -854,6 +1033,8 @@ private unsafe structure Rules where
   texts : Array String
   /-- Some results of the unchanged model. -/
   results : List Value
+  /-- Cached `callsNear` results keyed by `fault.input.compress`. -/
+  nearCache : IO.Ref (Std.HashMap String (Array (Value × Value)))
 
 @[noinline] private unsafe def valueOf (env : Environment) (name : Name) : BaseIO (Except String Value) :=
   return env.evalConst Value {} name
@@ -1232,7 +1413,8 @@ private unsafe def readRules (scored : Scored) (clock : Clock) : IO (Except Stri
       areSame? := some same
   let mut rules : Rules := {
     scored, runners := #[], unread := #[], base, clock, calls, areSame?, untold := ← IO.mkRef #[]
-    env, reader, numbers, texts, results := (calls.extract 0 maxSomeResults).toList.map (·.2) }
+    env, reader, numbers, texts, results := (calls.extract 0 maxSomeResults).toList.map (·.2),
+    nearCache := ← IO.mkRef {} }
   let mut pools : Array (Expr × Except String Value) := #[]
   let mut claims := #[]
   for claim in ← readClaims (prepared.source.setMainModule spec.module) spec.module spec.source do
@@ -1350,7 +1532,14 @@ private unsafe def Rules.judgeFault (rules : Rules) (fault : Shown)
     let some probe ← probed ticks model fault.input | return none
     let some call := probe.call? | return none
     let some actual ← evaluated ticks (answer (decoder (unsafeCast evaluate)) fault.input) | return none
-    return some (← rules.judge site keepsProofs changed call (rules.callsNear fault.input ticks) ticks, probe, actual, changed, call)
+    let nearAction : IO (Array (Value × Value)) := do
+      let key := fault.input.compress
+      if let some cached := (← rules.nearCache.get)[key]? then return cached
+      let found ← rules.callsNear fault.input ticks
+      unless ← rules.clock.isLate.get do
+        rules.nearCache.modify (·.insert key found)
+      return found
+    return some (← rules.judge site keepsProofs changed call nearAction ticks, probe, actual, changed, call)
   let (judgement, probe, actual, changed, call) ← match judged with
     | .done (some judged) => pure judged
     | .late => return (.late, none)

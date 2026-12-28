@@ -132,6 +132,11 @@ is kept under a hash of exactly these: every compiled file of the module and of 
 imports, the installed toolchain and the build of `bluffproof`. The hashes are taken from the files in
 the build directory in each run. `modulesReused` in the report counts the results that were used.
 
+Strength scores are cached per spec in the same way, keyed by the spec module, its transitive
+compiled modules and `.lean` source files, the oracle binary, the toolchain, `bluffproof`, and the
+inputs the suites compared. On a strength cache hit, `verify` still confirms any cached missed-fault
+witness against the live oracle before accepting the score.
+
 The parts of a compiled `module` must name the same imports, or the Axiom Audit fails before the
 kernel check. A run also fails when a compiled module changed, appeared or went away while the
 checks ran, with and without the cache.
@@ -142,6 +147,24 @@ says. They read every module that the run is about.
 
 The constants of the model, which parity needs to choose its inputs, are kept in the same way, for
 the hash of all compiled modules.
+
+### Local parity suite cache
+
+On your computer, `verify` also keeps passing parity suite results in
+`$XDG_CACHE_HOME/bluffproof/results` under a per-suite SHA-256 fingerprint. That fingerprint
+covers all workspace files (including `docs/`, `README.md`, `CONTRIBUTING.md`, lockfiles, declared
+external path dependencies, and symlink target contents), `ParityInputs` and code constants, the
+oracle binary hash, the suite configuration and requirements, and suite environment variables such
+as `PATH`, `PYTHONPATH`, `NODE_PATH`, `RUSTFLAGS`, `GOFLAGS`, `PROPTEST_CASES`, `PYTEST_ADDOPTS`,
+`BLUFFPROOF_PARITY_SEED`, `CARGO_TARGET_DIR`, and `BLUFFPROOF_SPEC`.
+
+Failing, errored, or mismatching suites are never cached, and unresolved symlinks or unhashable
+external dependencies disable the cache for that run. On a cache hit, `verify` still runs
+`check_cargo_targets`, `check_no_orphan_harnesses`, `check_production_adapters`,
+`check_generated_tests_ran`, and `TrustedOracle` validation against the current oracle, and restores
+`SuiteObservations`, suite comparisons, and seed tracking. Runs with `--fresh`, `--no-cache`,
+`--proof-cache`, `--save-proofs`, `CI` set, or toolchain/oracle/preload overrides always bypass the
+parity cache and run fresh differential sampling.
 
 ### What the cache is worth
 

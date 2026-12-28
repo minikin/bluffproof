@@ -2302,3 +2302,128 @@ fn a_strength_score_is_reused_from_the_local_cache_until_inputs_or_sources_chang
         .expect("shifted fault line");
     assert_eq!(after_line, before_line + 1, "{shifted:#}");
 }
+
+#[test]
+fn collection_operations_are_mutated_and_recursive_case_base_arms_finish() {
+    let feature = "# Feature: Bonus
+
+## Rule: Collections are transformed
+
+### Scenario: Non-empty list
+
+* Given the input
+```json
+{\"items\": [1, 2, 3, 4], \"cutoff\": 2}
+```
+* Then the output
+```json
+{\"dropped\": [3, 4], \"taken\": [1, 2], \"filtered\": [3, 4], \"folded\": 49, \"summed\": 10}
+```
+";
+    let model = "def sumTail : List Nat → Nat
+  | [] => 0
+  | x :: xs => (x + sumTail xs) % 1000000
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { dropped := List.drop input.cutoff input.items
+    taken := List.take input.cutoff input.items
+    filtered := input.items.filter (fun x => x > input.cutoff)
+    folded := input.items.foldr (fun x acc => (x + 2 * acc) % 1000000) 0
+    summed := sumTail input.items }";
+    let rule = "theorem rule_1_collections_are_transformed (input : SpecInput) :
+    (evaluate input).summed = sumTail input.items := rfl";
+    let adapter = "items = value[\"items\"]
+    cutoff = value[\"cutoff\"]
+    folded = 0
+    for x in reversed(items):
+        folded = (x + 2 * folded) % 1000000
+    return {
+        \"dropped\": items[cutoff:],
+        \"taken\": items[:cutoff],
+        \"filtered\": [x for x in items if x > cutoff],
+        \"folded\": folded,
+        \"summed\": sum(items) % 1000000,
+    }";
+    let Some(project) = Feature::with(&Parts {
+        feature,
+        model,
+        rule,
+        adapter,
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    let spec = &report["strength"][0];
+    assert_eq!(spec["status"], "scored", "{spec:#}");
+    assert_eq!(
+        spec["notCovered"],
+        Value::Null,
+        "all collection calls should be mutated and covered: {spec:#}"
+    );
+    assert!(
+        spec["candidates"].as_u64().unwrap_or(0) >= 25,
+        "expected collection mutations in candidates: {spec:#}"
+    );
+    assert!(
+        spec["suites"][0]["noticed"].as_u64().unwrap_or(0) >= 25,
+        "expected collection mutations to be noticed: {spec:#}"
+    );
+    let dnf_sum_tail = faults(&report, "undecided").into_iter().any(|fault| {
+        fault["reason"] == "didNotFinish" && fault["definition"] == "Specs.Bonus.sumTail"
+    });
+    assert!(
+        !dnf_sum_tail,
+        "recursive case base-arm fault should not loop: {spec:#}"
+    );
+}
+
+#[test]
+fn nested_self_call_case_base_arm_does_not_loop() {
+    let feature = "# Feature: Bonus
+
+## Rule: Nested recursive calls terminate
+
+### Scenario: Zero
+* Given total is 0
+* Then bonus is 0
+
+### Scenario: Positive
+* Given total is 5
+* Then bonus is 0
+";
+    let model = "def nestedSelfCall (n : Nat) : Nat :=
+  match n with
+  | 0 => n
+  | k + 1 => nestedSelfCall (min (nestedSelfCall (k / 2)) k)
+termination_by n
+decreasing_by all_goals omega
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { bonus := nestedSelfCall (input.total % 20) }";
+    let rule = "theorem rule_1_nested_recursive_calls_terminate (input : SpecInput)
+    (h : input.total % 20 = 0) : (evaluate input).bonus = 0 := by
+  simp [evaluate, h, nestedSelfCall]";
+    let adapter = "return {\"bonus\": 0}";
+    let Some(project) = Feature::with(&Parts {
+        feature,
+        model,
+        rule,
+        adapter,
+    }) else {
+        return;
+    };
+    let report = project.verify(0);
+    let spec = &report["strength"][0];
+    assert_eq!(spec["status"], "scored", "{spec:#}");
+    let dnf_case = faults(&report, "undecided").into_iter().any(|fault| {
+        fault["reason"] == "didNotFinish"
+            && fault["definition"] == "Specs.Bonus.nestedSelfCall"
+            && fault["change"]
+                .as_str()
+                .is_some_and(|change| change.contains("case 1 of 2"))
+    });
+    assert!(
+        !dnf_case,
+        "nested self-recursive case base-arm fault should not loop: {spec:#}"
+    );
+}

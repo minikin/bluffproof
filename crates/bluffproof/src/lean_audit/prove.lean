@@ -301,9 +301,17 @@ def distinct (values : Array Json) : Array Json :=
 def commandLists (inputs : Array Json) : Array Json :=
   let lists := (inputs.extract 0 300).filterMap fun input =>
     (input.getObjVal? "commands").toOption.bind fun list => list.getArr?.toOption
-  distinct <| #[.arr #[]] ++ lists.flatMap fun list =>
+  let all := distinct <| #[.arr #[]] ++ lists.flatMap fun list =>
     let starts := (List.range (min list.size 5)).toArray.map fun size => list.extract 0 (size + 1)
     (starts ++ #[list, list.extract 1 list.size]).map .arr
+  let len (json : Json) : Nat := match json with | .arr items => items.size | _ => 0
+  (all.zipIdx.qsort fun (a, i) (b, j) =>
+    if len a != len b then len a < len b else i < j).map (·.1)
+
+/-- Saturated product of pool sizes, capped at `maxPairs`. -/
+def totalCombinations (pools : Array (Array Json)) : Nat :=
+  if pools.isEmpty then 0
+  else pools.foldl (init := 1) fun acc pool => min maxPairs (acc * pool.size)
 
 /-- The values to try for a variable of type `type`. -/
 def pool (spec : Spec) (type : Expr) : Array Json :=
@@ -332,10 +340,19 @@ where
 /-- The values of the variables for sample `index`. With several variables the first samples take
 the first values of each, which are the scenarios, and the later ones are spread over all. -/
 def sample (pools : Array (Array Json)) (index : Nat) : Array Json := Id.run do
-  if pools.size == 1 then return #[pools[0]![index]!]
+  if pools.size == 1 then return #[pools[0]![index % pools[0]!.size]!]
+  let total := totalCombinations pools
+  if total ≤ 900 then
+    let mut rest := index
+    let mut values := #[]
+    for pool in pools do
+      let width := pool.size
+      values := values.push pool[rest % width]!
+      rest := rest / width
+    return values
   -- The most values of each variable with at most 900 combinations.
   let near := ((List.range 31).reverse.find? (· ^ pools.size ≤ 900)).getD 1
-  let first := near ^ pools.size
+  let first := pools.foldl (init := 1) fun acc pool => acc * min near pool.size
   let mut rest := if index < first then index else (index * 2654435761 + 12345) % 4294967296
   let mut values := #[]
   for pool in pools do
@@ -348,14 +365,20 @@ def sample (pools : Array (Array Json)) (index : Nat) : Array Json := Id.run do
 partial def shrink (watch : Watch) (spec : Spec) (check : Array Json → Verdict) (values : Array Json) :
     IO (Array Json) := do
   let stop := (← IO.monoMsNow) + searchLimit
+  let seen ← IO.mkRef ({(Json.arr values).compress} : Std.HashSet String)
   let rec go (values : Array Json) (left : Nat) : IO (Array Json) := do
     let mut left := left
     for index in [0:values.size] do
       for value in smaller values[index]! do
         unless spec.allows value do continue
+        let next := values.set! index value
+        let key := (Json.arr next).compress
+        let visited ← seen.get
+        if visited.contains key then continue
+        seen.set {}
+        seen.set (visited.insert key)
         if left == 0 || (← IO.monoMsNow) > stop then return values
         left := left - 1
-        let next := values.set! index value
         if (← watch.evaluate fun _ => check next) == .fails then return ← go next left
     return values
   go values maxShrinks
@@ -367,11 +390,15 @@ def search (watch : Watch) (spec : Spec) (check : Array Json → Verdict) (pools
   let stop := (← IO.monoMsNow) + searchLimit
   let mut matched := 0
   let mut tried := 0
-  if pools.any (·.isEmpty) then return (none, 0, 0)
-  let count := if pools.size == 1 then pools[0]!.size else maxPairs
+  if pools.isEmpty || pools.any (·.isEmpty) then return (none, 0, 0)
+  let count := min maxPairs (totalCombinations pools)
+  let mut seen : Std.HashSet String := {}
   for index in [0:count] do
     if index % 16 == 0 && (← IO.monoMsNow) > stop then break
     let values := sample pools index
+    let key := (Json.arr values).compress
+    if seen.contains key then continue
+    seen := seen.insert key
     match ← watch.evaluate fun _ => check values with
     | .unreadable => pure ()
     | .excluded => tried := tried + 1
@@ -395,49 +422,138 @@ partial def definitions (isProject : Name → Bool) (type : Expr) : MetaM (Array
     pending := pending.tail!
     if seen.contains name || !isProject name then continue
     seen := seen.insert name
-    let some (.defnInfo info) := env.find? name | continue
-    if env.isProjectionFn name || isAuxRecursor env name || (← isInstance name) then continue
-    let user := (privateToUserName? name).getD name
-    unless user.isInternalDetail || isMatcherCore env name || isNoConfusion env name do
-      found := found.push name
-    pending := pending ++ info.value.getUsedConstants.toList
+    match env.find? name with
+    | some (.defnInfo info) =>
+      if env.isProjectionFn name || isAuxRecursor env name || (← isInstance name) then continue
+      let user := (privateToUserName? name).getD name
+      unless user.isInternalDetail || isMatcherCore env name || isNoConfusion env name do
+        found := found.push name
+      pending := pending ++ info.value.getUsedConstants.toList
+    | some (.inductInfo info) =>
+      if (match name with | .str _ "Reachable" => true | _ => false) then
+        for ctor in info.ctors do
+          if let some (.ctorInfo cinfo) := env.find? ctor then
+            pending := pending ++ cinfo.type.getUsedConstants.toList
+    | _ => continue
   return found
+
+inductive StepKind where
+  | list
+  | reachable
+  | other
+  deriving BEq
+
+structure StepVar where
+  target : String
+  kind : StepKind
+  generalize : List String
+
+structure Tactic where
+  make : List String → String
+  extra : List String := []
 
 /-- The proofs to try, the shortest first. Each is a line of text that a person could have written,
 made from the names of definitions to unfold. `recursive` holds the definitions that call themselves,
 and `variables` the variables of the theorem on which an induction can go.
 None uses `native_decide` or an axiom of its own: the caller checks the axioms of the result. -/
-def tactics (recursive variables : List String) : List (List String → String) :=
+def tactics (isMachine : Bool) (recursive : List String) (variables : List StepVar) : List Tactic :=
   let list (names : List String) := if names.isEmpty then "" else s!" [{", ".intercalate names}]"
   let only (names : List String) := if names.isEmpty then "skip" else s!"simp only{list names} at *"
-  [ fun names => s!"simp{list names}",
-    fun names => s!"grind{list names}",
-    fun names => s!"simp_all{list names}",
-    fun names => s!"({only names}; repeat' split) <;> first | omega | grind | simp_all" ] ++
-  (recursive.take 2).map (fun function names => s!"fun_induction {function} <;> grind{list names}") ++
-  (recursive.take 2).map (fun function names => s!"fun_induction {function} <;> simp_all{list names}") ++
-  induction list variables ++
-  [ fun _ => "rfl",
-    fun _ => "decide" ]
+  let boolExtra := ["Bool.and_eq_true", "Bool.or_eq_true"]
+  let listExtra := [
+    "List.length_cons", "List.length_nil", "List.length_append",
+    "List.map_cons", "List.map_nil", "List.filter_cons", "List.filter_nil",
+    "List.foldl_cons", "List.foldl_nil", "List.foldr_cons", "List.foldr_nil"
+  ]
+  let machineExtra := if isMachine then ["runFrom", "step"] else []
+  let unfoldAt (names : List String) :=
+    if names.isEmpty then "skip"
+    else "(" ++ "; ".intercalate (names.map (s!"try unfold {·} at *")) ++ ")"
+  [ { make := fun names => s!"simp{list names}" },
+    { make := fun names => s!"grind{list names}" },
+    { make := fun names => s!"simp_all{list names}" },
+    { make := fun _ => "omega" },
+    { make := fun names => s!"(simp{list names}; try omega)" },
+    { make := fun names => s!"simp{list names} <;> omega" },
+    { make := fun names => s!"({only names}; repeat' split at *) <;> first | omega | grind | simp_all" },
+    { make := fun names =>
+        s!"(simp{list names} at *; repeat' split at *; all_goals (try simp_all; try omega))",
+      extra := boolExtra },
+    { make := fun names => s!"({only names}; all_goals (try omega))",
+      extra := listExtra } ] ++
+  (if isMachine then
+    [ { make := fun names =>
+          s!"(simp{list names} at *; repeat' split at *; all_goals (try simp_all; try omega))",
+        extra := machineExtra },
+      { make := fun names =>
+          s!"({unfoldAt names}; repeat' split at *; all_goals (try omega); all_goals (try simp_all))" } ]
+  else []) ++
+  (recursive.take 2).map (fun function =>
+    { make := fun names => s!"fun_induction {function} <;> grind{list names}" }) ++
+  (recursive.take 2).map (fun function =>
+    { make := fun names => s!"fun_induction {function} <;> simp_all{list names}" }) ++
+  induction list machineExtra variables ++
+  [ { make := fun _ => "rfl" },
+    { make := fun _ => "decide" } ]
 where
-  induction (list : List String → String) : List String → List (List String → String)
-    | [] => []
-    | first :: others =>
-      let general := if others.isEmpty then "" else s!" generalizing {" ".intercalate others}"
-      let cases := String.join (others.map (s!" <;> cases {·}"))
-      [fun names => s!"induction {first}{general}{cases} <;> grind{list names}"]
+  induction (list : List String → String) (machineExtra : List String) (vars : List StepVar) :
+      List Tactic :=
+    let reach := (vars.filter (·.kind == .reachable)).take 2
+    let lists := (vars.filter (·.kind == .list)).take 2
+    let others := if reach.isEmpty && lists.isEmpty then (vars.filter (·.kind == .other)).take 1 else []
+    (reach.flatMap fun v =>
+      [ { make := fun names => s!"induction {v.target} <;> simp_all{list names}" },
+        { make := fun names =>
+            s!"(induction {v.target} <;> (try simp_all{list names}) <;> (repeat' split at *) <;> all_goals (try simp_all; try omega))",
+          extra := machineExtra },
+        { make := fun names => s!"cases {v.target} <;> simp_all{list names}" } ]) ++
+    (lists.flatMap fun v =>
+      (if v.generalize.isEmpty then [] else
+        [ { make := fun names =>
+              s!"induction {v.target} generalizing {" ".intercalate v.generalize} <;> simp_all{list names}" },
+          { make := fun names =>
+              s!"induction {v.target} generalizing {" ".intercalate v.generalize} <;> grind{list names}" } ]) ++
+      [ { make := fun names =>
+            s!"(induction {v.target} <;> (try simp_all{list names}) <;> (repeat' split at *) <;> all_goals (try simp_all; try omega))" },
+        { make := fun names => s!"(induction {v.target} <;> simp{list names} <;> try omega)" },
+        { make := fun names => s!"induction {v.target} <;> grind{list names}" } ]) ++
+    (others.flatMap fun v =>
+      (if v.generalize.isEmpty then [] else
+        [ { make := fun names =>
+              s!"induction {v.target} generalizing {" ".intercalate v.generalize} <;> grind{list names}" } ]) ++
+      [ { make := fun names => s!"induction {v.target} <;> grind{list names}" },
+        { make := fun names => s!"(induction {v.target} <;> simp_all{list names} <;> try omega)" } ])
 
-/-- The names among the first `count` variables of `type` whose values are built step by step, such as
-lists and numbers. -/
-def stepwise (type : Expr) (count : Nat) : MetaM (List String) :=
+/-- The induction variables of `type`: `Reachable` hypotheses (even anonymous), and recursive
+non-`Prop` variables among the first `count` binders (lists and numbers). -/
+def stepwise (type : Expr) (count : Nat) : MetaM (List StepVar) :=
   forallTelescope type fun variables _ => do
     let mut found := []
-    for var in variables.toList.take count do
-      let .const name _ := (← whnf (← inferType var)).getAppFn | continue
+    for (var, index) in variables.zipIdx.toList do
+      let varType ← whnf (← inferType var)
+      let .const name _ := varType.getAppFn | continue
       let some (.inductInfo info) := (← getEnv).find? name | continue
-      let user := (← var.fvarId!.getUserName)
-      if info.isRec && !(← isProp (← inferType var)) && !user.hasMacroScopes then
-        found := toString user :: found
+      let user ← var.fvarId!.getUserName
+      let isReachable := match name with | .str _ "Reachable" => true | _ => false
+      if isReachable then
+        let target ← if !user.hasMacroScopes then
+            pure (toString user)
+          else
+            let short := toString (← unresolveNameGlobal name)
+            let args := List.replicate varType.getAppArgs.size "_"
+            pure (if args.isEmpty then s!"‹{short}›" else s!"‹{short} {" ".intercalate args}›")
+        found := { target, kind := .reachable, generalize := [] } :: found
+      else if index < count && info.isRec && !(← isProp varType) && !user.hasMacroScopes then
+        let kind := if name == ``List then .list else .other
+        let mut gen := []
+        for other in variables.toList.take count do
+          if other == var then continue
+          let otherType ← inferType other
+          if (← isProp otherType) || otherType.isSort then continue
+          let otherUser ← other.fvarId!.getUserName
+          if otherUser.hasMacroScopes || varType.containsFVar other.fvarId! then continue
+          gen := toString otherUser :: gen
+        found := { target := toString user, kind, generalize := gen.reverse } :: found
     return found.reverse
 
 /-- The axioms that `verify` accepts. -/
@@ -490,7 +606,7 @@ def Goal.reduce (goal : Goal) (make : List String → String) (names : List Stri
     IO (String × Attempt) := do
   let mut kept := names
   let limit := (stop - (← IO.monoMsNow)) / 2
-  if names.length > 1 then
+  if !names.isEmpty then
     for name in names.reverse do
       if (← IO.monoMsNow) + 1000 > stop then break
       let fewer := kept.filter (· != name)
@@ -501,23 +617,30 @@ def Goal.reduce (goal : Goal) (make : List String → String) (names : List Stri
 
 /-- Tries the tactics one after the other. Also returns the last warning about a proof that would
 hold. -/
-def Goal.prove (goal : Goal) (names recursive variables : List String) (manyVariables : Bool) :
+def Goal.prove (goal : Goal) (names recursive : List String) (variables : List StepVar)
+    (manyVariables : Bool) :
     IO (Option (String × Step) × Option (String × String)) := do
   let stop := (← IO.monoMsNow) + theoremLimit
   let mut warned := none
-  for tactic in tactics recursive variables do
-    let makes := if manyVariables then [tactic, fun names => "intros; " ++ tactic names] else [tactic]
+  for tactic in tactics goal.spec.machine recursive variables do
+    let makes := if manyVariables
+      then [tactic.make, fun all => "intros; " ++ tactic.make all]
+      else [tactic.make]
+    let allNames := names ++ tactic.extra.filter (!names.contains ·)
     for make in makes do
       let now ← IO.monoMsNow
       if now ≥ stop then break
       let limit := min tacticLimit (stop - now)
-      match ← goal.attempt (make names) limit with
+      match ← goal.attempt (make allNames) limit with
       | .failed => continue
       | first =>
-        let (text, last) ← goal.reduce make names stop
+        if let .proved step := first then
+          if allNames.length ≤ 1 && tactic.extra.isEmpty then
+            return (some (make allNames, step), none)
+        let (text, last) ← goal.reduce make allNames stop
         match last, first with
         | .proved step, _ => return (some (text, step), none)
-        | _, .proved step => return (some (make names, step), none)
+        | _, .proved step => return (some (make allNames, step), none)
         | .warned warning, _ | _, .warned warning => warned := some (text, warning)
         | _, _ => pure ()
   return (none, warned)
@@ -800,7 +923,7 @@ unsafe def Reader.help (reader : Reader) (goal : Goal) (declaration : Syntax) (n
   let count := written declaration[1][2][0]
   let variables := (← inScope now.after options (stepwise info.type count)).toOption.getD []
   let more := info.type.getForallBinderNames.length > count
-  match ← goal.prove names recursive (variables.take 3) more with
+  match ← goal.prove names recursive variables more with
   | (some (text, step), _) =>
     match ← reader.judge step.after lemmas goal.name with
     | .fine => found text step known

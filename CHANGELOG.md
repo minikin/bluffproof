@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Local `verify` runs reuse unchanged passing parity suites from `$XDG_CACHE_HOME/bluffproof/results`
+  (disabled on failure, `--fresh`, `--no-cache`, `--proof-cache`, `--save-proofs`, `CI`, or
+  overrides/unhashed symlinks, while still enforcing all target, adapter, generated-test, and oracle
+  checks).
+- Strength scoring scales up to 8 work-stealing workers budgeted against physical memory, caches
+  results incrementally per spec (by transitive `.olean`/`.ilean`/`.lean` dependencies) with live
+  oracle confirmation on hits, and runs up to 4 native check compilations in parallel on 16 GiB+
+  hosts.
+- Parity report parsing deserializes comparison and lifecycle rows directly without intermediate
+  `Value` round-trips, and `TrustedOracle` shards queries above 2,000 items across up to 4 workers.
+
 ## [0.2.3] - 2026-12-27
 
 Stricter verification for `--fresh`, Lean source audits and OpenSpec fences, faster `verify` runs

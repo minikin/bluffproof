@@ -82,7 +82,7 @@ private def readSpec (json : Json) : Except String Spec := do
 /-! ## Limits -/
 
 /-- More faults than this are thinned out evenly. -/
-private def maxFaults : Nat := 100
+private def maxFaults : Nat := 300
 /-- How many faults more to try for a part that has one which does not fit. -/
 private def maxTests : Nat := 3
 /-- Steps of recursive functions in one call of the model. Memory it asks for counts too. -/
@@ -133,8 +133,6 @@ private def bodyOf (env : Environment) (name : Name) : Option (ConstantInfo × E
   | .defnInfo definition => return (info, definition.value)
   | .opaqueInfo definition => return (info, definition.value)
   | _ => none
-
-private def sourceName (name : Name) : Name := (Compiler.isUnsafeRecName? name).getD name
 
 /-- Whether Lean made the definition together with a type, as `Kind.ctorIdx`. It has no place in the
 source. -/
@@ -670,12 +668,28 @@ private structure Pool where
   texts : Array String
   /-- Some of the values that each field has in the compared inputs. -/
   seen : Std.HashMap String (Array Json)
+  /-- Evenly sampled arrays (including longer inputs) for each field. -/
+  arrays : Std.HashMap String (Array Json)
   limit : Nat
 
 private def Pool.add (pool : Pool) (input : Json) : Pool :=
   { pool with seen := (places input).foldl (init := pool.seen) fun seen (path, value) =>
       let known := seen.getD path.field #[]
       if known.size < 8 && !known.contains value then seen.insert path.field (known.push value) else seen }
+
+private def Pool.ofInputs (numbers : Array Int) (texts : Array String) (inputs : Array Json) (limit : Nat) : Pool := Id.run do
+  let base := inputs.foldl Pool.add { numbers, texts, seen := {}, arrays := {}, limit }
+  let stride := max 1 (inputs.size / 16)
+  let mut arrays := base.arrays
+  for (input, idx) in inputs.zipIdx do
+    if idx % stride == 0 || idx + 1 == inputs.size then
+      for (path, value) in places input do
+        if let .arr values := value then
+          if values.size ≥ 3 then
+            let known := arrays.getD path.field #[]
+            if known.size < 6 && !known.contains value then
+              arrays := arrays.insert path.field (known.push value)
+  return { base with arrays }
 
 /-- Other values for the place `path` of `input`, the likely ones first. -/
 private def Pool.values (pool : Pool) (input : Json) (path : Path) (value : Json) : List Json :=
@@ -686,10 +700,13 @@ private def Pool.values (pool : Pool) (input : Json) (path : Path) (value : Json
       let near : List Int := (here ++ pool.numbers.toList).flatMap fun n => [n, n + 1, n - 1]
       ((near ++ [0, 1]).filter fun (n : Int) => n.natAbs ≤ pool.limit).map (toJson ·)
     | .bool value => [.bool !value]
-    | .str text => ("" :: (text ++ "x") :: pool.texts.toList).map .str
+    | .str text => (["", text ++ "x", text ++ "/", text ++ "0", text ++ "~0", text ++ " "] ++ pool.texts.toList).map .str
     | .arr values =>
       let elements := (pool.seen.getD (path.field ++ (if path.isEmpty then "*" else "/*")) #[]).toList.take 3
-      [.arr #[], .arr values.pop, .arr (values.extract 1), .arr values.reverse]
+      let longer := (pool.arrays.getD path.field #[]).toList
+      let doubled := values ++ values
+      longer ++ [.arr #[], .arr values.pop, .arr (values.extract 1), .arr values.reverse, .arr doubled]
+        ++ (if values.size == 3 || values.size == 4 then [.arr (doubled ++ values)] else [])
         ++ (elements ++ values.back?.toList).map (.arr <| values.push ·)
     | _ => []
   (seen ++ other).eraseDups.filter (· != value)
@@ -701,7 +718,11 @@ private unsafe def findVariations (model : Runnable) (pool : Pool) (inputs : Arr
   let mut calls := 0
   let mut wasted := 0
   let mut seen : Std.HashSet String := .ofArray (inputs.map (·.compress))
-  for input in inputs.extract 0 40 do
+  let head := inputs.extract 0 24
+  let tail := inputs.extract 24 inputs.size
+  let tailStride := max 1 (tail.size / 16)
+  let sampled := head ++ (tail.zipIdx.filterMap fun (x, i) => if i % tailStride == 0 then some x else none).extract 0 16
+  for input in sampled do
     let changes := (places input).flatMap fun (path, value) =>
       ((pool.values input path value).take 24).map (replaceAt input path)
     -- Every place gets its turn before the limit for one input.
@@ -1477,7 +1498,7 @@ private unsafe def score (env : Environment) (isProject : Name → Bool) (spec :
   let some limit ← findLimit spec model inputs
     | return ← unavailable "the model takes too many steps for small numbers"
   let (numbers, texts) := literals prepared.model prepared.source
-  let pool := inputs.foldl Pool.add { numbers, texts, seen := {}, limit }
+  let pool := Pool.ofInputs numbers texts inputs limit
   let mut searched := #[]
   let mut known : Std.HashSet (Name × Expr × Expr) := {}
   for (site, fault, _) in faults do

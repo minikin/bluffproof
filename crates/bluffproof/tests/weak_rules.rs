@@ -897,3 +897,194 @@ fn only_a_rule_that_surely_says_too_little_is_a_warning() {
         assert!(text.contains(line), "{line}\n{text}");
     }
 }
+
+const PROBE_FEATURE: &str = "# Feature: Parking
+
+## Rule: Wrapped items and probe helpers are checked
+
+### Scenario: Valid item and text
+
+* Given the input
+```json
+{\"items\": [10, 20], \"index\": 1, \"text\": \"ab\"}
+```
+* Then the output
+```json
+{\"fee\": 32}
+```
+
+## Rule: Char count matches length
+
+### Scenario: Empty text
+
+* Given the input
+```json
+{\"items\": [], \"index\": 0, \"text\": \"\"}
+```
+* Then the output
+```json
+{\"fee\": 0}
+```
+
+## Rule: Step pair is non-negative
+
+### Scenario: Zero index
+
+* Given the input
+```json
+{\"items\": [5], \"index\": 0, \"text\": \"a\"}
+```
+* Then the output
+```json
+{\"fee\": 11}
+```
+
+## Rule: Out of bounds index uses first item
+
+### Scenario: Missing index
+
+* Given the input
+```json
+{\"items\": [5], \"index\": 1, \"text\": \"a\"}
+```
+* Then the output
+```json
+{\"fee\": 6}
+```
+
+## Rule: Empty items uses text length
+
+### Scenario: Empty list
+
+* Given the input
+```json
+{\"items\": [], \"index\": 1, \"text\": \"ab\"}
+```
+* Then the output
+```json
+{\"fee\": 2}
+```
+";
+
+const PROBE_MODEL: &str = "structure PairState where
+  a : Nat
+  b : Nat
+  deriving Repr, DecidableEq
+
+def firstItem : List Nat → Except String (List Nat)
+  | [] => Except.error \"empty\"
+  | x :: _ => Except.ok [x]
+
+def charCount (cs : List Char) : Nat := cs.length
+
+def sumInts : List Int → Int
+  | [] => 0
+  | x :: xs => x + sumInts xs
+
+def stepPair (s : PairState) (d : Int) : Nat :=
+  s.a % 1000 + s.b % 1000 + (sumInts [d]).natAbs
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let base := match firstItem input.items with
+    | Except.ok [x] => match input.items[input.index]? with
+      | some y => stepPair { a := x, b := y } 0
+      | none => x % 1000
+    | _ => 0
+  { fee := base + charCount input.text.toList }";
+
+const PROBE_RULES: &str = "theorem rule_1_wrapped_items_and_probe_helpers_are_checked
+    (input : SpecInput) (x y : Nat)
+    (hx : firstItem input.items = Except.ok [x])
+    (hy : input.items[input.index]? = some y) :
+    (evaluate input).fee = x % 1000 + y % 1000 + input.text.toList.length := by
+  simp [evaluate, hx, hy, stepPair, sumInts, charCount]
+
+theorem rule_2_char_count_matches_length (cs : List Char) :
+    (evaluate { items := [], index := 0, text := String.ofList cs }).fee = charCount cs := by
+  simp [evaluate, firstItem, charCount, String.toList_ofList]
+
+theorem rule_3_step_pair_is_non_negative (s : PairState) (d : Int) (xs : List Int) :
+    (evaluate { items := [s.a, s.b], index := 1, text := \"\" }).fee = stepPair s 0 ∧
+      (xs = [d] → stepPair s d = s.a % 1000 + s.b % 1000 + (sumInts xs).natAbs) := by
+  refine ⟨by simp [evaluate, firstItem, charCount], ?_⟩
+  rintro rfl
+  simp [stepPair, sumInts]
+
+theorem rule_4_out_of_bounds_index_uses_first_item (input : SpecInput) (x : Nat)
+    (hx : firstItem input.items = Except.ok [x])
+    (hy : input.items[input.index]? = none) :
+    (evaluate input).fee = x % 1000 + input.text.toList.length := by
+  simp [evaluate, hx, hy, charCount]
+
+theorem rule_5_empty_items_uses_text_length (input : SpecInput) (h : input.items = []) :
+    (evaluate input).fee = input.text.toList.length := by
+  simp [evaluate, firstItem, h, charCount]";
+
+const PROBE_ADAPTER: &str = "((value[\"items\"][0] % 1000 + value[\"items\"][value[\"index\"]] % 1000) if value[\"items\"] and value[\"index\"] < len(value[\"items\"]) else (value[\"items\"][0] % 1000 if value[\"items\"] else 0)) + len(value[\"text\"])";
+
+#[test]
+fn wrapped_variables_and_probe_pools_expand_coverage_without_false_passes() {
+    let Some(rules) = rules_of(PROBE_FEATURE, PROBE_MODEL, PROBE_ADAPTER, PROBE_RULES) else {
+        return;
+    };
+    assert_eq!(rules.get("reason"), None, "{rules:#}");
+    assert_eq!(rules["unread"], json!([]), "{rules:#}");
+    assert!(count(&rules, "contradicted") > 0, "{rules:#}");
+    // Non-finite helper domains (`PairState`, `Int`, `List Int`, `List Char`) must never be marked accepted.
+    assert_eq!(count(&rules, "accepted"), 0, "{rules:#}");
+}
+
+const ODD_FEATURE: &str = "# Feature: Parking
+
+## Rule: Odd inputs yield one
+
+### Scenario: Odd minutes
+
+* Given minutes is 3 and resident is false
+* Then fee is 1
+
+### Scenario: Even minutes
+
+* Given minutes is 4 and resident is false
+* Then fee is 0
+";
+
+const ODD_MODEL: &str = "structure OddInput where
+  n : Nat
+  odd : ∃ k, n = 2 * k + 1
+
+def toInput (o : OddInput) : SpecInput :=
+  { minutes := o.n, resident := false }
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  { fee := if input.minutes = 0 then 1 else input.minutes % 2 }";
+
+const ODD_RULES: &str = "theorem rule_1_odd_inputs_yield_one (o : OddInput) :
+    (evaluate (toInput o)).fee = 1 := by
+  rcases o with ⟨n, k, rfl⟩
+  simp [toInput, evaluate]";
+
+#[test]
+fn struct_with_undecidable_prop_field_is_not_fabricated_with_lc_proof() {
+    let Some(rules) = rules_of(
+        ODD_FEATURE,
+        ODD_MODEL,
+        "1 if value[\"minutes\"] == 0 else value[\"minutes\"] % 2",
+        ODD_RULES,
+    ) else {
+        return;
+    };
+    assert_eq!(rules.get("reason"), None, "{rules:#}");
+    assert_eq!(count(&rules, "accepted"), 0, "{rules:#}");
+    assert!(count(&rules, "unclear") > 0, "{rules:#}");
+    let unread = rules["unread"].as_array().expect("unread");
+    assert_eq!(unread.len(), 1, "{rules:#}");
+    assert_eq!(
+        unread[0]["theorem"],
+        "Specs.Parking.rule_1_odd_inputs_yield_one"
+    );
+    assert_eq!(
+        unread[0]["reason"],
+        "no input holds a value of the type `Specs.Parking.OddInput`"
+    );
+}

@@ -732,3 +732,372 @@ fn prove_leaves_the_cache_as_it_is() {
     assert!(contents(&cache) == before, "`prove` changed the cache");
     hit("local", project.proofs(&[]));
 }
+
+const ACCESS_SUITE_SCRIPT: &str = r#"import json
+import os
+import subprocess
+import sys
+
+runs_log = sys.argv[1]
+with open(runs_log, "a", encoding="utf-8") as log:
+    log.write("ran\n")
+
+with open("src/access.py", encoding="utf-8") as impl:
+    expected_mode = impl.read().strip()
+
+cases = [
+    {"scope": scope, "confirmed": confirmed}
+    for scope in ("read", "write", "admin")
+    for confirmed in (False, True)
+]
+# Scenarios from 01-access.feature.md (each exhaustive cell + 4 scenarios = 10 rows).
+cases.extend([
+    {"scope": "read", "confirmed": False},
+    {"scope": "admin", "confirmed": True},
+    {"scope": "write", "confirmed": True},
+    {"scope": "write", "confirmed": False},
+])
+
+def evaluate(item):
+    if expected_mode == "wrong":
+        return {"issued": True}
+    if item["scope"] == "read":
+        return {"issued": True}
+    if item["scope"] == "write":
+        return {"issued": item["confirmed"]}
+    return {"issued": False}
+
+reqs = "".join(json.dumps({"spec": "01-access", "input": item}) + "\n" for item in cases)
+proc = subprocess.run(
+    [os.environ["BLUFFPROOF_ORACLE_BIN"]],
+    input=reqs.encode(),
+    stdout=subprocess.PIPE,
+    check=True,
+)
+replies = [json.loads(line) for line in proc.stdout.decode().splitlines()]
+assert len(replies) == len(cases)
+
+report_path = os.environ["BLUFFPROOF_PARITY_REPORT"]
+with open(report_path, "a", encoding="utf-8") as rep:
+    for item, reply in zip(cases, replies):
+        actual = evaluate(item)
+        rep.write(json.dumps({"spec": "01-access", "input": item, "actual": actual}) + "\n")
+        assert actual == reply, (item, actual, reply)
+"#;
+
+fn run_count(path: &Path) -> usize {
+    fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+fn setup_access_parity_project(project: &Project, runs_log: &Path) {
+    let root = project.root();
+    write(&root.join("src/access.py"), "ok\n");
+    write(&root.join("docs/guide.md"), "# Guide\n");
+    write(&root.join("README.md"), "# Access\n");
+    write(&root.join("suite.py"), ACCESS_SUITE_SCRIPT);
+    write(
+        &root.join(".bluffproof.toml"),
+        &format!(
+            "[suites.python]\ncommand = [\"python3\", \"suite.py\", {:?}]\n",
+            runs_log.display()
+        ),
+    );
+}
+
+fn assert_access_parity_ok(json: &Value) {
+    assert_eq!(json["oracleParity"], "passed", "{json:#}");
+    assert_eq!(json["comparisons"], 10, "{json:#}");
+    assert_eq!(json["suites"][0]["passed"], true, "{json:#}");
+    assert_eq!(json["suites"][0]["oracleReplies"], 10, "{json:#}");
+    assert_eq!(
+        json["suites"][0]["suiteReportedComparisons"], 10,
+        "{json:#}"
+    );
+}
+
+fn verify_access_bypass_modes(project: &Project, runs_log: &Path, expected_runs: &mut usize) {
+    let saved = project.at("saved-proofs");
+    let (ok, save_json) = outcome(&mut project.command(&[
+        "verify",
+        "--proof-only",
+        "--fresh",
+        "--save-proofs",
+        &saved,
+        "--format",
+        "json",
+    ]));
+    assert!(ok, "{save_json:#}");
+
+    for args in [
+        &["--fresh"][..],
+        &["--no-cache"][..],
+        &["--proof-cache", &saved][..],
+    ] {
+        let mut cmd = project.command(&["verify", "--require-suites", "--format", "json"]);
+        cmd.args(args);
+        let (ok, json) = outcome(&mut cmd);
+        assert!(ok, "{args:?}: {json:#}");
+        *expected_runs += 1;
+        assert_eq!(run_count(runs_log), *expected_runs, "{args:?}");
+    }
+    let mut ci_cmd = project.command(&["verify", "--require-suites", "--format", "json"]);
+    let (ok, ci_json) = outcome(ci_cmd.env("CI", "true"));
+    assert!(ok, "{ci_json:#}");
+    *expected_runs += 1;
+    assert_eq!(run_count(runs_log), *expected_runs, "CI=true");
+}
+
+#[test]
+fn passing_parity_suite_is_cached_locally_and_bypassed_where_required() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let root = project.root();
+    let runs_log = project.dir.path().join("suite_runs.log");
+    setup_access_parity_project(&project, &runs_log);
+
+    let verify_suites = |extra_args: &[&str]| {
+        let mut cmd = project.command(&["verify", "--require-suites", "--format", "json"]);
+        cmd.args(extra_args);
+        outcome(&mut cmd)
+    };
+
+    let (ok, first) = verify_suites(&[]);
+    assert!(ok, "{first:#}");
+    assert_access_parity_ok(&first);
+    assert_eq!(run_count(&runs_log), 1);
+
+    let (ok, second) = verify_suites(&[]);
+    assert!(ok, "{second:#}");
+    assert_access_parity_ok(&second);
+    assert_eq!(run_count(&runs_log), 1, "unchanged suite must hit cache");
+
+    let mut expected_runs = 1;
+    verify_access_bypass_modes(&project, &runs_log, &mut expected_runs);
+
+    let (ok, _) = verify_suites(&[]);
+    assert!(ok);
+    assert_eq!(run_count(&runs_log), expected_runs);
+
+    for (rel, content) in [
+        ("docs/guide.md", "# Guide v2\n"),
+        ("README.md", "# Access v2\n"),
+    ] {
+        write(&root.join(rel), content);
+        let (ok, _) = verify_suites(&[]);
+        assert!(ok);
+        expected_runs += 1;
+        assert_eq!(run_count(&runs_log), expected_runs, "{rel} change");
+    }
+
+    let mut env_cmd = project.command(&["verify", "--require-suites", "--format", "json"]);
+    let (ok, _) = outcome(env_cmd.env("PROPTEST_CASES", "99"));
+    assert!(ok);
+    expected_runs += 1;
+    assert_eq!(run_count(&runs_log), expected_runs, "env change");
+
+    write(
+        &root.join("tests/test_99_orphan_oracle.py"),
+        "# BEGIN GENERATED PARITY HARNESS\nSLUG = \"99-orphan\"\n# END GENERATED PARITY HARNESS\n# BEGIN GENERATED PARITY TESTS\n# END GENERATED PARITY TESTS\n",
+    );
+    let (ok, orphan_json) = verify_suites(&[]);
+    assert!(!ok, "{orphan_json:#}");
+    fs::remove_file(root.join("tests/test_99_orphan_oracle.py")).expect("remove orphan");
+    assert_eq!(
+        run_count(&runs_log),
+        expected_runs,
+        "orphan rejected before suite"
+    );
+
+    write(&root.join("src/access.py"), "wrong\n");
+    for attempt in 0..2 {
+        let (ok, fail_json) = verify_suites(&[]);
+        assert!(!ok, "attempt {attempt}: {fail_json:#}");
+        expected_runs += 1;
+        assert_eq!(
+            run_count(&runs_log),
+            expected_runs,
+            "failing suite must never be cached"
+        );
+    }
+}
+
+fn setup_lease_parity_project(dir: &Path, runs_log: &Path) -> PathBuf {
+    let root = dir.join("project");
+    write(
+        &root.join("specs/02-lease.feature"),
+        include_str!("fixtures/stateful/lease.feature"),
+    );
+    write(
+        &root.join("formal/lean-toolchain"),
+        &lean_support::toolchain(),
+    );
+    write(&root.join("pyproject.toml"), "");
+    write(
+        &root.join("src/lease.py"),
+        include_str!("fixtures/stateful/lease.py"),
+    );
+    let compile = Command::new(env!("CARGO_BIN_EXE_bluffproof"))
+        .current_dir(&root)
+        .args(["compile", "--lang", "python", "--no-agents"])
+        .output()
+        .expect("compile");
+    assert!(compile.status.success(), "{compile:?}");
+
+    let module = root.join("formal/Specs/Lease.lean");
+    let source = fs::read_to_string(&module).expect("module");
+    let at = |text: &str| source.find(text).expect(text);
+    let types = at("-- END GENERATED TYPES\n") + "-- END GENERATED TYPES\n".len();
+    let model = include_str!("fixtures/stateful/model.lean");
+    let rules = include_str!("fixtures/stateful/rules.lean");
+    let patched = format!(
+        "{}\n{model}\n{}{rules}\nend Specs.Lease\n",
+        &source[..types],
+        &source[at("-- BEGIN GENERATED WIRE")..at("-- Rule 1")],
+    );
+    write(&module, &patched);
+
+    let test_path = root.join("tests/test_02_lease_oracle.py");
+    let test_src = fs::read_to_string(&test_path).expect("test");
+    let end = "# END GENERATED PARITY HARNESS\n";
+    let begin = "# BEGIN GENERATED PARITY TESTS\n";
+    let (harness, rest) = test_src.split_once(end).expect("harness");
+    let (_, tests) = rest.split_once(begin).expect("tests");
+    let adapter = include_str!("fixtures/stateful/adapter.py");
+    write(
+        &test_path,
+        &format!("{harness}{end}\n{adapter}\n\n{begin}{tests}"),
+    );
+
+    let wrapper = dir.join("run_lease.py");
+    fs::write(
+        &wrapper,
+        format!(
+            "import os, subprocess, sys\nwith open({:?}, 'a') as f: f.write('ran\\n')\nsys.exit(subprocess.call(['python3', '-m', 'unittest', 'discover', '-s', 'tests']))\n",
+            runs_log.display()
+        ),
+    )
+    .expect("write wrapper");
+    write(
+        &root.join(".bluffproof.toml"),
+        &format!(
+            "[suites.python]\ncommand = [\"python3\", {:?}]\n",
+            wrapper.display()
+        ),
+    );
+    root
+}
+
+#[test]
+fn stale_failed_seeds_are_cleared_and_never_bypassed_by_parity_cache() {
+    if !Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("project");
+    if bluffproof(dir.path()).is_none() {
+        return;
+    }
+    let runs_log = dir.path().join("lease_runs.log");
+    let root = setup_lease_parity_project(dir.path(), &runs_log);
+    let cache_dir = dir.path().join("cache");
+    let run_verify = |bug: &str| {
+        let mut cmd = bluffproof(&root).expect("lean");
+        cmd.env_remove("CI")
+            .env_remove("BLUFFPROOF_PROOF_CACHE")
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("BUGS", bug)
+            .args(["verify", "--require-suites", "--format", "json"]);
+        outcome(&mut cmd)
+    };
+
+    let (ok, json) = run_verify("");
+    assert!(ok, "{json:#}");
+    assert_eq!(run_count(&runs_log), 1);
+
+    let (ok, json) = run_verify("");
+    assert!(ok, "{json:#}");
+    assert_eq!(run_count(&runs_log), 1);
+
+    let failed_seeds = root.join("formal/.lake/bluffproof/failed-seeds.json");
+    write(&failed_seeds, r#"{"02-lease": 42}"#);
+    let (ok, json) = run_verify("");
+    assert!(ok, "{json:#}");
+    assert_eq!(
+        run_count(&runs_log),
+        2,
+        "pending failed seed must bypass cache and re-run"
+    );
+    let seeds_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&failed_seeds).expect("failed-seeds"))
+            .expect("json");
+    assert_eq!(seeds_after, json!({}), "failed-seeds.json must be cleared");
+
+    let (ok, json) = run_verify("");
+    assert!(ok, "{json:#}");
+    assert_eq!(run_count(&runs_log), 2);
+}
+
+#[test]
+fn report_line_accepts_null_optional_fields() {
+    let Some(project) = Project::new() else {
+        return;
+    };
+    let root = project.root();
+    let script = r#"import json, os, subprocess, sys
+
+mode = sys.argv[1]
+cases = [
+    {"scope": scope, "confirmed": confirmed}
+    for scope in ("read", "write", "admin")
+    for confirmed in (False, True)
+] + [
+    {"scope": "read", "confirmed": False},
+    {"scope": "admin", "confirmed": True},
+    {"scope": "write", "confirmed": True},
+    {"scope": "write", "confirmed": False},
+]
+reqs = "".join(json.dumps({"spec": "01-access", "input": item}) + "\n" for item in cases)
+proc = subprocess.run(
+    [os.environ["BLUFFPROOF_ORACLE_BIN"]],
+    input=reqs.encode(),
+    stdout=subprocess.PIPE,
+    check=True,
+)
+replies = [json.loads(line) for line in proc.stdout.decode().splitlines()]
+with open(os.environ["BLUFFPROOF_PARITY_REPORT"], "a", encoding="utf-8") as rep:
+    if mode == "null-comparisons":
+        rep.write(json.dumps({
+            "spec": "01-access",
+            "harness": "python",
+            "run": os.environ["BLUFFPROOF_PARITY_RUN"],
+            "event": "started",
+            "comparisons": None,
+        }) + "\n")
+    for item, reply in zip(cases, replies):
+        row = {"spec": "01-access", "input": item, "actual": reply}
+        row["harness"] = None if mode == "null-harness" else "python"
+        rep.write(json.dumps(row) + "\n")
+    if mode == "null-comparisons":
+        rep.write(json.dumps({
+            "spec": "01-access",
+            "harness": "python",
+            "run": os.environ["BLUFFPROOF_PARITY_RUN"],
+            "event": "finished",
+            "comparisons": len(cases),
+        }) + "\n")
+"#;
+    write(&root.join("null_suite.py"), script);
+    for mode in ["null-harness", "null-comparisons"] {
+        write(
+            &root.join(".bluffproof.toml"),
+            &format!("[suites.python]\ncommand = [\"python3\", \"null_suite.py\", {mode:?}]\n"),
+        );
+        let (ok, json) = project.verify(&["--require-suites"]);
+        assert!(ok, "{mode}: {json:#}");
+        assert_access_parity_ok(&json);
+    }
+}

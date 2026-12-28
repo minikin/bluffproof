@@ -170,8 +170,13 @@ the record of a passed run for the agent hooks, `bluffproof-verified.json`, is w
 
 When the specs, the Lean files and the tools are the same as in a run that passed, `verify` skips
 the Lake Build, the Kernel Check and the Axiom Audit. The Forbidden Scan, the scenario replay and
-the parity suites always run. The report says so in a `Proof cache:` line and in the `proofCache`
-object, and it also gives the reason when an entry was ignored.
+the parity target, adapter and oracle checks always run. On your computer, a passing parity suite
+whose workspace files (including `docs/`, `README.md`, `CONTRIBUTING.md`, lockfiles, external path
+dependencies and symlinked file targets), parity inputs, oracle binary, suite command and suite
+environment variables are unchanged is also reused from `$XDG_CACHE_HOME/bluffproof/results`.
+Failing suites are never cached, and `--fresh`, `--no-cache`, `--proof-cache`, `CI`, and oracle
+or loader overrides always run fresh differential sampling. The report says so in a `Proof cache:`
+line and in the `proofCache` object, and it also gives the reason when an entry was ignored.
 [How the cache works](../explanation/how-it-works.md#proof-cache) says what it is worth.
 
 | Run | Cache |
@@ -189,7 +194,8 @@ with `--spec` can use the result for all specs. What it stores itself counts onl
 again. No cache directory may be inside the project's repository.
 
 After a change on your computer, the Kernel Check skips each module that passed before when neither it
-nor anything it imports changed. These results are in `$XDG_CACHE_HOME/bluffproof/results`, 4096 at
+nor anything it imports changed, and the strength score skips unchanged specs after confirming any
+cached witness against the oracle. These results are in `$XDG_CACHE_HOME/bluffproof/results`, 4096 at
 most, and the runs without a cache in the table do not use them.
 [After a change](../explanation/how-it-works.md#after-a-change) says why this is enough.
 

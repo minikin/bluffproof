@@ -3,6 +3,7 @@
 
 mod lean_support;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -1253,4 +1254,419 @@ fn write_check_line(root: &Path, theorem: &str) {
         &path,
         &format!("{source}#print axioms Specs.Parking.{theorem}\n"),
     );
+}
+
+#[test]
+fn list_and_arithmetic_bool_goals_are_proved() {
+    let feature = "# Feature: Basket
+
+## Rule: Filtered items never outnumber inputs
+
+### Scenario: Positive items
+
+- Given the basket:
+  ```json
+  {\"items\": [1, 0, 2], \"limit\": 2, \"maxLimit\": 5, \"active\": true}
+  ```
+- Then kept is 2
+- Then withinLimit is true
+- Then bounded is true
+";
+    let model = "def inRange (x lo hi : Nat) : Bool :=
+  decide (lo ≤ x) && decide (x ≤ hi)
+
+def evaluate (input : SpecInput) : SpecOutput :=
+  let kept := (input.items.filter (fun x => decide (x > 0))).length
+  { kept := kept
+    withinLimit := decide (kept ≤ input.limit) && input.active
+    bounded := inRange kept input.limit input.maxLimit }";
+    let rules = "-- Rule 1: Filtered items never outnumber inputs
+theorem rule_1_filtered_items_never_outnumber_inputs (input : SpecInput) :
+    (evaluate input).kept ≤ input.items.length := by
+  sorry
+
+theorem active_within_limit (input : SpecInput) (h : (evaluate input).withinLimit = true) :
+    (evaluate input).kept ≤ input.limit := by
+  sorry
+
+theorem bounded_implies_order (input : SpecInput) (h : (evaluate input).bounded = true) :
+    input.limit ≤ input.maxLimit := by
+  sorry";
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/basket.feature.md"), feature);
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    compile(root);
+    let spec_path = root.join("formal/Specs/Basket.lean");
+    let mut source = fs::read_to_string(&spec_path).expect("spec");
+    let start = source.find("def evaluate").expect("model");
+    let end = source.find("-- BEGIN GENERATED WIRE").expect("wire");
+    source.replace_range(start..end, &format!("{model}\n\n"));
+    let rstart = source.find("-- Rule 1").expect("rule 1");
+    let rend = source.rfind("end Specs.Basket").expect("end");
+    source.replace_range(rstart..rend, &format!("{rules}\n\n"));
+    write(&spec_path, &source);
+    let check_path = root.join("formal/Specs/BasketCheck.lean");
+    let mut check = fs::read_to_string(&check_path).expect("check");
+    for thm in ["active_within_limit", "bounded_implies_order"] {
+        let _ = writeln!(check, "#print axioms Specs.Basket.{thm}");
+    }
+    write(&check_path, &check);
+
+    write(
+        &root.join("formal/Specs/ListArith.lean"),
+        "namespace Specs.ListArith
+
+def sumItems : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + sumItems xs
+
+def inRange (x lo hi : Nat) : Bool :=
+  decide (lo ≤ x) && decide (x ≤ hi)
+
+theorem sum_append (xs ys : List Nat) :
+    sumItems (xs ++ ys) = sumItems xs + sumItems ys := by
+  sorry
+
+theorem foldl_count (xs : List Nat) (acc : Nat) :
+    xs.foldl (fun n _ => n + 1) acc = acc + xs.length := by
+  sorry
+
+theorem range_bounds (x lo hi : Nat) (h : inRange x lo hi = true) :
+    lo ≤ hi := by
+  sorry
+
+end Specs.ListArith
+",
+    );
+    write(
+        &root.join("formal/Specs/ListArithCheck.lean"),
+        "import Specs.ListArith
+
+#print axioms Specs.ListArith.sum_append
+#print axioms Specs.ListArith.foldl_count
+#print axioms Specs.ListArith.range_bounds
+",
+    );
+    let specs_lean = fs::read_to_string(root.join("formal/Specs.lean")).expect("Specs.lean");
+    write(
+        &root.join("formal/Specs.lean"),
+        &format!("{specs_lean}import Specs.ListArith\nimport Specs.ListArithCheck\n"),
+    );
+
+    let Some(report) = proved(root, &[], 0) else {
+        return;
+    };
+    for name in [
+        "rule_1_filtered_items_never_outnumber_inputs",
+        "active_within_limit",
+        "bounded_implies_order",
+        "sum_append",
+        "foldl_count",
+        "range_bounds",
+    ] {
+        let thm = rule(&report, name);
+        assert_eq!(thm["status"], "written", "{thm:#}");
+        let proof = thm["proof"].as_str().expect("proof");
+        assert!(!proof.contains('\n'), "{proof}");
+    }
+    let verified = verify(root, &[]);
+    assert!(verified.status.success(), "{verified:?}");
+}
+
+#[test]
+fn stateful_reachable_and_transition_goals_are_proved() {
+    let feature = "@stateful
+# Feature: Counter
+
+## Rule: Count never exceeds cap
+
+### Scenario: Locking stops increments
+
+- Given cap is 5
+- When inc: n is 3
+- Then state: count is 3 and locked is false
+- When lock
+- Then state: count is 3 and locked is true
+- When inc: n is 4
+- Then state: count is 3 and locked is true
+";
+    let model = "structure State where
+  count : Nat
+  locked : Bool
+  deriving Repr, DecidableEq
+
+def init (_setup : Setup) : State :=
+  { count := 0, locked := false }
+
+def onInc (setup : Setup) (state : State) (args : IncArgs) : State :=
+  if state.locked then state
+  else { state with count := min setup.cap (state.count + args.n) }
+
+def onLock (_setup : Setup) (state : State) : State :=
+  { state with locked := true }
+
+def observe (_setup : Setup) (state : State) : Observed :=
+  { count := state.count, locked := state.locked }";
+    let rules = "-- Rule 1: Count never exceeds cap
+theorem rule_1_count_never_exceeds_cap (setup : Setup) (state : State)
+    (_ : Reachable setup state) :
+    (observe setup state).count ≤ setup.cap := by
+  sorry
+
+theorem locked_transition (setup : Setup) (state : State) (_h : Reachable setup state)
+    (rest : List Command) :
+    ∀ done ∈ runFrom setup (onLock setup state) rest, done.state.locked = true := by
+  sorry
+
+theorem locked_ignores_inc (setup : Setup) (state : State) (h : Reachable setup state)
+    (args : IncArgs) (isLocked : (observe setup state).locked = true) :
+    (observe setup (onInc setup state args)).count = (observe setup state).count := by
+  sorry";
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    write(&root.join("specs/counter.feature.md"), feature);
+    write(&root.join("formal/lean-toolchain"), &toolchain());
+    compile(root);
+    let spec_path = root.join("formal/Specs/Counter.lean");
+    let mut source = fs::read_to_string(&spec_path).expect("spec");
+    let start = source.find("structure State").expect("state");
+    let end = source.find("-- BEGIN GENERATED WIRE").expect("wire");
+    source.replace_range(start..end, &format!("{model}\n\n"));
+    let rstart = source.find("-- Rule 1").expect("rule 1");
+    let rend = source.rfind("end Specs.Counter").expect("end");
+    source.replace_range(rstart..rend, &format!("{rules}\n\n"));
+    write(&spec_path, &source);
+    let check_path = root.join("formal/Specs/CounterCheck.lean");
+    let mut check = fs::read_to_string(&check_path).expect("check");
+    for thm in ["locked_transition", "locked_ignores_inc"] {
+        let _ = writeln!(check, "#print axioms Specs.Counter.{thm}");
+    }
+    write(&check_path, &check);
+
+    let Some(report) = proved(root, &[], 0) else {
+        return;
+    };
+    for name in [
+        "rule_1_count_never_exceeds_cap",
+        "locked_transition",
+        "locked_ignores_inc",
+    ] {
+        let thm = rule(&report, name);
+        assert_eq!(thm["status"], "written", "{thm:#}");
+        let proof = thm["proof"].as_str().expect("proof");
+        assert!(!proof.contains('\n'), "{proof}");
+    }
+    let verified = verify(root, &[]);
+    assert!(verified.status.success(), "{verified:?}");
+}
+
+fn run_direct_prover(specs: &[Value]) -> Option<Vec<Value>> {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    let verify = bluffproof(root)?;
+    let lean = |args: &[&Path]| {
+        let mut lean = lean_tool(&verify, "lean");
+        lean.current_dir(root);
+        let output = lean.args(args).output().expect("run lean");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+    let program = root.join("prove.lean");
+    write(
+        &program,
+        concat!(
+            include_str!("../src/lean_audit/common.lean"),
+            include_str!("../src/lean_audit/trivial.lean"),
+            include_str!("../src/lean_audit/statement.lean"),
+            include_str!("../src/lean_audit/vacuity.lean"),
+            include_str!("../src/lean_audit/prove.lean")
+        ),
+    );
+    let (input, records) = (root.join("input.json"), root.join("records"));
+    let lib = lean(&[Path::new("--print-libdir")]);
+    let job = json!({
+        "toolchainLib": lib.trim(),
+        "projectLibs": [],
+        "libraryModules": [],
+        "options": {},
+        "specs": specs
+    });
+    write(&input, &job.to_string());
+    lean(&[Path::new("--run"), &program, &input, &records]);
+    let lines = fs::read_to_string(&records).expect("records");
+    Some(
+        lines
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["kind"] == "theorem")
+            .collect(),
+    )
+}
+
+#[test]
+fn counterexample_search_handles_mixed_radix_and_shrinks_minimally() {
+    let source = "import Lean.Data.Json
+
+namespace Specs.SearchTest
+
+def evaluate (n : Nat) : Nat := n
+
+theorem pair_2_31 (b : Bool) (n : Nat) : !(b && decide (n == 30)) = true := by
+  sorry
+
+theorem small_pair_unfalsified (a : Bool) (s : String) :
+    ((a || !a) && decide (s.length < 10)) = true := by
+  sorry
+
+theorem arr_minimal (xs : List Nat) : !(xs.contains 7) = true := by
+  sorry
+
+theorem str_minimal (s : String) : !(s.contains 'z') = true := by
+  sorry
+
+theorem num_minimal (n : Nat) : n ≤ 50 := by
+  sorry
+
+end Specs.SearchTest
+";
+    let nats: Vec<u64> = (0..=30).chain([100]).collect();
+    let spec = json!({
+        "module": "Specs.SearchTest",
+        "file": "SearchTest.lean",
+        "source": source,
+        "scenarios": [],
+        "inputs": [
+            {"xs": [1, 2, 3, 7], "s": "abcdz"},
+            {"xs": [4, 5], "s": "xy"}
+        ],
+        "nats": nats,
+        "strings": ["abcdz", "xy"],
+        "ranges": [],
+        "unstated": [],
+        "unmodeled": false,
+        "compiled": false,
+        "machine": false,
+        "rules": [],
+        "unjudged": [],
+        "search": "all",
+        "skip": [],
+        "limited": [],
+        "known": []
+    });
+    let Some(theorems) = run_direct_prover(&[spec]) else {
+        return;
+    };
+    let find = |name: &str| {
+        theorems
+            .iter()
+            .find(|entry| entry["theorem"] == format!("Specs.SearchTest.{name}"))
+            .unwrap_or_else(|| panic!("{name}: {theorems:?}"))
+    };
+    let pair = find("pair_2_31");
+    assert_eq!(pair["help"], "false", "{pair:#}");
+    assert_eq!(pair["values"], json!([true, 30]), "{pair:#}");
+    assert!(pair["tried"].as_u64().expect("tried") <= 64, "{pair:#}");
+
+    let small = find("small_pair_unfalsified");
+    assert_eq!(
+        small["tried"], 4,
+        "must not spin 4000 iterations: {small:#}"
+    );
+
+    let arr = find("arr_minimal");
+    assert_eq!(arr["help"], "false", "{arr:#}");
+    assert_eq!(arr["values"], json!([[7]]), "{arr:#}");
+
+    let str_thm = find("str_minimal");
+    assert_eq!(str_thm["help"], "false", "{str_thm:#}");
+    assert_eq!(str_thm["values"], json!(["z"]), "{str_thm:#}");
+
+    let num = find("num_minimal");
+    assert_eq!(num["help"], "false", "{num:#}");
+    assert_eq!(num["values"], json!([51]), "{num:#}");
+}
+
+#[test]
+fn stateful_command_lists_prefer_shortest_counterexample() {
+    let cmd_source = "import Lean.Data.Json
+
+namespace Specs.CmdTest
+
+open Lean (FromJson)
+
+structure Setup where
+  dummy : Nat
+  deriving Repr, DecidableEq, FromJson
+
+structure State where
+  total : Nat
+  deriving Repr, DecidableEq
+
+inductive Command where
+  | add (n : Nat)
+  deriving Repr, DecidableEq
+
+instance : FromJson Command where
+  fromJson? j := do
+    match ← j.getObjValAs? String \"name\" with
+    | \"add\" => return .add (← (← j.getObjVal? \"args\").getObjValAs? Nat \"n\")
+    | _ => throw \"bad\"
+
+def init (_setup : Setup) : State := { total := 0 }
+
+def step (_setup : Setup) (state : State) : Command → State × Unit
+  | .add n => ({ total := state.total + n }, ())
+
+def runFrom (setup : Setup) (state : State) : List Command → List State
+  | [] => []
+  | c :: rest =>
+    let next := step setup state c
+    next.1 :: runFrom setup next.1 rest
+
+inductive Reachable (setup : Setup) : State → Prop where
+  | start : Reachable setup (init setup)
+  | next {state : State} (command : Command) (before : Reachable setup state) :
+      Reachable setup (step setup state command).1
+
+theorem false_bound (setup : Setup) (state : State) (_ : Reachable setup state) :
+    state.total < 5 := by
+  sorry
+
+end Specs.CmdTest
+";
+    let cmd_spec = json!({
+        "module": "Specs.CmdTest",
+        "file": "CmdTest.lean",
+        "source": cmd_source,
+        "scenarios": [
+            {"setup": {"dummy": 0}, "commands": [{"name": "add", "args": {"n": 1}}, {"name": "add", "args": {"n": 2}}, {"name": "add", "args": {"n": 3}}]},
+            {"setup": {"dummy": 0}, "commands": [{"name": "add", "args": {"n": 5}}]}
+        ],
+        "inputs": [],
+        "nats": [0, 1, 2, 5],
+        "strings": [],
+        "ranges": [],
+        "unstated": [],
+        "unmodeled": false,
+        "compiled": false,
+        "machine": true,
+        "rules": [],
+        "unjudged": [],
+        "search": "all",
+        "skip": [],
+        "limited": [],
+        "known": []
+    });
+    let Some(theorems) = run_direct_prover(&[cmd_spec]) else {
+        return;
+    };
+    let cmd = theorems
+        .iter()
+        .find(|entry| entry["theorem"] == "Specs.CmdTest.false_bound")
+        .unwrap_or_else(|| panic!("false_bound: {theorems:?}"));
+    assert_eq!(cmd["help"], "false", "{cmd:#}");
+    assert_eq!(cmd["reached"], true, "{cmd:#}");
+    let cmds = cmd["values"][1].as_array().expect("commands");
+    assert_eq!(cmds.len(), 1, "shortest-first command list: {cmd:#}");
 }

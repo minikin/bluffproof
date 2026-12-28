@@ -1,6 +1,6 @@
 # Bluffproof: guide for coding agents
 
-Read this to the end before you run anything.
+Read this before running anything.
 `bluffproof guide` prints the version that fits the installed binary.
 
 ## What it does
@@ -28,8 +28,8 @@ Often a pure core can be split out: keep the clock outside and pass the value in
 ## Two promises you keep
 
 1. **The human owns the rules.** You draft them and show them in plain language, with the
-   questions you cannot answer. Then end your turn and wait for a yes. Do the same before any
-   later change to them. If nobody can answer, leave the draft, say it is not approved, and stop.
+   questions you cannot answer. Wait for a yes before editing, and before any later change.
+   If nobody can answer, leave the draft, say it is not approved, and stop.
 2. **You never weaken anything to get a pass.** When code and rules disagree, do not touch the
    rule, the scenarios, the theorem statements or the adapter to hide it. Report it.
 
@@ -44,7 +44,7 @@ Often a pure core can be split out: keep the clock outside and pass the value in
 
 ## Step 1: install
 
-Check `bluffproof --version` first. If it is missing, use the first line that fits:
+Check `bluffproof --version` first. If missing, run the first matching command:
 
 ```bash
 cargo binstall bluffproof            # Rust with cargo-binstall
@@ -273,7 +273,8 @@ Go, in `tests/01_withdrawal_oracle/adapter_test.go`: return `Output{Paid: paid, 
 bluffproof verify --require-suites
 ```
 
-`PASSED` with an `[ok]` line that counts the comparisons means done. In a script, add `--format json`
+`PASSED` with an `[ok]` line that counts the comparisons means done. Local runs reuse unchanged passing
+suites. Pass `--fresh` for fresh sampling. In a script, add `--format json`
 and accept only `"decision": "passed"`. Exit code 0 can also mean `not_checked`: no code was
 compared. If the code refuses to pay
 the whole balance (`<` where rule 2 needs `<=`), it prints this:

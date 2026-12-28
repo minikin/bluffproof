@@ -316,7 +316,17 @@ pub(super) struct Preparation {
 }
 
 /// Lean needs about 1 GB of memory to compile a program.
-const COMPILED_AT_ONCE: usize = 2;
+const LOW_MEM_COMPILED_AT_ONCE: usize = 2;
+const HIGH_MEM_COMPILED_AT_ONCE: usize = 4;
+const HIGH_MEM_THRESHOLD: u64 = 16 * 1024 * 1024 * 1024;
+
+fn compile_concurrency(memory: Option<u64>) -> usize {
+    if memory.is_some_and(|bytes| bytes >= HIGH_MEM_THRESHOLD) {
+        HIGH_MEM_COMPILED_AT_ONCE
+    } else {
+        LOW_MEM_COMPILED_AT_ONCE
+    }
+}
 
 impl Preparation {
     /// Compiles `needed` with the toolchain of the first program. Does nothing when
@@ -325,7 +335,8 @@ impl Preparation {
         let mut threads = Vec::new();
         let queue = Arc::new(Mutex::new(needed.to_vec()));
         if let Some(sysroot) = programs.sysroot.get() {
-            for _ in 0..COMPILED_AT_ONCE {
+            let workers = compile_concurrency(suite_process::available_memory());
+            for _ in 0..workers {
                 let (programs, queue) = (Arc::clone(programs), Arc::clone(&queue));
                 let sysroot = sysroot.clone();
                 threads.push(thread::spawn(move || {
@@ -510,6 +521,20 @@ fn file_stamp(meta: &fs::Metadata) -> FileStamp {
         meta.ctime().cast_unsigned(),
         meta.ctime_nsec().cast_unsigned(),
     ]
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn compile_concurrency_scales_at_16_gib() {
+        assert_eq!(compile_concurrency(None), 2);
+        assert_eq!(compile_concurrency(Some(8 * 1024 * 1024 * 1024)), 2);
+        assert_eq!(compile_concurrency(Some(HIGH_MEM_THRESHOLD - 1)), 2);
+        assert_eq!(compile_concurrency(Some(HIGH_MEM_THRESHOLD)), 4);
+        assert_eq!(compile_concurrency(Some(32 * 1024 * 1024 * 1024)), 4);
+    }
 }
 
 #[cfg(test)]

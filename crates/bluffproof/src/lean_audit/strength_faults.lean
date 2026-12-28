@@ -121,6 +121,8 @@ fault. Every change that cannot be made takes this way, so that none is lost. -/
 private def leftOut (fault : Fault) (term : Expr) : Fault × Expr :=
   ({ fault with fits := false, alone? := none }, term)
 
+def sourceName (name : Name) : Name := (Compiler.isUnsafeRecName? name).getD name
+
 /-- Whether the definition belongs to Lean. -/
 def isOfToolchain (env : Environment) (name : Name) : Bool :=
   (env.getModuleIdxFor? name).any fun index =>
@@ -549,6 +551,62 @@ private def callOf (term : Expr) : MetaM Faults := do
   if type.isForall || type.isSort || type.isAppOf ``Decidable then return #[]
   return #[({ kind := .called, before := term, after := term, lctx := ← getLCtx, insts := ← getLocalInstances }, term)]
 
+/-- Collection-level mutations with exact Lean 4 signatures and typecheck validation. -/
+private def collectionFaults (term : Expr) : MetaM Faults := do
+  let lctx ← getLCtx
+  let insts ← getLocalInstances
+  let expected ← inferType term
+  let add (after : Expr) : MetaM (Option (Fault × Expr)) := do
+    try
+      if ← fits after expected then
+        return some ({ before := term, after, isBare := false, lctx, insts }, after)
+      return none
+    catch _ => return none
+  let mut targets : Array Expr := #[]
+  let levels := term.getAppFn.constLevels!
+  match term.getAppFnArgs with
+  | (``List.drop, #[α, n, xs]) =>
+    targets := #[mkAppN (mkConst ``List.take levels) #[α, n, xs], xs,
+      mkAppN (mkConst ``List.drop levels) #[α, mkNatAdd n (mkNatLit 1), xs]]
+  | (``List.take, #[α, n, xs]) =>
+    targets := #[mkAppN (mkConst ``List.drop levels) #[α, n, xs], xs, ← mkListLit α [],
+      mkAppN (mkConst ``List.take levels) #[α, mkNatAdd n (mkNatLit 1), xs]]
+  | (``List.filter, #[α, p, xs]) =>
+    let negP ← withLocalDeclD `x α fun x => do
+      mkLambdaFVars #[x] (mkApp (mkConst ``Bool.not) (mkApp p x))
+    targets := #[xs, ← mkListLit α [], mkAppN (mkConst ``List.filter levels) #[α, negP, xs]]
+  | (``List.foldr, #[α, β, f, init, xs]) =>
+    let u := levels[0]!
+    targets := #[init,
+      mkAppN (mkConst ``List.foldr levels) #[α, β, f, init, mkApp2 (mkConst ``List.reverse [u]) α xs],
+      mkAppN (mkConst ``List.foldr levels) #[α, β, f, init, mkApp2 (mkConst ``List.tail [u]) α xs]]
+  | (``List.foldl, #[α, β, f, init, xs]) =>
+    let v := levels[1]!
+    targets := #[init,
+      mkAppN (mkConst ``List.foldl levels) #[α, β, f, init, mkApp2 (mkConst ``List.reverse [v]) β xs],
+      mkAppN (mkConst ``List.foldl levels) #[α, β, f, init, mkApp2 (mkConst ``List.tail [v]) β xs]]
+  | (``List.map, #[α, β, f, xs]) =>
+    let u := levels[0]!
+    targets := #[← mkListLit β [],
+      mkAppN (mkConst ``List.map levels) #[α, β, f, mkApp2 (mkConst ``List.tail [u]) α xs]]
+    if ← isDefEq α β then targets := targets.push xs
+  | (``List.reverse, #[_, xs]) => targets := #[xs]
+  | (``List.append, #[α, xs, ys]) =>
+    targets := #[xs, ys, mkAppN (mkConst ``List.append levels) #[α, ys, xs]]
+  | (``HAppend.hAppend, #[α, β, γ, inst, xs, ys]) =>
+    if let (``List, #[elemTy]) := (← whnfR α).getAppFnArgs then
+      let listTy ← mkAppM ``List #[elemTy]
+      if (← isDefEq α listTy) && (← isDefEq β listTy) && (← isDefEq γ listTy) then
+        targets := #[xs, ys, mkAppN (mkConst ``HAppend.hAppend levels) #[α, β, γ, inst, ys, xs]]
+  | (``List.length, #[_, _xs]) =>
+    targets := #[mkNatLit 0, mkNatAdd term (mkNatLit 1), mkNatSub term (mkNatLit 1)]
+  | (``List.tail, #[_, xs]) => targets := #[xs]
+  | (``List.dropLast, #[_, xs]) => targets := #[xs]
+  | (``List.erase, #[_, _, xs, _]) => targets := #[xs]
+  | (``List.set, #[_, xs, _, _]) => targets := #[xs]
+  | _ => pure ()
+  targets.filterMapM add
+
 /-- The changes at the root of `term` that need no look inside it. -/
 private def rootFaults (term : Expr) : MetaM Faults := do
   let env ← getEnv
@@ -586,6 +644,8 @@ private def rootFaults (term : Expr) : MetaM Faults := do
       if args.size ≥ 4 then return ← swapped other 3
     if let some other := otherFunction? name then
       return #[one (mkAppN (mkConst other term.getAppFn.constLevels!) args)]
+    let collections ← collectionFaults term
+    if !collections.isEmpty then return collections
     orderFaults term
 
 /-- `{ s with f := v }` is a constructor whose other arguments are the fields of `s`. -/
@@ -625,8 +685,74 @@ private def withAnyValues? (params : Array Expr) (result : Expr) : MetaM (Option
     values := values.push value
   return some (result.replaceFVars params values)
 
+private partial def transformSiteCalls (site : Name)
+    (onSite : (Expr → MetaM Expr) → Expr → MetaM (Option Expr)) (e : Expr) : MetaM Expr :=
+  Meta.transform e (pre := fun sub => do
+    let some fn := sub.getAppFn.constName? | return .continue
+    if sourceName fn != site then return .continue
+    if let some rep ← onSite (transformSiteCalls site onSite) sub then
+      return .done rep
+    return .continue)
+
+/-- Performs a 1-step unfold of self-recursive calls to `site` (including `_unsafe_rec`)
+whose type matches `before`, instantiating `siteParams` (and matcher `params` when possible)
+from the recursive call's arguments. Returns `(unfolded, hadSelfCall, hasIrreducible)`. -/
+private def unfoldSelfCalls (site : Name) (siteParams : Array Expr) (term : Expr) (info : MatcherInfo)
+    (index : Nat) (params others : Array Expr) (before changed : Expr) : MetaM (Expr × Bool × Bool) := do
+  let beforeType ← inferType before
+  let usesAltParams := before.hasAnyFVar fun id => params.any (·.fvarId! == id)
+  let args := term.getAppArgs
+  let first := info.getFirstAltPos
+  let discrs := args.extract info.getFirstDiscrPos (info.getFirstDiscrPos + info.numDiscrs)
+  let instantiateBefore (callArgs : Array Expr) : MetaM Expr := do
+    if callArgs.size != siteParams.size then return before
+    let before' := before.replaceFVars siteParams callArgs
+    if !usesAltParams then return before'
+    try
+      let optType ← mkAppM ``Option #[beforeType]
+      let noneExpr ← mkAppOptM ``Option.none #[some beforeType]
+      let constMotive ← lambdaTelescope args[0]! fun mParams _ => mkLambdaFVars mParams optType
+      let discrs' := discrs.map (·.replaceFVars siteParams callArgs)
+      let mut newArgs := args.set! 0 constMotive
+      for i in [0:info.numDiscrs] do
+        newArgs := newArgs.set! (info.getFirstDiscrPos + i) discrs'[i]!
+      for i in [0:info.numAlts] do
+        let alt ← if i == index then
+            mkLambdaFVars params (← mkAppM ``Option.some #[before'])
+          else
+            lambdaBoundedTelescope args[first + i]! info.altNumParams[i]! fun altParams _ =>
+              mkLambdaFVars altParams noneExpr
+        newArgs := newArgs.set! (first + i) alt
+      let reduced ← whnf (mkAppN term.getAppFn newArgs)
+      if let (``Option.some, #[_, val]) := reduced.getAppFnArgs then
+        return val
+      return before'
+    catch _ =>
+      return before'
+  let hadSelfCall ← IO.mkRef false
+  let hasIrreducible ← IO.mkRef false
+  let unfolded ← transformSiteCalls site (fun visit sub => do
+    hadSelfCall.set true
+    let rawArgs := sub.getAppArgs
+    if rawArgs.size != siteParams.size then
+      return none
+    let callArgs ← rawArgs.mapM visit
+    let sub' := mkAppN sub.getAppFn callArgs
+    if sub'.hasLooseBVars || sub'.hasAnyFVar (fun id => others.any (·.fvarId! == id)) then
+      hasIrreducible.set true
+      return some sub'
+    if ← fits sub' beforeType then
+      let rep ← instantiateBefore callArgs
+      if ← fits rep beforeType then
+        return some rep
+      return some before
+    hasIrreducible.set true
+    return some sub') changed
+  let stillHasSelfCall := unfolded.getUsedConstants.any (sourceName · == site)
+  return (unfolded, ← hadSelfCall.get, (← hasIrreducible.get) || stillHasSelfCall)
+
 /-- Gives each case of a `match` the result of the next case that fits. -/
-private def caseFaults (term : Expr) : MetaM Faults := do
+private def caseFaults (site : Name) (siteParams : Array Expr) (term : Expr) : MetaM Faults := do
   let some name := term.getAppFn.constName? | return #[]
   let some info ← getMatcherInfo? name | return #[]
   let args := term.getAppArgs
@@ -660,7 +786,11 @@ private def caseFaults (term : Expr) : MetaM Faults := do
               let changed := after.replaceFVars others params
               if ← fits changed (← inferType before) then return (changed, true, ← getLCtx)
             if let some changed ← withAnyValues? others after then
-              if ← fits changed (← inferType before) then return (changed, true, ← getLCtx)
+              let (unfolded, hadSelfCall, hasIrreducible) ←
+                unfoldSelfCalls site siteParams term info index params others before changed
+              if hadSelfCall && (unfolded == before || hasIrreducible) then
+                return (changed, false, ← getLCtx)
+              if ← fits unfolded (← inferType before) then return (unfolded, true, ← getLCtx)
             return (after, false, ← getLCtx)
           return (after, true, ← getLCtx)
         if after == before then continue
@@ -719,24 +849,24 @@ private def typesIn (args : Array Expr) : MetaM (Array Expr) := do
 mutual
 
 /-- Every fault in `term`, which the compiled model computes. -/
-private partial def faultsIn (term : Expr) : MetaM Faults := do
-  withCopies (← partFaults term) term
+private partial def faultsIn (site : Name) (siteParams : Array Expr) (term : Expr) : MetaM Faults := do
+  withCopies (← partFaults site siteParams term) term
 
-private partial def partFaults (term : Expr) : MetaM Faults := do
+private partial def partFaults (site : Name) (siteParams : Array Expr) (term : Expr) : MetaM Faults := do
   match term with
-  | .mdata data body => rebuild (← faultsIn body) fun body => return .mdata data body
+  | .mdata data body => rebuild (← faultsIn site siteParams body) fun body => return .mdata data body
   | .lam .. => lambdaBoundedTelescope term 1 fun params body => do
-    rebuild (← faultsIn body) (mkLambdaFVars params ·) (leavesTerm := true)
+    rebuild (← faultsIn site siteParams body) (mkLambdaFVars params ·) (leavesTerm := true)
   | .letE name type value body nondep =>
-    let inValue ← rebuild (← fitting (← faultsOf type value) type value) (leavesTerm := true) fun value =>
+    let inValue ← rebuild (← fitting (← faultsOf site siteParams type value) type value) (leavesTerm := true) fun value =>
       return .letE name type value body nondep
     let inValue := inParts inValue #[{ term, position? := some 0 }]
     let inBody ← withLetDecl name type value (nondep := nondep) fun local' => do
-      rebuild (← faultsIn (body.instantiate1 local')) (leavesTerm := true)
+      rebuild (← faultsIn site siteParams (body.instantiate1 local')) (leavesTerm := true)
         (mkLetFVars (usedLetOnly := false) (generalizeNondepLet := false) #[local'] ·)
     return inValue ++ inBody
-  | .proj type index body => rebuild (← faultsIn body) fun body => return .proj type index body
-  | .app .. => applicationFaults term
+  | .proj type index body => rebuild (← faultsIn site siteParams body) fun body => return .proj type index body
+  | .app .. => applicationFaults site siteParams term
   | _ => rootFaults term
 
 /-- Whether an instance argument holds functions of its own, and not only names of instances. Lean
@@ -751,16 +881,16 @@ private partial def isWritten (instance' : Expr) : MetaM Bool := do
   if ← args.anyM isWritten then return true
   return !isInstanceCore env name && !env.isProjectionFn name && instance'.isApp
 
-private partial def applicationFaults (term : Expr) : MetaM Faults := do
+private partial def applicationFaults (site : Name) (siteParams : Array Expr) (term : Expr) : MetaM Faults := do
   let function := term.getAppFn
   let args := term.getAppArgs
   let mut found ← rootFaults term
   -- A literal is one place. Its instance holds the number again.
   if function.isConstOf ``OfNat.ofNat || function.isConstOf ``Char.ofNat then return found
-  found := found ++ (← updateFaults term) ++ (← caseFaults term) ++ (← decisionFaults term) ++ (← boolMarks term)
-    ++ (← callOf term)
+  found := found ++ (← updateFaults term) ++ (← caseFaults site siteParams term)
+    ++ (← decisionFaults site siteParams term) ++ (← boolMarks term) ++ (← callOf term)
   if !function.isConst then
-    found := found ++ (← rebuild (← faultsIn function) fun function => return mkAppN function args)
+    found := found ++ (← rebuild (← faultsIn site siteParams function) fun function => return mkAppN function args)
   let neutral? := match term.getAppFnArgs with
     | (``Bool.and, #[_, _]) => some ``Bool.true
     | (``Bool.or, #[_, _]) => some ``Bool.false
@@ -784,7 +914,8 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
       if (← (args.extract 0 position).anyM fun arg => return arg == condition) then continue
       let build changed instance' :=
         fitProofs function <| (args.map (·.replace fun part => if part == condition then some changed else none)).set! position instance'
-      let faults ← decided term condition args[position]! build (← build (mkConst ``True) (mkConst ``instDecidableTrue))
+      let faults ← decided site siteParams term condition args[position]! build
+        (← build (mkConst ``True) (mkConst ``instDecidableTrue))
         (← build (mkConst ``False) (mkConst ``instDecidableFalse))
       found := found ++ (← fitting faults (← inferType term) term)
       continue
@@ -796,7 +927,7 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
     let others := match neutral? with
       | some value => args.set! (1 - position) (mkConst value)
       | none => args
-    let mut inside ← faultsOf domain args[position]!
+    let mut inside ← faultsOf site siteParams domain args[position]!
     -- No program can get a number wrong that is only a part of a type.
     let isImplicit := binder.isImplicit || binder.isStrictImplicit
     let isNumeral := args[position]!.isAppOf ``OfNat.ofNat || args[position]!.isRawNatLit
@@ -826,27 +957,27 @@ private partial def applicationFaults (term : Expr) : MetaM Faults := do
   return inParts found #[{ term }]
 
 /-- The faults in `value : type`, unless it is a type, a proof or an instance. -/
-private partial def faultsOf (type value : Expr) : MetaM Faults := do
+private partial def faultsOf (site : Name) (siteParams : Array Expr) (type value : Expr) : MetaM Faults := do
   if let some condition ← decidedBy? type value then
-    return ← decided value condition value (fun _ instance' => return instance') (mkConst ``instDecidableTrue)
-      (mkConst ``instDecidableFalse)
+    return ← decided site siteParams value condition value (fun _ instance' => return instance')
+      (mkConst ``instDecidableTrue) (mkConst ``instDecidableFalse)
   let type ← whnfR type
   if type.isSort then return #[]
   if type.isForall then
     if ← forallTelescopeReducing type fun _ result => return result.isSort || result.isProp then return #[]
   if ← isProp type then return #[]
-  faultsIn value
+  faultsIn site siteParams value
 
 /-- The faults of a condition that the program decides. -/
-private partial def decisionFaults (term : Expr) : MetaM Faults := do
+private partial def decisionFaults (site : Name) (siteParams : Array Expr) (term : Expr) : MetaM Faults := do
   let function := term.getAppFn
   match term.getAppFnArgs with
   | (``Decidable.decide, #[condition, decision]) =>
     let build condition instance' := return mkApp2 function condition instance'
-    decided term condition decision build (mkConst ``Bool.true) (mkConst ``Bool.false)
+    decided site siteParams term condition decision build (mkConst ``Bool.true) (mkConst ``Bool.false)
   | (``ite, #[α, condition, decision, yes, no]) =>
     let build condition instance' := return mkAppN function #[α, condition, instance', yes, no]
-    decided term condition decision build yes no
+    decided site siteParams term condition decision build yes no
   | (``dite, #[α, condition, decision, yes, no]) =>
     let retype (branch type : Expr) := match branch with
       | .lam name _ body binder => .lam name type body binder
@@ -854,12 +985,12 @@ private partial def decisionFaults (term : Expr) : MetaM Faults := do
     let build condition instance' :=
       return mkAppN function #[α, condition, instance', retype yes condition, retype no (mkNot condition)]
     let branch (branch proposition : Expr) := (mkApp branch (proofOf proposition)).headBeta
-    decided term condition decision build (branch yes condition) (branch no (mkNot condition))
-  | _ => givenFaults term
+    decided site siteParams term condition decision build (branch yes condition) (branch no (mkNot condition))
+  | _ => givenFaults site siteParams term
 
 /-- The faults of a condition that a function takes together with its decision, as `low` does in
 `def low (condition : Prop) [Decidable condition]`, or of a condition with parameters. -/
-private partial def givenFaults (term : Expr) : MetaM Faults := do
+private partial def givenFaults (site : Name) (siteParams : Array Expr) (term : Expr) : MetaM Faults := do
   let function := term.getAppFn
   let args := term.getAppArgs
   -- An instance such as that of `a ∧ b` only repeats the condition that it decides.
@@ -884,11 +1015,12 @@ private partial def givenFaults (term : Expr) : MetaM Faults := do
         fitProofs function (args.set! decision (← mkLambdaFVars params instance'))
       let yes ← build (mkConst ``True) (mkConst ``instDecidableTrue)
       let no ← build (mkConst ``False) (mkConst ``instDecidableFalse)
-      decided term (mkAppN args[position]! params).headBeta (mkAppN args[decision]! params).headBeta build yes no)
+      decided site siteParams term (mkAppN args[position]! params).headBeta
+        (mkAppN args[decision]! params).headBeta build yes no)
   return found
 
-private partial def decided (term condition decision : Expr) (build : Expr → Expr → MetaM Expr) (yes no : Expr) :
-    MetaM Faults := do
+private partial def decided (site : Name) (siteParams : Array Expr) (term condition decision : Expr)
+    (build : Expr → Expr → MetaM Expr) (yes no : Expr) : MetaM Faults := do
   let lctx ← getLCtx
   let insts ← getLocalInstances
   let fault (kind : Kind) (after : Expr) : Fault := { kind, before := condition, after, lctx, insts }
@@ -896,7 +1028,7 @@ private partial def decided (term condition decision : Expr) (build : Expr → E
     let alone? := some (condition, mkConst ``True)
     ({ fault kind after with swaps := #[{ old := condition, new := after, alone?, isCondition := true }] }, changed)
   let mut found := #[always .alwaysTrue (mkConst ``True) yes, always .alwaysFalse (mkConst ``False) no]
-  for (fault, changed) in (← conditionFaults condition) ++ (← insideCondition condition) do
+  for (fault, changed) in (← conditionFaults condition) ++ (← insideCondition site siteParams condition) do
     if fault.kind matches .called then
       found := found.push ({ fault with part? := none, parts := fault.parts.push { term := condition } }, term)
       continue
@@ -918,13 +1050,13 @@ private partial def decided (term condition decision : Expr) (build : Expr → E
     return ({ fault with part? := none, own?, parts, alone? := (← withDecision? part build).map (·, yes) }, term)
 
 /-- The faults of the terms that a condition compares, each with the changed condition. -/
-private partial def insideCondition (condition : Expr) : MetaM Faults := do
+private partial def insideCondition (site : Name) (siteParams : Array Expr) (condition : Expr) : MetaM Faults := do
   let condition := condition.consumeMData
   let function := condition.getAppFn
   let args := condition.getAppArgs
   -- This includes the parts of `∧`, `∨` and `¬`.
-  let mut found ← conditionFaults.insideParts condition insideCondition
-  found := found ++ (← definitionFaults condition insideCondition)
+  let mut found ← conditionFaults.insideParts condition (insideCondition site siteParams)
+  found := found ++ (← definitionFaults condition (insideCondition site siteParams))
   let isCall := function.constName?.any (!isOfToolchain (← getEnv) ·)
   for position in [0:args.size] do
     let arg := args[position]!
@@ -932,7 +1064,7 @@ private partial def insideCondition (condition : Expr) : MetaM Faults := do
     if type.isProp || (← isClass? type).isSome then continue
     if condition.isAppOf ``Eq && position == 2 && arg.isConstOf ``Bool.true then continue
     let place : Part := { term := condition, position? := some position }
-    let inside := (← faultsOf type arg).map fun (fault, arg) =>
+    let inside := (← faultsOf site siteParams type arg).map fun (fault, arg) =>
       ({ fault with part? := some condition, alone? := none, parts := fault.parts.push place
                     argument? := fault.argument? <|> if isCall then some place else none }, mkAppN function (args.set! position arg))
     found := found ++ widen inside condition
@@ -984,8 +1116,8 @@ private def withType (site : Name) (params : Array Expr) (type body : Expr) (fau
 
 /-- The faults in the body of a definition. One that decides `Good n` with the instances of Lean says
 nothing new: every place that uses the decision has the faults of `Good n`. -/
-private partial def resultFaults (body : Expr) : MetaM Faults := do
-  let (``Decidable, #[own]) := (← whnfR (← inferType body)).getAppFnArgs | return ← faultsIn body
+private partial def resultFaults (site : Name) (siteParams : Array Expr) (body : Expr) : MetaM Faults := do
+  let (``Decidable, #[own]) := (← whnfR (← inferType body)).getAppFnArgs | return ← faultsIn site siteParams body
   let mut term := body.consumeMData
   repeat
     let function := term.getAppFn
@@ -999,12 +1131,12 @@ private partial def resultFaults (body : Expr) : MetaM Faults := do
     let (``Decidable, #[condition]) := (← whnfR (← inferType last)).getAppFnArgs | break
     unless ← isDefEq condition own do break
     term := last.consumeMData
-  faultsIn body
+  faultsIn site siteParams body
 
 /-- The faults in the definition `site : type := body`. -/
 def bodyFaults (site : Name) (type body : Expr) : MetaM Faults :=
   lambdaTelescope body fun params result => do
-    let faults := inParts (← resultFaults result) #[{ term := result }]
+    let faults := inParts (← resultFaults site params result) #[{ term := result }]
     let wrap (term : Expr) := if (separate term).isEmpty then mkLambdaFVars params term else return term
     rebuild (← withType site params (← instantiateForall type params) result faults) wrap (leavesTerm := true)
 

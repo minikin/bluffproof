@@ -43,7 +43,7 @@ const LIMITS: Limits = Limits {
     mapped: 2 << 30,
 };
 /// Each process holds a copy of the environment in memory.
-const MAX_WORKERS: usize = 4;
+const MAX_WORKERS: usize = 8;
 /// How often faults of one spec, or the search for their limits, may end the process, during the
 /// score and the check of the rules together. The faults after that count as not tested.
 const MAX_CRASHES: usize = 10;
@@ -108,14 +108,16 @@ pub(super) fn score(context: &Context<'_>, jobs: &[Job]) -> Vec<SpecStrength> {
         .iter()
         .map(|job| context.results.as_ref().map(|_| job.cache_key()))
         .collect();
-    let mut resolved: Vec<Option<SpecStrength>> = keys
+    let mut resolved: Vec<Option<SpecStrength>> = jobs
         .iter()
-        .map(|key| {
-            context
+        .zip(&keys)
+        .map(|(job, key)| {
+            let cached = context
                 .results
                 .as_ref()
                 .zip(key.as_deref())
-                .and_then(|(results, key)| results.get(key))
+                .and_then(|(results, key)| results.get_for(&job.module, key))?;
+            Some(confirm_cached(context, job, cached))
         })
         .collect();
     let pending: Vec<usize> = resolved
@@ -132,6 +134,31 @@ pub(super) fn score(context: &Context<'_>, jobs: &[Job]) -> Vec<SpecStrength> {
         .collect()
 }
 
+fn confirm_cached(context: &Context<'_>, job: &Job, spec: SpecStrength) -> SpecStrength {
+    let fault_inputs = spec
+        .faults
+        .iter()
+        .filter_map(|fault| fault.catching.as_ref())
+        .map(|catching| (&catching.input, &catching.model));
+    let gap_inputs = spec
+        .rules
+        .iter()
+        .flat_map(|rules| &rules.gaps)
+        .filter(|gap| !job.inputs.contains_key(&canonical_json(&gap.input)))
+        .map(|gap| (&gap.input, &gap.model));
+    match confirm(context, &job.route, fault_inputs.chain(gap_inputs)) {
+        Ok(()) => spec,
+        Err(reason) => SpecStrength::unavailable(job.module.clone(), &reason),
+    }
+}
+
+fn job_cost(job: &Job) -> usize {
+    job.inputs
+        .iter()
+        .map(|(input, compared)| input.len() + compared.answer.len() + 1)
+        .sum()
+}
+
 fn score_pending(
     context: &Context<'_>,
     jobs: &[Job],
@@ -139,13 +166,13 @@ fn score_pending(
     keys: &[Option<String>],
     resolved: &mut [Option<SpecStrength>],
 ) {
-    let split = batches_of(jobs, pending, workers(available_memory()));
-    let runs = run_in_order(&split, split.len(), |batch| {
-        let mut runs: Vec<Run> = batch.iter().map(|&id| Run::new(id, &jobs[id])).collect();
-        run_batch(context, jobs, &mut runs);
-        runs
+    let mut ordered = pending.to_vec();
+    ordered.sort_by_key(|&id| (std::cmp::Reverse(job_cost(&jobs[id])), id));
+    let mut runs = run_in_order(&ordered, workers(available_memory()), |&id| {
+        let mut single = [Run::new(id, &jobs[id])];
+        run_batch(context, jobs, &mut single);
+        single.into_iter().next().expect("single job run")
     });
-    let mut runs: Vec<Run> = runs.into_iter().flatten().collect();
     runs.sort_by_key(|run| run.id);
     for run in runs {
         let id = run.id;
@@ -164,10 +191,10 @@ fn score_pending(
 }
 
 /// The suites are done, so the score can use all cores, as long as every process may reach its
-/// memory limit.
+/// memory limit. On macOS `available_memory()` reports total physical RAM, so budget at 3/4.
 fn workers(memory: Option<u64>) -> usize {
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    let fitting = memory.map_or(2, |memory| memory / LIMITS.memory);
+    let fitting = memory.map_or(2, |memory| (memory / 4).saturating_mul(3) / LIMITS.memory);
     let fitting = usize::try_from(fitting).unwrap_or(MAX_WORKERS);
     cores.min(fitting).clamp(1, MAX_WORKERS)
 }
@@ -180,19 +207,17 @@ fn batches(jobs: &[Job], workers: usize) -> Vec<Vec<usize>> {
 
 /// Splits `pending` jobs among at most `workers` processes with about as much input for each. How
 /// they are split changes no score.
+#[cfg(test)]
 fn batches_of(jobs: &[Job], pending: &[usize], workers: usize) -> Vec<Vec<usize>> {
-    let size = |job: &Job| -> usize {
-        let inputs = job.inputs.iter();
-        inputs
-            .map(|(input, compared)| input.len() + compared.answer.len())
-            .sum()
-    };
-    let mut order: Vec<_> = pending.iter().map(|&id| (id, size(&jobs[id]))).collect();
+    let mut order: Vec<_> = pending
+        .iter()
+        .map(|&id| (id, job_cost(&jobs[id])))
+        .collect();
     order.sort_by_key(|&(id, size)| (std::cmp::Reverse(size), id));
     let mut batches = vec![(0, Vec::new()); workers.min(pending.len()).max(1)];
     for (id, size) in order {
         if let Some((total, ids)) = batches.iter_mut().min_by_key(|(total, _)| *total) {
-            *total += size + 1;
+            *total += size;
             ids.push(id);
         }
     }
@@ -1367,6 +1392,85 @@ mod tests {
         assert_eq!(workers(Some(1)), 1);
         assert!(workers(Some(u64::MAX)) <= MAX_WORKERS);
         assert!(workers(None) <= 2);
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(workers(Some(32 << 30)), cores.min(MAX_WORKERS));
+        assert_eq!(workers(Some(16 << 30)), cores.min(4));
+    }
+
+    #[test]
+    fn confirm_cached_rejects_mismatched_oracle_witnesses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let oracle_bin = dir.path().join("oracle");
+        fs::write(
+            &oracle_bin,
+            "#!/bin/sh\nwhile IFS= read -r _; do printf '{\"ok\":false}\\n'; done\n",
+        )
+        .expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&oracle_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let programs = super::super::native::Programs::new(
+            &crate::proof_cache::CacheOptions::default(),
+            true,
+            dir.path(),
+        );
+        let tools = LeanTools::of(dir.path().join("lean"), dir.path(), programs);
+        let context = Context {
+            root: dir.path(),
+            sources: None,
+            tools: &tools,
+            oracle: TrustedOracle::new(dir.path(), oracle_bin),
+            results: None,
+        };
+        let job = job();
+        let cached = SpecStrength {
+            module_name: "Specs.Fee".into(),
+            status: StrengthStatus::Scored,
+            reason: None,
+            suites: vec![SuiteStrength {
+                suite: "Rust".into(),
+                noticed: 0,
+                missed: 1,
+                noticed_every_run: Some(0),
+            }],
+            decided_every_run: Some(0),
+            candidates: 1,
+            undecided: 0,
+            left_out: 0,
+            harmless: 0,
+            not_run: 0,
+            untried: 0,
+            min_percent: None,
+            untested_parts: Vec::new(),
+            not_covered: Vec::new(),
+            faults: vec![FaultReport {
+                status: FaultStatus::Missed,
+                missed_by: vec!["Rust".into()],
+                reason: None,
+                change: "changed".into(),
+                definition: "Specs.Fee.evaluate".into(),
+                file: None,
+                line: None,
+                catching: Some(Catching {
+                    input: json!({"x": 1}),
+                    model: json!({"ok": true}),
+                    fault: json!({"ok": false}),
+                    saved_inputs: None,
+                }),
+            }],
+            rules: None,
+        };
+        let confirmed = confirm_cached(&context, &job, cached);
+        assert_eq!(confirmed.status, StrengthStatus::Unavailable);
+        assert!(
+            confirmed
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("oracle answer")),
+            "{confirmed:?}"
+        );
     }
 
     #[test]

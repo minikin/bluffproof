@@ -238,30 +238,64 @@ unsafe def model? (module : Name) : MetaM (Option (Json → Except String Json))
       (checkMeta := false))
   catch _ => return none
 
+private def distinctSmaller (orig : Json) (candidates : Array Json) : Array Json :=
+  (candidates.foldl (init := (({orig.compress} : Std.HashSet String), #[])) fun (seen, found) item =>
+    let key := item.compress
+    if seen.contains key then (seen, found) else (seen.insert key, found.push item)).2
+
 /-- Smaller values to try in place of `json`, the smallest first. -/
 partial def smaller (json : Json) : Array Json :=
   match json with
   | .num number => Id.run do
     if number.exponent != 0 || number.mantissa == 0 then return #[]
-    let mut found := if number.mantissa < 0 then #[.num (.fromInt (-number.mantissa))] else #[]
-    let mut gap := number.mantissa.natAbs
+    let mut found : Array Json := #[.num (.fromInt 0), .num (.fromInt 1)]
+    if number.mantissa < 0 then
+      found := found.push (.num (.fromInt (-1)))
+      found := found.push (.num (.fromInt (-number.mantissa)))
+    let mag := number.mantissa.natAbs
+    let signed (n : Nat) : Json := .num (.fromInt (if number.mantissa < 0 then -(n : Int) else (n : Int)))
+    let mut half := mag / 2
+    while half > 0 do
+      found := found.push (signed half)
+      half := half / 2
+    let mut gap := mag / 2
     while gap > 0 do
-      let size : Int := number.mantissa.natAbs - gap
-      found := found.push (.num (.fromInt (if number.mantissa < 0 then -size else size)))
+      found := found.push (signed (mag - gap))
       gap := gap / 2
-    return found
+    return distinctSmaller json found
   | .bool true => #[.bool false]
   | .str text =>
-    if text.isEmpty then #[] else #[.str "", .str (text.take (text.length / 2)).toString, .str (text.dropEnd 1).toString]
+    if text.isEmpty then #[] else
+      let chars := (text.toList.eraseDups.take 8).toArray.map fun c => .str (String.singleton c)
+      let half := text.length / 2
+      let slices := #[
+        .str "",
+      ] ++ chars ++ #[
+        .str (text.take half).toString,
+        .str (text.drop half).toString,
+        .str (text.dropEnd 1).toString,
+        .str (text.drop 1).toString
+      ]
+      distinctSmaller json slices
   | .arr items =>
-    let removed := (Array.range items.size).map fun index => .arr (items.eraseIdx! index)
-    let changed := (Array.range items.size).flatMap fun index =>
-      (smaller items[index]!).map fun item => .arr (items.set! index item)
-    (if items.size > 2 then #[.arr #[], .arr (items.extract 0 (items.size / 2))] else #[]) ++ removed ++ changed
+    if items.isEmpty then #[] else
+      let singletons := if items.size > 1 then items.map fun item => .arr #[item] else #[]
+      let halves := if items.size > 2 then
+        #[.arr (items.extract 0 (items.size / 2)), .arr (items.extract (items.size / 2) items.size)]
+      else #[]
+      let removed := (Array.range items.size).map fun index => .arr (items.eraseIdx! index)
+      let changed := (Array.range items.size).flatMap fun index =>
+        (smaller items[index]!).map fun item => .arr (items.set! index item)
+      distinctSmaller json (#[.arr #[]] ++ singletons ++ halves ++ removed ++ changed)
   | .obj fields =>
-    fields.toList.toArray.flatMap fun (key, value) =>
-      let null := if value.isNull then #[] else #[Json.null]
-      (null ++ smaller value).map (json.setObjVal! key ·)
+    let pairs := fields.toList
+    let dropped := pairs.toArray.flatMap fun (key, value) =>
+      let erased := #[Json.mkObj (pairs.filter (·.1 != key))]
+      let nulled := if value.isNull then #[] else #[json.setObjVal! key Json.null]
+      erased ++ nulled
+    let changed := pairs.toArray.flatMap fun (key, value) =>
+      (smaller value).map (json.setObjVal! key ·)
+    distinctSmaller json (dropped ++ changed)
   | _ => #[]
 
 end Statement
