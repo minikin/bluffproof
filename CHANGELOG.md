@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-28
+
+Faster local `verify` runs with passing-only parity caching and incremental strength scoring,
+broader `List` fault mutations and weak-rules coverage, expanded `bluffproof prove` tactics and
+counterexample shrinking, and Node 24 pins in the GitHub Action.
+
 ### Changed
 
+- Strength and weak-rules Lean audits now mutate `List` operations (`drop`, `take`, `filter`,
+  `foldr`, `foldl`, `map`, `reverse`, `append`, `length`, `tail`, `dropLast`, `erase`, `set`),
+  raise the per-spec fault cap to 300, expand input pools, and cut unknown and untried fault
+  counts.
+- `bluffproof prove` adds automatic `List`, arithmetic, and `@stateful` (`Reachable`) tactics,
+  bounded deduplicated search, and broader counterexample shrinking.
 - Local `verify` runs reuse unchanged passing parity suites from `$XDG_CACHE_HOME/bluffproof/results`
   (disabled on failure, `--fresh`, `--no-cache`, `--proof-cache`, `--save-proofs`, `CI`, or
   overrides/unhashed symlinks, while still enforcing all target, adapter, generated-test, and oracle
@@ -19,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hosts.
 - Parity report parsing deserializes comparison and lifecycle rows directly without intermediate
   `Value` round-trips, and `TrustedOracle` shards queries above 2,000 items across up to 4 workers.
+- The GitHub Action (`action.yml`) updates its pinned third-party actions to Node 24 releases.
 
 ## [0.2.3] - 2026-12-27
 
@@ -560,7 +573,8 @@ project's own test runner.
 - The Lean theorem audit accepts satisfiable enum guards and requires a
   kernel-checked proof before it reports a contradiction.
 
-[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/minikin/bluffproof/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/minikin/bluffproof/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/minikin/bluffproof/compare/082dce8eb812f48719a66e6cbd0092a07d992d15...v0.2.3
 [0.2.2]: https://github.com/minikin/bluffproof/compare/v0.2.1...082dce8eb812f48719a66e6cbd0092a07d992d15
 [0.2.1]: https://github.com/minikin/bluffproof/compare/v0.2.0...v0.2.1
