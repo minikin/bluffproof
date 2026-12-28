@@ -223,18 +223,15 @@ jobs:
           cargo crap --workspace --lcov lcov.info --base "origin/$GITHUB_BASE_REF" --fail-changed
 
   macos:
-    # Release archives ship for macOS, so the Rust tests and the Action run there too.
-    # Its machines are slow and scarce. A pull request runs what depends on the operating
-    # system, and `main`, which every release needs green, runs everything on five machines.
-    # GitHub is often short of ARM Macs, so a pull request takes an Intel one. That tests the
-    # Intel archive's platform too.
+    # Release archives ship for macOS, so the Action and OS-dependent Rust tests run there too.
+    # Linux runs all five full test shards; macOS runs `system` on one Intel runner for both
+    # pull requests and `main` to avoid scarce ARM runner queues and 2-3 hour `main` builds.
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(github.event_name == 'pull_request' && '["system"]' || '["parity", "proofs", "score", "rules", "rest"]') }}
-    runs-on: ${{ matrix.part == 'system' && 'macos-15-intel' || 'macos-15' }}
-    # `score` and `rules` take ~27 minutes each after splitting; `proof_cache` can still take ~30 minutes on macOS.
-    timeout-minutes: 90
+        part: [system]
+    runs-on: macos-15-intel
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

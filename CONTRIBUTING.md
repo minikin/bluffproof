@@ -74,9 +74,8 @@ and then runs `verify-examples`. The Rust tests run at the same time on five oth
 with one part of [scripts/test-part.sh](scripts/test-part.sh): `parity`, `proofs`, `score`, `rules` and `rest`. A new
 test file belongs to `rest` until you list it in another part. In a pull request the parts also
 record coverage, which the [CRAP check](#complex-code-needs-tests) then reads. On macOS, CI
-verifies the Rust example and runs a part of the same tests: a pull request runs `system`, the tests that depend
-on the operating system, on an Intel Mac, and `main` runs all of them on ARM. Start the CI workflow by hand on a branch to
-run all of them there. When GitHub finds no macOS machine, the Retry workflow starts the job again,
+verifies the Rust example and runs `system`, the tests that depend on the operating system, on
+an Intel Mac for both pull requests and `main`. When GitHub finds no macOS machine, the Retry workflow starts the job again,
 up to three times. Another job runs `just deny`, which needs
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and fails on a dependency with a known
 vulnerability, a yanked version, or a license or source that [deny.toml](deny.toml) does not
